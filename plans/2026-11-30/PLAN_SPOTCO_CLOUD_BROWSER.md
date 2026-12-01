@@ -1,6 +1,7 @@
 # Plan: Implement SpotcoCloudBrowser (Dropbox + Google Drive)
 
 Date: 2026-11-30
+Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
 Status: Planned — no implementation or test completion claimed.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
@@ -13,9 +14,17 @@ Deliver first-class Local, Dropbox and Google Drive through one extensible
 backend model, preserving existing behavior and performance. Land changes
 in dependency order; gates below require actual evidence before marking done.
 
+Prefer removal of redundant state, duplicated work and coupled responsibilities
+rather than file splitting or new orchestration layers for their own sake.
+Characterize existing behavior and close material test gaps first; complete the
+Dropbox/local-only cleanup checkpoint before enabling a second cloud. Keep
+refactor commits separable from intentional product behavior changes.
+
 ## High-level milestones
 
-- [ ] M0 — Baseline, canonical path and compatibility contracts.
+- [ ] M0 — Baseline, coverage audit, characterization tests and path contract.
+- [ ] M0a — Simplify Dropbox/local backend (folder workers, services, path
+  identity and batch planning); full existing-functionality regression gate.
 - [ ] M1 — Backend registry, source resolution and request identity.
 - [ ] M2 — Independent hierarchy caches, comparison and demand scheduling.
 - [ ] M3 — Scalable merged browse/status/backend/sync UI.
@@ -26,7 +35,7 @@ in dependency order; gates below require actual evidence before marking done.
 
 ## Implementation phases
 
-### Phase 0 — Inventory, baseline and path contract
+### Phase 0 — Inventory, baseline, coverage and path contract
 
 - [ ] Read AGENTS.md and relevant docs; inspect current master, worktree and
   pending audio lifecycle changes. Do not discard unrelated work.
@@ -34,6 +43,43 @@ in dependency order; gates below require actual evidence before marking done.
   JS URLs, cache keys, worker ownership, config, launchers and tests.
 - [ ] Record baseline Python/JS/Playwright results and representative browse,
   recursive scan, media startup/seek and sync latency; note existing failures.
+- [ ] Audit current Python unit/integration, JS and Playwright coverage against
+  actual runtime paths in foldercache*, listingcache, folderdiff, services.py,
+  syncjobs/syncstate, path helpers and rclone. Map behavior to existing test
+  names; distinguish untested, partially tested and already-covered scenarios.
+  Include background scheduler states, error paths and multi-client ownership.
+  Do not assume the candidates below are all untested; reuse adequate coverage.
+- [ ] Record a small gap list and baseline metrics: navigation/first rows,
+  recursive time to completion, list calls (including cache hits/retries),
+  cancellation latency and abandoned work, duplicate scans, batch-plan and
+  confirmation-to-first-copy latency, peak worker/subprocess counts and
+  representative memory/cache usage. Use repeatable fake-rclone fixtures;
+  include cold/warm cache, wide/deep trees and concurrent browse/media/search.
+- [ ] Before modifying runtime code, add missing characterization unit tests
+  for folder request/dedupe, stale queue entries, active cancellation,
+  re-request during cancellation, partial-parent completion, cache-write
+  generation ordering, tree invalidation during a scan, failure vs missing,
+  retry cooldown and resume from retained work. Assert observable contracts
+  rather than pinning incidental private state; use controlled barriers/events
+  and fake clocks where practical, not arbitrary sleeps.
+- [ ] Fill material unit/integration gaps in local/remote name resolution,
+  listing/diff aggregation, browse snapshots, recursive search, batch
+  confirmation and revalidation, per-direction differing/missing semantics,
+  source/target mutation during planning, grouped sync progress, priority,
+  mkdir, retry and post-write invalidation. Exercise explicit no-delete,
+  write-gate and no-false-success contracts.
+- [ ] Add focused missing Playwright E2E coverage using the existing isolated
+  fake-rclone harness: rapid A→B→A navigation during recursion, progressive
+  status/size completion, concurrent clients and media/search demand, partial
+  listing/error recovery, in-place refresh after sync, and batch confirmation
+  through first copy and terminal status. Verify user-visible results and
+  meaningful subprocess/trace evidence where appropriate; no redundant
+  copies of existing E2E scenarios.
+- [ ] Document reproducible existing defects separately from behavior to
+  preserve; add targeted failing regressions for confirmed defects. Do not
+  bless a bug as a required contract or weaken existing tests. Run the new
+  characterization tests against unchanged Dropbox/local runtime, recording
+  intentional red cases and their expected repair phase.
 - [ ] Write docs/canonical-paths.md with exact grammar, reversible escaping,
   root mapping, case preservation, matching, collision handling and migration.
 - [ ] Inspect pinned rclone version/flags and actual Dropbox/Drive/local
@@ -47,14 +93,134 @@ in dependency order; gates below require actual evidence before marking done.
 - [ ] Gate: existing names/diff/file-sync/path safety regressions plus new
   round-trip unit fixtures; no existing data renamed.
 
+### Phase 0a — Backend cleanup before additional cloud support
+
+Keep the runtime on the existing Dropbox/local pair throughout this phase.
+This is a behavior-preserving refactor except for individually documented,
+test-backed defect repairs consistent with the design. Reuse the stdlib,
+existing fake-rclone harness, priority queue and cancellation primitives where
+appropriate; do not introduce a generic workflow framework, new dependencies,
+or an independent cleanup campaign. Keep each step small and reviewable.
+
+#### 0a.1 — Canonical path and source identity (very high)
+
+- [ ] Consolidate path normalization, matching, validation and exact local
+  resolution behind the Phase 0 canonical contract; remove redundant call-site
+  transformations only after parity is established.
+- [ ] Separate canonical path, comparison key, and exact physical source
+  reference; preserve legacy Windows matching and existing URL/playlist
+  behavior. Validate escaping, traversal and collisions without changing
+  user filenames. Keep the current pair behind a compatibility boundary;
+  introduce registry configuration in Phase 1 rather than twice.
+- [ ] Add/extend focused path unit and HTTP/streaming integration tests for
+  each uncovered branch; E2E browse/open/sync complex-name fixtures in the
+  existing harness when not already covered.
+- [ ] Gate: names, rclone, web, streaming, diff and file-sync focused suites;
+  existing paths and resolved bytes unchanged except explicit defect fixes.
+
+#### 0a.2 — Folder-cache and background management (very high)
+
+- [ ] Trace actual producer/consumer ownership and state transitions in
+  FolderCacheManager, FolderAccumulationState, ListingCacheManager, rclone
+  single-flight and folder-info polling. Identify redundant state/maps,
+  repair paths, duplicate listings and demonstrated races before redesign.
+- [ ] Make a completed direct directory listing the authoritative reusable
+  work record. Separate directory I/O and persistence, recursive tree
+  aggregation, pure replica comparison and demand scheduling. Keep cached
+  progress and incremental aggregation; do not rescan a subtree solely to
+  derive metadata. Consolidate duplicate listing paths where justified.
+- [ ] Simplify folder job lifecycle around one authoritative record per
+  directory/source, with explicit queued/running/cancelled/failed/completed
+  transitions and version/ownership checks. Separate consumer demand from
+  data validity. Use bounded workers, priority and existing cancel tokens;
+  retain valid completed work when consumers leave. Support independent
+  browse/search/media consumers and explicit sync without global-page
+  cancellation; introduce the backend dimension in Phase 2.
+- [ ] Derive parent completion and aggregate metadata from authoritative
+  child records; remove redundant repair/reconciliation and partial-parent
+  re-request paths only once replacement invariants and regressions prove
+  they are unnecessary. Keep stale deferred writes from overwriting newer
+  records; preserve direct-listing reuse, refresh and invalidation behavior.
+- [ ] Investigate broad exception handling that can mark a failed job
+  complete with zero metadata; explicitly distinguish confirmed missing,
+  incomplete and failed, and retain good cached data. Fix demonstrated
+  defects with focused tests; never invent successful completion.
+- [ ] Close newly exposed unit/integration test gaps for state transitions,
+  parent/child interleavings, cancel/revisit, freshness, failure and
+  persistence. Re-run Phase 0 E2E coverage through the public interfaces.
+- [ ] Gate: background-file-info, foldercache*, diff, cache, browse, search,
+  music/video library regressions; compare state ownership, rclone call
+  count, worker bounds, partial-to-complete behavior and cancellation against
+  baseline. No functional or material performance regression.
+
+#### 0a.3 — services.py responsibilities (high)
+
+- [ ] Narrow DropboxBrowser/services.py to composition and orchestration:
+  extract cohesive browse snapshot construction, recursive search,
+  comparison and sync planning logic where useful. Prefer pure functions
+  for calculations and a common listing/path-resolution boundary.
+- [ ] Preserve public routes, payloads, legacy config, polling and cached
+  search behavior; avoid moving business logic into HTTP handlers or
+  introducing pass-through wrappers. Remove obsolete paths only after
+  checking callers and tests.
+- [ ] Add focused unit tests to exposed pure boundaries and missing
+  end-to-end browse/search/sync flows; run existing web, cache, diff,
+  background, music/video and file-sync regression groups.
+- [ ] Gate: document clear ownership and reduced coupling; verify actual
+  code/state simplification rather than treating smaller files as success.
+
+#### 0a.4 — Batch sync planning and confirmation (high)
+
+- [ ] Inspect the two recursive scans in /sync-batch-plan and /sync-batch,
+  plan-token lifetime, source/destination identity, freshness and mutation
+  handling; measure cold/warm preparation and confirmation latency.
+- [ ] Isolate planning from execution. Reuse an immutable confirmed plan
+  and valid listing/snapshot records where safe; revalidate affected records
+  or relist when freshness/identity cannot establish validity. Do not assume
+  an in-process revision proves that externally modified cloud data is
+  unchanged. Require renewed confirmation for a materially changed plan;
+  preserve existing write gates and no-delete safety. If safe reuse cannot
+  be established, retain necessary traversal and document the cost.
+- [ ] Investigate documented vs implemented direction asymmetry (currently
+  local→Dropbox includes differing files, Dropbox-only→local batch selects
+  remote-only files). Characterize existing behavior and document the
+  discrepancy; do not silently broaden the legacy overwrite action in this
+  refactor. Apply the approved generalized explicit-source overwrite
+  contract in Phase 4 with clear confirmation and tests.
+- [ ] Add missing unit/integration tests for plan reuse and invalidation,
+  stale/consumed tokens, external changes, revalidation/renewed confirmation,
+  missing/unknown/conflicting rows, and unchanged exact source/destination
+  selection. E2E assert confirmation, first copy, final status, and no
+  unapproved writes/deletes; use trace/listing counters to detect repeated
+  unnecessary traversal.
+- [ ] Gate: sync routes/jobs, cache invalidation and batch E2E; demonstrate
+  measured improvement where safe or explain why repeated work is necessary.
+
+#### 0a.5 — Dropbox/local-only regression checkpoint
+
+- [ ] Run full Python unittest, npm run test:js and full supported Playwright
+  E2E on the exact cleanup commit before introducing the registry/second
+  cloud. Include newly added tests; retain existing assertions and record
+  actual commands, source SHA, results and any baseline/intentional changes.
+- [ ] Compare the Phase 0 repeatable benchmarks; report before/after source
+  size, number of independently mutable state representations, duplicate
+  listing calls, cancellation/resume, batch planning and latency. Prioritize
+  correctness and user-visible performance over arbitrary LOC targets.
+- [ ] Update affected runtime docs and testing references to the actual
+  simplified behavior. Review ownership and remaining complexity, including
+  any unresolved defect or missing test coverage. Do not proceed to Phase 1
+  until material regressions are resolved; report unavailable live/hardware
+  validation honestly. No protected-master merge without owner approval.
+
 ### Phase 1 — Registry and backend-aware read transport
 
 - [ ] Add backend registry, stable instance IDs, roots, capability model and
   config validation; generic rclone and local adapters.
 - [ ] Adapt legacy --remote, --local-root, DropboxFolder and RCloneConfig;
   expose configured registry/default to frontend, not secrets.
-- [ ] Generalize path helpers and exact source refs; validate IDs, roots and
-  request paths; separate canonical and physical identity.
+- [ ] Extend the Phase 0a canonical path/source identity boundary to registered
+  backend instances; validate IDs, roots and request paths. Do not create a
+  second path-resolution implementation.
 - [ ] Define explicit request context and single read resolver (primary,
   local, unavailable); strict explicit-source mode for sync and pinned reads.
 - [ ] Generalize /file, /download, HEAD, range, preview, internal loopback
@@ -67,8 +233,9 @@ in dependency order; gates below require actual evidence before marking done.
 
 ### Phase 2 — Hierarchy cache and comparison
 
-- [ ] Split direct/recursive discovery and aggregation from cross-backend
-  status logic in services.py, listingcache, foldercache*, folderdiff.
+- [ ] Generalize the separated Phase 0a discovery, aggregation, comparison and
+  scheduling boundaries to arbitrary backend instances. Do not replicate the
+  old pair-specific manager or add a provider axis to obsolete state maps.
 - [ ] Normalize same-schema per-backend listings; namespace by instance,
   root/config/encoding and cache schema. Version or rebuild disposable caches.
 - [ ] Model present/missing/unknown/stale/error/unsupported/ambiguous separately;
@@ -76,7 +243,7 @@ in dependency order; gates below require actual evidence before marking done.
 - [ ] Build deterministic merged union with exact names/type/size grouping,
   recursive folder equality, partial completeness and source metadata.
 - [ ] Avoid all-pairs network scans; reuse snapshots/revisions and invalidation.
-- [ ] Reuse worker queues/cancel tokens/atomic writes; globally bounded
+- [ ] Extend the simplified worker lifecycle, queues/cancel tokens/atomic writes; globally bounded
   concurrency, active reads/navigation before comparison and recursion.
 - [ ] Track consumer demand by client and operation/root; cancel queued/running
   unowned scans, keep completed progress and resume when revisiting; bounded
@@ -107,12 +274,16 @@ in dependency order; gates below require actual evidence before marking done.
 
 ### Phase 4 — Generalized sync
 
-- [ ] Replace pair-specific sync plans, jobs, progress and gate contracts with
-  explicit source + destination IDs and canonical/exact source refs.
+- [ ] Extend the Phase 0a separated sync planner/executor to replace pair-specific
+  plans, jobs, progress and gate contracts with explicit source + destination
+  IDs and canonical/exact source refs. Keep safe snapshot reuse/revalidation.
 - [ ] Support all six directions among Local/Dropbox/GDrive and arbitrary
   configured writable pairs; validate gates on server, not just UI.
 - [ ] Keep single-file and recursive batch confirmation/revalidation, same
   source per target, skip matches, copy differing/missing, no deletions.
+  Explicitly test and communicate the approved symmetric overwrite semantics
+  (including differing remote→local batch files); no implicit legacy action
+  broadening without the new explicit confirmation contract.
 - [ ] Block unknown/ambiguous/type-conflict/unsupported paths before write;
   handle directory creation and provider encoding consistently.
 - [ ] Verify rclone transfer/overwrite behavior including cross-cloud copies
@@ -192,7 +363,13 @@ in dependency order; gates below require actual evidence before marking done.
 
 ## Test strategy / completion gate
 
-Focused checks first, then broad groups per AGENTS.md and docs/testing.md.
+Coverage-first: audit existing behavior and add missing unit/integration/E2E
+characterization in Phase 0, then refactor behind those tests in Phase 0a.
+Run focused checks after each step and a full Dropbox/local checkpoint before
+Phase 1, then another full gate in Phase 7. Use the existing harness; do not
+create a new test framework or duplicate already sufficient coverage. Report
+uncovered behavior and actual test results rather than claiming exhaustive
+coverage. Focused checks first, then broad groups per AGENTS.md and docs/testing.md.
 Use synthetic fixtures for deterministic automated tests and dedicated live
 test roots for real provider behavior. Test old one-cloud installs, three
 initial backends and an additional fictional backend; multi-tab/client
