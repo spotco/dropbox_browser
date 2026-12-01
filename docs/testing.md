@@ -267,6 +267,12 @@ Playwright projects group e2e specs by feature area (see `playwright.config.js`)
 | `video` | `video-*.spec.js` | `npm run test:e2e:video` |
 | `client-render` | `client-render.*.spec.js` | `npm run test:e2e:client-render` |
 
+`tests/e2e/client-render.coverage-baseline.spec.js` uses the integration
+server and `coverage-navigation.json` for held child recursion, a second
+browser context, search-session demand, and one batch confirmation. It is
+part of the client-render project. The Phase 0 measurements and coverage map
+are in [the 2026-12-01 baseline](benchmarks/2026-12-01-m0-coverage-baseline.md).
+
 Run only music-player e2es (library deep-poll + full player suite):
 
 ```powershell

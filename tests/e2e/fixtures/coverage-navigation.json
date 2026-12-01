@@ -1,0 +1,22 @@
+{
+  "scenario": "coverage-navigation",
+  "entries": [
+    {"path": "alpha", "type": "dir", "mod_time": "2024-02-01T00:00:00Z"},
+    {"path": "alpha/note.txt", "type": "file", "content": "alpha", "mod_time": "2024-02-01T00:00:00Z"},
+    {"path": "alpha/nested", "type": "dir", "mod_time": "2024-03-01T00:00:00Z"},
+    {"path": "alpha/nested/deep.txt", "type": "file", "content": "deep", "mod_time": "2024-03-01T00:00:00Z"},
+    {"path": "beta", "type": "dir", "mod_time": "2024-02-02T00:00:00Z"},
+    {"path": "beta/note.txt", "type": "file", "content": "beta", "mod_time": "2024-02-02T00:00:00Z"}
+  ],
+  "local_files": [
+    {"path": "alpha/note.txt", "content": "alpha"},
+    {"path": "alpha/nested/deep.txt", "content": "deep"},
+    {"path": "beta/note.txt", "content": "beta"},
+    {"path": "local-only.txt", "content": "only local"}
+  ],
+  "lsjson_responses": {
+    "dropbox:alpha/nested": [
+      {"gate": "hold-alpha-nested"}
+    ]
+  }
+}

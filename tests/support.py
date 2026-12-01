@@ -35,6 +35,7 @@ class SimulatedLsjsonResponse:
     delay: float = 0.0
     wait_event: threading.Event | None = None
     started_event: threading.Event | None = None
+    on_started: Any | None = None
     exception: Exception | None = None
     invalid_json: bool = False
     returncode: int = 0
@@ -105,6 +106,12 @@ class SimulatedRclone:
     def _wait(self, response: SimulatedLsjsonResponse, cancel_token: Any | None) -> None:
         if response.started_event is not None:
             response.started_event.set()
+        # One-shot hook so a test can cancel or re-request while this call is
+        # still inside the fake listing, before the cancel check below.
+        if response.on_started is not None:
+            callback = response.on_started
+            response.on_started = None
+            callback()
         deadline = time.monotonic() + response.delay
         while True:
             if cancel_token is not None and cancel_token.cancelled:

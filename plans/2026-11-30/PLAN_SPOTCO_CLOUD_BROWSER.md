@@ -2,7 +2,8 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: Planned — no implementation or test completion claimed.
+Status: Phase 0 coverage baseline is recorded on `feature/spotco-cloud-browser`.
+Canonical path specification is not started.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -37,45 +38,45 @@ refactor commits separable from intentional product behavior changes.
 
 ### Phase 0 — Inventory, baseline, coverage and path contract
 
-- [ ] Read AGENTS.md and relevant docs; inspect current master, worktree and
+- [x] Read AGENTS.md and relevant docs; inspect current master, worktree and
   pending audio lifecycle changes. Do not discard unrelated work.
-- [ ] Inventory every remote/local assumption in routes, payloads, templates,
+- [x] Inventory every remote/local assumption in routes, payloads, templates,
   JS URLs, cache keys, worker ownership, config, launchers and tests.
-- [ ] Record baseline Python/JS/Playwright results and representative browse,
+- [x] Record baseline Python/JS/Playwright results and representative browse,
   recursive scan, media startup/seek and sync latency; note existing failures.
-- [ ] Audit current Python unit/integration, JS and Playwright coverage against
+- [x] Audit current Python unit/integration, JS and Playwright coverage against
   actual runtime paths in foldercache*, listingcache, folderdiff, services.py,
   syncjobs/syncstate, path helpers and rclone. Map behavior to existing test
   names; distinguish untested, partially tested and already-covered scenarios.
   Include background scheduler states, error paths and multi-client ownership.
   Do not assume the candidates below are all untested; reuse adequate coverage.
-- [ ] Record a small gap list and baseline metrics: navigation/first rows,
+- [x] Record a small gap list and baseline metrics: navigation/first rows,
   recursive time to completion, list calls (including cache hits/retries),
   cancellation latency and abandoned work, duplicate scans, batch-plan and
   confirmation-to-first-copy latency, peak worker/subprocess counts and
   representative memory/cache usage. Use repeatable fake-rclone fixtures;
   include cold/warm cache, wide/deep trees and concurrent browse/media/search.
-- [ ] Before modifying runtime code, add missing characterization unit tests
+- [x] Before modifying runtime code, add missing characterization unit tests
   for folder request/dedupe, stale queue entries, active cancellation,
   re-request during cancellation, partial-parent completion, cache-write
   generation ordering, tree invalidation during a scan, failure vs missing,
   retry cooldown and resume from retained work. Assert observable contracts
   rather than pinning incidental private state; use controlled barriers/events
   and fake clocks where practical, not arbitrary sleeps.
-- [ ] Fill material unit/integration gaps in local/remote name resolution,
+- [x] Fill material unit/integration gaps in local/remote name resolution,
   listing/diff aggregation, browse snapshots, recursive search, batch
   confirmation and revalidation, per-direction differing/missing semantics,
   source/target mutation during planning, grouped sync progress, priority,
   mkdir, retry and post-write invalidation. Exercise explicit no-delete,
   write-gate and no-false-success contracts.
-- [ ] Add focused missing Playwright E2E coverage using the existing isolated
+- [x] Add focused missing Playwright E2E coverage using the existing isolated
   fake-rclone harness: rapid A→B→A navigation during recursion, progressive
   status/size completion, concurrent clients and media/search demand, partial
   listing/error recovery, in-place refresh after sync, and batch confirmation
   through first copy and terminal status. Verify user-visible results and
   meaningful subprocess/trace evidence where appropriate; no redundant
   copies of existing E2E scenarios.
-- [ ] Document reproducible existing defects separately from behavior to
+- [x] Document reproducible existing defects separately from behavior to
   preserve; add targeted failing regressions for confirmed defects. Do not
   bless a bug as a required contract or weaken existing tests. Run the new
   characterization tests against unchanged Dropbox/local runtime, recording
