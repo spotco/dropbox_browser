@@ -1088,6 +1088,7 @@ class WebUiTests(AppTestCase):
         self.assertIn("import {createMetadataController} from './metadata.js';", music_playback_js)
         self.assertIn("import {formatPlaybackTime, setPlaylistPlaybackStatus} from '../media-library/shared.js';", music_playback_js)
         self.assertIn("} from '../media-library/media-session.js';", music_playback_js)
+        self.assertIn("registerAudioSessionTarget('music', {", music_playback_js)
         self.assertIn("bindMediaSession('music', {", music_playback_js)
         # Interval seek handlers would replace iOS lock screen track buttons.
         self.assertNotIn("seekBy:", music_playback_js)
@@ -1346,6 +1347,7 @@ class WebUiTests(AppTestCase):
         self.assertIn("import {RecentStore} from './media-library/recent-store.js';", video_js)
         self.assertIn("import {initCompatibility} from './video/compatibility.js';", video_js)
         self.assertIn("} from '../media-library/media-session.js';", video_controls_js)
+        self.assertIn("registerAudioSessionTarget('video', {", video_controls_js)
         self.assertIn("bindMediaSession('video', {", video_controls_js)
         self.assertNotIn("seekBy:", video_controls_js)
         self.assertNotIn("MEDIA_SESSION_SEEK_STEP_SECONDS", video_controls_js)

@@ -36,8 +36,14 @@ async function importPlaybackModuleFromWorkspace() {
     "export function updateMediaSession(kind, snapshot, options) { log.calls.push(['update', kind, Object.assign({}, snapshot), Object.assign({}, options || {})]); }",
     "export function releaseMediaSession(kind) { log.calls.push(['release', kind]); return true; }",
   ].join("\n");
+  const audioSessionSource = [
+    "const log = globalThis.__musicAudioSessionLog || (globalThis.__musicAudioSessionLog = {targets: {}});",
+    "export function registerAudioSessionTarget(kind, target) { log.targets[kind] = target; }",
+  ].join("\n");
   const mediaSessionUrl = `data:text/javascript;base64,${Buffer.from(mediaSessionSource, "utf8").toString("base64")}`;
+  const audioSessionUrl = `data:text/javascript;base64,${Buffer.from(audioSessionSource, "utf8").toString("base64")}`;
   source = source.replace("'../media-library/media-session.js'", `'${mediaSessionUrl}'`);
+  source = source.replace("'../media-library/audio-session.js'", `'${audioSessionUrl}'`);
   const sharedUrl = `data:text/javascript;base64,${Buffer.from(sharedSource, "utf8").toString("base64")}`;
   const metadataUrl = `data:text/javascript;base64,${Buffer.from(metadataSource, "utf8").toString("base64")}`;
   const shuffleUrl = `data:text/javascript;base64,${Buffer.from(shuffleSource, "utf8").toString("base64")}`;
@@ -360,6 +366,11 @@ function mediaSessionLog() {
   return globalThis.__musicMediaSessionLog;
 }
 
+function audioSessionLog() {
+  if (!globalThis.__musicAudioSessionLog) globalThis.__musicAudioSessionLog = {targets: {}};
+  return globalThis.__musicAudioSessionLog;
+}
+
 test("initPlayback publishes media-session claim, pause, seek and release from playback events", async () => {
   const playbackModule = await importPlaybackModuleFromWorkspace();
   const audio = createFakeAudio();
@@ -368,8 +379,10 @@ test("initPlayback publishes media-session claim, pause, seek and release from p
   const originalWindow = global.window;
   const windowListeners = new Map();
   const log = mediaSessionLog();
+  const audioLog = audioSessionLog();
   log.calls.length = 0;
   log.actions = null;
+  audioLog.targets = {};
 
   global.Settings = {
     get(_key, fallback) {
@@ -394,6 +407,10 @@ test("initPlayback publishes media-session claim, pause, seek and release from p
   try {
     playbackModule.initPlayback(ctx);
     assert.deepEqual(log.calls[0], ["bind", "music"]);
+    const musicSession = audioLog.targets.music;
+    assert.equal(typeof musicSession.wantsPlayback, "function");
+    assert.equal(musicSession.wantsPlayback(), false);
+    assert.equal(musicSession.generation(), 0);
     assert.deepEqual(
       Object.keys(log.actions).sort(),
       ["next", "pause", "play", "previous", "seekTo"],
@@ -403,8 +420,15 @@ test("initPlayback publishes media-session claim, pause, seek and release from p
 
     // Track start claims with the playlist display name, before metadata.
     ctx.playbackApi.playPlaylistIndex(0);
+    assert.equal(musicSession.wantsPlayback(), true);
+    assert.equal(musicSession.generation(), 1);
     assert.equal(lastUpdate().playbackState, "playing");
     assert.equal(lastUpdate().title, "alpha.mp3");
+    // A platform pause publishes "paused" and does not drop resume intent.
+    audio.dispatch("pause");
+    assert.equal(musicSession.wantsPlayback(), true);
+    assert.equal(musicSession.generation(), 1);
+    assert.equal(lastUpdate().playbackState, "paused");
     assert.equal(lastUpdate().artist, "");
     assert.equal(lastUpdate().canSeek, false);
     assert.equal("seekStepSeconds" in lastUpdate(), false);
@@ -461,8 +485,10 @@ test("initPlayback publishes media-session claim, pause, seek and release from p
     // Pause from the OS calls the pane pause; the element event publishes "paused".
     log.actions.pause();
     assert.equal(audio.pauseCalls, 1);
+    assert.equal(musicSession.wantsPlayback(), false);
     assert.deepEqual(log.calls.at(-1), ["claim", "music"]);
     audio.dispatch("pause");
+    assert.equal(musicSession.wantsPlayback(), false);
     assert.equal(lastUpdate().playbackState, "paused");
     assert.equal(lastUpdate().flush, true);
 
@@ -475,6 +501,8 @@ test("initPlayback publishes media-session claim, pause, seek and release from p
 
     // Clearing the song releases; leaving the page releases.
     ctx.playbackApi.clearCurrentSong();
+    assert.equal(musicSession.wantsPlayback(), false);
+    assert.equal(musicSession.generation(), 4);
     assert.deepEqual(log.calls.at(-1), ["release", "music"]);
     const updatesAfterRelease = updates().length;
     audio.dispatch("pause");
@@ -540,11 +568,14 @@ test("a rejected play() (autoplay block) publishes paused unless a newer request
 
   try {
     playbackModule.initPlayback(ctx);
+    const musicSession = audioSessionLog().targets.music;
     ctx.playbackApi.playPlaylistIndex(0);
     assert.equal(lastUpdate().playbackState, "playing");
+    assert.equal(musicSession.wantsPlayback(), true);
     plays[0].reject();
     await flushMicrotasks();
     assert.equal(lastUpdate().playbackState, "paused");
+    assert.equal(musicSession.wantsPlayback(), false);
     assert.equal(lastUpdate().title, "alpha.mp3");
     assert.equal(lastUpdate().flush, true);
 
@@ -556,6 +587,7 @@ test("a rejected play() (autoplay block) publishes paused unless a newer request
     await flushMicrotasks();
     assert.equal(updates().length, before);
     assert.equal(lastUpdate().playbackState, "playing");
+    assert.equal(musicSession.wantsPlayback(), true);
 
     // The newer request resolves and keeps "playing".
     plays[2].resolve();

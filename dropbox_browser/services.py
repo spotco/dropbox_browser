@@ -462,6 +462,7 @@ class DropboxBrowser:
             "file-search": False,
             "music-metadata": False,
             "music-waveform": False,
+            "audio-session": False,
             "photo-map": False,
         }
         self._thumbnail_service: ThumbnailService | None = None

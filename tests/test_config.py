@@ -145,6 +145,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertFalse(config["ClientLogSubsystems"]["file-search"])
         self.assertFalse(config["ClientLogSubsystems"]["music-metadata"])
         self.assertFalse(config["ClientLogSubsystems"]["music-waveform"])
+        self.assertFalse(config["ClientLogSubsystems"]["audio-session"])
         self.assertFalse(config["ClientLogSubsystems"]["photo-map"])
 
     def test_rclone_write_retry_defaults_match_policy_defaults(self) -> None:

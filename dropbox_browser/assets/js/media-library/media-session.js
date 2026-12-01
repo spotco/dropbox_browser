@@ -18,7 +18,17 @@
  *   whenever they have handlers.
  *
  * This module must not import from music/ or video/.
+ *
+ * Binding a player also asks the shared Audio Session helper to use the
+ * playback category. That helper is the only writer of navigator.audioSession.
  */
+
+import {
+  configureAudioSession,
+  ensurePlaybackAudioSession,
+  noteAudioSessionOwner,
+  resetAudioSessionForTests as resetAudioSessionStateForTests
+} from './audio-session.js';
 
 export var MEDIA_SESSION_POSITION_THROTTLE_MS = 1000;
 
@@ -31,6 +41,11 @@ var PLAYBACK_STATES = {playing: true, paused: true, none: true};
 var bindings = Object.create(null);
 var snapshots = Object.create(null);
 var owner = null;
+configureAudioSession({
+  getOwner: function () {
+    return owner;
+  }
+});
 var written = freshWrittenState();
 var now = function () {
   return Date.now();
@@ -238,6 +253,8 @@ function mergeSnapshot(kind, snapshot) {
 export function bindMediaSession(kind, actions) {
   if (!kind) return;
   bindings[kind] = Object.assign({}, actions || {});
+  // Page-load boundary: set the playback category before a user gesture.
+  ensurePlaybackAudioSession();
 }
 
 /** Make `kind` the owner, install its handlers and publish its last snapshot. */
@@ -253,6 +270,7 @@ export function claimMediaSession(kind) {
     }
     var replacedOwner = owner !== null;
     owner = kind;
+    noteAudioSessionOwner(owner);
     written = freshWrittenState();
     // The previous owner's position may still be on the card.
     written.positionShown = replacedOwner;
@@ -299,6 +317,7 @@ export function releaseMediaSession(kind) {
     } catch (_error) {}
   }
   owner = null;
+  noteAudioSessionOwner(null);
   written = freshWrittenState();
   delete snapshots[kind];
   return true;
@@ -314,6 +333,7 @@ export function resetMediaSessionForTests(clock) {
   written = freshWrittenState();
   bindings = Object.create(null);
   snapshots = Object.create(null);
+  resetAudioSessionStateForTests();
   now = typeof clock === 'function' ? clock : function () {
     return Date.now();
   };

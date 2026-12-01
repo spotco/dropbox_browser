@@ -426,7 +426,11 @@ flight), and the card shows the requested time during the restart.
 `seekbackward` / `seekforward` are never registered, because iOS replaces the
 previous/next track buttons with skip-interval buttons whenever they have
 handlers; the in-page 15 s buttons are unchanged. Leaving the video pane
-still stops the HLS session and only clears a video-owned card.
+still stops the HLS session and only clears a video-owned card. The shared
+Audio Session helper (see the music player doc) sets the document playback
+category for video as well. Video does not get a second `play()` after an
+interruption, because its element `pause` listener already means playback is
+not wanted; music is not resumed while video owns the media session.
 
 ### Playback Modes
 

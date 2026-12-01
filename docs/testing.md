@@ -119,6 +119,17 @@ runner:
 npm run test:js
 ```
 
+`tests/js/audio-session.test.js` covers the Audio Session helper with a fake
+`navigator.audioSession`: missing, throwing, and partial APIs, the one-time
+playback category, and interruption resume when `statechange` exists. The
+music playback tests cover user intent separately from a platform `pause`.
+`npm run test:e2e:music` includes `music-audio-session.integration.spec.js`,
+which drives that fake in Chromium. Playwright's bundled Chromium does not
+implement the real API. The suite has no WebKit project. Desktop Chromium,
+Firefox, WebKit, and mobile-device emulation do not simulate an iOS audio
+interruption, the silent switch, or lock-screen ownership, so those cases stay
+on the physical-iPhone checklist in [Music player](music-player.md).
+
 Browser integration tests live under `tests/e2e/` and use Playwright against a
 real Python server process:
 

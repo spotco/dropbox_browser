@@ -17,12 +17,26 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function releaseResponse(response) {
+  // An unread body pauses Node's HTTP parser. Stopping the server then throws
+  // undici's uncaught assert(!this.paused) from Parser.finish().
+  if (!response) return;
+  try {
+    await response.arrayBuffer();
+  } catch (_error) {
+    try {
+      if (response.body) await response.body.cancel();
+    } catch (_ignored) {}
+  }
+}
+
 async function waitForServer(url, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(url);
+      await releaseResponse(response);
       if (response.ok) return;
       lastError = new Error(`HTTP ${response.status}`);
     } catch (error) {

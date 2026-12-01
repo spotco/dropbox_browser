@@ -80,6 +80,7 @@ _APP_CONFIG_DEFAULTS: dict = {
         "file-search": False,
         "music-metadata": False,
         "music-waveform": False,
+        "audio-session": False,
         "photo-map": False,
     },
     "FolderCacheWorkers": 4,

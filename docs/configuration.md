@@ -155,7 +155,8 @@ open and audio is playing. See [Music player](music-player.md).
 
 Built-in subsystem defaults are `video: true`, `video-timing: true`,
 `video-subtitles: false`, `browse-reveal: false`, `file-search: false`,
-`music-metadata: false`, `music-waveform: false`, and `photo-map: false`.
+`music-metadata: false`, `music-waveform: false`, `audio-session: false`, and
+`photo-map: false`.
 Diagnostics are bounded before being written to `Temp/client_logs.jsonl`.
 
 ## rclone write retry settings

@@ -208,6 +208,38 @@ class DistributedE2ETests(unittest.TestCase):
         self.assertEqual(workers[0].repo, "E:/dev/dropbox_browser")
         self.assertIn("built-in Dropbox worker adapter", skipped[0])
 
+    def test_worker_ssh_uses_inventory_address(self) -> None:
+        host = SimpleNamespace(
+            nickname="spzeni1",
+            host="spzeni1",
+            user="spotco",
+            label="spzeni1",
+            never_remote=False,
+            hardware=SimpleNamespace(os="Linux", model="", cpu="", notes=""),
+            defaults=SimpleNamespace(schedule_weight=1.0),
+            connection_host=lambda use_address=True: "10.239.1.202",
+        )
+        project = SimpleNamespace(
+            workers={"spzeni1": object()},
+            get=lambda nickname: SimpleNamespace(
+                repo="/home/spotco/dev/dropbox_browser",
+                git="git",
+                path_prefix="",
+                browser="",
+                extra={"platform": "linux", "branch": "master"},
+            ),
+        )
+        package = SimpleNamespace(
+            load_project=lambda name, root: project,
+            load_hosts=lambda root: SimpleNamespace(get=lambda nickname: host),
+        )
+        shared = SimpleNamespace(root=Path("."), package=package)
+
+        workers, skipped = runner.load_workers(shared, {"project": "dropbox_browser"})
+
+        self.assertEqual(skipped, [])
+        self.assertEqual(workers[0].host, "10.239.1.202")
+
     def test_coordination_claim_and_release_use_bounded_owner_lease(self) -> None:
         worker = runner.RemoteWorker(
             id="surfacebook3",

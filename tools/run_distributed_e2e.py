@@ -214,10 +214,13 @@ def load_workers(shared: Any, settings: dict[str, Any]) -> tuple[list[RemoteWork
         if locality is not None and locality.is_this_machine_host(getattr(host_entry, "host", "")):
             skipped.append(f"{nickname}: this machine stays on the local lane")
             continue
+        endpoint = getattr(host_entry, "connection_host", None)
+        ssh_host = str(endpoint() if callable(endpoint) else getattr(host_entry, "host", ""))
         if policy is not None and policy.is_blocked(
             nickname,
             raw.get("id"),
             getattr(host_entry, "label", None),
+            ssh_host,
             getattr(host_entry, "host", None),
         ):
             skipped.append(f"{nickname}: blocked by the per-machine remote policy")
@@ -258,7 +261,7 @@ def load_workers(shared: Any, settings: dict[str, Any]) -> tuple[list[RemoteWork
                     or getattr(host_entry, "label", None)
                     or nickname
                 ),
-                host=str(getattr(host_entry, "host", "")),
+                host=ssh_host,
                 user=str(getattr(host_entry, "user", "")),
                 repo=repo,
                 git=str(raw.get("git") or getattr(project_worker, "git", "") or "git"),

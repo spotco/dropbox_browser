@@ -8,6 +8,7 @@ import {
   CONTROLS_IDLE_HIDE_MS,
   VIDEO_ICONS,
 } from './constants.js';
+import {registerAudioSessionTarget} from '../media-library/audio-session.js';
 import {
   bindMediaSession,
   claimMediaSession,
@@ -1019,6 +1020,26 @@ async function toggleFullWindowMode() {
     next: playNextVideo,
     previous: playPreviousVideo,
     seekTo: seekVideoTo,
+  });
+  // The element 'pause' listener clears transportWantsPlay for every pause,
+  // including a platform interruption, so the in-page button stays Play.
+  // Recovery therefore will not call play() for video after that pause. The
+  // shared playback category is still set. Music keeps its own intent flag
+  // and is not resumed while video owns the media session.
+  registerAudioSessionTarget('video', {
+    wantsPlayback: function () {
+      return Boolean(ctx.state.transportWantsPlay);
+    },
+    isPlaying: function () {
+      return Boolean(ctx.els.videoEl && !ctx.els.videoEl.paused && !ctx.els.videoEl.ended);
+    },
+    generation: function () {
+      var active = typeof ctx.activeQueueItem === 'function' ? ctx.activeQueueItem() : null;
+      return active ? String(active.path || '') : '';
+    },
+    play: function () {
+      playVideoFromTransport();
+    }
   });
   if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
     window.addEventListener('pagehide', releaseVideoMediaSession);

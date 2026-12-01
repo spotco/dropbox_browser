@@ -138,6 +138,107 @@ seek and scrub back to the page.
   throttled to about once per second except on claim, seek, pause or track
   change.
 
+## Audio session
+
+`assets/js/media-library/audio-session.js` is the only writer of
+`navigator.audioSession`. Music and video register with it when they bind the
+media session, which is during page startup, before a play gesture.
+
+On a browser that implements the API, the page sets `type` to `"playback"`
+once, at player bind, and leaves it there. That is the workaround for a
+separate Safari bug where video froze after a short background
+([WebKit 323022](https://bugs.webkit.org/show_bug.cgi?id=323022)). A missing
+getter, a missing `audioSession`, or a throwing read or write leaves the
+document on the browser default. Nothing here polls, retries, plays silence,
+cycles the category, or starts playback by itself.
+
+Setting `playback` and leaving it is also the part of this patch that runs on
+default iPhone Safari. [WebKit 323104 comment 5](https://bugs.webkit.org/show_bug.cgi?id=323104#c5)
+reports a different player where, with Silent Mode on, video keeps moving, the
+playback clock advances, and JavaScript reports normal playback while the
+phone produces no sound. Dropbox Browser has not reproduced that. The reported
+mechanism is a recreated media process: the old process still remembers the
+`playback` request, the new process falls back to a category that obeys Silent
+Mode, and assigning `playback` again is skipped because the cached value
+already matches
+([`RemoteAudioSession.cpp`](https://github.com/WebKit/WebKit/blob/main/Source/WebKit/WebProcess/GPU/media/RemoteAudioSession.cpp#L60-L105)).
+The durable fix is WebKit resending the requested category when the media
+process reconnects. If the checklist A/B below reproduces it only on this
+patch, the app change is to make the override opt-in and keep `"auto"` as the
+default. The reporter restored sound by switching the category away and back.
+Safari exposed no signal that sound had dropped, so cycling the category
+automatically would be a guess that can interrupt healthy playback.
+
+`state` and `statechange` are optional. Safari on iOS implements `type` from
+16.4 and, through Safari 27 / iOS 27, does not implement `statechange`. Where
+both a readable state and `statechange` exist, one transition from
+`interrupted` to `active` may call `play` once for the owner and track saved
+when the interruption began:
+
+- music does this only for the owner and track recorded when the
+  interruption began. A platform `pause` event does not count as a user
+  pause. The pane Pause button, a media-session pause, a rejected `play()`
+  (autoplay), Stop / clear, and a replaced playlist item do not resume.
+  Switching the media-session owner, including away and back, clears the
+  record, so the other player does not start and the original player does
+  not start later either;
+- video's existing element `pause` listener already records that playback is
+  not wanted, so the helper does not call `play()` again after that pause.
+  Video still uses the shared playback category. A video claim during a
+  music interruption clears the music resume record;
+- a transition from `inactive` to `active` is a normal start and is ignored.
+
+There is no forced republish loop. iOS does not currently deliver
+`statechange`, so the page cannot tell when another app such as Foobar has
+released the lock-screen controls without polling. Where `statechange` does
+resume music, the existing `play` event republishes the media-session card.
+
+Opt-in diagnostics use the `audio-session` client-log subsystem, off by
+default. They record whether `type` was set and any `statechange` decision.
+Desktop Chromium, Firefox, and WebKit, including Playwright's mobile
+emulation, do not reproduce iOS audio-session interruptions, the silent
+switch, or lock-screen handoff. Those checks are the manual list below.
+
+### iPhone A/B checklist
+
+Compare the previous build (A) with this one (B) on a physical iPhone in
+Safari. Desktop WebKit and responsive emulation are not a substitute. For each
+step, record whether audio returns, whether the lock-screen card shows this
+page's track, and whether Next still advances. Leave device results as not
+evaluated until they are run on hardware.
+
+1. Lock-screen / background next track. Start a playlist of at least three
+   songs, lock the phone, and let one song end. The next song should start
+   and the card should show it. Repeat with Safari in the background.
+2. Short voice interruption. Play a song, start a ChatGPT voice chat for a
+   few seconds, then end it. A deliberate pause before the chat must stay
+   paused. An undeliberate interruption may resume the same song, not the
+   next one and not a song that was skipped during the chat.
+3. Long voice interruption. Repeat with a voice chat longer than a minute.
+4. Phone call. Place or receive a call during playback, then hang up. Same
+   pause and same-song rules as the voice chat.
+5. Deliberate pause. Pause from the page and from the lock screen, trigger a
+   call or voice chat, then end it. Playback stays paused until Play.
+6. Car Bluetooth. Connect to a car, start playback, and press the car's PLAY
+   control after a pause and after a call. This does not claim the car will
+   wake the phone.
+7. Foobar competition. Start playback here, start Foobar (or another app that
+   takes the lock-screen card), then let Foobar stop on its own. Record
+   whether this page's card and audio return. Do not expect the page to take
+   the card back while Foobar is still playing.
+8. Music / video switch. Start music, switch to a video and play it, then
+   pause the video. Music must not start again by itself. Switch back and
+   press Play on the song that was current.
+9. HLS video, Silent Mode on, heard with ears. Compare the baseline (`a480283`,
+   category left at `auto`) with this patch (`type` set to `playback` at page
+   load and left there) on a physical iPhone. On each build, play an HLS
+   video with the silent switch on. Background Safari and return, then close
+   and reopen the video pane in the same tab. Listen after each step. Picture
+   motion, an advancing clock, or a normal JavaScript playback state is not
+   sound. Block on this patch only if the baseline stays audible and the
+   patched build goes silent. This step is not evaluated until it is run on
+   a phone.
+
 ## Waveform visualization
 
 The optional waveform panel is deliberately deferred. It does not fetch or

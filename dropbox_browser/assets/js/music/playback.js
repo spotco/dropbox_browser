@@ -1,4 +1,5 @@
 import {formatPlaybackTime, setPlaylistPlaybackStatus} from '../media-library/shared.js';
+import {registerAudioSessionTarget} from '../media-library/audio-session.js';
 import {
   bindMediaSession,
   claimMediaSession,
@@ -345,6 +346,7 @@ export function initPlayback(ctx) {
   }
 
   function clearCurrentSong() {
+    markMusicStopped();
     resetPlaybackLoadRetries(null);
     metadata.clearMetadataRequest();
     metadata.revokeCurrentArtObjectUrl();
@@ -366,6 +368,28 @@ export function initPlayback(ctx) {
   }
 
   var musicPlayRequestToken = 0;
+  // User intent, separate from the element paused flag. An interruption pauses
+  // the element and fires 'pause' without going through pausePlayback().
+  var musicWantsPlayback = false;
+  var musicPlaybackGeneration = 0;
+
+  function markMusicPlaying() {
+    musicWantsPlayback = true;
+  }
+
+  function markMusicPaused() {
+    musicWantsPlayback = false;
+  }
+
+  function markMusicItem() {
+    musicPlaybackGeneration += 1;
+    musicWantsPlayback = true;
+  }
+
+  function markMusicStopped() {
+    musicWantsPlayback = false;
+    musicPlaybackGeneration += 1;
+  }
 
   function handlePlayPromise(playPromise) {
     var playRequestToken = ++musicPlayRequestToken;
@@ -383,6 +407,8 @@ export function initPlayback(ctx) {
         song = currentSong();
         if (!song || song.remote_path !== requestedRemotePath) return;
         if (audioIsPlaying()) return;
+        // A blocked play() is not permission to start later without a gesture.
+        markMusicPaused();
         publishMusicMediaSession('paused', true);
       });
     }
@@ -450,6 +476,7 @@ export function initPlayback(ctx) {
       ctx.playlistApi.renderPlaylist();
       return;
     }
+    markMusicItem();
     if (ctx.recentApi && typeof ctx.recentApi.recordPlaybackStart === 'function') {
       ctx.recentApi.recordPlaybackStart(
         song,
@@ -473,6 +500,7 @@ export function initPlayback(ctx) {
   }
 
   function playCurrentOrFirst() {
+    markMusicPlaying();
     if (currentSong()) {
       if (els.audio) {
         clearPlaybackRetryTimer();
@@ -485,6 +513,7 @@ export function initPlayback(ctx) {
   }
 
   function pausePlayback() {
+    markMusicPaused();
     clearPlaybackRetryTimer();
     if (els.audio) els.audio.pause();
     else setPlayPauseVisualState(false);
@@ -592,6 +621,18 @@ export function initPlayback(ctx) {
     next: playNextSong,
     previous: playPreviousSong,
     seekTo: seekMusicTo
+  });
+  registerAudioSessionTarget('music', {
+    wantsPlayback: function () {
+      return musicWantsPlayback;
+    },
+    isPlaying: audioIsPlaying,
+    generation: function () {
+      return musicPlaybackGeneration;
+    },
+    play: function () {
+      playCurrentOrFirst();
+    }
   });
   if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
     // Hiding the pane, blurring the window or pausing library polling keep the
