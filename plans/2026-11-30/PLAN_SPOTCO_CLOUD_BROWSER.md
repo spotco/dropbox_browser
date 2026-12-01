@@ -2,8 +2,8 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: Phase 0 coverage baseline is recorded on `feature/spotco-cloud-browser`.
-Canonical path specification is not started.
+Status: Phase 0 path contract is on `feature/spotco-cloud-browser`.
+Media startup and seek latency were not measured. Phase 0a is not started.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -42,8 +42,10 @@ refactor commits separable from intentional product behavior changes.
   pending audio lifecycle changes. Do not discard unrelated work.
 - [x] Inventory every remote/local assumption in routes, payloads, templates,
   JS URLs, cache keys, worker ownership, config, launchers and tests.
-- [x] Record baseline Python/JS/Playwright results and representative browse,
+- [ ] Record baseline Python/JS/Playwright results and representative browse,
   recursive scan, media startup/seek and sync latency; note existing failures.
+  Media startup and seek latency are not measured. The other results are in
+  the 2026-12-01 baseline report.
 - [x] Audit current Python unit/integration, JS and Playwright coverage against
   actual runtime paths in foldercache*, listingcache, folderdiff, services.py,
   syncjobs/syncstate, path helpers and rclone. Map behavior to existing test
@@ -81,17 +83,17 @@ refactor commits separable from intentional product behavior changes.
   bless a bug as a required contract or weaken existing tests. Run the new
   characterization tests against unchanged Dropbox/local runtime, recording
   intentional red cases and their expected repair phase.
-- [ ] Write docs/canonical-paths.md with exact grammar, reversible escaping,
+- [x] Write docs/canonical-paths.md with exact grammar, reversible escaping,
   root mapping, case preservation, matching, collision handling and migration.
-- [ ] Inspect pinned rclone version/flags and actual Dropbox/Drive/local
+- [x] Inspect pinned rclone version/flags and actual Dropbox/Drive/local
   encoding, limits, IDs, native docs, shortcuts and hash capabilities.
-- [ ] Extend names/path fixtures: existing fullwidth/private-use/colon legacy
+- [x] Extend names/path fixtures: existing fullwidth/private-use/colon legacy
   cases, U+201B, CJK, emoji, NFC/NFD, compatibility forms, ASCII/fullwidth
   collisions, case variants, trailing dot/space, reserved Windows names,
   literal slash/backslash/percent/encoded names, traversal and symlink escape.
-- [ ] Establish deterministic canonical spelling independent of active backend;
+- [x] Establish deterministic canonical spelling independent of active backend;
   exact identities remain distinct; ambiguous cases fail closed.
-- [ ] Gate: existing names/diff/file-sync/path safety regressions plus new
+- [x] Gate: existing names/diff/file-sync/path safety regressions plus new
   round-trip unit fixtures; no existing data renamed.
 
 ### Phase 0a — Backend cleanup before additional cloud support

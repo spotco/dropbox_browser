@@ -10,6 +10,7 @@ import json
 import os
 import threading
 import time
+import tracemalloc
 import unittest
 import unicodedata
 from http import HTTPStatus
@@ -157,41 +158,6 @@ class FolderCacheLifetimeTests(AppTestCase):
         self.assertEqual([item["Name"] for item in data["direct_items"]], ["fresh.txt"])
         self.assertEqual(_lsjson_count(rclone, "dropbox:race"), 2)
 
-    @unittest.expectedFailure
-    def test_in_flight_listing_does_not_refill_listing_cache_after_invalidate(self) -> None:
-        """Confirmed defect: a listing already in flight can refill ListingCache after invalidate.
-
-        Folder metadata for that generation is discarded, but ``_fetch_direct_listing``
-        stores the payload before the generation check. Repair belongs with the
-        Phase 0a folder-cache generation work. This expected failure becomes an
-        unexpected success once the refill is gone.
-        """
-        started = threading.Event()
-        release = threading.Event()
-        rclone = SimulatedRclone({
-            "dropbox:stale-cache": [
-                SimulatedLsjsonResponse(items=[_file("stale.txt", 1)], wait_event=release, started_event=started),
-            ],
-        })
-        app = self._build_app(rclone, local_root=None, workers=1)
-        cache = app.folder_cache
-        assert cache is not None and app.listing_cache is not None
-        cache.request("dropbox:stale-cache", 10.0)
-        wait_until(started.is_set, description="stale listing to start")
-        cache.invalidate("dropbox:stale-cache")
-        app.listing_cache.invalidate("dropbox:stale-cache")
-        release.set()
-        wait_until(
-            lambda: any(
-                event["event"] == "job_aborted" and event.get("remote_path") == "dropbox:stale-cache"
-                for event in self.read_trace_events()
-            ),
-            description="stale generation abort",
-        )
-
-        self.assertIsNone(cache.get("dropbox:stale-cache"))
-        self.assertIsNone(app.listing_cache.get("dropbox:stale-cache"))
-
     def test_listing_failure_cooldown_defers_then_resumes_from_retained_work(self) -> None:
         clock = _MonotonicClock(1_000.0)
         rclone = SimulatedRclone({
@@ -285,18 +251,31 @@ class FolderCacheLifetimeTests(AppTestCase):
         assert cache is not None
         expected_calls = len(responses) + 1
 
+        tracemalloc.start()
         cold_started = time.perf_counter()
+        first_root: dict[str, float] = {}
         cache.request("dropbox:", 10.0)
         cache.request("dropbox:wide", 10.0)
+
+        def cold_ready() -> bool:
+            events = self.read_trace_events()
+            if "ms" not in first_root and any(
+                event["event"] == "job_finished" and event.get("remote_path") == "dropbox:"
+                for event in events
+            ):
+                first_root["ms"] = (time.perf_counter() - cold_started) * 1000
+            return (
+                sum(1 for event in events if event["event"] == "job_finished") >= expected_calls
+                and _lsjson_count(rclone) >= expected_calls
+            )
+
         # Poll the trace log rather than cache files. Reading a record while
         # the worker replaces it can make Windows deny the atomic rename and
         # kill the worker from its flush path.
-        wait_until(
-            lambda: sum(1 for event in self.read_trace_events() if event["event"] == "job_finished") >= expected_calls
-            and _lsjson_count(rclone) >= expected_calls,
-            description="cold deep and wide scan",
-        )
+        wait_until(cold_ready, description="cold deep and wide scan")
         cold_ms = (time.perf_counter() - cold_started) * 1000
+        _traced, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
         cold_calls = _lsjson_count(rclone)
 
         warm_started = time.perf_counter()
@@ -308,6 +287,20 @@ class FolderCacheLifetimeTests(AppTestCase):
         self.assertTrue((cache.get("dropbox:") or {}).get("complete"))
         self.assertEqual((cache.get("dropbox:wide") or {}).get("file_count"), 12)
         self.assertEqual(warm_calls, cold_calls)
+
+        def stored_cache_bytes() -> int | None:
+            files = list(self.folder_cache_dir.glob("*.json"))
+            if len(files) < expected_calls:
+                return None
+            total = 0
+            for path in files:
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    return None
+            return total
+
+        cache_bytes = wait_until(stored_cache_bytes, description="cache files to settle")
         metrics = {
             "fixture": "fake-rclone",
             "workers": 1,
@@ -316,9 +309,12 @@ class FolderCacheLifetimeTests(AppTestCase):
             "wide_files": 12,
             "cold_lsjson_calls": cold_calls,
             "warm_extra_lsjson_calls": warm_calls - cold_calls,
+            "first_root_rows_ms": round(first_root.get("ms", cold_ms), 3),
             "cold_elapsed_ms": round(cold_ms, 3),
             "warm_elapsed_ms": round(warm_ms, 3),
             "folders_completed": sum(1 for event in self.read_trace_events() if event["event"] == "job_finished"),
+            "cache_bytes": cache_bytes,
+            "tracemalloc_peak_bytes": peak_bytes,
         }
         print("M0_BASELINE_SCAN " + json.dumps(metrics), flush=True)
 
@@ -343,9 +339,12 @@ class BatchConfirmationTests(AppTestCase):
             "enable_write_dropbox": "1",
         }
         with TestServer(app) as server:
+            plan_started = time.perf_counter()
             plan_status = self._wait_plan(server, fields)
+            plan_ms = (time.perf_counter() - plan_started) * 1000
             run_fields = dict(fields)
             run_fields["plan_token"] = plan_status["plan_token"]
+            confirm_started = time.perf_counter()
             first = server.post_json("/sync-batch", run_fields)
             request = Request(
                 server.base_url + "/sync-batch",
@@ -368,6 +367,15 @@ class BatchConfirmationTests(AppTestCase):
         self.assertEqual(result["message"], "Batch sync complete")
         self.assertEqual(rclone.cat_data["dropbox:keep.txt"], b"keep")
         self.assertEqual(sum(1 for call in rclone.calls if call["args"][0] in {"copyto", "rcat"}), 1)
+        print(
+            "M0_BASELINE_BATCH "
+            + json.dumps({
+                "plan_ms": round(plan_ms, 3),
+                "confirm_to_complete_ms": round((time.perf_counter() - confirm_started) * 1000, 3),
+                "copies": 1,
+            }),
+            flush=True,
+        )
 
     def test_source_removed_after_planning_is_reported_and_does_not_copy(self) -> None:
         local_root = self.create_local_root({
@@ -465,3 +473,92 @@ class PathSafetyTests(AppTestCase):
                         urlopen(server.base_url + path, timeout=5)
                     self.assertEqual(ctx.exception.code, 400)
                     ctx.exception.close()
+
+
+class ListingCacheRefillTests(AppTestCase):
+    """The expected failure is only the stale ListingCache assertion.
+
+    Setup, the abort trace, and the discarded folder generation fail as normal
+    errors. Repair remains Phase 0a.2.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        started = threading.Event()
+        release = threading.Event()
+        rclone = SimulatedRclone({
+            "dropbox:stale-cache": [
+                SimulatedLsjsonResponse(items=[_file("stale.txt", 1)], wait_event=release, started_event=started),
+            ],
+        })
+        app = self._build_app(rclone, local_root=None, workers=1)
+        cache = app.folder_cache
+        assert cache is not None and app.listing_cache is not None
+        cache.request("dropbox:stale-cache", 10.0)
+        wait_until(started.is_set, description="stale listing to start")
+        cache.invalidate("dropbox:stale-cache")
+        app.listing_cache.invalidate("dropbox:stale-cache")
+        release.set()
+        wait_until(
+            lambda: any(
+                event["event"] == "job_aborted" and event.get("remote_path") == "dropbox:stale-cache"
+                for event in self.read_trace_events()
+            ),
+            description="stale generation abort",
+        )
+        self.assertIsNone(cache.get("dropbox:stale-cache"))
+        self.listing_after_invalidate = app.listing_cache.get("dropbox:stale-cache")
+
+    @unittest.expectedFailure
+    def test_in_flight_listing_does_not_refill_listing_cache_after_invalidate(self) -> None:
+        self.assertIsNone(self.listing_after_invalidate)
+
+
+class CacheReplaceFailureTests(AppTestCase):
+    """WinError 5 from the cache rename currently escapes the worker finally.
+
+    The intended contract is that the worker stays alive and can finish another
+    folder. This expected failure is the Phase 0a.2 repair, not current behavior.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        original = Path.replace
+
+        def deny_cache_replace(source: Path, target: Path):
+            if source.suffix == ".tmp" and target.suffix == ".json":
+                error = PermissionError(13, "Access is denied")
+                error.winerror = 5
+                raise error
+            return original(source, target)
+
+        patcher = patch.object(Path, "replace", deny_cache_replace)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        rclone = SimulatedRclone({
+            "dropbox:replace-a": [SimulatedLsjsonResponse(items=[_file("a.txt", 1)])],
+            "dropbox:replace-b": [SimulatedLsjsonResponse(items=[_file("b.txt", 1)])],
+        })
+        app = self._build_app(rclone, local_root=None, workers=1)
+        cache = app.folder_cache
+        assert cache is not None
+        self.cache = cache
+        self.worker = cache._workers[0]
+        cache.request("dropbox:replace-a", 10.0)
+        wait_until(
+            lambda: any(
+                event["event"] == "job_finished" and event.get("remote_path") == "dropbox:replace-a"
+                for event in self.read_trace_events()
+            ),
+            description="first folder to finish before the rename",
+        )
+
+    @unittest.expectedFailure
+    def test_cache_replace_access_denied_keeps_the_worker_alive(self) -> None:
+        self.assertTrue(self.worker.is_alive())
+        self.cache.request("dropbox:replace-b", 11.0)
+        data = wait_until(
+            lambda: self.cache.get("dropbox:replace-b") if (self.cache.get("dropbox:replace-b") or {}).get("complete") else None,
+            description="second folder after a denied cache rename",
+        )
+        self.assertEqual([item["Name"] for item in data["direct_items"]], ["b.txt"])

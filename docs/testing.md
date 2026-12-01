@@ -272,6 +272,8 @@ server and `coverage-navigation.json` for held child recursion, a second
 browser context, search-session demand, and one batch confirmation. It is
 part of the client-render project. The Phase 0 measurements and coverage map
 are in [the 2026-12-01 baseline](benchmarks/2026-12-01-m0-coverage-baseline.md).
+The path contract is [canonical paths](canonical-paths.md); its round-trip
+fixtures live in `tests/test_canonical_paths.py`.
 
 Run only music-player e2es (library deep-poll + full player suite):
 

@@ -4,7 +4,9 @@ Date: 2026-12-01
 Branch: `feature/spotco-cloud-browser`
 Base: `c87bdfe3cfac5eddfa1b40135bed1875c6037ae6` (`origin/master`)
 Base includes audio-session commit `c87bdfe` and plan commit `6060661`.
-Runtime code was not changed. Canonical path specification is not started.
+Runtime code was not changed. The canonical path contract is
+[docs/canonical-paths.md](../canonical-paths.md). Production still uses
+`clean_rel_path` until Phase 0a.1.
 
 ## Inventory
 
@@ -32,17 +34,23 @@ Shutdown of one held listing did not store a record.
 
 | Measurement | Result |
 | --- | --- |
+| First root listing finished | 13.0 ms |
 | Cold `lsjson` calls | 14 |
-| Cold elapsed | 103.0 ms |
+| Cold elapsed | 148.9 ms |
 | Warm extra `lsjson` calls | 0 |
-| Warm elapsed | 19.5 ms |
-| Shutdown cancel | 1.9 ms, 1 started `lsjson`, no stored record |
+| Warm elapsed | 20.6 ms |
+| Shutdown cancel | 2.0 ms, 1 started `lsjson`, no stored record |
 | Peak folder workers in the bound test | 2 configured, third folder stayed queued |
-| Batch confirmation | one `copyto`/`rcat`, second token rejected |
+| Folder-cache bytes after the cold scan | 12040 |
+| tracemalloc peak during the cold scan | 401427 bytes |
+| Batch plan | 25.3 ms |
+| Confirmation to complete, one copy | 543.6 ms |
 
-These are in-process fake listings, not live Dropbox latency or process
-memory. Media startup and seek stay covered by the existing video tests and
-were not re-benchmarked here.
+These are in-process fake listings, not live Dropbox latency. The memory
+figures are the fake scan's Python allocation peak and the JSON cache files
+it wrote. No media startup or seek latency was measured. Existing video tests
+check playback behavior; `tests/test_video_benchmark.py` checks playlist
+metric arithmetic, not player startup.
 
 ## Coverage map
 
@@ -75,17 +83,27 @@ Added in `tests/test_m0_coverage_baseline.py`:
   digit compatibility key, trailing dot/space, and `CON` casefold.
 
 Added Playwright: `tests/e2e/client-render.coverage-baseline.spec.js`.
-Held child recursion, A→B→A, a second browser context, a search session, and
-one batch confirmation through a single copy and terminal status.
+Held child recursion, A→B→A, a second browser context kept open across that
+navigation, the original search session polled after the child listing is
+released, and one batch confirmation through a single copy and terminal
+status.
 
 ## Defects
 
 `test_in_flight_listing_does_not_refill_listing_cache_after_invalidate` is an
 expected failure. `_fetch_direct_listing` stores the payload before the
 generation check, so an in-flight success can refill `ListingCache` after
-`invalidate`. Folder metadata for that generation is still discarded. Repair
-is Phase 0a folder-cache generation work. The expected failure turns into an
-unexpected success when the refill stops.
+`invalidate`. Folder metadata for that generation is still discarded. The
+setup and the folder-generation assertion run outside the expected-failure
+marker, so a setup error fails the test normally. Repair is Phase 0a.2. The
+expected failure turns into an unexpected success when the refill stops.
+
+`test_cache_replace_access_denied_keeps_the_worker_alive` is an expected
+failure. A forced `PermissionError` with WinError 5 from `Path.replace` leaves
+`_flush_dirty_cache_writes` and ends the worker thread. The same failure is
+what a concurrent reader can provoke on Windows. The repair is Phase 0a.2,
+and the test becomes an unexpected success when the worker survives and can
+finish a second folder.
 
 Page navigation does not cancel a running listing. Queued stale jobs are
 skipped, and `shutdown` is what cancels an active token. That is current
@@ -93,10 +111,9 @@ behavior, already pinned by
 `test_newer_page_load_keeps_active_old_job_and_allows_new_page_to_finish`.
 Phase 0a is where last-owner cancellation should change.
 
-A folder-cache flush that loses `Path.replace` with Windows access denied
-escapes the worker `finally` and ends that thread. It showed up when a test
-read the same cache file during the replace. The scan metric waits on the
-trace log instead. Not given a red test because it is timing-dependent.
+The scan metric still waits on the trace log, then reads cache-file sizes
+only after the finished-job count is reached. A denied replace during that
+window is the expected failure above, not a timing-only note.
 
 ## Suites
 
@@ -106,23 +123,45 @@ and the other workers were blocked for that run.
 
 JavaScript: `node --test tests/js/*.test.js` — 419 passed, 0 failed, 2665 ms.
 
-Python: `python -m unittest discover -s tests -v` — 639 tests, 140.7 s.
-One expected failure is the listing-cache refill above. Two other results
-failed in that full run and passed when repeated alone:
+Python, rechecked on this branch: `python -m unittest discover -s tests -v`
+— 648 tests, 133.5 s, OK, 5 expected failures. Those five are the listing-cache
+refill, the cache-rename worker failure, and the three canonical-path
+divergences. The two earlier full-run failures,
 `test_stale_parent_with_subfolders_does_not_persist_complete_zero_metadata`
-(cache record did not become complete within 5 s) and
-`test_local_file_write_gates_and_sync_upload` (`WinError 10053` connection
-abort). They are recorded as run interference, not new product failures.
+and `test_local_file_write_gates_and_sync_upload`, passed in this full run
+and when repeated alone. They are not a current failure.
 
-Playwright: `python tools/run_distributed_e2e.py` on `surfacebook3` only,
-30 spec files, 646.5 s. The new coverage spec passed, 2 tests. One inherited
-failure: `client-render.topbar-column-header.spec.js` "top bar shows only the
-breadcrumb title and keeps its original height". The breadcrumb's right edge
-was 1264 px and the sync toggles' left edge was 10 px, so they were not on
-one row. This branch does not change that header. The rest of the spec files
-passed, including music, video, and the other client-render files.
+Playwright, rechecked on `surfacebook3` only. The coverage spec passed in
+14.0 s. The top-bar spec failed again with the same geometry: breadcrumb
+right edge 1264 px, sync toggles left edge 10 px. That spec and
+`dropbox_browser/assets/app.css` are unchanged from `c87bdfe`, so this is the
+master header code failing on that machine. It is not an interference flake.
+
+## Path contract
+
+[Canonical paths](../canonical-paths.md) specifies the spelling, the single
+HTTP decode, root mapping, exact-first matching, fail-closed collisions,
+legacy playlist migration, and the provider constraints. The round-trip
+fixtures are `tests/test_canonical_paths.py`. Three expected failures record
+where `clean_rel_path` and the current local matcher do not implement that
+contract yet. rclone v1.74.1 was probed read-only on this machine. Dropbox
+root had no case-insensitive duplicate names and exposed the `dropbox` hash.
+Drive root had five repeated display names and `md5`, `sha1`, and `sha256`.
+No Drive native-doc MIME type or shortcut flag was in that root listing.
+Windows preserved NFC and NFD as distinct names, and it stripped a trailing
+space and a trailing dot.
+
+## Suite recheck
+
+The coverage spec keeps the second browser context open through navigation
+and polls the original search `session_id`. On surfacebook3 that session
+reached a terminal poll without `deep.txt`. The scan had finished from the
+cache it could see before the held child listing was released. A second
+session is not started. That missed late result is a search-session defect
+for a later phase.
 
 ## Left for the next assignment
 
-Canonical path grammar, the full name-fixture matrix, pinned rclone/Drive
-capability notes, and Phase 0a remain open.
+Phase 0a.1 implements this path contract in production. Phase 0a.2 repairs
+the listing-cache refill and the cache-rename worker failure. Media startup
+and seek latency are still unmeasured.
