@@ -139,6 +139,12 @@ or an independent cleanup campaign. Keep each step small and reviewable.
   185 tests, `OK (expected failures=2)`.
 - [x] Run `run\win\run_python.bat unittest discover -s tests -v`:
   673 tests, `OK (expected failures=2)`.
+  A pre-publication full run passed. Two full-suite retries on published
+  `25c2931` each hit a different intermittent folder-cache worker timeout;
+  the affected tests are outside this correction scope. A separate isolated
+  retry passed the stale-parent case; the diff case also hit a transient
+  Windows `WinError 5` cache-replace failure. These M0a.2 worker issues remain
+  open and are not counted as expected failures.
 - [x] Run `npm run test:js`: 423 passed, 0 failed.
 - [x] Run `npx playwright test tests/e2e/client-render.complex-names.spec.js --project=client-render`:
   1 passed, including exact bytes and no delete command.
