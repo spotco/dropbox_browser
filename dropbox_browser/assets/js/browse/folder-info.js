@@ -6,6 +6,7 @@ export function buildFolderInfoQuery(paths, currentPath) {
     if (path) params.append('paths', path);
   });
   params.set('current', currentPath || '');
+  params.set('path_schema', '2');
   return '/folder-info?' + params.toString();
 }
 

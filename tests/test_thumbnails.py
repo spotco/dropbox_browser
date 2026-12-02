@@ -560,6 +560,18 @@ class ThumbnailHttpTests(AppTestCase):
         magick_exe.write_bytes(b"")
         rclone = SimulatedRclone(
             {
+                "dropbox:": [SimulatedLsjsonResponse(items=[{
+                    "Name": "photos",
+                    "Path": "photos",
+                    "IsDir": True,
+                }])],
+                "dropbox:photos": [SimulatedLsjsonResponse(items=[{
+                    "Name": "cover.jpg",
+                    "Path": "cover.jpg",
+                    "IsDir": False,
+                    "Size": len(remote_bytes),
+                    "ModTime": "2024-01-01T12:00:00Z",
+                }])],
                 "dropbox:photos/cover.jpg": [SimulatedLsjsonResponse(items=[{
                     "Name": "cover.jpg",
                     "Path": "photos/cover.jpg",
@@ -586,7 +598,7 @@ class ThumbnailHttpTests(AppTestCase):
 
         with patch("dropbox_browser.thumbnails.subprocess.run", side_effect=fake_run):
             with TestServer(app) as server:
-                with urlopen(server.base_url + "/thumbnail?path=photos%2Fcover.jpg&source=remote", timeout=5) as response:
+                with urlopen(server.base_url + "/thumbnail?path=photos%2Fcover.jpg&source=remote&path_schema=2", timeout=5) as response:
                     body = response.read()
                     headers = response.headers
                     status = response.status

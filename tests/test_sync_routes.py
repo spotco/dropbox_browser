@@ -181,7 +181,7 @@ class SyncRouteTests(AppTestCase):
         local_root = self.create_local_root({
             "local.txt": b"local",
         })
-        rclone = SimulatedRclone({})
+        rclone = SimulatedRclone({"dropbox:": [SimulatedLsjsonResponse(items=[])]})
         app = self._build_app(rclone, local_root=local_root, workers=1)
 
         with TestServer(app) as server:
@@ -222,6 +222,7 @@ class SyncRouteTests(AppTestCase):
         app = self._build_app(rclone, local_root=local_root, workers=1)
 
         with (
+            patch.object(rclone, "lsjson", return_value=[]),
             patch("dropbox_browser.rclone.subprocess.Popen", side_effect=RecordingProcess),
             TestServer(app) as server,
         ):
@@ -272,6 +273,7 @@ class SyncRouteTests(AppTestCase):
         app = self._build_app(rclone, local_root=local_root, workers=1)
 
         with (
+            patch.object(rclone, "lsjson", return_value=[]),
             patch("dropbox_browser.rclone.subprocess.Popen", side_effect=RecordingProcess),
             TestServer(app) as server,
         ):
@@ -308,6 +310,7 @@ class SyncRouteTests(AppTestCase):
             "dropbox_browser/" + local_name: b"local",
         })
         rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("dropbox_browser")])],
             "dropbox:dropbox_browser": [SimulatedLsjsonResponse(items=[])],
         })
         app = self._build_app(rclone, local_root=local_root, workers=1)
@@ -351,6 +354,7 @@ class SyncRouteTests(AppTestCase):
         app = self._build_app(rclone, local_root=local_root, workers=1)
 
         with (
+            patch.object(rclone, "lsjson", return_value=[]),
             patch("dropbox_browser.rclone.subprocess.Popen", side_effect=RecordingProcess),
             TestServer(app) as server,
         ):
@@ -401,6 +405,7 @@ class SyncRouteTests(AppTestCase):
         app = self._build_app(rclone, local_root=local_root, workers=1)
 
         with (
+            patch.object(rclone, "lsjson", return_value=[]),
             patch("dropbox_browser.rclone.subprocess.Popen", side_effect=RecordingProcess),
             TestServer(app) as server,
         ):
@@ -442,6 +447,7 @@ class SyncRouteTests(AppTestCase):
             "dropbox_browser/星‛＊月‛｜雪.txt": b"symbols",
         })
         rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("dropbox_browser")])],
             "dropbox:dropbox_browser": [SimulatedLsjsonResponse(items=[])],
         })
         app = self._build_app(rclone, local_root=local_root, workers=1)
@@ -468,7 +474,9 @@ class SyncRouteTests(AppTestCase):
 
     def test_sync_dropbox_only_file_copies_dropbox_to_local(self) -> None:
         local_root = self.create_local_root({})
-        rclone = SimulatedRclone(cat_data={
+        rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[{"Name": "remote.txt", "IsDir": False, "Size": 6}])],
+        }, cat_data={
             "dropbox:remote.txt": b"remote",
         })
         app = self._build_app(rclone, local_root=local_root, workers=1)
@@ -495,28 +503,27 @@ class SyncRouteTests(AppTestCase):
         local_root = self.create_local_root({
             "conan/Season Pack": b"misplaced episode bytes",
         })
-        rclone = SimulatedRclone(cat_data={
+        rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("conan")])],
+            "dropbox:conan": [SimulatedLsjsonResponse(items=[remote_dir_item("Season Pack")])],
+        }, cat_data={
             "dropbox:conan/Season Pack/Episodes/episode 001.mkv": b"episode",
         })
         app = self._build_app(rclone, local_root=local_root, workers=1)
 
         with TestServer(app) as server:
-            payload = server.post_json("/sync", {
-                "path": "conan/Season Pack/Episodes/episode 001.mkv",
-                "kind": "file",
-                "direction": "dropbox_to_local",
-                "enable_to_local": "1",
-            })
-            result = wait_until(
-                lambda: server.get_json("/sync-status?id=" + payload["id"])
-                if server.get_json("/sync-status?id=" + payload["id"]).get("status") != "running"
-                else None,
-                description="nested dropbox-to-local sync completion",
-            )
+            with self.assertRaises(HTTPError) as caught:
+                server.post_json("/sync", {
+                    "path": "conan/Season Pack/Episodes/episode 001.mkv",
+                    "kind": "file",
+                    "direction": "dropbox_to_local",
+                    "enable_to_local": "1",
+                })
+            with caught.exception as error:
+                self.assertEqual(error.code, HTTPStatus.CONFLICT)
 
         expected = local_root / "conan" / "Season Pack" / "Episodes" / "episode 001.mkv"
         bad_partial = local_root / "conan" / "Season Pack"
-        self.assertEqual(result["status"], "error")
         self.assertEqual(bad_partial.read_bytes(), b"misplaced episode bytes")
         self.assertFalse(expected.exists())
         self.assertFalse(any(
@@ -526,7 +533,14 @@ class SyncRouteTests(AppTestCase):
 
     def test_sync_dropbox_only_nested_file_uses_full_safe_destination_path(self) -> None:
         local_root = self.create_local_root({})
-        rclone = SimulatedRclone(cat_data={
+        rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("conan")])],
+            "dropbox:conan": [SimulatedLsjsonResponse(items=[remote_dir_item("Season Pack")])],
+            "dropbox:conan/Season Pack": [SimulatedLsjsonResponse(items=[remote_dir_item("Episodes")])],
+            "dropbox:conan/Season Pack/Episodes": [
+                SimulatedLsjsonResponse(items=[{"Name": "episode 001.mkv", "IsDir": False, "Size": 7}]),
+            ],
+        }, cat_data={
             "dropbox:conan/Season Pack/Episodes/episode 001.mkv": b"episode",
         })
         app = self._build_app(rclone, local_root=local_root, workers=1)
@@ -746,7 +760,7 @@ class SyncRouteTests(AppTestCase):
 
         self.assertEqual([item["path"] for item in plan["groups"]["local_to_dropbox"]], ["local.txt"])
         self.assertEqual(result["status"], "complete")
-        self.assertEqual(sum(1 for call in rclone.calls if call["args"][0] == "lsjson" and call["target"] == "dropbox:"), 1)
+        self.assertEqual(sum(1 for call in rclone.calls if call["args"][0] == "lsjson" and call["target"] == "dropbox:"), 2)
         self.assertEqual(rclone.cat_data["dropbox:local.txt"], b"local")
 
     def test_sync_batch_rejects_mismatched_plan_token(self) -> None:

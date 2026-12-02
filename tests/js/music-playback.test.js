@@ -220,7 +220,7 @@ test("initPlayback retries audio load failures and then skips to the next playli
     playbackModule.initPlayback(ctx);
     ctx.playbackApi.playPlaylistIndex(0);
 
-    assert.equal(audio.src, "/file?path=music%2Falpha.mp3&source=remote");
+    assert.equal(audio.src, "/file?path=music%2Falpha.mp3&source=remote&path_schema=2");
     assert.equal(audio.playCalls, 1);
     assert.equal(statusMessages.at(-1), 'Playing "alpha.mp3" from playlist "Test Playlist".');
 
@@ -244,7 +244,7 @@ test("initPlayback retries audio load failures and then skips to the next playli
       'Could not load "music/alpha.mp3" after 3 retries. Skipping to next song.',
     ]);
     assert.equal(ctx.state.currentPlaylistIndex, 1);
-    assert.equal(audio.src, "/file?path=music%2Fbravo.mp3&source=remote");
+    assert.equal(audio.src, "/file?path=music%2Fbravo.mp3&source=remote&path_schema=2");
     assert.equal(audio.playCalls, 5);
   }
   finally {

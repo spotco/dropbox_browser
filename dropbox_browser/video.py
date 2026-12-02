@@ -22,7 +22,7 @@ from . import config as config_module
 from .config import TEMP_DIR
 from .errors import BrowserError
 from .namekeys import filename_compare_key
-from .paths import clean_rel_path, remote_target
+from .paths import PATH_SCHEMA_CANONICAL, clean_rel_path, http_path_param, remote_target
 from .streaming import copy_exact
 from .videocache import DiskCacheStore
 
@@ -2099,6 +2099,7 @@ class VideoSessionManager:
             input_url = base_url + "/file?" + urlencode({
                 "path": rel_path,
                 "source": "remote",
+                "path_schema": PATH_SCHEMA_CANONICAL,
                 "video_session_id": session_id,
             })
             create_started_at = time.monotonic()
@@ -2134,6 +2135,7 @@ class VideoSessionManager:
                     extraction_url = base_url + "/file?" + urlencode({
                         "path": rel_path,
                         "source": "remote",
+                        "path_schema": PATH_SCHEMA_CANONICAL,
                     })
                     scaled_font_size = scale_burnin_font_size(
                         subtitle_font_size_px,
@@ -3423,7 +3425,7 @@ def ensure_remote_header_cache(
 
 
 def build_remote_file_probe_url(base_url: str, rel_path: str) -> str:
-    return base_url + "/file?" + urlencode({"path": rel_path, "source": "remote"})
+    return base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
 
 
 def resolve_probe_input_url(
@@ -3648,7 +3650,7 @@ def extract_remote_subtitles_to_webvtt(
     cached_body = _read_subtitle_cache(app, cache_key)
     if cached_body is not None:
         return cached_body, str(track_info.get("language") or "")
-    input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote"})
+    input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
     body = _run_ffmpeg_single_webvtt(
         ffmpeg_exe,
         input_url,
@@ -3872,7 +3874,7 @@ def extract_remote_subtitle_window_to_webvtt(
         if isinstance(error, BaseException):
             raise error
         raise BrowserError(HTTPStatus.BAD_GATEWAY, "Subtitle window extraction did not produce a cache entry.")
-    input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote"})
+    input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
     try:
         extracted_body = _run_ffmpeg_single_webvtt(
             ffmpeg_exe,
@@ -4464,7 +4466,7 @@ def extract_all_remote_subtitles_to_webvtt(
         missing_rows.append(row)
 
     if missing_rows:
-        input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote"})
+        input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
         batch_results = _run_ffmpeg_batch_webvtt(
             ffmpeg_exe,
             input_url,
@@ -4532,7 +4534,7 @@ def handle_video_get(app: Any, path: str, query: str) -> tuple[HTTPStatus, dict]
     params = parse_qs(query, keep_blank_values=True)
 
     if endpoint == "library":
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=app.remote)
         return HTTPStatus.OK, video_library_payload(app, rel_path=rel_path)
 
     if endpoint == "status":

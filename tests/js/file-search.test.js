@@ -164,12 +164,12 @@ test("renderFileSearchResults renders result rows and file actions", async () =>
 
   assert.match(html, /Track\.m4a/);
   assert.match(html, /Album\/Track\.m4a/);
-  assert.match(html, /class="file-search-result-name" href="\/\?path=Music%2FAlbum&amp;reveal=Music%2FAlbum%2FTrack\.m4a"/);
+  assert.match(html, /class="file-search-result-name" href="\/\?path=Music%2FAlbum&amp;path_schema=2&amp;reveal=Music%2FAlbum%2FTrack\.m4a"/);
   assert.match(html, /Preview/);
   assert.match(html, /Download/);
   assert.match(html, /Show Folder/);
   assert.match(html, /Go to Dropbox/);
-  assert.match(html, /href="\/\?path=Music%2FAlbum"/);
+  assert.match(html, /href="\/\?path=Music%2FAlbum&amp;path_schema=2"/);
   assert.match(html, /href="https:\/\/www\.dropbox\.com\/home\/Music\/Album\/Track\.m4a"/);
   assert.match(html, /target="_blank"/);
   assert.match(html, /rel="noopener noreferrer"/);
@@ -199,17 +199,17 @@ test("renderFileSearchResults renders folders with open action", async () => {
 });
 test("defaultBrowseHrefForRow sends files to their containing folder with a reveal target", async () => {
   const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/file-search.js");
-  assert.equal(mod.defaultBrowseHrefForRow({kind: "file", path: "Music/Album/Track.m4a"}), "/?path=Music%2FAlbum&reveal=Music%2FAlbum%2FTrack.m4a");
-  assert.equal(mod.defaultBrowseHrefForRow({kind: "file", path: "cover.png"}), "/?reveal=cover.png");
+  assert.equal(mod.defaultBrowseHrefForRow({kind: "file", path: "Music/Album/Track.m4a"}), "/?path=Music%2FAlbum&path_schema=2&reveal=Music%2FAlbum%2FTrack.m4a");
+  assert.equal(mod.defaultBrowseHrefForRow({kind: "file", path: "cover.png"}), "/?path_schema=2&reveal=cover.png");
   assert.equal(mod.defaultBrowseHrefForRow({kind: "folder", path: "Music/Known", folder_href: "/?path=Music%2FKnown"}), "/?path=Music%2FKnown");
 });
 
 test("containingFolderHrefForRow resolves parent browse targets", async () => {
   const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/file-search.js");
   assert.equal(mod.parentFolderPathForRow({path: "Music/Album/Track.m4a"}), "Music/Album");
-  assert.equal(mod.containingFolderHrefForRow({path: "Music/Album/Track.m4a"}), "/?path=Music%2FAlbum");
+  assert.equal(mod.containingFolderHrefForRow({path: "Music/Album/Track.m4a"}), "/?path=Music%2FAlbum&path_schema=2");
   assert.equal(mod.parentFolderPathForRow({path: "cover.png"}), "");
-  assert.equal(mod.containingFolderHrefForRow({path: "cover.png"}), "/");
+  assert.equal(mod.containingFolderHrefForRow({path: "cover.png"}), "/?path_schema=2");
 });
 
 test("dropboxHomeHrefForRow preserves folder separators and encodes segments", async () => {
@@ -365,7 +365,7 @@ test("initFileSearch starts searching only after Search is pressed and uses the 
   dom.elements.get("bottom-pane-mode").value = "file-search";
   dom.elements.get("file-search-pane").hidden = false;
   await api.startSearch();
-  assert.deepEqual(requests, ["/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25"]);
+  assert.deepEqual(requests, ["/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25&path_schema=2"]);
   assert.match(dom.elements.get("file-search-results").innerHTML, /Track\.m4a/);
   assert.doesNotMatch(dom.elements.get("file-search-results").innerHTML, /Cover\.jpg/);
   assert.equal(dom.elements.get("file-search-root-path").textContent, "Music");
@@ -516,7 +516,7 @@ test("initFileSearch changing criteria after a run resets to press-search state 
   await api.startSearch();
   dom.elements.get("file-search-query").value = "cover";
   api.applyFilters();
-  assert.deepEqual(requests, ["/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25"]);
+  assert.deepEqual(requests, ["/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25&path_schema=2"]);
   assert.match(dom.elements.get("file-search-results").innerHTML, /Press Search to run with the current filters/);
   assert.equal(dom.elements.get("file-search-submit").textContent, "Search");
 });
@@ -558,7 +558,7 @@ test("initFileSearch Enter in the query blurs the field and starts searching", a
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(query.blurCount, 1);
-  assert.deepEqual(requests, ["/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25"]);
+  assert.deepEqual(requests, ["/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25&path_schema=2"]);
 });
 
 test("initFileSearch stops polling when the pane is hidden", async () => {
@@ -720,7 +720,7 @@ test("initFileSearch merges incremental session batches without duplicate rows",
   assert.match(html, /track-one\.mp3/);
   assert.match(html, /track-two\.mp3/);
   assert.deepEqual(requests, [
-    "/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25",
-    "/browse/endpoints/search?path=Music&recursive=1&query=track&session_id=session-1&limit=25",
+    "/browse/endpoints/search?path=Music&recursive=1&query=track&session=1&limit=25&path_schema=2",
+    "/browse/endpoints/search?path=Music&recursive=1&query=track&session_id=session-1&limit=25&path_schema=2",
   ]);
 });

@@ -35,10 +35,14 @@ class PlaylistSyncRouteTests(AppTestCase):
     def test_remote_gateway_fallback_is_not_a_missing_file(self) -> None:
         local_root = self.create_local_root({"playlists/.keep": b"local"})
         rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[{
+                "Name": "playlists", "Path": "playlists", "IsDir": True,
+            }])],
             "dropbox:playlists/dev_test.json": [
                 SimulatedLsjsonResponse(returncode=1, stderr=b"connection reset"),
             ],
             "dropbox:playlists": [
+                SimulatedLsjsonResponse(returncode=1, stderr=b"connection reset"),
                 SimulatedLsjsonResponse(returncode=1, stderr=b"connection reset"),
             ],
         })
@@ -53,6 +57,9 @@ class PlaylistSyncRouteTests(AppTestCase):
     def test_successful_parent_listing_can_report_a_missing_file(self) -> None:
         local_root = self.create_local_root({"playlists/.keep": b"local"})
         rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[{
+                "Name": "playlists", "Path": "playlists", "IsDir": True,
+            }])],
             "dropbox:playlists/missing.json": [
                 SimulatedLsjsonResponse(returncode=1, stderr=b"temporary"),
             ],
@@ -75,7 +82,7 @@ class PlaylistSyncRouteTests(AppTestCase):
 
     def test_local_file_write_gates_and_sync_upload(self) -> None:
         local_root = self.create_local_root({})
-        rclone = SimulatedRclone()
+        rclone = SimulatedRclone({"dropbox:": [SimulatedLsjsonResponse(items=[])]})
         app = self._build_app(rclone, local_root)
         body = b'{"playlists":[],"version":1}\n'
         with TestServer(app) as server:

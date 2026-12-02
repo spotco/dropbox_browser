@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 
 from .errors import BrowserError
 from .media_library import build_recursive_library_payload
-from .paths import clean_rel_path
+from .paths import http_path_param
 
 
 MUSIC_ENDPOINT_PREFIX = "/music/endpoints/"
@@ -24,9 +24,8 @@ SUPPORTED_AUDIO_EXTENSIONS = (
 )
 
 
-def _library_endpoint(app: Any, query: str) -> tuple[HTTPStatus, dict]:
-    params = parse_qs(query, keep_blank_values=True)
-    root_rel_path = clean_rel_path(params.get("path", [""])[0])
+def _library_endpoint(app: Any, params: dict[str, list[str]]) -> tuple[HTTPStatus, dict]:
+    root_rel_path = http_path_param(params, remote=app.remote)
     payload = build_recursive_library_payload(
         app,
         rel_path=root_rel_path,
@@ -44,7 +43,7 @@ def handle_music_get(app: Any, path: str, query: str) -> tuple[HTTPStatus, dict]
     params = parse_qs(query, keep_blank_values=True)
 
     if endpoint == "library":
-        return _library_endpoint(app, query)
+        return _library_endpoint(app, params)
 
     if endpoint == "status":
         return HTTPStatus.OK, {

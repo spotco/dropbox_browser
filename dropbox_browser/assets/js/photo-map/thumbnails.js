@@ -5,6 +5,7 @@ export function buildPhotoMapThumbnailUrl(sourcePath, mediaKind) {
   var params = new URLSearchParams();
   params.set('path', String(sourcePath || ''));
   params.set('source', 'remote');
+  params.set('path_schema', '2');
   if (String(mediaKind || 'photo') === 'video') {
     return '/video/endpoints/thumbnail?' + params.toString();
   }

@@ -364,7 +364,7 @@ export function initPlayback(ctx) {
   }
 
   function streamUrl(song) {
-    return '/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote';
+    return '/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote&path_schema=2';
   }
 
   var musicPlayRequestToken = 0;

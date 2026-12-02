@@ -524,7 +524,7 @@ def video_file_enricher(
         next_row = dict(row)
         if stream_path:
             next_row.setdefault("path", stream_path)
-            next_row["preview_url"] = "/file?" + urlencode({"path": stream_path, "source": "remote"})
+            next_row["preview_url"] = "/file?" + urlencode({"path": stream_path, "source": "remote", "path_schema": 2})
         next_row["compatibility_expected"] = extension in expected if expected else bool(row.get("compatibility_expected"))
         return next_row
 

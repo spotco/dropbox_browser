@@ -6,6 +6,7 @@ import {
 export function buildPhotoMapCacheEndpoint(folderPath) {
   var params = new URLSearchParams();
   params.set('path', String(folderPath || ''));
+  params.set('path_schema', '2');
   return '/photo-map/endpoints/cache?' + params.toString();
 }
 
@@ -31,7 +32,7 @@ export async function writePhotoMapCache(fetchImpl, folderPath, entries, signal)
   var response = await fetchImpl('/photo-map/endpoints/cache', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({path: String(folderPath || ''), entries: entries}),
+    body: JSON.stringify({path: String(folderPath || ''), path_schema: 2, entries: entries}),
     signal: signal,
   });
   return readJsonResponse(response, 'Could not write Photo Map cache.');

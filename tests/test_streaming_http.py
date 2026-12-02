@@ -183,6 +183,8 @@ class StreamingHttpTests(AppTestCase):
 
     def test_nested_remote_file_range_lists_parent_and_streams_nested_target(self) -> None:
         rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("Albums")])],
+            "dropbox:Albums": [SimulatedLsjsonResponse(items=[remote_dir_item("Live Set")])],
             "dropbox:Albums/Live Set/clip.mp4": [SimulatedLsjsonResponse(items=[{
                 "Name": "clip.mp4",
                 "Path": "clip.mp4",
@@ -231,6 +233,14 @@ class StreamingHttpTests(AppTestCase):
         remote_name = "Shikura Chiyomaru - Find the blue セルフカヴァーバージョン.mp3"
         requested_name = unicodedata.normalize("NFD", remote_name)
         rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("music")])],
+            "dropbox:music": [SimulatedLsjsonResponse(items=[remote_dir_item("2025_5_15_loose")])],
+            "dropbox:music/2025_5_15_loose/" + remote_name: [SimulatedLsjsonResponse(items=[{
+                "Name": remote_name,
+                "Path": remote_name,
+                "IsDir": False,
+                "Size": 10,
+            }])],
             "dropbox:music/2025_5_15_loose/" + requested_name: [SimulatedLsjsonResponse(
                 items=[],
                 returncode=1,
@@ -289,7 +299,7 @@ class StreamingHttpTests(AppTestCase):
             call["args"] == ("cat", "--", "dropbox:movie.mp4")
             for call in rclone.calls
         ))
-        self.assertFalse(any(
+        self.assertTrue(any(
             call["args"] == ("lsjson", "--", "dropbox:")
             for call in rclone.calls
         ))

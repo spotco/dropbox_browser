@@ -68,7 +68,7 @@ class MediaLibraryHelperTests(AppTestCase):
         self.assertTrue(payload["items"][0]["compatibility_expected"])
         self.assertEqual(
             payload["items"][0]["preview_url"],
-            "/file?path=Videos%2Fclip.mkv&source=remote",
+            "/file?path=Videos%2Fclip.mkv&source=remote&path_schema=2",
         )
 
     def test_music_and_video_snapshot_keys_are_separate_and_video_enrichment_survives_hit(self) -> None:

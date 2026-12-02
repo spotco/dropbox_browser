@@ -4,6 +4,7 @@ function previewUrl(path, source) {
   var params = new URLSearchParams();
   params.set('path', path || '');
   params.set('source', source || 'remote');
+  params.set('path_schema', '2');
   return '/preview?' + params.toString();
 }
 
@@ -11,6 +12,7 @@ function posterUrl(path, source) {
   var params = new URLSearchParams();
   params.set('path', path || '');
   params.set('source', source || 'remote');
+  params.set('path_schema', '2');
   return '/video/endpoints/thumbnail?' + params.toString();
 }
 
@@ -355,7 +357,7 @@ function createPhotoMapPreviewController(options) {
     if (els.close) els.close.setAttribute('aria-label', isVideo ? 'Close video preview' : 'Close photo preview');
     if (els.surface) els.surface.setAttribute('aria-label', isVideo ? 'Video preview' : 'Photo preview');
     if (els.poster) {
-      var mediaQuery = new URLSearchParams({path: path, source: source}).toString();
+      var mediaQuery = new URLSearchParams({path: path, source: source, path_schema: '2'}).toString();
       var requestedPosterUrl = mediaKind === 'photo'
         ? '/file?' + mediaQuery
         : String(item.photoMapThumbnailUrl || item.posterUrl || posterUrl(path, source));
@@ -400,7 +402,7 @@ function createPhotoMapPreviewController(options) {
     if (els.mute) els.mute.hidden = mediaKind !== 'video';
     updateMute();
     if (els.play) { els.play.hidden = mediaKind !== 'video'; if (mediaKind === 'video') els.play.focus(); }
-    if (els.download) els.download.href = '/download?' + new URLSearchParams({path: path, source: source}).toString();
+    if (els.download) els.download.href = '/download?' + new URLSearchParams({path: path, source: source, path_schema: '2'}).toString();
     setStatus(mediaKind === 'video' ? 'Click Play to prepare compatible playback.' : '');
     if (!standalone && win.history && typeof win.history.pushState === 'function') {
       var canonical = previewUrl(path, source) + '&kind=' + encodeURIComponent(mediaKind);

@@ -243,7 +243,7 @@ class CacheInvalidationTests(AppTestCase):
         self.assertEqual(payload["results"][0]["display_name"], "Track.m4a")
         self.assertEqual(payload["results"][0]["path"], "Music/Album/Track.m4a")
         self.assertEqual(payload["results"][0]["relative_path"], "Album/Track.m4a")
-        self.assertEqual(payload["results"][0]["preview_href"], "/file?path=Music%2FAlbum%2FTrack.m4a&source=remote")
+        self.assertEqual(payload["results"][0]["preview_href"], "/file?path=Music%2FAlbum%2FTrack.m4a&source=remote&path_schema=2")
         self.assertEqual(rclone.calls, [])
 
     def test_browse_search_endpoint_matches_multi_token_queries_against_cached_names_and_paths(self) -> None:
@@ -867,7 +867,7 @@ class CacheInvalidationTests(AppTestCase):
         self.assertEqual(folder_row["sort_size"], 0)
         self.assertIsInstance(folder_row["sort_date"], float)
         self.assertEqual(folder_row["local_copy_path"], str(local_root / "folder"))
-        self.assertEqual(folder_row["folder_href"], "/?path=folder")
+        self.assertEqual(folder_row["folder_href"], "/?path=folder&path_schema=2")
         self.assertEqual(folder_row["sync"], {"allowed": False, "directions": []})
         both_row = next(row for row in payload["rows"] if row["display_name"] == "both.txt")
         self.assertEqual(both_row["icon_name"], "document.svg")
@@ -875,8 +875,8 @@ class CacheInvalidationTests(AppTestCase):
         self.assertEqual(both_row["status_class"], "both")
         self.assertEqual(both_row["source"], "remote")
         self.assertEqual(both_row["size_display"], "4 B")
-        self.assertEqual(both_row["preview_href"], "/file?path=both.txt&source=remote")
-        self.assertEqual(both_row["download_href"], "/download?path=both.txt&source=remote")
+        self.assertEqual(both_row["preview_href"], "/file?path=both.txt&source=remote&path_schema=2")
+        self.assertEqual(both_row["download_href"], "/download?path=both.txt&source=remote&path_schema=2")
         self.assertEqual(both_row["local_copy_path"], str(local_root / "both.txt"))
         self.assertEqual(both_row["sync"], {"allowed": False, "directions": []})
         remote_only_row = next(row for row in payload["rows"] if row["display_name"] == "remote-only.txt")
@@ -885,8 +885,8 @@ class CacheInvalidationTests(AppTestCase):
         local_only_row = next(row for row in payload["rows"] if row["display_name"] == "local-only.txt")
         self.assertEqual(local_only_row["source"], "local")
         self.assertEqual(local_only_row["status_label"], "Local Only")
-        self.assertEqual(local_only_row["preview_href"], "/file?path=local-only.txt&source=local")
-        self.assertEqual(local_only_row["download_href"], "/download?path=local-only.txt&source=local")
+        self.assertEqual(local_only_row["preview_href"], "/file?path=local-only.txt&source=local&path_schema=2")
+        self.assertEqual(local_only_row["download_href"], "/download?path=local-only.txt&source=local&path_schema=2")
         self.assertEqual(local_only_row["sync"], {"allowed": True, "directions": ["local_to_dropbox"]})
 
     def test_browse_listing_endpoint_exposes_thumbnail_fields_for_images_only(self) -> None:
@@ -920,10 +920,10 @@ class CacheInvalidationTests(AppTestCase):
         image_row = next(row for row in payload["rows"] if row["display_name"] == "cover.png")
         self.assertTrue(image_row["thumbnailable"])
         self.assertEqual(image_row["thumbnail_source"], "local")
-        self.assertEqual(image_row["thumbnail_href"], "/thumbnail?path=cover.png&source=local")
+        self.assertEqual(image_row["thumbnail_href"], "/thumbnail?path=cover.png&source=local&path_schema=2")
         self.assertEqual(image_row["icon_href"], "/assets/icons/material-icon-theme/image.svg")
-        self.assertEqual(image_row["preview_href"], "/file?path=cover.png&source=remote")
-        self.assertEqual(image_row["download_href"], "/download?path=cover.png&source=remote")
+        self.assertEqual(image_row["preview_href"], "/file?path=cover.png&source=remote&path_schema=2")
+        self.assertEqual(image_row["download_href"], "/download?path=cover.png&source=remote&path_schema=2")
         self.assertEqual(image_row["status_label"], "Has Diffs")
 
         text_row = next(row for row in payload["rows"] if row["display_name"] == "notes.txt")
@@ -961,15 +961,15 @@ class CacheInvalidationTests(AppTestCase):
         self.assertTrue(row["video_thumbnailable"])
         self.assertEqual(row["media_kind"], "video")
         self.assertEqual(row["video_thumbnail_source"], "local")
-        self.assertEqual(row["video_thumbnail_href"], "/video/endpoints/thumbnail?path=clip.mov&source=local")
-        self.assertEqual(row["preview_href"], "/preview?path=clip.mov&source=remote")
-        self.assertEqual(row["original_file_href"], "/file?path=clip.mov&source=remote")
+        self.assertEqual(row["video_thumbnail_href"], "/video/endpoints/thumbnail?path=clip.mov&source=local&path_schema=2")
+        self.assertEqual(row["preview_href"], "/preview?path=clip.mov&source=remote&path_schema=2")
+        self.assertEqual(row["original_file_href"], "/file?path=clip.mov&source=remote&path_schema=2")
         self.assertFalse(row["thumbnailable"])
         self.assertIsNone(row["thumbnail_href"])
 
         remote_row = next(row for row in payload["rows"] if row["display_name"] == "remote-only.mov")
-        self.assertEqual(remote_row["preview_href"], "/preview?path=remote-only.mov&source=remote")
-        self.assertEqual(remote_row["original_file_href"], "/file?path=remote-only.mov&source=remote")
+        self.assertEqual(remote_row["preview_href"], "/preview?path=remote-only.mov&source=remote&path_schema=2")
+        self.assertEqual(remote_row["original_file_href"], "/file?path=remote-only.mov&source=remote&path_schema=2")
 
     def test_browse_search_endpoint_exposes_thumbnail_fields_for_image_results_only(self) -> None:
         class SearchFolderCache:
@@ -1028,9 +1028,9 @@ class CacheInvalidationTests(AppTestCase):
         image_row = image_payload["results"][0]
         self.assertTrue(image_row["thumbnailable"])
         self.assertEqual(image_row["thumbnail_source"], "local")
-        self.assertEqual(image_row["thumbnail_href"], "/thumbnail?path=Photos%2Fcover.png&source=local")
+        self.assertEqual(image_row["thumbnail_href"], "/thumbnail?path=Photos%2Fcover.png&source=local&path_schema=2")
         self.assertEqual(image_row["icon_href"], "/assets/icons/material-icon-theme/image.svg")
-        self.assertEqual(image_row["preview_href"], "/file?path=Photos%2Fcover.png&source=remote")
+        self.assertEqual(image_row["preview_href"], "/file?path=Photos%2Fcover.png&source=remote&path_schema=2")
         self.assertEqual(image_row["status_label"], "Has Diffs")
 
         text_row = text_payload["results"][0]

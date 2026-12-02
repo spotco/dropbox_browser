@@ -294,6 +294,42 @@ def parse_versioned_path(
     return value
 
 
+def parse_http_path(value: str, schema: str | None, *, remote: str) -> str:
+    """Interpret a path after query/form decoding, or from a JSON string."""
+    if schema == str(PATH_SCHEMA_CANONICAL):
+        return clean_rel_path(value)
+    if schema not in (None, str(PATH_SCHEMA_LEGACY)):
+        raise CanonicalPathError("Unsupported path_schema. Use path_schema=1 or path_schema=2.")
+
+    remote_name = remote.partition(":")[0] if isinstance(remote, str) else "dropbox"
+    legacy = parse_versioned_path(
+        value, schema_version=PATH_SCHEMA_LEGACY, known_remotes=(remote_name,),
+    )
+    if schema is not None:
+        return legacy
+    # The legacy codec encodes literal percent signs and folds aliases.
+    # Any change here needs an explicit interpretation, even if v2 is invalid.
+    if legacy != value:
+        raise CanonicalPathError(
+            "Unversioned path needs migration. Use path_schema=1 for legacy text or path_schema=2 for canonical paths."
+        )
+    return clean_rel_path(value)
+
+
+def http_path_schema(params: dict[str, list[str]]) -> str | None:
+    schemas = params.get("path_schema", [])
+    if len(schemas) > 1:
+        raise CanonicalPathError("Specify path_schema once, using path_schema=1 or path_schema=2.")
+    return schemas[0] if schemas else None
+
+
+def http_path_param(params: dict[str, list[str]], *, remote: str, key: str = "path") -> str:
+    values = params.get(key, [""])
+    if len(values) > 1:
+        raise CanonicalPathError(f"Specify {key!r} once.")
+    return parse_http_path(values[0], http_path_schema(params), remote=remote)
+
+
 _WINDOWS_RESERVED_BASENAMES = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{index}" for index in range(1, 10)), *(f"lpt{index}" for index in range(1, 10))}
 )

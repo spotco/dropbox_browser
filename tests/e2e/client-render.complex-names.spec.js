@@ -60,6 +60,7 @@ test("complex names browse, open exact bytes, and sync without a delete", async 
   const sync = await page.request.post("/sync", {
     form: {
       path: "100%25.txt",
+    path_schema: "2",
       kind: "file",
       direction: "local_to_dropbox",
       enable_write_dropbox: "1",
@@ -73,7 +74,7 @@ test("complex names browse, open exact bytes, and sync without a delete", async 
     return payload.status;
   }).toBe("complete");
 
-  const copied = await page.request.get("/file?path=100%2525.txt&source=remote");
+  const copied = await page.request.get("/file?path=100%2525.txt&source=remote&path_schema=2");
   expect(copied.ok()).toBeTruthy();
   expect(await copied.text()).toBe("LOCAL-PERCENT!");
 

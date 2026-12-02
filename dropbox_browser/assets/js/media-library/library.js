@@ -85,6 +85,7 @@ export function initLibrary(ctx) {
   function libraryUrl(isRefresh, scheduledDelayMs) {
     state.libraryPollSequence += 1;
     return libraryEndpoint + '?path=' + encodeURIComponent(state.libraryRoot) +
+      '&path_schema=2' +
       '&poll_seq=' + encodeURIComponent(String(state.libraryPollSequence)) +
       '&poll_delay_ms=' + encodeURIComponent(String(scheduledDelayMs || 0)) +
       '&poll_refresh=' + (isRefresh ? '1' : '0');

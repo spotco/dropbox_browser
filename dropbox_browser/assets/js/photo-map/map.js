@@ -302,6 +302,7 @@ function previewLink(item, content, label) {
   params.set('path', path || '');
   params.set('source', 'remote');
   params.set('kind', mediaKind(item));
+  params.set('path_schema', '2');
   var href = '/preview?' + params.toString();
   return '<a class="photo-map-preview-link" href="' +
     escapeHtml(href) +

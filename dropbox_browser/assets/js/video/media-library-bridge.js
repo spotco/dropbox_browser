@@ -79,7 +79,7 @@ export function initMediaLibraryBridge(ctx) {
       remote_path: song.remote_path || path,
       extension: song.extension || '',
       preview_url: path
-        ? ('/file?path=' + encodeURIComponent(path) + '&source=remote')
+        ? ('/file?path=' + encodeURIComponent(path) + '&source=remote&path_schema=2')
         : '',
       compatibility_expected: true,
     };

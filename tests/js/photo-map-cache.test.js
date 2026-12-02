@@ -22,12 +22,13 @@ test("Photo Map cache client builds canonical reads and bounded writes", async (
   await cache.readPhotoMapCache(fetchImpl, "Camera Uploads");
   await cache.writePhotoMapCache(fetchImpl, "Camera Uploads", [{path: "x.jpg"}]);
 
-  assert.equal(calls[0].url, "/photo-map/endpoints/cache?path=Camera+Uploads");
+  assert.equal(calls[0].url, "/photo-map/endpoints/cache?path=Camera+Uploads&path_schema=2");
   assert.equal(calls[1].url, "/photo-map/endpoints/cache");
   assert.equal(calls[1].options.method, "POST");
   assert.equal(calls[1].options.headers["Content-Type"], "application/json");
   assert.deepEqual(JSON.parse(calls[1].options.body), {
     path: "Camera Uploads",
+    path_schema: 2,
     entries: [{path: "x.jpg"}],
   });
 });

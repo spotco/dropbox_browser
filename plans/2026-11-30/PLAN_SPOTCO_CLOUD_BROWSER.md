@@ -122,6 +122,27 @@ or an independent cleanup campaign. Keep each step small and reviewable.
 - [x] Gate: names, rclone, web, streaming, diff and file-sync focused suites;
   existing paths and resolved bytes unchanged except explicit defect fixes.
 
+#### M0a.1 review corrections — issue #215 (2026-12-02)
+
+- [x] Bind direct and batch sync source/destination paths through exact-first
+  sibling identities at each parent and leaf. Preserve distinct local/remote
+  spellings; reject ambiguous or unsafe compatibility destinations before
+  reads or writes. Fake-rclone tests cover both directions and nested parents.
+- [x] Version generated HTTP paths with `path_schema=2`; retain explicit v1
+  migration and accept an unversioned path only when both interpretations are
+  valid and identical. Reject ambiguous percent-looking legacy paths and
+  repeated path/schema parameters without decoding a second time.
+- [x] Preserve duplicate exact remote names from raw listings through browse,
+  stat/read, thumbnails and sync resolution. Duplicate rows report ambiguity;
+  read and sync regressions verify conflicts fail before byte reads or writes.
+- [x] Run `run\win\run_python.bat tests.run names rclone web streaming diff file-sync -v`:
+  185 tests, `OK (expected failures=2)`.
+- [x] Run `run\win\run_python.bat unittest discover -s tests -v`:
+  673 tests, `OK (expected failures=2)`.
+- [x] Run `npm run test:js`: 423 passed, 0 failed.
+- [x] Run `npx playwright test tests/e2e/client-render.complex-names.spec.js --project=client-render`:
+  1 passed, including exact bytes and no delete command.
+
 #### 0a.2 — Folder-cache and background management (very high)
 
 - [ ] Trace actual producer/consumer ownership and state transitions in

@@ -85,10 +85,10 @@ class CanonicalPathRuntimeTests(AppTestCase):
             return code, response_headers, body
 
     def _file_url(self, canonical: str, source: str) -> str:
-        return "/file?" + urlencode({"path": canonical, "source": source})
+        return "/file?" + urlencode({"path": canonical, "source": source, "path_schema": 2})
 
     def _download_url(self, canonical: str, source: str) -> str:
-        return "/download?" + urlencode({"path": canonical, "source": source})
+        return "/download?" + urlencode({"path": canonical, "source": source, "path_schema": 2})
 
     def _snapshot(self, root: Path) -> list[tuple[str, object]]:
         found: list[tuple[str, object]] = []
@@ -121,6 +121,14 @@ class CanonicalPathRuntimeTests(AppTestCase):
             return payload
 
         return wait_until(ready, timeout=10, description=f"sync {op_id}")
+
+    def _post_sync(self, server: TestServer, path: str, direction: str) -> tuple[int, dict[str, str], bytes]:
+        flag = "enable_write_dropbox" if direction == "local_to_dropbox" else "enable_to_local"
+        return self._http(
+            server, "/sync", method="POST",
+            data=urlencode({"path": path, "path_schema": 2, "kind": "file", "direction": direction, flag: "1"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
 
     def _assert_disposition(self, header: str, logical_name: str) -> None:
         self.assertIn("filename*=UTF-8''" + quote(logical_name), header)
@@ -230,9 +238,9 @@ class CanonicalPathRuntimeTests(AppTestCase):
             for canonical, source, payload, logical_name in cases:
                 with self.subTest(canonical=canonical, source=source):
                     self._assert_stream(server, canonical, source, payload, logical_name)
-            percent_status, _, percent_body = self._http(server, "/file?path=Music%2F100%2525.txt&source=remote")
-            literal_status, _, literal_body = self._http(server, "/file?path=Music%2F100%252525.txt&source=remote")
-            alias_status, _, alias_body = self._http(server, "/file?path=Music%2f100%2525.txt&source=remote")
+            percent_status, _, percent_body = self._http(server, "/file?path=Music%2F100%2525.txt&source=remote&path_schema=2")
+            literal_status, _, literal_body = self._http(server, "/file?path=Music%2F100%252525.txt&source=remote&path_schema=2")
+            alias_status, _, alias_body = self._http(server, "/file?path=Music%2f100%2525.txt&source=remote&path_schema=2")
             self.assertEqual(percent_status, HTTPStatus.OK)
             self.assertEqual(percent_body, b"BYTES-100-PERCENT")
             self.assertEqual(literal_status, HTTPStatus.OK)
@@ -243,6 +251,77 @@ class CanonicalPathRuntimeTests(AppTestCase):
 
         self.assertFalse((local_root / "a?b.txt").exists())
         self.assertEqual((local_root / "a\uff1fb.txt").read_bytes(), b"BYTES-FULLWIDTH-QUESTION")
+
+    def test_http_path_schema_keeps_literal_percent_bytes_distinct(self) -> None:
+        files = {"Music/100%": b"PERCENT", "Music/%41": b"PERCENT-41", "Music/A": b"LETTER-A"}
+        cat, responses = _catalog(files)
+        app = self._build_app(SimulatedRclone(responses, cat_data=cat), workers=1)
+        with TestServer(app) as server:
+            for schema, path, expected in (
+                (2, "Music/100%25", b"PERCENT"),
+                (2, "Music/%2541", b"PERCENT-41"),
+                (1, "Music/100%", b"PERCENT"),
+                (1, "Music\\%41", b"PERCENT-41"),
+                (None, "Music/A", b"LETTER-A"),
+            ):
+                with self.subTest(schema=schema, path=path):
+                    fields = {"path": path}
+                    if schema is not None:
+                        fields["path_schema"] = schema
+                    status, _, body = self._http(server, "/file?" + urlencode(fields))
+                    self.assertEqual((status, body), (HTTPStatus.OK, expected))
+
+            for path in ("Music/100%", "Music/%41", "Music/%2541", "Music\\A"):
+                with self.subTest(unversioned=path):
+                    status, _, body = self._http(server, "/file?" + urlencode({"path": path}))
+                    self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+                    self.assertIn(b"path_schema=1", body)
+                    self.assertIn(b"path_schema=2", body)
+
+            for query in ("path=Music%2F%2541&path_schema=2", "path=Music%2FA&path_schema=3",
+                          "path=Music%2FA&path_schema=", "path=Music%2FA&path_schema=1&path_schema=2",
+                          "path=Music%2FA&path=Music%2FB&path_schema=2"):
+                with self.subTest(query=query):
+                    status, _, _ = self._http(server, "/file?" + query)
+                    self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+
+    def test_duplicate_remote_siblings_block_reads_and_sync(self) -> None:
+        files = {"album/dup.jpg": b"REMOTE-DUPLICATE", "album/other.jpg": b"REMOTE-OTHER"}
+        cat, responses = _catalog(files)
+        responses["dropbox:album"][0].items.append(_file_item("dup.jpg", 123))
+        local = self.create_local_root({"album/dup.jpg": b"LOCAL-DUPLICATE"})
+        rclone = SimulatedRclone(responses, cat_data=cat)
+        app = self._build_app(rclone, local_root=local, workers=1)
+        with TestServer(app) as server:
+            listing = self._browse_listing(server, path="album")
+            duplicate = next(row for row in listing["rows"] if row["remote"] and row["display_name"] == "dup.jpg")
+            self.assertTrue(duplicate["ambiguous"])
+            self.assertEqual(duplicate["status_label"], "Ambiguous")
+            self.assertFalse(duplicate["sync"]["allowed"])
+            query = "?path=album%2Fdup.jpg&path_schema=2"
+            for endpoint, method in (("/file", "GET"), ("/download", "HEAD"), ("/video/endpoints/probe", "GET")):
+                with self.subTest(endpoint=endpoint, method=method):
+                    status, _, body = self._http(server, endpoint + query, method=method)
+                    self.assertEqual(status, HTTPStatus.CONFLICT, body)
+                    self.assertNotIn(files["album/dup.jpg"], body)
+            self.assertFalse(any(call["args"][0] == "cat" for call in rclone.calls))
+            self.assertFalse(any("--stat" in call["args"] for call in rclone.calls))
+            self._assert_stream(server, "album/other.jpg", "remote", files["album/other.jpg"], "other.jpg")
+
+            for direction in ("dropbox_to_local", "local_to_dropbox"):
+                status, _, body = self._post_sync(server, "album/dup.jpg", direction)
+                self.assertEqual(status, HTTPStatus.CONFLICT, body)
+            for action, flag in (("local_to_dropbox_all", "enable_write_dropbox"),
+                                 ("dropbox_only_to_local_all", "enable_to_local")):
+                plan = server.post_json("/sync-batch-plan", {"path": "album", "path_schema": 2, "action": action, flag: 1})
+                result = self._wait_op(server, plan["id"])
+                self.assertEqual(result["status"], "error", result)
+                self.assertIn("ambiguous", result["message"].casefold())
+                self.assertNotIn("plan_token", result)
+
+        self.assertEqual(rclone.cat_data, cat)
+        self.assertEqual(self._snapshot(local), [("album", "dir"), ("album/dup.jpg", b"LOCAL-DUPLICATE")])
+        self.assertFalse(any(call["args"][0] in {"rcat", "copyto", "mkdir"} for call in rclone.calls))
 
     def test_malformed_and_unsupported_queries_return_400_without_bytes(self) -> None:
         files = {"Music/100%.txt": b"BYTES-100-PERCENT", "Music/%41.txt": b"BYTES-PERCENT-41"}
@@ -293,7 +372,8 @@ class CanonicalPathRuntimeTests(AppTestCase):
         if nfc_name not in on_disk or nfd_name not in on_disk:
             self.skipTest(f"filesystem collapsed normalization variants: {sorted(on_disk)!r}")
         before = self._snapshot(local_root)
-        rclone = SimulatedRclone({"dropbox:": [SimulatedLsjsonResponse(items=[])]})
+        cat, responses = _catalog({"caf\u00e9.txt": b"REMOTE-CAFE"})
+        rclone = SimulatedRclone(responses, cat_data=cat)
         app = self._build_app(rclone, local_root=local_root, workers=1)
         with TestServer(app) as server:
             status, _, body = self._http(server, self._file_url("caf\u00e9.txt", "local"))
@@ -324,7 +404,7 @@ class CanonicalPathRuntimeTests(AppTestCase):
                     self.assertNotIn(b"SECRET-CAFE-NFC", sync_body)
                     self.assertNotIn(b"SECRET-CAFE-NFD", sync_body)
         self.assertEqual(self._snapshot(local_root), before)
-        self.assertNotIn("dropbox:caf\u00e9.txt", rclone.cat_data)
+        self.assertEqual(rclone.cat_data, cat)
         self._assert_no_delete_calls(rclone)
 
     def test_symlink_escape_does_not_read_or_write_outside_local_root(self) -> None:
@@ -439,6 +519,7 @@ class CanonicalPathRuntimeTests(AppTestCase):
                 with self.subTest(direction="local_to_dropbox", canonical=canonical):
                     posted = server.post_json("/sync", {
                         "path": canonical,
+                        "path_schema": 2,
                         "kind": "file",
                         "direction": "local_to_dropbox",
                         "enable_write_dropbox": "1",
@@ -456,6 +537,10 @@ class CanonicalPathRuntimeTests(AppTestCase):
                 "dropbox:a?b.txt": b"NEW-WIDE-BYTE",
             }
             rclone.cat_data.update(replacements)
+            responses["dropbox:"][0].items[:] = [
+                _file_item(target.removeprefix("dropbox:"), len(data))
+                for target, data in replacements.items()
+            ]
             for canonical, local_name, payload in (
                 ("100%25.txt", "100%.txt", b"NEW-PERCENT!"),
                 ("%2541.txt", "%41.txt", b"NEW-41-BYTES"),
@@ -465,6 +550,7 @@ class CanonicalPathRuntimeTests(AppTestCase):
                 with self.subTest(direction="dropbox_to_local", canonical=canonical):
                     posted = server.post_json("/sync", {
                         "path": canonical,
+                        "path_schema": 2,
                         "kind": "file",
                         "direction": "dropbox_to_local",
                         "enable_to_local": "1",
@@ -475,6 +561,9 @@ class CanonicalPathRuntimeTests(AppTestCase):
             self.assertFalse((local_root / "a?b.txt").exists())
             self._assert_no_delete_calls(rclone)
 
+            for item in responses["dropbox:"][0].items:
+                rclone.cat_data["dropbox:" + item["Name"]] = b"OLD"
+                item["Size"] = 3
             plan_post = server.post_json("/sync-batch-plan", {
                 "path": "",
                 "action": "local_to_dropbox_all",
@@ -500,6 +589,106 @@ class CanonicalPathRuntimeTests(AppTestCase):
             self.assertEqual(rclone.cat_data["dropbox:%41.txt"], b"NEW-41-BYTES")
             self.assertEqual(rclone.cat_data["dropbox:caf\u00e9.txt"], b"NEW-CAFE-BYTE")
             self._assert_no_delete_calls(rclone)
+
+    def test_direct_sync_reserves_exact_file_and_parent_siblings(self) -> None:
+        for exact, other in (("café.txt", "ｃａｆé.txt"), ("café/file.txt", "ｃａｆé/file.txt")):
+            with self.subTest(other=other):
+                local_root = self.create_local_root({exact: b"local exact"})
+                cat, responses = _catalog({exact: b"remote exact", other: b"remote other"})
+                rclone = SimulatedRclone(responses, cat_data=cat)
+                app = self._build_app(rclone, local_root=local_root, workers=1)
+                with TestServer(app) as server:
+                    status, _, body = self._post_sync(server, other, "local_to_dropbox")
+                    self.assertEqual(status, HTTPStatus.NOT_FOUND, body)
+                    self.assertEqual(rclone.cat_data, cat)
+
+                    status, _, body = self._post_sync(server, exact, "local_to_dropbox")
+                    self.assertEqual(status, HTTPStatus.ACCEPTED, body)
+                    self.assertEqual(self._wait_op(server, json.loads(body)["id"])["status"], "complete")
+                    self.assertEqual(rclone.cat_data, {**cat, "dropbox:" + exact: b"local exact"})
+
+                    status, _, body = self._post_sync(server, other, "dropbox_to_local")
+                    self.assertEqual(status, HTTPStatus.ACCEPTED, body)
+                    self.assertEqual(self._wait_op(server, json.loads(body)["id"])["status"], "complete")
+                    self.assertEqual((local_root / exact).read_bytes(), b"local exact")
+                    self.assertEqual((local_root / other).read_bytes(), b"remote other")
+
+    def test_batch_sync_preserves_exact_file_and_parent_siblings(self) -> None:
+        local_root = self.create_local_root({
+            "café.txt": b"matched",
+            "café/file.txt": b"local exact",
+        })
+        remote_files = {
+            "café.txt": b"matched",
+            "ｃａｆé.txt": b"remote wide file",
+            "café/file.txt": b"old exact",
+            "ｃａｆé/file.txt": b"remote wide folder payload",
+        }
+        cat, responses = _catalog(remote_files)
+        rclone = SimulatedRclone(responses, cat_data=cat)
+        app = self._build_app(rclone, local_root=local_root, workers=1)
+        with TestServer(app) as server:
+            for action, flag in (
+                ("local_to_dropbox_all", "enable_write_dropbox"),
+                ("dropbox_only_to_local_all", "enable_to_local"),
+            ):
+                fields = {"path": "", "action": action, "recursive": "1", flag: "1"}
+                posted = server.post_json("/sync-batch-plan", fields)
+                planned = self._wait_op(server, posted["id"])
+                self.assertEqual(planned["status"], "complete", planned)
+                run = server.post_json("/sync-batch", {**fields, "plan_token": planned["plan_token"]})
+                finished = self._wait_op(server, run["id"])
+                self.assertEqual(finished["status"], "complete", finished)
+                self.assertFalse(finished["errors"], finished)
+
+                self.assertEqual(rclone.cat_data, {**cat, "dropbox:café/file.txt": b"local exact"})
+                self.assertEqual((local_root / "café.txt").read_bytes(), b"matched")
+                self.assertEqual((local_root / "café/file.txt").read_bytes(), b"local exact")
+        for path in ("ｃａｆé.txt", "ｃａｆé/file.txt"):
+            self.assertEqual((local_root / path).read_bytes(), remote_files[path])
+
+    def test_upload_rejects_unpaired_destinations_with_colliding_remote_siblings(self) -> None:
+        local_root = self.create_local_root({
+            "café.txt": b"local exact",
+            "café/file.txt": b"local in exact folder",
+            "ｃａｆé.txt": b"local wide",
+            "ｃａｆé/file.txt": b"local in wide folder",
+        })
+        cat, responses = _catalog({"café.txt": b"remote exact", "café/file.txt": b"remote in exact folder"})
+        rclone = SimulatedRclone(responses, cat_data=cat)
+        app = self._build_app(rclone, local_root=local_root, workers=1)
+        before = self._snapshot(local_root)
+        with TestServer(app) as server:
+            for path in ("ｃａｆé.txt", "ｃａｆé/file.txt"):
+                status, _, body = self._post_sync(server, path, "local_to_dropbox")
+                self.assertEqual(status, HTTPStatus.CONFLICT, body)
+            for path in ("", "ｃａｆé"):
+                posted = server.post_json("/sync-batch-plan", {
+                    "path": path, "action": "local_to_dropbox_all", "recursive": "1", "enable_write_dropbox": "1",
+                })
+                planned = self._wait_op(server, posted["id"])
+                self.assertEqual(planned["status"], "error", planned)
+                self.assertIn("ambiguous", planned["message"].casefold())
+
+        self.assertEqual(self._snapshot(local_root), before)
+        self.assertEqual(rclone.cat_data, cat)
+        self.assertFalse(any(call["args"][0] in {"copyto", "rcat", "mkdir"} for call in rclone.calls))
+
+    def test_sync_keeps_compatibility_matched_parent_spelling(self) -> None:
+        local_root = self.create_local_root({"＊NSYNC/local.txt": b"local payload"})
+        cat, responses = _catalog({"*NSYNC/remote.txt": b"remote payload"})
+        rclone = SimulatedRclone(responses, cat_data=cat)
+        app = self._build_app(rclone, local_root=local_root, workers=1)
+        with TestServer(app) as server:
+            status, _, body = self._post_sync(server, "＊NSYNC/local.txt", "local_to_dropbox")
+            self.assertEqual(status, HTTPStatus.ACCEPTED, body)
+            self.assertEqual(self._wait_op(server, json.loads(body)["id"])["status"], "complete")
+            status, _, body = self._post_sync(server, "*NSYNC/remote.txt", "dropbox_to_local")
+            self.assertEqual(status, HTTPStatus.ACCEPTED, body)
+            self.assertEqual(self._wait_op(server, json.loads(body)["id"])["status"], "complete")
+
+        self.assertEqual(rclone.cat_data, {**cat, "dropbox:*NSYNC/local.txt": b"local payload"})
+        self.assertEqual((local_root / "＊NSYNC/remote.txt").read_bytes(), b"remote payload")
 
     def test_unsupported_writes_fail_closed_and_unrelated_names_do_not_crash(self) -> None:
         local_root = self.create_local_root({
@@ -615,32 +804,23 @@ class CanonicalPathRuntimeTests(AppTestCase):
             self._assert_no_delete_calls(rclone)
 
     def test_batch_rows_decode_local_rclone_markers_before_the_remote_target(self) -> None:
-        local_root = self.create_local_root({"kept.txt": b"kept"})
-        app = self._build_app(SimulatedRclone({}), local_root=local_root, workers=1)
-        marker_name = RCLONE_LITERAL_ESCAPE + "\uff1f.txt"
-        rows = app._direct_batch_rows_from_entries("", [
-            {
-                "name": marker_name,
-                "is_dir": False,
-                "remote": False,
-                "local": True,
-                "local_path": str(local_root / "kept.txt"),
-                "local_size": 4,
-            },
-            {
-                "name": marker_name,
-                "is_dir": True,
-                "remote": False,
-                "local": True,
-                "local_path": str(local_root),
-            },
-        ])
-        self.assertEqual(rows[0]["status"], "local_only")
-        self.assertEqual(rows[0]["remote_path"], "dropbox:\uff1f.txt")
-        self.assertNotIn(RCLONE_LITERAL_ESCAPE, rows[0]["remote_path"])
-        self.assertEqual(rows[1]["status"], "local_only_dir")
-        self.assertEqual(rows[1]["remote_path"], "dropbox:\uff1f.txt")
-        self.assertEqual(remote_target("dropbox:", canonical_path(["\uff1f.txt"])), rows[0]["remote_path"])
+        marker = RCLONE_LITERAL_ESCAPE + "\uff1f"
+        local_root = self.create_local_root({f"{marker}/{marker}.txt": b"marked"})
+        cat, responses = _catalog({})
+        rclone = SimulatedRclone(responses, cat_data=cat)
+        app = self._build_app(rclone, local_root=local_root, workers=1)
+        fields = {"path": "", "action": "local_to_dropbox_all", "recursive": "1", "enable_write_dropbox": "1"}
+        with TestServer(app) as server:
+            posted = server.post_json("/sync-batch-plan", fields)
+            planned = self._wait_op(server, posted["id"])
+            self.assertEqual(planned["status"], "complete", planned)
+            run = server.post_json("/sync-batch", {**fields, "plan_token": planned["plan_token"]})
+            finished = self._wait_op(server, run["id"])
+            self.assertEqual(finished["status"], "complete", finished)
+            self.assertFalse(finished["errors"], finished)
+
+        self.assertEqual(rclone.cat_data, {"dropbox:\uff1f/\uff1f.txt": b"marked"})
+        self.assertEqual([call["target"] for call in rclone.calls if call["args"][0] == "mkdir"], ["dropbox:\uff1f"])
 
     def test_ambiguous_batch_plan_fails_without_writes(self) -> None:
         local_root = self.create_local_root({})

@@ -119,7 +119,7 @@ function removeProbeStorageEntry(path) {
 
 async function fetchProbeMetadata(path, options) {
   var forceReload = Boolean(options && options.forceReload);
-  var url = '/video/endpoints/probe?path=' + encodeURIComponent(path) + '&source=remote';
+  var url = '/video/endpoints/probe?path=' + encodeURIComponent(path) + '&source=remote&path_schema=2';
   if (forceReload) {
     url += '&reload=' + String(Date.now());
   }

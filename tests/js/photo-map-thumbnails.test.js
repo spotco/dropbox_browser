@@ -43,7 +43,7 @@ test("Photo Map thumbnail selection requires located visible/selected photos", a
   ]);
   assert.equal(
     selected[0].photoMapThumbnailUrl,
-    "/thumbnail?path=Camera+Uploads%2Fvisible.jpg&source=remote",
+    "/thumbnail?path=Camera+Uploads%2Fvisible.jpg&source=remote&path_schema=2",
   );
 });
 

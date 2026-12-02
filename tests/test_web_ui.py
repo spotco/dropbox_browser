@@ -164,11 +164,11 @@ class WebUiTests(AppTestCase):
             local_root_prefix += os.sep
         # Breadcrumb join is always " \ " (space-backslash-space), independent of OS path sep.
         self.assertIn(
-            f'<span class="meta" dir="ltr">{local_root_prefix} <a href="/">{local_root.name}</a> \\ <a href="/?path=music">music</a> \\ <a href="/?path=music%2Fmixes">mixes</a></span>',
+            f'<span class="meta" dir="ltr">{local_root_prefix} <a href="/">{local_root.name}</a> \\ <a href="/?path=music&amp;path_schema=2">music</a> \\ <a href="/?path=music%2Fmixes&amp;path_schema=2">mixes</a></span>',
             html,
         )
         self.assertIn('id="browse-up-level"', html)
-        self.assertIn('href="/?path=music"', html)
+        self.assertIn('href="/?path=music&amp;path_schema=2"', html)
         self.assertIn('aria-label="Up one level"', html)
         self.assertNotIn('id="browse-up-level" href="/?path=music" title="Up one level" aria-label="Up one level" aria-disabled', html)
         self.assertNotIn('<nav class="breadcrumbs"><a href="/">Dropbox</a>', html)
@@ -1022,7 +1022,7 @@ class WebUiTests(AppTestCase):
         self.assertIn("els.shuffleButton.addEventListener('click', toggleShuffle)", music_playback_js)
         self.assertIn("els.loopButton.addEventListener('click', toggleLoopPlaylist)", music_playback_js)
         self.assertIn("els.audio.src = streamUrl(song)", music_playback_js)
-        self.assertIn("'/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote'", music_playback_js)
+        self.assertIn("'/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote&path_schema=2'", music_playback_js)
         self.assertIn("els.audio.addEventListener('playing', function () {", music_playback_js)
         self.assertIn("metadata.maybeStartCurrentSongMetadataLoad();", music_playback_js)
         self.assertIn("showMetadataPlaceholders();", music_metadata_js)

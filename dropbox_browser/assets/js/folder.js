@@ -124,6 +124,7 @@ import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js
     pending.forEach(function (relPath) {
       parts.push('paths=' + encodeURIComponent(relPath));
     });
+    parts.push('path_schema=2');
     parts.push('current=' + encodeURIComponent(currentFolderPath));
     fetch('/folder-info?' + parts.join('&'))
       .then(function (r) { return r.json(); })

@@ -16,22 +16,25 @@ from .errors import BrowserError
 from .formatting import display_date, file_type, human_size, status_class
 from .music import MUSIC_ENDPOINT_PREFIX, handle_music_get
 from .namekeys import filename_compare_key
-from .photo_map_cache import normalize_cache_path
 from .paths import (
     AmbiguousPathError,
+    CanonicalPathError,
     ResolutionStatus,
     UnsupportedPathError,
     canonical_basename,
     canonical_path,
     child_canonical_path,
-    clean_rel_path,
+    PATH_SCHEMA_CANONICAL,
+    http_path_param,
+    http_path_schema,
+    parse_http_path,
     logical_segments,
     parent_canonical_path,
     remote_target,
     safe_join_local,
 )
 from .windows_names import resolve_local_source
-from .services import REMOTE_UNKNOWN_LISTING_SOURCES, DropboxBrowser, diff_label
+from .services import DropboxBrowser, diff_label
 from .streaming import (
     RangeNotSatisfiable,
     StreamPlan,
@@ -304,10 +307,28 @@ class RequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
+    def _redirect_canonical_page(self, route: str, params: dict[str, list[str]], **paths: str) -> bool:
+        canonical = {key: [value] for key, value in paths.items() if key in params}
+        schema = [str(PATH_SCHEMA_CANONICAL)]
+        if not canonical or (params.get("path_schema") == schema and all(
+            params[key] == value for key, value in canonical.items()
+        )):
+            return False
+        query = urlencode({**params, **canonical, "path_schema": schema}, doseq=True)
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", route + "?" + query)
+        self._send_no_store_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def render_index(self, query: str, head_only: bool = False) -> None:
         render_started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
+        reveal = http_path_param(params, remote=self.app.remote, key="reveal")
+        if self._redirect_canonical_page("/", params, path=rel_path, reveal=reveal):
+            return
         sort_key = "name"
         direction = "asc"
         force_refresh = params.get("refresh", [""])[0] == "1"
@@ -381,7 +402,9 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def render_preview(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
+        if self._redirect_canonical_page("/preview", params, path=rel_path):
+            return
         source = params.get("source", ["remote"])[0]
         if source != "remote":
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video previews are supported.")
@@ -397,7 +420,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
 
     def _resolve_remote_file(self, rel_path: str) -> tuple[str, int]:
-        remote_path = remote_target(self.app.remote, rel_path)
+        # A successful stat does not prove unique identity: some remotes can
+        # resolve a normalized spelling even when lsjson has duplicate names.
+        resolved_rel_path, siblings = self.app.validate_remote_path(rel_path)
+        remote_path = remote_target(self.app.remote, resolved_rel_path)
         stat_error: BrowserError | None = None
         try:
             item = self.app.rclone.stat(remote_path)
@@ -409,44 +435,25 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not item.get("IsDir"):
                 size = item.get("Size")
                 if size is not None:
-                    return rel_path, int(size)
+                    return resolved_rel_path, int(size)
 
-        parent = parent_canonical_path(rel_path)
-        name = canonical_basename(rel_path)
-        normalized_name = filename_compare_key(name)
-        exact_matches: list[dict] = []
-        key_matches: list[dict] = []
-        listing = self.app._list_entries_with_state(parent)
-        for entry in listing.entries:
-            if not entry.get("remote") or entry.get("is_dir"):
-                continue
-            entry_name = entry.get("name")
-            if not isinstance(entry_name, str):
-                continue
-            if entry_name == name:
-                exact_matches.append(entry)
-            elif filename_compare_key(entry_name) == normalized_name:
-                key_matches.append(entry)
-        chosen: dict | None = None
-        if len(exact_matches) > 1:
+        name = canonical_basename(resolved_rel_path)
+        chosen = siblings.get(name, [])
+        if len(chosen) > 1:
             raise AmbiguousPathError("Remote file match is ambiguous.")
-        if len(exact_matches) == 1:
-            chosen = exact_matches[0]
-        elif len(key_matches) > 1:
-            raise AmbiguousPathError("Remote file match is ambiguous.")
-        elif len(key_matches) == 1:
-            chosen = key_matches[0]
-        if chosen is not None:
-            size = chosen.get("remote_size")
-            entry_name = chosen.get("name")
-            if isinstance(entry_name, str) and size is not None:
-                return (child_canonical_path(parent, entry_name), int(size))
-        # A failed live listing can come back as local-only or stale rows.
-        # Those rows do not prove the remote file is absent.
-        if listing.source in REMOTE_UNKNOWN_LISTING_SOURCES or listing.stale:
+        if chosen:
+            entry = chosen[0]
+            if bool(entry.get("IsDir")):
+                raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
+            size = entry.get("Size")
+            if size is not None:
+                return resolved_rel_path, int(size)
             if stat_error is not None:
                 raise stat_error
-            raise BrowserError(HTTPStatus.BAD_GATEWAY, listing.remote_error or "Dropbox listing failed.")
+            raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing did not include the remote file size.")
+        # A successful live sibling listing establishes that no file with
+        # this spelling is present. Never let a stale stat error turn it into
+        # bytes from an unrelated compatibility match.
         raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
 
     def _send_file_headers(
@@ -471,8 +478,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def serve_file(self, query: str, inline: bool, head_only: bool = False) -> None:
-        params = parse_qs(query)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        params = parse_qs(query, keep_blank_values=True)
+        rel_path = http_path_param(params, remote=self.app.remote)
         source = params.get("source", ["remote"])[0]
         video_session_id = params.get("video_session_id", [""])[0].strip() or None
         tagged_request = source != "local" and video_session_id is not None
@@ -688,11 +695,13 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def serve_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         source = params.get("source", ["remote"])[0]
         service = self.app.thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail service is unavailable.")
+        if source == "remote":
+            self.app.validate_remote_path(rel_path)
         descriptor = service.descriptor_for_path(rel_path, source)
         result = service.ensure_thumbnail(descriptor)
         self._send_thumbnail_result(result, head_only=head_only)
@@ -718,17 +727,20 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def serve_video_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         source = params.get("source", ["remote"])[0]
         service = self.app.video_thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Video thumbnail service is unavailable.")
+        if source == "remote":
+            self.app.validate_remote_path(rel_path)
         descriptor = service.descriptor_for_path(rel_path, source)
         input_url = None
         if source == "remote":
             input_url = self._internal_http_base_url() + "/file?" + urlencode({
                 "path": rel_path,
                 "source": "remote",
+                "path_schema": PATH_SCHEMA_CANONICAL,
             })
         result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         self._send_video_thumbnail_result(result, head_only=head_only)
@@ -769,7 +781,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             items.append({
                 "name": part,
                 "path": current,
-                "href": "/?" + urlencode({"path": current}),
+                "href": "/?" + urlencode({"path": current, "path_schema": PATH_SCHEMA_CANONICAL}),
             })
         return items
 
@@ -789,10 +801,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         icon_name = icon_for_entry(name, is_dir)
         current_file_statuses = ((current_folder_cache or {}).get("file_statuses") or {}) if self.app.local_root else {}
         source = "remote" if row["remote"] else "local"
-        preview_query = urlencode({"path": child_path, "source": source})
+        preview_query = urlencode({"path": child_path, "source": source, "path_schema": PATH_SCHEMA_CANONICAL})
         original_file_href = None if is_dir else "/file?" + preview_query
         download_href = None if is_dir else "/download?" + preview_query
-        folder_href = "/?" + urlencode({"path": child_path}) if is_dir else None
+        folder_href = "/?" + urlencode({"path": child_path, "path_schema": PATH_SCHEMA_CANONICAL}) if is_dir else None
         thumbnailable = is_thumbnailable_image(name, is_dir)
         video_thumbnailable = is_video_thumbnailable(name, is_dir)
         preview_href = (
@@ -833,7 +845,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             date_value = max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0) or 0
             size_display = human_size(int(size_value or 0))
             date_display = display_date(float(date_value) if date_value else None)
-            if self.app.local_root and row.get("remote") and row.get("local") and name in current_file_statuses:
+            if (
+                not row.get("ambiguous")
+                and self.app.local_root
+                and row.get("remote")
+                and row.get("local")
+                and name in current_file_statuses
+            ):
                 file_status = current_file_statuses.get(name, {})
                 status = diff_label(file_status.get("diff_status"))
             sync_directions = []
@@ -850,13 +868,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         thumbnail_source = thumbnail_source_for_row(row, status_label=status) if thumbnailable else None
         thumbnail_href = None
         if thumbnail_source is not None:
-            thumbnail_href = "/thumbnail?" + urlencode({"path": child_path, "source": thumbnail_source})
+            thumbnail_href = "/thumbnail?" + urlencode({"path": child_path, "source": thumbnail_source, "path_schema": PATH_SCHEMA_CANONICAL})
         video_thumbnail_source = video_thumbnail_source_for_row(row, status_label=status) if video_thumbnailable else None
         video_thumbnail_href = None
         if video_thumbnail_source is not None:
             video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode({
                 "path": child_path,
                 "source": video_thumbnail_source,
+                "path_schema": PATH_SCHEMA_CANONICAL,
             })
 
         sort_date_value = (
@@ -920,7 +939,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def serve_browse_listing_endpoint(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         sort_key = params.get("sort", ["name"])[0]
         direction = params.get("dir", ["asc"])[0]
         force_refresh = params.get("refresh", [""])[0] == "1"
@@ -952,6 +971,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         refresh_href = "/?" + urlencode({
             "path": snapshot.rel_path,
             "refresh": "1",
+            "path_schema": PATH_SCHEMA_CANONICAL,
         })
         next_sort_direction = {
             key: ("desc" if snapshot.sort_key == key and snapshot.direction == "asc" else "asc")
@@ -1141,7 +1161,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def serve_browse_search_endpoint(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         recursive = params.get("recursive", ["1"])[0]
         if recursive not in {"1", "true", "True"}:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Recursive cached search requires recursive=1.")
@@ -1320,15 +1340,15 @@ class RequestHandler(BaseHTTPRequestHandler):
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
 
+        schema = http_path_schema(params)
         rel_paths: list[str] = []
         seen_paths: set[str] = set()
         for rel_path_raw in params.get("paths", []):
-            rel_path = clean_rel_path(rel_path_raw)
+            rel_path = parse_http_path(rel_path_raw, schema, remote=self.app.remote)
             if rel_path not in seen_paths:
                 rel_paths.append(rel_path)
                 seen_paths.add(rel_path)
-        current_rel_raw = params.get("current", [None])[0]
-        current_rel = clean_rel_path(current_rel_raw) if current_rel_raw is not None else None
+        current_rel = http_path_param(params, remote=self.app.remote, key="current") if "current" in params else None
         if current_rel is not None and current_rel not in seen_paths:
             rel_paths.append(current_rel)
         cache = self.app.folder_cache
@@ -1460,7 +1480,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             source = params.get("source", ["remote"])[0]
             if source != "remote":
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video probe is supported.")
-            rel_path = clean_rel_path(params.get("path", [""])[0])
+            rel_path = http_path_param(params, remote=self.app.remote)
             resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
             base_url = self._internal_http_base_url()
             payload = probe_remote_media(
@@ -1475,7 +1495,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             source = params.get("source", ["remote"])[0]
             if source != "remote":
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote subtitle extraction is supported.")
-            rel_path = clean_rel_path(params.get("path", [""])[0])
+            rel_path = http_path_param(params, remote=self.app.remote)
             resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
             base_url = self._internal_http_base_url()
             payload = extract_all_remote_subtitles_to_webvtt(
@@ -1497,7 +1517,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             source = params.get("source", ["remote"])[0]
             if source != "remote":
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote subtitle extraction is supported.")
-            rel_path = clean_rel_path(params.get("path", [""])[0])
+            rel_path = http_path_param(params, remote=self.app.remote)
             resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
             track_raw = params.get("track", [""])[0].strip()
             if not track_raw:
@@ -1528,7 +1548,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             source = params.get("source", ["remote"])[0]
             if source != "remote":
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote subtitle extraction is supported.")
-            rel_path = clean_rel_path(params.get("path", [""])[0])
+            rel_path = http_path_param(params, remote=self.app.remote)
             resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
             track_raw = params.get("track", [""])[0].strip()
             if not track_raw:
@@ -1611,7 +1631,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 source = params.get("source", ["remote"])[0]
                 if source != "remote":
                     raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video compatibility playback is supported.")
-                rel_path = clean_rel_path(params.get("path", [""])[0])
+                rel_path = http_path_param(params, remote=self.app.remote)
                 client_id = params.get("client_id", [""])[0].strip()[:128]
                 resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
                 audio_stream_index_raw = params.get("audio_stream_index", [""])[0].strip()
@@ -1733,7 +1753,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if endpoint != "cache":
             raise BrowserError(HTTPStatus.NOT_FOUND, "Photo Map endpoint not found.")
         params = parse_qs(query, keep_blank_values=True)
-        folder_path = normalize_cache_path(params.get("path", [""])[0], allow_empty=True)
+        folder_path = http_path_param(params, remote=self.app.remote)
         entries = self.app.photo_map_cache.read(folder_path)
         self._send_photo_map_json({"status": "ok", "path": folder_path, "entries": entries})
 
@@ -1742,8 +1762,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         if endpoint != "cache":
             raise BrowserError(HTTPStatus.NOT_FOUND, "Photo Map endpoint not found.")
         payload = self._read_json_body()
-        entries = payload.get("entries") if isinstance(payload, dict) else None
-        folder_path = normalize_cache_path(payload.get("path", "") if isinstance(payload, dict) else "", allow_empty=True)
+        if not isinstance(payload, dict):
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Photo Map cache body must be an object.")
+        entries = payload.get("entries")
+        raw_path = payload.get("path", "")
+        if not isinstance(raw_path, str):
+            raise CanonicalPathError("Photo Map cache path must be a string.")
+        schema = str(payload["path_schema"]) if "path_schema" in payload else None
+        folder_path = parse_http_path(raw_path, schema, remote=self.app.remote)
         written = self.app.photo_map_cache.write_batch(folder_path, entries)
         self._send_photo_map_json({"status": "ok", "path": folder_path, "written": written})
 
@@ -1823,7 +1849,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise BrowserError(HTTPStatus.FORBIDDEN, "Enable write to Dropbox before writing a local file.")
         if self.app.local_root is None:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Local comparison is not configured.")
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         if not rel_path:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "A file path is required.")
         destination = safe_join_local(self.app.local_root, rel_path)
@@ -1854,7 +1880,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def handle_sync(self) -> None:
         length = int(self.headers.get("Content-Length") or "0")
         params = parse_qs(self.rfile.read(length).decode("utf-8") if length > 0 else "", keep_blank_values=True)
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         direction = params.get("direction", [""])[0]
         kind = params.get("kind", [""])[0]
         if kind != "file":
@@ -1898,7 +1924,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def handle_sync_batch_plan(self) -> None:
         params = self._read_form()
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         action = params.get("action", [""])[0]
         recursive = params.get("recursive", [""])[0] == "1"
         self._validate_batch_gate(action, params)
@@ -1913,7 +1939,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def handle_sync_batch(self) -> None:
         params = self._read_form()
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         action = params.get("action", [""])[0]
         recursive = params.get("recursive", [""])[0] == "1"
         plan_token = params.get("plan_token", [""])[0]
@@ -1938,7 +1964,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def handle_local_only_delete_bat(self) -> None:
         params = self._read_form()
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         recursive = params.get("recursive", [""])[0] == "1"
         if params.get("enable_to_local", [""])[0] != "1":
             raise BrowserError(HTTPStatus.FORBIDDEN, "Enable sync to local before downloading delete commands.")
@@ -1958,7 +1984,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def handle_refresh_cache(self) -> None:
         params = self._read_form()
-        rel_path = clean_rel_path(params.get("path", [""])[0])
+        rel_path = http_path_param(params, remote=self.app.remote)
         recursive = params.get("recursive", [""])[0] == "1"
         full_remote = remote_target(self.app.remote, rel_path)
         invalidated: list[str] = []

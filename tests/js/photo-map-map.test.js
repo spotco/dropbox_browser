@@ -549,7 +549,7 @@ test("Photo Map grouped popup selects video member details and keeps a safe grid
   assert.match(selection.innerHTML, /Latitude/);
   assert.match(selection.innerHTML, /Loading thumbnail/);
   assert.match(selection.innerHTML, /Open full preview for one &amp; two\.mov/);
-  assert.match(selection.innerHTML, /href="\/preview\?path=Camera\+Uploads%2Fone\+%26\+two\.mov&amp;source=remote&amp;kind=video/);
+  assert.match(selection.innerHTML, /href="\/preview\?path=Camera\+Uploads%2Fone\+%26\+two\.mov&amp;source=remote&amp;kind=video&amp;path_schema=2/);
   assert.match(selection.innerHTML, /Close preview/);
 
   const back = {
@@ -747,7 +747,7 @@ test("Photo Map popup exposes metadata and a safe full-preview link", async () =
   assert.match(popupText(popup), />-74</);
   assert.match(popupText(popup), /2024:01:01 12:00:00/);
   assert.match(popupText(popup), /2024-01-02T00:00:00\.000Z/);
-  assert.match(popupText(popup), /href="\/preview\?path=Camera\+Uploads%2Fphoto\+%26\+one\.jpg&amp;source=remote&amp;kind=photo/);
+  assert.match(popupText(popup), /href="\/preview\?path=Camera\+Uploads%2Fphoto\+%26\+one\.jpg&amp;source=remote&amp;kind=photo&amp;path_schema=2/);
   assert.match(popupText(popup), /target="_blank"/);
   assert.match(popupText(popup), /rel="noopener noreferrer"/);
   assert.match(popupText(popup), /<img[^>]+alt="Thumbnail for photo &amp; one\.jpg"/);

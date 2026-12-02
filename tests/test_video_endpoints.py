@@ -210,7 +210,7 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(payload["items"], payload["songs"])
         mkv_row = next(item for item in payload["items"] if item["display_name"] == "B.mkv")
         mp4_row = next(item for item in payload["items"] if item["display_name"] == "clip.mp4")
-        self.assertEqual(mkv_row["preview_url"], "/file?path=Videos%2FB.mkv&source=remote")
+        self.assertEqual(mkv_row["preview_url"], "/file?path=Videos%2FB.mkv&source=remote&path_schema=2")
         self.assertTrue(mkv_row["compatibility_expected"])
         self.assertFalse(mp4_row["compatibility_expected"])
 
@@ -1289,7 +1289,7 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(len(spawned), 1)
         self.assertEqual(str(spawned[0].command[0]).replace("\\", "/"), "C:/tools/ffmpeg/bin/ffmpeg.exe")
         self.assertTrue(any(
-            ("/file?path=movie.mp4&source=remote&video_session_id=" + payload["session_id"]) in part
+            ("/file?path=movie.mp4&source=remote&path_schema=2&video_session_id=" + payload["session_id"]) in part
             for part in spawned[0].command
         ))
         self.assertIn("-ss", spawned[0].command)

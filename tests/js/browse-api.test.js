@@ -62,15 +62,15 @@ test("buildBrowseListingEndpoint emits canonical browse query params", async () 
 
   assert.equal(
     browseApi.buildBrowseListingEndpoint({ path: "Music/Album", sort: "date", dir: "desc", refresh: true }),
-    "/browse/endpoints/listing?path=Music%2FAlbum&sort=date&dir=desc&refresh=1",
+    "/browse/endpoints/listing?path=Music%2FAlbum&sort=date&dir=desc&refresh=1&path_schema=2",
   );
   assert.equal(
     browseApi.buildBrowseListingEndpoint({ path: "", sort: "bogus", dir: "sideways", refresh: false }),
-    "/browse/endpoints/listing",
+    "/browse/endpoints/listing?path_schema=2",
   );
   assert.equal(
     browseApi.buildBrowseListingEndpoint({ path: "Music/100%25.txt" }),
-    "/browse/endpoints/listing?path=Music%2F100%2525.txt",
+    "/browse/endpoints/listing?path=Music%2F100%2525.txt&path_schema=2",
   );
 });
 
@@ -79,36 +79,36 @@ test("buildBrowsePageHref omits sort and direction params", async () => {
 
   assert.equal(
     browseApi.buildBrowsePageHref({ path: "Music" }),
-    "/?path=Music",
+    "/?path=Music&path_schema=2",
   );
   assert.equal(
     browseApi.buildBrowsePageHref({ path: "Music", sort: "size", dir: "desc" }),
-    "/?path=Music",
+    "/?path=Music&path_schema=2",
   );
   assert.equal(
     browseApi.buildBrowsePageHref({
       path: "Music",
       filters: { query: "mix", kind: "file", status: "Dropbox Only", type: "audio" },
     }),
-    "/?path=Music&q=mix&kind=file&status=Dropbox+Only&type=audio",
+    "/?path=Music&path_schema=2&q=mix&kind=file&status=Dropbox+Only&type=audio",
   );
   assert.equal(
     browseApi.buildBrowsePageHref({ path: "Music/Album", reveal: "Music/Album/Track.m4a" }),
-    "/?path=Music%2FAlbum&reveal=Music%2FAlbum%2FTrack.m4a",
+    "/?path=Music%2FAlbum&reveal=Music%2FAlbum%2FTrack.m4a&path_schema=2",
   );
   assert.equal(
     browseApi.buildBrowsePageHref(
       { path: "folder" },
       "?path=folder&music_playlist_sync_path=folder%2Fplaylists.json&video_playlist_sync_path=folder%2Fvideos.json",
     ),
-    "/?path=folder&music_playlist_sync_path=folder%2Fplaylists.json&video_playlist_sync_path=folder%2Fvideos.json",
+    "/?path=folder&path_schema=2&music_playlist_sync_path=folder%2Fplaylists.json&video_playlist_sync_path=folder%2Fvideos.json",
   );
   assert.equal(
     browseApi.buildBrowsePageHref(
       { path: "folder", filters: { query: "mix" } },
       "?q=old&music_playlist_sync_path=kept.json",
     ),
-    "/?path=folder&q=mix&music_playlist_sync_path=kept.json",
+    "/?path=folder&path_schema=2&q=mix&music_playlist_sync_path=kept.json",
   );
 });
 
@@ -117,7 +117,7 @@ test("buildFolderInfoQuery appends repeated paths and current folder", async () 
 
   assert.equal(
     folderInfo.buildFolderInfoQuery(["Music", "Music/Album"], "Music"),
-    "/folder-info?paths=Music&paths=Music%2FAlbum&current=Music",
+    "/folder-info?paths=Music&paths=Music%2FAlbum&current=Music&path_schema=2",
   );
 });
 

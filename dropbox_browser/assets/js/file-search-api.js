@@ -34,6 +34,7 @@ export function buildFileSearchEndpoint(state) {
   if (normalized.sessionId) params.set('session_id', normalized.sessionId);
   if (normalized.cancel) params.set('cancel', '1');
   if (normalized.limit !== null) params.set('limit', String(normalized.limit));
+  params.set('path_schema', '2');
   var query = params.toString();
   return '/browse/endpoints/search' + (query ? '?' + query : '');
 }

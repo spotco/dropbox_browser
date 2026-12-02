@@ -369,7 +369,7 @@ export function createMetadataController(ctx) {
   }
 
   function streamUrl(song) {
-    return '/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote';
+    return '/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote&path_schema=2';
   }
 
   function maybeResolveCoverArt(song, requestId, extension, buffers) {

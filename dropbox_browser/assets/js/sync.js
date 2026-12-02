@@ -41,6 +41,7 @@
     return directionsForStatus(status).map(function (direction) {
       return '<form class="sync-form" data-sync-direction="' + esc(direction) + '" action="/sync" method="post">' +
         '<input type="hidden" name="path" value="' + esc(relPath) + '">' +
+        '<input type="hidden" name="path_schema" value="2">' +
         '<input type="hidden" name="kind" value="' + esc(kind) + '">' +
         '<input type="hidden" name="direction" value="' + esc(direction) + '">' +
         '<input type="hidden" name="enable_to_local" value="0">' +
@@ -213,6 +214,7 @@
   function formBody(fields) {
     var params = new URLSearchParams();
     Object.keys(fields).forEach(function (key) { params.set(key, fields[key]); });
+    if (Object.prototype.hasOwnProperty.call(fields, 'path')) params.set('path_schema', '2');
     return params;
   }
 
@@ -228,6 +230,13 @@
       input.value = fields[key];
       form.appendChild(input);
     });
+    if (Object.prototype.hasOwnProperty.call(fields, 'path')) {
+      var schema = document.createElement('input');
+      schema.type = 'hidden';
+      schema.name = 'path_schema';
+      schema.value = '2';
+      form.appendChild(schema);
+    }
     document.body.appendChild(form);
     form.submit();
     document.body.removeChild(form);

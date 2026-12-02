@@ -1174,6 +1174,7 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
 
 async function createCompatibilitySession(item, audioStreamIndex, startSeconds, subtitleStreamIndex, options) {
   var body = 'path=' + encodeURIComponent(item.path || '')
+    + '&path_schema=2'
     + '&source=remote'
     + '&client_id=' + encodeURIComponent(ctx.state.videoClientId || '')
     + '&start_time_seconds=' + encodeURIComponent(String(Math.max(0, Number(startSeconds) || 0)));

@@ -344,6 +344,7 @@ export function buildPhotoMapFileUrl(sourcePath) {
   var params = new URLSearchParams();
   params.set('path', String(sourcePath || ''));
   params.set('source', 'remote');
+  params.set('path_schema', '2');
   return '/file?' + params.toString();
 }
 

@@ -196,7 +196,7 @@ export function fileSearchPendingStatusMessage(status) {
 }
 
 function primaryHrefForRow(row) {
-  if (row.kind === 'folder') return row.folder_href || '/?path=' + encodeURIComponent(row.path || '');
+  if (row.kind === 'folder') return row.folder_href || '/?path=' + encodeURIComponent(row.path || '') + '&path_schema=2';
   return row.preview_href || row.download_href || '#';
 }
 
@@ -209,7 +209,7 @@ export function parentFolderPathForRow(row) {
 
 export function containingFolderHrefForRow(row) {
   var parentPath = parentFolderPathForRow(row);
-  return parentPath ? '/?path=' + encodeURIComponent(parentPath) : '/';
+  return parentPath ? '/?path=' + encodeURIComponent(parentPath) + '&path_schema=2' : '/?path_schema=2';
 }
 
 export function dropboxHomeHrefForRow(row) {

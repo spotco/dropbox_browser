@@ -1118,13 +1118,14 @@ function resyncSubtitleTrackAfterHlsRecovery(reason, data) {
 function subtitleTrackUrl(item, subtitleStreamIndex) {
   return '/video/endpoints/subtitles?path='
     + encodeURIComponent(item.path || '')
-    + '&source=remote&track='
+    + '&source=remote&path_schema=2&track='
     + encodeURIComponent(String(subtitleStreamIndex));
 }
 
 function subtitleWindowUrl(item, subtitleStreamIndex, request) {
   var parts = [
     'path=' + encodeURIComponent(item.path || ''),
+    'path_schema=2',
     'source=remote',
     'track=' + encodeURIComponent(String(subtitleStreamIndex)),
     'start=' + encodeURIComponent(String(Math.max(0, Number(request.windowStartSeconds) || 0))),
@@ -1140,7 +1141,7 @@ function subtitleWindowUrl(item, subtitleStreamIndex, request) {
 function allSubtitlesUrl(item) {
   return '/video/endpoints/subtitles/all?path='
     + encodeURIComponent(item.path || '')
-    + '&source=remote';
+    + '&source=remote&path_schema=2';
 }
 
 function buildSubtitleWindowRequestForPlayback(seekSeconds, options) {

@@ -12,6 +12,7 @@
   function formBody(fields) {
     var params = new URLSearchParams();
     Object.keys(fields).forEach(function (key) { params.set(key, fields[key]); });
+    if (Object.prototype.hasOwnProperty.call(fields, 'path')) params.set('path_schema', '2');
     return params;
   }
 

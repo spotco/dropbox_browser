@@ -78,9 +78,24 @@ segment, spelled `a%2Fb`. That is not the two folders `a` and `b`.
 
 ## HTTP ingress
 
-`parse_qs` performs the one URL decode before `clean_rel_path` /
-`from_http_query_value`. Ingress does not call `unquote` again and does not
-fold `\`.
+`parse_qs` performs the one URL decode before path interpretation. Ingress
+does not call `unquote` again. HTTP path parameters use an explicit
+`path_schema` when they may contain legacy spellings:
+
+- `path_schema=2` means the value is canonical. It accepts only `%25`, `%2F`,
+  and `%5C` escapes, with lowercase hex normalized at HTTP ingress.
+- `path_schema=1` means the once-decoded value is legacy text. It applies the
+  legacy reference migration (literal percent signs, backslash separators,
+  and removal of a configured remote prefix) exactly once.
+- Without `path_schema`, ingress accepts only values whose v1 interpretation
+  is unchanged and whose v2 spelling is valid. A percent-looking name,
+  backslash alias, or remote-prefixed value that could mean different paths
+  fails with HTTP 400 and asks the caller to choose schema 1 or 2.
+
+Newly generated links and requests send `path_schema=2`. Page links that use
+only unambiguous old paths redirect to the explicit v2 spelling. Repeated
+`path` or `path_schema` parameters are rejected. This rule is applied after
+the query parser's single decode; it never decodes the value a second time.
 
 Ingress rewrites the lowercase hex of the three canonical escapes to
 uppercase (`%2f` becomes `%2F`, `%5c` becomes `%5C`). It then validates the
@@ -133,6 +148,11 @@ a version or use the function that matches the stored shape.
   `2` and accepts only an already valid canonical string. Lowercase `%2f` is
   rejected there; HTTP ingress is the only place that rewrites it.
 
+HTTP callers use the same version dispatch through `parse_http_path` and
+`http_path_param`. The default for a missing `path_schema` is deliberately
+limited to values that have the same interpretation in both versions; old
+ambiguous URLs must be rebuilt with an explicit schema.
+
 A literal slash that an older decoder already turned into a folder boundary
 cannot be recovered. Migration does not invent one. Saved playlist files stay
 path-only. This migration renames nothing on disk or in Dropbox.
@@ -164,6 +184,11 @@ maps, or raises `AmbiguousPathError`. Dict inputs are matched on their keys,
 which is the listing-row shape. `resolve_legacy_local_name` returns
 `LocalNameResolution` with `exact`, `compatibility`, `missing`, or
 `ambiguous`.
+
+Duplicate exact remote sibling names remain duplicated through listing
+resolution. The browse row is marked `Ambiguous`; stat, stream, thumbnail,
+and sync requests for that path fail with HTTP 409 before reading or writing
+bytes.
 
 ## Local names and resolution
 

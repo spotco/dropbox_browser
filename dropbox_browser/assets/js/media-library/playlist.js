@@ -1116,7 +1116,7 @@ export function initPlaylist(ctx) {
   }
 
   function readRemotePlaylistFile(syncPath) {
-    return fetch('/file?path=' + encodeURIComponent(syncPath) + '&source=remote').then(function (response) {
+    return fetch('/file?path=' + encodeURIComponent(syncPath) + '&source=remote&path_schema=2').then(function (response) {
       if (response.status === 404) return {kind: 'missing'};
       if (!response.ok) return {kind: 'error', message: REMOTE_READ_ERROR_MESSAGE};
       return response.text().then(function (text) {
@@ -1194,7 +1194,7 @@ export function initPlaylist(ctx) {
       showPlaylistToastMessage('Replaced local saved playlists from Dropbox.');
       return;
     }
-    fetch('/local-file?path=' + encodeURIComponent(syncPath) + '&enable_write_dropbox=1', {
+    fetch('/local-file?path=' + encodeURIComponent(syncPath) + '&enable_write_dropbox=1&path_schema=2', {
       body: text,
       headers: {'Content-Type': 'application/octet-stream'},
       method: 'POST'
@@ -1205,6 +1205,7 @@ export function initPlaylist(ctx) {
       fields.set('enable_write_dropbox', '1');
       fields.set('kind', 'file');
       fields.set('path', syncPath);
+      fields.set('path_schema', '2');
       return fetch('/sync', {body: fields, method: 'POST'}).then(function (syncResponse) {
         if (!syncResponse.ok) throw new Error(UPLOAD_UNVERIFIED_MESSAGE);
         return syncResponse.json();

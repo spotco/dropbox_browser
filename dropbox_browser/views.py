@@ -163,7 +163,7 @@ def entry_name_link(href: str, name: str, is_dir: bool) -> str:
     icon_src = ICON_BASE_URL + quote(icon_name, safe="")
     escaped_name = html.escape(name)
     return (
-        f'<a class="name" href="{href}" title="{escaped_name}">'
+        f'<a class="name" href="{html.escape(href, quote=True)}" title="{escaped_name}">'
         f'<span class="file-icon-slot">'
         f'<img class="file-icon" src="{icon_src}" alt="" aria-hidden="true" loading="lazy">'
         f'</span>'
@@ -193,7 +193,7 @@ def parent_folder_href(rel_path: str) -> str | None:
     parent = parent_canonical_path(rel_path)
     if not parent:
         return "/"
-    return "/?" + urlencode({"path": parent})
+    return "/?" + urlencode({"path": parent, "path_schema": 2})
 
 
 def header_meta_html(app: Any, rel_path: str) -> str:
@@ -205,8 +205,8 @@ def header_meta_html(app: Any, rel_path: str) -> str:
     segments = logical_segments(rel_path) if rel_path else []
     for index, part in enumerate(segments, start=1):
         current = canonical_path(segments[:index])
-        href = "/?" + urlencode({"path": current})
-        links.append(f'<a href="{href}">{html.escape(part)}</a>')
+        href = "/?" + urlencode({"path": current, "path_schema": 2})
+        links.append(f'<a href="{html.escape(href, quote=True)}">{html.escape(part)}</a>')
     return r" \ ".join(links)
 
 
@@ -370,7 +370,7 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
     browse_filter_html = client_browse_filter_html() if client_render else ""
     crumbs = breadcrumbs(rel_path)
     page_title = folder_page_title(app.remote, rel_path)
-    refresh_href = "/?" + urlencode({"path": rel_path, "refresh": "1"})
+    refresh_href = "/?" + urlencode({"path": rel_path, "refresh": "1", "path_schema": 2})
     local_note = (
         f"Comparing with {html.escape(str(app.local_root))}"
         if app.local_root
@@ -415,11 +415,11 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
     client_log_subsystems = getattr(app, "client_log_subsystems", {}) or {}
 
     def sort_link(label: str, key: str) -> str:
-        href = "/?" + urlencode({"path": rel_path})
+        href = "/?" + urlencode({"path": rel_path, "path_schema": 2})
         indicator = " ^" if sort_key == key and direction == "asc" else " v" if sort_key == key else ""
         return (
             f'<a data-browse-sort="{key}" data-browse-sort-label="{html.escape(label, quote=True)}" '
-            f'href="{href}">{label}{indicator}</a>'
+            f'href="{html.escape(href, quote=True)}">{label}{indicator}</a>'
         )
 
     table_html = browse_table_html(rows_html=rows_html, tbody_attrs=tbody_attrs)
@@ -472,8 +472,8 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
 
 def preview_html(*, rel_path: str, source: str, media_kind: str = "video") -> str:
     title = canonical_basename(rel_path) or "Media Preview"
-    query = urlencode({"path": rel_path, "source": source})
-    poster_query = urlencode({"path": rel_path, "source": source})
+    query = urlencode({"path": rel_path, "source": source, "path_schema": 2})
+    poster_query = urlencode({"path": rel_path, "source": source, "path_schema": 2})
     poster_endpoint = "/thumbnail?" if media_kind == "photo" else "/video/endpoints/thumbnail?"
     return _render_template(
         "preview.html",
@@ -491,8 +491,8 @@ def breadcrumbs(rel_path: str) -> str:
     segments = logical_segments(rel_path) if rel_path else []
     for index, part in enumerate(segments, start=1):
         current = canonical_path(segments[:index])
-        href = "/?" + urlencode({"path": current})
-        links.append(f'<a href="{href}">{html.escape(part)}</a>')
+        href = "/?" + urlencode({"path": current, "path_schema": 2})
+        links.append(f'<a href="{html.escape(href, quote=True)}">{html.escape(part)}</a>')
     return " / ".join(links)
 
 
@@ -516,6 +516,7 @@ def _sync_buttons(rel_path: str, kind: str, status: str) -> str:
         forms.append(
             f'<form class="sync-form" data-sync-direction="{html.escape(direction)}" action="/sync" method="post">'
             f'<input type="hidden" name="path" value="{html.escape(rel_path)}">'
+            '<input type="hidden" name="path_schema" value="2">'
             f'<input type="hidden" name="kind" value="{html.escape(kind)}">'
             f'<input type="hidden" name="direction" value="{html.escape(direction)}">'
             '<input type="hidden" name="enable_to_local" value="0">'
@@ -574,7 +575,7 @@ def entry_row(app: Any, rel_path: str, row: dict[str, Any], folder_cache_map: di
     if is_dir:
         if row["remote"]:
             cached = (folder_cache_map or {}).get(name)
-            if app.local_root:
+            if app.local_root and not row.get("ambiguous"):
                 if not row["local"]:
                     status = "Dropbox Only"
                 elif cached is not None and cached.get("diff_complete"):
@@ -599,13 +600,13 @@ def entry_row(app: Any, rel_path: str, row: dict[str, Any], folder_cache_map: di
             size_td = '<td class="col-size">—</td>'
             date_td = f'<td class="col-date">{display_date(row.get("local_mtime"))}</td>'
             row_attrs = common_row_attrs
-        name_html = entry_name_link("/?" + urlencode({"path": child_path}), name, True)
+        name_html = entry_name_link("/?" + urlencode({"path": child_path, "path_schema": 2}), name, True)
         copy_button = _copy_path_button(app, row, child_path, True) if row["local"] else ""
         view_td = f'<td class="view-actions">{copy_button}</td>'
         sync_td = _sync_cell(child_path, "folder", status, sync_enabled)
     else:
         source = "remote" if row["remote"] else "local"
-        if app.local_root:
+        if app.local_root and not row.get("ambiguous"):
             if not row["remote"]:
                 status = "Local Only"
             elif not row["local"]:
@@ -619,10 +620,11 @@ def entry_row(app: Any, rel_path: str, row: dict[str, Any], folder_cache_map: di
         size_td = f'<td class="col-size">{human_size(size or 0)}</td>'
         date_td = f'<td class="col-date">{display_date(date_value)}</td>'
         row_attrs = common_row_attrs + status_attrs
-        query = urlencode({"path": child_path, "source": source})
+        query = urlencode({"path": child_path, "source": source, "path_schema": 2})
         name_html = entry_name_link("/file?" + query, name, False)
         copy_button = _copy_path_button(app, row, child_path, False) if row["local"] else ""
-        view_td = f'<td class="view-actions"><a href="/file?{query}">Preview</a> <a href="/download?{query}">Download</a>{copy_button}</td>'
+        escaped_query = html.escape(query, quote=True)
+        view_td = f'<td class="view-actions"><a href="/file?{escaped_query}">Preview</a> <a href="/download?{escaped_query}">Download</a>{copy_button}</td>'
         sync_td = _sync_cell(child_path, "file", status, sync_enabled)
 
     return f"""<tr{row_attrs}>

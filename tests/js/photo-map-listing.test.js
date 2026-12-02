@@ -106,10 +106,10 @@ test("buildPhotoMapListingEndpoint requests only the current folder", async () =
 
   assert.equal(
     listing.buildPhotoMapListingEndpoint("Camera Uploads"),
-    "/browse/endpoints/listing?path=Camera+Uploads",
+    "/browse/endpoints/listing?path=Camera+Uploads&path_schema=2",
   );
   assert.equal(
     listing.buildPhotoMapListingEndpoint("Camera Uploads", true),
-    "/browse/endpoints/listing?path=Camera+Uploads&refresh=1",
+    "/browse/endpoints/listing?path=Camera+Uploads&refresh=1&path_schema=2",
   );
 });

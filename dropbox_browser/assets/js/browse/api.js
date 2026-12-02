@@ -30,6 +30,7 @@ function appendStateParams(params, state, includeSort) {
     if (state.dir && state.dir !== 'asc') params.set('dir', state.dir);
   }
   if (state.refresh) params.set('refresh', '1');
+  params.set('path_schema', '2');
   return params;
 }
 
@@ -192,6 +193,7 @@ var BROWSE_OWNED_QUERY_KEYS = {
   kind: true,
   status: true,
   type: true,
+  path_schema: true,
 };
 
 function appendUnmanagedQueryParams(params, currentSearch) {

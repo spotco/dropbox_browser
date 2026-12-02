@@ -17,8 +17,12 @@ or TLS. A reachable server can write any file under the local Dropbox folder
 through `POST /local-file` when the request also sends
 `enable_write_dropbox=1`.
 
-Remote-relative paths pass through `clean_rel_path`. The canonical spelling,
-percent rules, and local/rclone boundaries are defined in
+Remote-relative paths use `path_schema=2` for canonical values, or an explicit
+`path_schema=1` only when migrating a legacy URL. Unversioned paths are
+accepted only when v1 and v2 have the same interpretation; ambiguous legacy
+percent and backslash spellings fail with HTTP 400. Newly generated links and
+client requests send `path_schema=2`. The canonical spelling, percent rules,
+and local/rclone boundaries are defined in
 [Canonical paths](canonical-paths.md). Local paths are resolved with
 `safe_join_local` and Windows name matching where needed.
 
@@ -47,6 +51,7 @@ Remote ranges use `rclone cat --offset N --count M -- remote:path`.
 | Parameter | Values | Meaning |
 | --- | --- | --- |
 | `path` | remote-relative path | Folder to list. |
+| `path_schema` | `1` or `2` | Path interpretation; generated clients use `2`. |
 | `sort` | `name`, `type`, `status`, `size`, `date` | Sort key for the snapshot. |
 | `dir` | `asc`, `desc` | Sort direction. |
 | `refresh` | `1` | Bypass direct listing caches and start fresh metadata work. |
@@ -59,7 +64,8 @@ direct children only; recursive folder totals and statuses arrive through
 `/folder-info`.
 
 `GET /browse/endpoints/search` is the recursive cached search endpoint. It
-requires recursive mode (`recursive=1`) and accepts `path` and `query`. The UI
+requires recursive mode (`recursive=1`) and accepts `path`, `path_schema`, and
+`query`. The UI
 uses session mode for incremental results:
 
 - Start: `?path=&query=&recursive=1&session=1&limit=100`.
@@ -72,14 +78,15 @@ missing. See [Browse UI](browse-ui.md) for client filtering and search behavior.
 
 ## Background polling
 
-`GET /folder-info` accepts repeated `paths=` values and an optional `current=`
-path. It returns a `results` map. A result may be `calculating`, `partial`, or
+`GET /folder-info` accepts repeated `paths=` values, an optional `current=`
+path, and one shared `path_schema=` value. It returns a `results` map. A result may be `calculating`, `partial`, or
 `complete`, with display/sort values for size, count, date, diff status, and
 direct file statuses. The handler queues missing work without blocking for the
 recursive computation.
 
 `GET /music/endpoints/library?path=` and `GET /video/endpoints/library?path=`
-return recursive media-library payloads built from folder-cache records. Both
+accept the shared `path_schema` path version and return recursive media-library
+payloads built from folder-cache records. Both
 can be partial and are intended to be polled by their clients. Music also has
 `GET /music/endpoints/status`, which reports its supported extensions and
 endpoint root.
@@ -88,12 +95,12 @@ endpoint root.
 
 | Method | Path | Body/parameters | Result |
 | --- | --- | --- | --- |
-| `POST` | `/local-file` | Query `path` and `enable_write_dropbox=1`. The body is raw bytes, up to 8 MiB, with `Content-Length`. | `200` after an atomic replace under the local Dropbox folder. This does not call rclone. |
-| `POST` | `/sync` | `path`, `kind=file`, `direction=local_to_dropbox` or `dropbox_to_local`, plus the matching explicit enable flag | `202` with an operation `id`. |
-| `POST` | `/sync-batch-plan` | `path`, `action`, `recursive=1`, and the matching enable flag | `202` with a plan-operation `id`; poll `/sync-status`. |
+| `POST` | `/local-file` | Query `path`, `path_schema`, and `enable_write_dropbox=1`. The body is raw bytes, up to 8 MiB, with `Content-Length`. | `200` after an atomic replace under the local Dropbox folder. This does not call rclone. |
+| `POST` | `/sync` | `path`, `path_schema`, `kind=file`, `direction=local_to_dropbox` or `dropbox_to_local`, plus the matching explicit enable flag | `202` with an operation `id`. |
+| `POST` | `/sync-batch-plan` | `path`, `path_schema`, `action`, `recursive=1`, and the matching enable flag | `202` with a plan-operation `id`; poll `/sync-status`. |
 | `POST` | `/sync-batch` | Same selection, plus a confirmed `plan_token` | `202` with operation `id` and total count. |
-| `POST` | `/local-only-delete-bat` | `path`, optional `recursive=1`, and `enable_to_local=1` | Downloads a UTF-8-BOM `.bat`; the server does not execute it. |
-| `POST` | `/refresh-cache` | `path`, optional `recursive=1` | `202` with invalidated paths; the client reloads the listing. |
+| `POST` | `/local-only-delete-bat` | `path`, `path_schema`, optional `recursive=1`, and `enable_to_local=1` | Downloads a UTF-8-BOM `.bat`; the server does not execute it. |
+| `POST` | `/refresh-cache` | `path`, `path_schema`, optional `recursive=1` | `202` with invalidated paths; the client reloads the listing. |
 | `POST` | `/client-log` | Form fields including `subsystem`, `level`, `message`, and JSON `details` | `200` with whether the event was accepted. |
 
 `POST /local-file` is a general local write, not a playlist endpoint and not
@@ -107,6 +114,8 @@ overwrite any file under the local Dropbox folder.
 
 Sync writes are gated in both the UI and handler. `local_to_dropbox` requires
 `enable_write_dropbox=1`; `dropbox_to_local` requires `enable_to_local=1`.
+Duplicate exact remote sibling names are displayed as ambiguous and return 409
+for stat, stream, thumbnail, and sync requests before bytes are read or written.
 `GET /file` reports 404 only when the remote file's absence is established.
 A failed rclone stat that falls back to a local-only or stale listing stays
 a remote error instead of becoming 404.
@@ -117,8 +126,8 @@ plan before enqueueing operations.
 
 | Method | Path | Body/parameters |
 | --- | --- | --- |
-| `GET` | `/photo-map/endpoints/cache?path=` | Reads validated records for one relative folder. |
-| `POST` | `/photo-map/endpoints/cache` | JSON `{ "path": "...", "entries": [...] }`; batches are bounded and entries must be direct children of the folder. |
+| `GET` | `/photo-map/endpoints/cache?path=&path_schema=2` | Reads validated records for one relative folder. |
+| `POST` | `/photo-map/endpoints/cache` | JSON `{ "path": "...", "path_schema": 2, "entries": [...] }`; batches are bounded and entries must be direct children of the folder. |
 
 This cache is browser-owned metadata persistence, not a Dropbox upload. See
 [Photo Map](photo-map.md).
