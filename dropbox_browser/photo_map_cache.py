@@ -10,15 +10,21 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
-
 from .config import PHOTO_MAP_CACHE_BATCH_LIMIT, PHOTO_MAP_CACHE_DIR
 from .errors import BrowserError
-from .paths import clean_rel_path
+from .paths import (
+    PATH_SCHEMA_CANONICAL,
+    PATH_SCHEMA_LEGACY,
+    CanonicalPathError,
+    clean_rel_path,
+    from_legacy_rel_path,
+    logical_segments,
+    parent_canonical_path,
+)
 
 
 CACHE_DIR = PHOTO_MAP_CACHE_DIR
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = PATH_SCHEMA_CANONICAL
 MAX_BATCH_ENTRIES = PHOTO_MAP_CACHE_BATCH_LIMIT
 MAX_CACHED_ENTRIES = 50_000
 MAX_CAPTURE_DATE_LENGTH = 128
@@ -32,21 +38,36 @@ def _bad(message: str) -> BrowserError:
 
 
 def normalize_cache_path(raw: object, *, allow_empty: bool = False) -> str:
-    value = unquote(str(raw or ""))
-    if value.startswith(("/", "\\")) or (len(value) >= 2 and value[1] == ":"):
-        raise _bad("Photo Map paths must be relative remote paths.")
-    normalized = clean_rel_path(value)
+    """Accept one HTTP or API path after the caller's single URL decode.
+
+    ``clean_rel_path`` rejects a leading slash, a raw backslash, a drive
+    prefix, parent segments, and every percent token other than the three
+    canonical escapes. This function does not call ``unquote`` again.
+    """
+    text = "" if raw is None else str(raw)
+    try:
+        normalized = clean_rel_path(text)
+        if normalized:
+            logical_segments(normalized)
+    except CanonicalPathError as exc:
+        raise _bad("Photo Map paths must be relative remote paths.") from exc
     if not allow_empty and not normalized:
         raise _bad("Photo Map file path is required.")
     return normalized
 
 
+def _legacy_cache_path(raw: object) -> str:
+    """Migrate one schema-1 path. Percent signs are literal; nothing is guessed."""
+    text = "" if raw is None else str(raw)
+    if text.startswith(("/", "\\")):
+        raise CanonicalPathError("Legacy Photo Map path is not relative.")
+    return from_legacy_rel_path(text)
+
+
 def _is_direct_child(path: str, folder: str) -> bool:
-    prefix = folder + "/" if folder else ""
-    if not path.startswith(prefix):
+    if not path:
         return False
-    child = path[len(prefix):]
-    return bool(child) and "/" not in child
+    return parent_canonical_path(path) == (folder or "")
 
 
 def normalize_listing_identity(size: object, modified_time: object) -> tuple[int, float | None]:
@@ -170,10 +191,39 @@ def _read_payload(path: Path, folder: str) -> dict[str, Any]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
-    if not isinstance(payload, dict) or payload.get("schema_version") != CACHE_SCHEMA_VERSION or payload.get("folder") != folder:
+    if not isinstance(payload, dict):
         return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+    version = payload.get("schema_version")
+    stored_folder = payload.get("folder")
     entries = payload.get("entries")
     if not isinstance(entries, dict):
+        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+    if version == PATH_SCHEMA_LEGACY:
+        try:
+            stored_folder = _legacy_cache_path(stored_folder or "")
+        except CanonicalPathError:
+            return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+        if stored_folder != folder:
+            return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+        migrated: dict[str, Any] = {}
+        for record in entries.values():
+            if not isinstance(record, dict):
+                continue
+            rewritten = dict(record)
+            try:
+                rewritten["path"] = _legacy_cache_path(rewritten.get("path"))
+                if "source_path" in rewritten:
+                    rewritten["source_path"] = _legacy_cache_path(rewritten.get("source_path"))
+                migrated_key = photo_map_cache_key(
+                    rewritten["path"],
+                    rewritten.get("size"),
+                    rewritten.get("modified_time"),
+                )
+            except (BrowserError, CanonicalPathError, TypeError, ValueError):
+                continue
+            migrated[migrated_key] = rewritten
+        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": migrated}
+    if version != CACHE_SCHEMA_VERSION or stored_folder != folder:
         return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
     return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": entries}
 

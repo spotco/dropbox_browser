@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
+import os
 from pathlib import Path
 import unicodedata
+
+from .paths import (
+    AmbiguousPathError,
+    CanonicalPathError,
+    MissingPathError,
+    PhysicalSource,
+    ResolutionStatus,
+    UnsupportedPathError,
+    canonical_path,
+    is_local_native_segment,
+    logical_segments,
+)
 
 WINDOWS_INVALID_FILENAME_CHARS = frozenset('<>:"\\|?*')
 RCLONE_LITERAL_ESCAPE = "\u201b"
@@ -42,8 +57,18 @@ def decode_rclone_literal_escapes(name: str) -> str:
 
 
 def decode_rclone_literal_escapes_path(rel_path: str) -> str:
-    """Decode rclone literal markers in a Dropbox-relative path."""
-    return "/".join(decode_rclone_literal_escapes(part) for part in rel_path.split("/"))
+    """Decode rclone literal markers in each segment of a canonical path.
+
+    The path is parsed with ``logical_segments`` and rejoined with
+    ``canonical_path``, so ``%25``, ``%2F``, and ``%5C`` stay canonical
+    escapes instead of being split or decoded as separators.
+    """
+    if not rel_path:
+        return ""
+    segments = logical_segments(rel_path)
+    if not segments:
+        return ""
+    return canonical_path(decode_rclone_literal_escapes(segment) for segment in segments)
 
 
 def _is_private_use(char: str) -> bool:
@@ -119,80 +144,382 @@ def dropbox_local_name_equal(dropbox_name: str, local_name: str) -> bool:
     )
 
 
-def match_dropbox_names_to_local_names(dropbox_names: Iterable[str], local_names: Iterable[str]) -> dict[str, str]:
-    """Return the best Dropbox->local name matches for one folder.
+@dataclass(frozen=True)
+class SiblingAmbiguity:
+    """One fail-closed collision inside a sibling set."""
 
-    Exact Unicode-normalized matches win first. Remaining names are paired with a
-    constrained Windows-safe fallback matcher so local substitutions for
-    Windows-prohibited characters still resolve to the correct Dropbox name.
+    kind: str
+    remote_names: tuple[str, ...]
+    local_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SiblingMatchResult:
+    """Exact matches are decided before any compatibility rule runs."""
+
+    exact_matches: dict[str, str]
+    compatibility_matches: dict[str, str]
+    unmatched_remote: tuple[str, ...]
+    unmatched_local: tuple[str, ...]
+    ambiguous: tuple[SiblingAmbiguity, ...]
+
+    def matched_names(self) -> dict[str, str]:
+        return {**self.exact_matches, **self.compatibility_matches}
+
+
+@dataclass(frozen=True)
+class LocalNameResolution:
+    """One logical name resolved against one sibling set."""
+
+    status: ResolutionStatus
+    local_name: str | None = None
+    candidates: tuple[str, ...] = ()
+
+
+def _legacy_match_score(remote_name: str, local_name: str) -> tuple[int, int, int] | None:
+    return _windows_safe_match_score(remote_name, local_name) or _rclone_literal_escape_match_score(remote_name, local_name)
+
+
+def match_sibling_names(remote_names: Iterable[str], local_names: Iterable[str]) -> SiblingMatchResult:
+    """Match one sibling set without picking a winner for a collision.
+
+    Pass 1 pairs exact strings. Pass 2 pairs one remaining comparison key with
+    one remaining local name. Pass 3 pairs one remaining legacy Windows
+    candidate. A duplicate exact name, a comparison-key pileup, or two equally
+    good legacy candidates is recorded on ``ambiguous`` and is not matched.
     """
-    remote_list = list(dropbox_names)
+    remote_list = list(remote_names)
     local_list = list(local_names)
-    matches: dict[str, str] = {}
+    ambiguities: list[SiblingAmbiguity] = []
+    remote_counts = Counter(remote_list)
+    local_counts = Counter(local_list)
+    duplicate_remote = tuple(name for name, count in remote_counts.items() if count > 1)
+    duplicate_local = tuple(name for name, count in local_counts.items() if count > 1)
+    if duplicate_remote:
+        ambiguities.append(SiblingAmbiguity("duplicate_remote", duplicate_remote, ()))
+    if duplicate_local:
+        ambiguities.append(SiblingAmbiguity("duplicate_local", (), duplicate_local))
+    blocked = set(duplicate_remote) | set(duplicate_local)
 
-    unmatched_remote = set(remote_list)
-    unmatched_local = set(local_list)
+    exact_matches: dict[str, str] = {}
+    used_local: set[str] = set()
+    for remote_name in remote_list:
+        if remote_name in blocked or remote_name in exact_matches:
+            continue
+        if remote_counts[remote_name] == 1 and local_counts[remote_name] == 1:
+            exact_matches[remote_name] = remote_name
+            used_local.add(remote_name)
+
+    remaining_remote = [name for name in remote_list if name not in exact_matches and name not in blocked]
+    remaining_local = [name for name in local_list if name not in used_local and name not in blocked]
+    remote_by_key: dict[str, list[str]] = {}
     local_by_key: dict[str, list[str]] = {}
-    for name in local_list:
+    for name in remaining_remote:
+        remote_by_key.setdefault(filename_compare_key(name), []).append(name)
+    for name in remaining_local:
         local_by_key.setdefault(filename_compare_key(name), []).append(name)
 
-    for remote_name in remote_list:
-        bucket = local_by_key.get(filename_compare_key(remote_name)) or []
-        for local_name in list(bucket):
-            if local_name == remote_name and local_name in unmatched_local:
-                matches[remote_name] = local_name
-                unmatched_remote.discard(remote_name)
-                unmatched_local.discard(local_name)
-                break
-        if remote_name not in unmatched_remote:
+    compatibility_matches: dict[str, str] = {}
+    consumed_remote: set[str] = set()
+    consumed_local: set[str] = set()
+    for key, remotes in remote_by_key.items():
+        locals_for_key = local_by_key.get(key, [])
+        if not remotes or not locals_for_key:
             continue
-        for local_name in list(bucket):
-            if local_name in unmatched_local:
-                matches[remote_name] = local_name
-                unmatched_remote.discard(remote_name)
-                unmatched_local.discard(local_name)
-                break
+        if len(remotes) == 1 and len(locals_for_key) == 1:
+            compatibility_matches[remotes[0]] = locals_for_key[0]
+            consumed_remote.add(remotes[0])
+            consumed_local.add(locals_for_key[0])
+            continue
+        ambiguities.append(SiblingAmbiguity("comparison_key", tuple(remotes), tuple(locals_for_key)))
+        consumed_remote.update(remotes)
+        consumed_local.update(locals_for_key)
 
-    candidates: list[tuple[tuple[int, int, int], str, str]] = []
-    for remote_name in remote_list:
-        if remote_name not in unmatched_remote:
-            continue
-        for local_name in local_list:
-            if local_name not in unmatched_local:
-                continue
-            score = (
-                _windows_safe_match_score(remote_name, local_name)
-                or _rclone_literal_escape_match_score(remote_name, local_name)
-            )
+    pass3_remote = [name for name in remaining_remote if name not in consumed_remote]
+    pass3_local = [name for name in remaining_local if name not in consumed_local]
+    best_locals: dict[str, list[str]] = {}
+    for remote_name in pass3_remote:
+        scored: list[tuple[tuple[int, int, int], str]] = []
+        for local_name in pass3_local:
+            score = _legacy_match_score(remote_name, local_name)
             if score is not None:
-                candidates.append((score, remote_name, local_name))
-    candidates.sort(key=lambda item: (item[0], filename_compare_key(item[1]), filename_compare_key(item[2])))
-    for _, remote_name, local_name in candidates:
-        if remote_name in unmatched_remote and local_name in unmatched_local:
-            matches[remote_name] = local_name
-            unmatched_remote.remove(remote_name)
-            unmatched_local.remove(local_name)
-    return matches
+                scored.append((score, local_name))
+        if not scored:
+            continue
+        best_score = min(score for score, _local_name in scored)
+        best_locals[remote_name] = [local_name for score, local_name in scored if score == best_score]
+
+    blocked_legacy_locals: set[str] = set()
+    for remote_name, locals_for_remote in best_locals.items():
+        if len(locals_for_remote) != 1:
+            ambiguities.append(SiblingAmbiguity("legacy_windows", (remote_name,), tuple(locals_for_remote)))
+            blocked_legacy_locals.update(locals_for_remote)
+    claimed: dict[str, list[str]] = {}
+    for remote_name, locals_for_remote in best_locals.items():
+        if len(locals_for_remote) != 1:
+            continue
+        local_name = locals_for_remote[0]
+        if local_name in blocked_legacy_locals:
+            ambiguities.append(SiblingAmbiguity("legacy_windows", (remote_name,), (local_name,)))
+            continue
+        claimed.setdefault(local_name, []).append(remote_name)
+    for local_name, remotes in claimed.items():
+        if len(remotes) == 1:
+            compatibility_matches[remotes[0]] = local_name
+            continue
+        ambiguities.append(SiblingAmbiguity("legacy_windows", tuple(remotes), (local_name,)))
+
+    matched_remote = set(exact_matches) | set(compatibility_matches)
+    matched_local = set(exact_matches.values()) | set(compatibility_matches.values())
+    ambiguous_remote = {name for item in ambiguities for name in item.remote_names}
+    ambiguous_local = {name for item in ambiguities for name in item.local_names}
+    unmatched_remote = tuple(
+        name for name in dict.fromkeys(remote_list) if name not in matched_remote and name not in ambiguous_remote
+    )
+    unmatched_local = tuple(
+        name for name in dict.fromkeys(local_list) if name not in matched_local and name not in ambiguous_local
+    )
+    return SiblingMatchResult(
+        exact_matches=exact_matches,
+        compatibility_matches=compatibility_matches,
+        unmatched_remote=unmatched_remote,
+        unmatched_local=unmatched_local,
+        ambiguous=tuple(ambiguities),
+    )
+
+
+def match_dropbox_names_to_local_names(dropbox_names: Iterable[str], local_names: Iterable[str]) -> dict[str, str]:
+    """Return exact and unambiguous compatibility matches for one folder.
+
+    Any ambiguous collision raises ``AmbiguousPathError``. Dict inputs match
+    on their keys, which is the listing row shape.
+    """
+    result = match_sibling_names(dropbox_names, local_names)
+    if result.ambiguous:
+        first = result.ambiguous[0]
+        raise AmbiguousPathError(
+            "Sibling name match is ambiguous.",
+            details={
+                "kind": first.kind,
+                "remote_names": list(first.remote_names),
+                "local_names": list(first.local_names),
+            },
+        )
+    return result.matched_names()
+
+
+def resolve_legacy_local_name(remote_logical: str, local_names: Iterable[str]) -> LocalNameResolution:
+    """Resolve one logical name. Missing is not an error. Ambiguous does not raise."""
+    result = match_sibling_names([remote_logical], local_names)
+    if result.ambiguous:
+        candidates: list[str] = []
+        for item in result.ambiguous:
+            candidates.extend(item.local_names)
+        return LocalNameResolution(
+            status=ResolutionStatus.AMBIGUOUS,
+            candidates=tuple(dict.fromkeys(candidates)),
+        )
+    if remote_logical in result.exact_matches:
+        return LocalNameResolution(status=ResolutionStatus.EXACT, local_name=result.exact_matches[remote_logical])
+    if remote_logical in result.compatibility_matches:
+        return LocalNameResolution(
+            status=ResolutionStatus.COMPATIBILITY,
+            local_name=result.compatibility_matches[remote_logical],
+        )
+    return LocalNameResolution(status=ResolutionStatus.MISSING)
 
 
 def find_matching_local_name(dropbox_name: str, local_names: Iterable[str]) -> str | None:
-    """Return the best matching local name for one Dropbox name, if any."""
+    """Return the one matching local name, or None when the name is absent.
+
+    An ambiguous sibling set raises ``AmbiguousPathError``.
+    """
     return match_dropbox_names_to_local_names([dropbox_name], local_names).get(dropbox_name)
 
 
-def resolve_matching_local_path(local_root: Path, rel_path: str) -> Path:
-    """Resolve a Dropbox-relative path to the best matching local filesystem path."""
+def _reject_escape(path: Path, root_resolved: Path) -> None:
+    resolved = path.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise CanonicalPathError("Path escapes the configured local folder.")
+
+
+def _win32_stored_leaf_name(path: Path) -> str | None:
+    """Return the directory entry's stored leaf, without listing siblings.
+
+    ``CreateFileW`` is case-insensitive, so the stored name from
+    ``GetFinalPathNameByHandleW`` is what decides an exact match. Names that
+    contain ``*`` or ``?`` never reach this helper.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    text = os.path.abspath(path)
+    if text.startswith("\\\\?\\"):
+        native = text
+    elif text.startswith("\\\\"):
+        native = "\\\\?\\UNC\\" + text[2:]
+    else:
+        native = "\\\\?\\" + text
+    file_read_attributes = 0x80
+    file_share_all = 0x7
+    open_existing = 3
+    flags = 0x02000000 | 0x00200000
+    handle = create_file(native, file_read_attributes, file_share_all, None, open_existing, flags, None)
+    invalid = int(wintypes.HANDLE(-1).value)
+    if handle is None or int(handle) in {0, invalid}:
+        return None
+    try:
+        size = 32768
+        buffer = ctypes.create_unicode_buffer(size)
+        written = int(get_final(handle, buffer, size, 0))
+        if written <= 0 or written >= size:
+            return None
+        stored = buffer.value
+    finally:
+        close_handle(handle)
+    if stored.startswith("\\\\?\\UNC\\"):
+        stored = "\\\\" + stored[8:]
+    elif stored.startswith("\\\\?\\"):
+        stored = stored[4:]
+    return Path(stored).name
+
+
+def _exact_stored_child(parent: Path, name: str) -> Path | None:
+    if os.name != "nt":
+        candidate = parent / name
+        if candidate.name == name and (candidate.exists() or candidate.is_symlink()):
+            return candidate
+        return None
+    if _win32_stored_leaf_name(parent / name) != name:
+        return None
+    return parent / name
+
+
+def _unresolved_local_source(
+    canonical: str,
+    segments: list[str],
+    current: Path,
+    remaining: list[str],
+) -> PhysicalSource:
+    if any(not is_local_native_segment(segment) for segment in remaining):
+        return PhysicalSource(
+            canonical_path=canonical,
+            backend="local",
+            logical_segments=tuple(segments),
+            physical_path=None,
+            status=ResolutionStatus.UNSUPPORTED,
+        )
+    missing = current
+    for segment in remaining:
+        missing = missing / segment
+    return PhysicalSource(
+        canonical_path=canonical,
+        backend="local",
+        logical_segments=tuple(segments),
+        physical_path=missing,
+        status=ResolutionStatus.MISSING,
+    )
+
+
+def _match_existing_child(
+    current: Path,
+    segment: str,
+    root_resolved: Path,
+) -> tuple[Path, ResolutionStatus] | None:
+    # Reserved names and wildcard characters are not opened with CreateFile.
+    # They are matched only against names iterdir already returned.
+    if is_local_native_segment(segment):
+        exact = _exact_stored_child(current, segment)
+        if exact is not None:
+            _reject_escape(exact, root_resolved)
+            return exact, ResolutionStatus.EXACT
+    try:
+        children = list(current.iterdir())
+    except OSError:
+        return None
+    resolution = resolve_legacy_local_name(segment, [child.name for child in children])
+    if resolution.status == ResolutionStatus.AMBIGUOUS:
+        raise AmbiguousPathError(
+            f"Local match for {segment!r} is ambiguous.",
+            details={"candidates": list(resolution.candidates)},
+        )
+    if resolution.local_name is None:
+        return None
+    match = next(child for child in children if child.name == resolution.local_name)
+    _reject_escape(match, root_resolved)
+    return match, resolution.status
+
+
+def resolve_local_source(local_root: Path, canonical_rel_path: str) -> PhysicalSource:
+    """Walk ``canonical_rel_path`` one segment at a time under ``local_root``.
+
+    An exact directory entry is taken before any compatibility rule. A symlink
+    is rejected when its target leaves ``local_root``. A missing native path
+    is ``missing``. A missing path Windows cannot create is ``unsupported``.
+    Ambiguous siblings raise ``AmbiguousPathError``.
+    """
+    segments = logical_segments(canonical_rel_path) if canonical_rel_path else []
+    canonical = canonical_path(segments) if segments else ""
+    root_resolved = local_root.resolve()
     current = local_root
-    for part in [part for part in rel_path.split("/") if part]:
+    status = ResolutionStatus.EXACT
+    _reject_escape(current, root_resolved)
+    for index, segment in enumerate(segments):
+        _reject_escape(current, root_resolved)
         if not current.exists() or not current.is_dir():
-            return current / part
-        exact_path = current / part
-        if exact_path.exists():
-            current = exact_path
-            continue
-        try:
-            match_name = find_matching_local_name(part, [child.name for child in current.iterdir()])
-        except OSError:
-            match_name = None
-        current = current / match_name if match_name is not None else current / part
-    return current
+            return _unresolved_local_source(canonical, segments, current, segments[index:])
+        matched = _match_existing_child(current, segment, root_resolved)
+        if matched is None:
+            return _unresolved_local_source(canonical, segments, current, segments[index:])
+        child, child_status = matched
+        if child_status != ResolutionStatus.EXACT:
+            status = ResolutionStatus.COMPATIBILITY
+        current = child
+    return PhysicalSource(
+        canonical_path=canonical,
+        backend="local",
+        logical_segments=tuple(segments),
+        physical_path=current,
+        status=status,
+    )
+
+
+def resolve_matching_local_path(local_root: Path, rel_path: str) -> Path:
+    """Return the filesystem path for an exact, compatibility, or missing native path.
+
+    ``unsupported`` raises. ``ambiguous`` raises from the walk. A missing
+    native path is returned so existing callers can test ``exists()``.
+    """
+    source = resolve_local_source(local_root, rel_path)
+    if source.status == ResolutionStatus.UNSUPPORTED or not isinstance(source.physical_path, Path):
+        raise UnsupportedPathError("Path cannot be represented as a local file name.")
+    return source.physical_path
+
+
+def require_local_source(local_root: Path, canonical_rel_path: str) -> PhysicalSource:
+    """Return an existing local source, or raise when it is missing or unsupported."""
+    source = resolve_local_source(local_root, canonical_rel_path)
+    if source.status == ResolutionStatus.MISSING:
+        raise MissingPathError("Local path does not exist.")
+    if source.status == ResolutionStatus.UNSUPPORTED:
+        raise UnsupportedPathError("Path cannot be represented as a local file name.")
+    return source

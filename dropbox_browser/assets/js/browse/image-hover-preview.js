@@ -20,12 +20,12 @@ function clamp(value, min, max) {
   return value;
 }
 
-function readPathFromHref(href, baseHref) {
+export function readPathFromHref(href, baseHref) {
   if (!href) return "";
   try {
     const url = new URL(href, baseHref || (typeof window !== "undefined" ? window.location.href : "http://127.0.0.1/"));
     if (url.pathname !== "/file") return "";
-    return decodeURIComponent(url.searchParams.get("path") || "");
+    return url.searchParams.get("path") || "";
   } catch (_error) {
     return "";
   }

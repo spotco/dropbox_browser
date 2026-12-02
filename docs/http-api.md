@@ -17,9 +17,10 @@ or TLS. A reachable server can write any file under the local Dropbox folder
 through `POST /local-file` when the request also sends
 `enable_write_dropbox=1`.
 
-Remote-relative paths pass through `clean_rel_path`: backslashes are treated as
-slashes, `.` segments are removed, and `..` segments are rejected. Local paths
-are resolved with `safe_join_local` and Windows name matching where needed.
+Remote-relative paths pass through `clean_rel_path`. The canonical spelling,
+percent rules, and local/rclone boundaries are defined in
+[Canonical paths](canonical-paths.md). Local paths are resolved with
+`safe_join_local` and Windows name matching where needed.
 
 ## Page and file routes
 

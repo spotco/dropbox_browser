@@ -447,3 +447,97 @@ test("PlaylistModel removeSongsByRemotePaths removes selected paths and keeps or
   assert.equal(playlist.hasAbsolutePath(song("music/bravo.mp3")), false);
   assert.equal(playlist.hasAbsolutePath(song("music/alpha.mp3")), true);
 });
+
+test("playlist migration keeps known remotes, colon names, and significant spaces", async () => {
+  const playlistModule = await importModuleFromWorkspace("dropbox_browser/assets/js/media-library/playlist-store.js");
+  const legacy = playlistModule.PlaylistModel.fromJSON({
+    name: "Legacy",
+    version: 1,
+    songs: [
+      "dropbox:Music/100%.mp3",
+      "track: live.mp3",
+      "2026: mix/song.mp3",
+      "gdrive:Music/other.mp3",
+      "Music/song.mp3 ",
+      "  song.mp3",
+    ],
+  });
+
+  assert.deepEqual(
+    legacy.songs.map((entry) => entry.stream_path),
+    [
+      "Music/100%25.mp3",
+      "track: live.mp3",
+      "2026: mix/song.mp3",
+      "gdrive:Music/other.mp3",
+      "Music/song.mp3 ",
+      "  song.mp3",
+    ],
+  );
+  assert.equal(legacy.songs[0].display_name, "100%.mp3");
+  assert.equal(legacy.songs[1].display_name, "track: live.mp3");
+});
+
+test("explicit bundle schema version is applied to playlists that omit their own version", async () => {
+  const playlistModule = await importModuleFromWorkspace("dropbox_browser/assets/js/media-library/playlist-store.js");
+  const store = new playlistModule.PlaylistStore();
+
+  store.importPersistedPlaylists({
+    version: 2,
+    playlists: [{
+      name: "Canonical",
+      songs: ["Music/100%25.mp3", "dropbox:Music/%2541.mp3", "track: live.mp3", "Music/song.mp3 "],
+    }],
+  });
+
+  assert.deepEqual(
+    store.findPersistedPlaylistByName("Canonical").songs.map((entry) => entry.stream_path),
+    ["Music/100%25.mp3", "Music/%2541.mp3", "track: live.mp3", "Music/song.mp3 "],
+  );
+
+  store.mergePersistedPlaylists({
+    path_schema: 2,
+    playlists: [{
+      name: "Merged",
+      songs: ["Music/100%25.mp3"],
+    }],
+  });
+  assert.equal(store.findPersistedPlaylistByName("Merged").songs[0].stream_path, "Music/100%25.mp3");
+
+  const mixed = new playlistModule.PlaylistStore();
+  mixed.importPersistedPlaylists({
+    version: 2,
+    playlists: [
+      {
+        name: "Still Legacy",
+        version: 1,
+        songs: ["dropbox:Music/100%.mp3"],
+      },
+      {
+        name: "Bundle Canonical",
+        songs: ["Music/100%25.mp3"],
+      },
+    ],
+  });
+  assert.equal(mixed.findPersistedPlaylistByName("Still Legacy").songs[0].stream_path, "Music/100%25.mp3");
+  assert.equal(mixed.findPersistedPlaylistByName("Bundle Canonical").songs[0].stream_path, "Music/100%25.mp3");
+});
+
+test("live canonical song fields are preserved instead of migrated again", async () => {
+  const playlistModule = await importModuleFromWorkspace("dropbox_browser/assets/js/media-library/playlist-store.js");
+  const playlist = new playlistModule.PlaylistModel({
+    name: "Live",
+    songs: [{
+      display_name: "100%.mp3",
+      filename: "100%.mp3",
+      remote_path: "dropbox:Music/100%.mp3",
+      rel_path: "Music/100%25.mp3",
+      stream_path: "Music/100%25.mp3",
+    }],
+  });
+
+  assert.equal(playlist.songs[0].stream_path, "Music/100%25.mp3");
+  assert.equal(playlist.songs[0].rel_path, "Music/100%25.mp3");
+  assert.equal(playlist.songs[0].remote_path, "dropbox:Music/100%.mp3");
+  assert.equal(playlist.songs[0].display_name, "100%.mp3");
+});

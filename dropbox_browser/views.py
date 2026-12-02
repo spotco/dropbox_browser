@@ -3,7 +3,6 @@ from __future__ import annotations
 import html
 import json
 import os
-import posixpath
 from functools import lru_cache
 from pathlib import Path
 from string import Template
@@ -11,7 +10,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from .formatting import display_date, file_type, human_size, status_class
-from .paths import remote_target
+from .paths import canonical_basename, canonical_path, child_canonical_path, logical_segments, parent_canonical_path, remote_target
 from .services import diff_label
 
 
@@ -174,7 +173,7 @@ def entry_name_link(href: str, name: str, is_dir: bool) -> str:
 
 
 def folder_page_title(remote: str, rel_path: str) -> str:
-    folder_name = posixpath.basename(rel_path) if rel_path else "Dropbox"
+    folder_name = canonical_basename(rel_path) or "Dropbox"
     return f"SDB: {folder_name} ({remote_target(remote, rel_path)})"
 
 
@@ -191,8 +190,8 @@ def _local_root_display_parts(local_root: Path) -> tuple[str, str]:
 def parent_folder_href(rel_path: str) -> str | None:
     if not rel_path:
         return None
-    parent = posixpath.dirname(rel_path.replace("\\", "/"))
-    if parent in ("", "."):
+    parent = parent_canonical_path(rel_path)
+    if not parent:
         return "/"
     return "/?" + urlencode({"path": parent})
 
@@ -203,11 +202,9 @@ def header_meta_html(app: Any, rel_path: str) -> str:
     prefix, root_name = _local_root_display_parts(app.local_root)
     prefix_text = f"{prefix} " if prefix else ""
     links = [f'{html.escape(prefix_text)}<a href="/">{html.escape(root_name)}</a>']
-    current = ""
-    for part in rel_path.split("/"):
-        if not part:
-            continue
-        current = posixpath.join(current, part) if current else part
+    segments = logical_segments(rel_path) if rel_path else []
+    for index, part in enumerate(segments, start=1):
+        current = canonical_path(segments[:index])
         href = "/?" + urlencode({"path": current})
         links.append(f'<a href="{href}">{html.escape(part)}</a>')
     return r" \ ".join(links)
@@ -385,7 +382,8 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
     msg_html = f'<p class="notice">{html.escape(msg)}</p>' if msg else ""
     current_local_folder = ""
     if app.local_root:
-        current_local_folder = str(app.local_display_path(rel_path) or app.local_root)
+        display_path = app.local_display_path(rel_path)
+        current_local_folder = str(display_path) if display_path is not None else ""
     sync_toggles = (
         '<div class="sync-toggles" role="group" aria-label="Sync permissions">'
         '<span class="sync-toggles-caption" aria-hidden="true">Sync</span>'
@@ -473,7 +471,7 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
 
 
 def preview_html(*, rel_path: str, source: str, media_kind: str = "video") -> str:
-    title = posixpath.basename(rel_path) or "Media Preview"
+    title = canonical_basename(rel_path) or "Media Preview"
     query = urlencode({"path": rel_path, "source": source})
     poster_query = urlencode({"path": rel_path, "source": source})
     poster_endpoint = "/thumbnail?" if media_kind == "photo" else "/video/endpoints/thumbnail?"
@@ -490,18 +488,17 @@ def preview_html(*, rel_path: str, source: str, media_kind: str = "video") -> st
 
 def breadcrumbs(rel_path: str) -> str:
     links = ['<a href="/">Dropbox</a>']
-    current = ""
-    for part in rel_path.split("/"):
-        if not part:
-            continue
-        current = posixpath.join(current, part) if current else part
+    segments = logical_segments(rel_path) if rel_path else []
+    for index, part in enumerate(segments, start=1):
+        current = canonical_path(segments[:index])
         href = "/?" + urlencode({"path": current})
         links.append(f'<a href="{href}">{html.escape(part)}</a>')
     return " / ".join(links)
 
 
 def dropbox_home_url(rel_path: str) -> str:
-    encoded = quote(rel_path, safe="/")
+    segments = logical_segments(rel_path) if rel_path else []
+    encoded = "/".join(quote(segment, safe="") for segment in segments)
     return "https://www.dropbox.com/home" + (f"/{encoded}" if encoded else "")
 
 
@@ -538,7 +535,14 @@ def _sync_cell(rel_path: str, kind: str, status: str, enabled: bool) -> str:
 def _copy_path_button(app: Any, row: dict[str, Any], child_path: str, is_dir: bool) -> str:
     if not app.local_root:
         return ""
-    local_path = Path(row.get("local_path") or app.local_display_path(child_path) or (app.local_root / Path(*child_path.split("/"))))
+    stored_local = row.get("local_path")
+    if stored_local:
+        local_path = Path(stored_local)
+    else:
+        display_path = app.local_display_path(child_path)
+        if display_path is None:
+            return ""
+        local_path = display_path
     copy_path = local_path
     label = "Copy Folder Path" if is_dir else "Copy Filepath"
     return (
@@ -550,7 +554,7 @@ def _copy_path_button(app: Any, row: dict[str, Any], child_path: str, is_dir: bo
 
 def entry_row(app: Any, rel_path: str, row: dict[str, Any], folder_cache_map: dict | None = None, current_folder_cache: dict | None = None) -> str:
     name = row["name"]
-    child_path = posixpath.join(rel_path, name) if rel_path else name
+    child_path = child_canonical_path(rel_path, name)
     status = row.get("status_label") or ("Both" if row["remote"] and row["local"] else "Dropbox Only" if row["remote"] else "Local Only")
     is_dir = row["is_dir"]
     sort_date_value = (

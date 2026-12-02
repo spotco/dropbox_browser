@@ -1,9 +1,53 @@
 export var DEFAULT_PLAYLIST_NAME = 'New Playlist';
 export var PLAYLIST_STORAGE_KEY = 'music-playlists';
 export var PLAYLIST_EXPORT_VERSION = 1;
+var DEFAULT_KNOWN_REMOTES = ['dropbox'];
 
 function normalizeM3uLine(line) {
-  return String(line || '').trim();
+  return String(line || '').replace(/[\r\n]/g, '');
+}
+
+function knownRemoteSet(options) {
+  var names = options && options.knownRemotes ? options.knownRemotes : DEFAULT_KNOWN_REMOTES;
+  var set = Object.create(null);
+  (names || []).forEach(function (name) {
+    var text = String(name || '').replace(/\/+$/, '').replace(/:$/, '');
+    if (text && text.indexOf(':') < 0 && text.indexOf('/') < 0 && text.indexOf('\\') < 0) set[text] = true;
+  });
+  return set;
+}
+
+export function canonicalSegmentToLogical(segment) {
+  var encoded = String(segment || '');
+  var out = '';
+  var index;
+  for (index = 0; index < encoded.length; index += 1) {
+    if (encoded.charAt(index) === '%' && index + 2 < encoded.length) {
+      var token = encoded.slice(index + 1, index + 3);
+      if (token === '25') { out += '%'; index += 2; continue; }
+      if (token === '2F') { out += '/'; index += 2; continue; }
+      if (token === '5C') { out += '\\'; index += 2; continue; }
+    }
+    out += encoded.charAt(index);
+  }
+  return out;
+}
+
+export function logicalBasename(canonicalPath) {
+  var encoded = String(canonicalPath || '');
+  var slash = encoded.lastIndexOf('/');
+  return canonicalSegmentToLogical(slash >= 0 ? encoded.slice(slash + 1) : encoded);
+}
+
+function encodeCanonicalSegment(segment) {
+  return String(segment).replace(/%/g, '%25').replace(/\//g, '%2F').replace(/\\/g, '%5C');
+}
+
+function canonicalFromLegacyReference(value, options) {
+  var text = String(value || '').replace(/^[\r\n]+|[\r\n]+$/g, '').replace(/\\/g, '/');
+  var pathInfo = splitPlaylistRemotePath(text, options);
+  if (!pathInfo.stream_path) return '';
+  return pathInfo.stream_path.split('/').map(encodeCanonicalSegment).join('/');
 }
 
 function epochSecondsFromMs(ms) {
@@ -13,19 +57,26 @@ function epochSecondsFromMs(ms) {
 }
 
 function normalizePlaylistPath(value) {
-  return String(value || '').trim().replace(/\\/g, '/');
+  return String(value == null ? '' : value).replace(/\\/g, '/');
 }
 
-function splitPlaylistRemotePath(remotePath) {
+function splitPlaylistRemotePath(remotePath, options) {
   var normalized = normalizePlaylistPath(remotePath);
   var colonIndex = normalized.indexOf(':');
+  var stripped = normalized.replace(/^\/+/, '');
   if (colonIndex <= 0) {
     return {
-      remote_path: normalized.replace(/^\/+/, ''),
-      stream_path: normalized.replace(/^\/+/, '')
+      remote_path: stripped,
+      stream_path: stripped
     };
   }
   var prefix = normalized.slice(0, colonIndex);
+  if (!knownRemoteSet(options)[prefix]) {
+    return {
+      remote_path: stripped,
+      stream_path: stripped
+    };
+  }
   var suffix = normalized.slice(colonIndex + 1).replace(/^\/+/, '');
   return {
     remote_path: prefix + ':' + suffix,
@@ -33,15 +84,30 @@ function splitPlaylistRemotePath(remotePath) {
   };
 }
 
-function cloneSong(song) {
+function cloneSong(song, options) {
   if (!song || !song.remote_path) return null;
-  var pathInfo = splitPlaylistRemotePath(song.remote_path);
-  var streamPath = normalizePlaylistPath(song.stream_path || '') || pathInfo.stream_path;
-  var relPath = normalizePlaylistPath(song.rel_path || '') || streamPath;
+  var pathInfo = splitPlaylistRemotePath(song.remote_path, options);
+  var hasCanonicalFields = (typeof song.stream_path === 'string' && song.stream_path !== '')
+    || (typeof song.rel_path === 'string' && song.rel_path !== '');
+  var streamPath;
+  var relPath;
+  if (hasCanonicalFields) {
+    streamPath = typeof song.stream_path === 'string' && song.stream_path !== ''
+      ? String(song.stream_path)
+      : String(song.rel_path);
+    relPath = typeof song.rel_path === 'string' && song.rel_path !== ''
+      ? String(song.rel_path)
+      : streamPath;
+  }
+  else {
+    streamPath = canonicalFromLegacyReference(song.remote_path, options);
+    relPath = streamPath;
+  }
+  var logicalName = logicalBasename(streamPath || pathInfo.stream_path || pathInfo.remote_path);
   var copiedSong = {
-    display_name: song.display_name || song.filename || basename(pathInfo.stream_path || pathInfo.remote_path),
+    display_name: song.display_name || song.filename || logicalName,
     extension: song.extension || '',
-    filename: song.filename || song.display_name || basename(pathInfo.stream_path || pathInfo.remote_path),
+    filename: song.filename || song.display_name || logicalName,
     rel_path: relPath,
     remote_path: pathInfo.remote_path,
     stream_path: streamPath
@@ -78,21 +144,37 @@ export function parseM3uPlaylistText(text) {
   return String(text || '')
     .split(/\r?\n/)
     .map(normalizeM3uLine)
+    .map(function (line) { return line.trim(); })
     .filter(function (line) {
       return !!line && line.charAt(0) !== '#';
     });
 }
 
-function defaultSongFromRemotePath(remotePath) {
-  var pathInfo = splitPlaylistRemotePath(remotePath);
-  var filename = basename(pathInfo.stream_path || pathInfo.remote_path);
+function defaultSongFromRemotePath(remotePath, options) {
+  var pathInfo = splitPlaylistRemotePath(remotePath, options);
+  var streamPath = canonicalFromLegacyReference(remotePath, options);
+  var filename = logicalBasename(streamPath || pathInfo.stream_path || pathInfo.remote_path);
   return {
     display_name: filename,
     extension: '',
     filename: filename,
-    rel_path: pathInfo.stream_path,
+    rel_path: streamPath,
     remote_path: pathInfo.remote_path,
-    stream_path: pathInfo.stream_path
+    stream_path: streamPath
+  };
+}
+
+function songFromCanonicalReference(remotePath, options) {
+  var pathInfo = splitPlaylistRemotePath(remotePath, options);
+  var streamPath = pathInfo.stream_path;
+  var filename = logicalBasename(streamPath || pathInfo.remote_path);
+  return {
+    display_name: filename,
+    extension: '',
+    filename: filename,
+    rel_path: streamPath,
+    remote_path: pathInfo.remote_path,
+    stream_path: streamPath
   };
 }
 
@@ -112,6 +194,7 @@ export class PlaylistModel {
     var settings = options || {};
     this.name = normalizePlaylistName(settings.name);
     this.last_modified = Number(settings.last_modified || 0);
+    this.knownRemotes = settings.knownRemotes || DEFAULT_KNOWN_REMOTES;
     this.songs = [];
     this.absolutePathSet = Object.create(null);
     this.replaceSongs(settings.songs || []);
@@ -135,7 +218,7 @@ export class PlaylistModel {
   addSongs(songs) {
     var added = 0;
     (songs || []).forEach(function (song) {
-      var copiedSong = cloneSong(song);
+      var copiedSong = cloneSong(song, {knownRemotes: this.knownRemotes});
       var pathKey = playlistAbsolutePathKey(copiedSong);
       if (!copiedSong || !pathKey || this.absolutePathSet[pathKey]) return;
       this.absolutePathSet[pathKey] = true;
@@ -171,6 +254,7 @@ export class PlaylistModel {
     return new PlaylistModel({
       name: this.name,
       last_modified: this.last_modified,
+      knownRemotes: this.knownRemotes,
       songs: this.songs
     });
   }
@@ -196,14 +280,17 @@ export class PlaylistModel {
     if (!Array.isArray(data.songs)) {
       throw new Error('Playlist songs must be an array.');
     }
+    var schemaVersion = Number(data.path_schema || data.version || PLAYLIST_EXPORT_VERSION);
+    var legacyImport = schemaVersion !== 2 && data.canonical !== true;
     return new PlaylistModel({
       name: data.name,
       last_modified: Number(data.last_modified || 0),
       songs: data.songs.map(function (remotePath) {
-        if (typeof remotePath !== 'string' || !remotePath.trim()) {
+        if (typeof remotePath !== 'string' || !String(remotePath).trim()) {
           throw new Error('Playlist songs must contain Dropbox absolute paths.');
         }
-        return songFactory(remotePath);
+        if (!legacyImport) return songFromCanonicalReference(remotePath, settings);
+        return songFactory(remotePath, settings);
       })
     });
   }
@@ -227,8 +314,17 @@ export class PlaylistStore {
     return new PlaylistModel(options);
   }
 
-  createPlaylistFromSerialized(data) {
-    return PlaylistModel.fromJSON(data, {
+  createPlaylistFromSerialized(data, bundle) {
+    var payload = data;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload) && bundle && typeof bundle === 'object') {
+      var hasExplicitSchema = payload.path_schema != null || payload.version != null || payload.canonical === true;
+      if (!hasExplicitSchema && (bundle.path_schema != null || bundle.version != null)) {
+        payload = Object.assign({}, payload);
+        if (bundle.path_schema != null) payload.path_schema = bundle.path_schema;
+        if (bundle.version != null && payload.path_schema == null) payload.version = bundle.version;
+      }
+    }
+    return PlaylistModel.fromJSON(payload, {
       songFactory: this.songFactory
     });
   }
@@ -329,7 +425,7 @@ export class PlaylistStore {
       throw new Error('Playlist import must include a playlists array.');
     }
     this.persistedPlaylists = payload.playlists.map(function (playlistData) {
-      return this.createPlaylistFromSerialized(playlistData);
+      return this.createPlaylistFromSerialized(playlistData, payload);
     }, this);
     return this.persistedPlaylists;
   }
@@ -343,7 +439,7 @@ export class PlaylistStore {
       throw new Error('Playlist import must include a playlists array.');
     }
     payload.playlists.forEach(function (playlistData) {
-      this.upsertPersistedPlaylist(this.createPlaylistFromSerialized(playlistData), {touch: false});
+      this.upsertPersistedPlaylist(this.createPlaylistFromSerialized(playlistData, payload), {touch: false});
     }, this);
     return this.persistedPlaylists;
   }

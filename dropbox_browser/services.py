@@ -6,7 +6,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from http import HTTPStatus
 import inspect
-import posixpath
 import re
 import time
 import uuid
@@ -30,15 +29,27 @@ from .ignored import is_ignored_name
 from .listingcache import ListingCacheManager
 from .namekeys import filename_compare_key
 from .photo_map_cache import PhotoMapCache
-from .paths import remote_target, safe_join_local
+from .paths import (
+    AmbiguousPathError,
+    MissingPathError,
+    ResolutionStatus,
+    UnsupportedPathError,
+    canonical_basename,
+    canonical_path,
+    child_canonical_path,
+    logical_segments,
+    parent_canonical_path,
+    remote_target,
+    safe_join_local,
+)
 from .rclone import RcloneClient, is_directory_not_found_message
 from .thumbnails import ThumbnailService
 from .video_thumbnails import VideoThumbnailService
 from .windows_names import (
     decode_rclone_literal_escapes,
     decode_rclone_literal_escapes_path,
-    match_dropbox_names_to_local_names,
-    resolve_matching_local_path,
+    match_sibling_names,
+    resolve_local_source,
 )
 
 
@@ -64,6 +75,24 @@ def normalize_search_text(value: str) -> str:
 def tokenize_search_text(value: str) -> list[str]:
     normalized = normalize_search_text(value)
     return normalized.split(" ") if normalized else []
+
+
+def _child_rel_path(rel_path: str, name: str) -> str:
+    return child_canonical_path(rel_path, name)
+
+
+def _representable_local_path(local_root: Path | None, rel_path: str) -> Path | None:
+    """Return a local path for a canonical relative path.
+
+    Exact, compatibility, and missing native paths are returned. Unsupported
+    paths return ``None``. Ambiguous siblings raise ``AmbiguousPathError``.
+    """
+    if local_root is None:
+        return None
+    source = resolve_local_source(local_root, rel_path)
+    if source.status == ResolutionStatus.UNSUPPORTED or not isinstance(source.physical_path, Path):
+        return None
+    return source.physical_path
 
 
 @dataclass
@@ -326,7 +355,7 @@ class CachedSearchSession:
                 "root": {
                     "remote_path": snapshot.remote_path if snapshot is not None else remote_target(self.manager.app.remote, self.rel_path),
                     "path": self.rel_path,
-                    "display_name": posixpath.basename(self.rel_path) if self.rel_path else "Dropbox",
+                    "display_name": canonical_basename(self.rel_path) or "Dropbox",
                 },
                 "search": {
                     "query": self.query,
@@ -542,7 +571,7 @@ class DropboxBrowser:
         candidate_remote_names: set[str] | None = None,
         candidate_local_names: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        local_folder = resolve_matching_local_path(self.local_root, rel_path) if self.local_root else None
+        local_folder = _representable_local_path(self.local_root, rel_path)
 
         remote_entries: dict[str, dict[str, Any]] = {}
         for item in remote_items:
@@ -557,12 +586,32 @@ class DropboxBrowser:
                 if not is_ignored_name(child.name):
                     local_entries[child.name] = child
 
-        matches = match_dropbox_names_to_local_names(remote_entries, local_entries)
+        sibling_match = match_sibling_names(remote_entries, local_entries)
+        matches = sibling_match.matched_names()
         matched_local_names = set(matches.values())
+        ambiguous_remote = {name for item in sibling_match.ambiguous for name in item.remote_names}
+        ambiguous_local = {name for item in sibling_match.ambiguous for name in item.local_names}
         rows: list[dict[str, Any]] = []
 
         for remote_name, item in remote_entries.items():
             if candidate_remote_names is not None and remote_name not in candidate_remote_names:
+                continue
+            if remote_name in ambiguous_remote:
+                is_dir = bool(item.get("IsDir"))
+                rows.append({
+                    "name": remote_name,
+                    "remote_name": remote_name,
+                    "local_name": None,
+                    "local_path": None,
+                    "is_dir": is_dir,
+                    "remote": True,
+                    "local": False,
+                    "ambiguous": True,
+                    "remote_size": None if is_dir else item.get("Size"),
+                    "local_size": None,
+                    "remote_mtime": parse_rclone_time(item.get("ModTime")),
+                    "local_mtime": None,
+                })
                 continue
             local_name = matches.get(remote_name)
             child = local_entries.get(local_name) if local_name is not None else None
@@ -597,6 +646,7 @@ class DropboxBrowser:
                 "is_dir": child.is_dir(),
                 "remote": False,
                 "local": True,
+                "ambiguous": local_name in ambiguous_local,
                 "remote_size": None,
                 "local_size": None if child.is_dir() else stat.st_size,
                 "remote_mtime": None,
@@ -626,7 +676,7 @@ class DropboxBrowser:
             remote_entries[name] = item
 
         local_entries: dict[str, Path] = {}
-        local_folder = resolve_matching_local_path(self.local_root, rel_path) if self.local_root else None
+        local_folder = _representable_local_path(self.local_root, rel_path)
         if local_folder and local_folder.exists() and local_folder.is_dir():
             try:
                 for child in local_folder.iterdir():
@@ -635,13 +685,13 @@ class DropboxBrowser:
             except OSError:
                 local_entries = {}
 
-        matches = match_dropbox_names_to_local_names(remote_entries, local_entries)
-        matched_local_names = set(matches.values())
+        sibling_match = match_sibling_names(remote_entries, local_entries)
+        matched_local_names = set(sibling_match.matched_names().values())
 
         def matches_query(name: str) -> bool:
             if not query_tokens:
                 return True
-            child_rel_path = posixpath.join(rel_path, name) if rel_path else name
+            child_rel_path = _child_rel_path(rel_path, name)
             child_relative_path = child_rel_path
             root_path = search_root_path if search_root_path is not None else rel_path
             if root_path:
@@ -718,7 +768,7 @@ class DropboxBrowser:
     ) -> DirectListingResult:
         started = time.perf_counter()
         remote = remote_target(self.remote, rel_path)
-        local_folder = resolve_matching_local_path(self.local_root, rel_path) if self.local_root else None
+        local_folder = _representable_local_path(self.local_root, rel_path)
 
         remote_items = None
         source = "rclone"
@@ -859,8 +909,14 @@ class DropboxBrowser:
             for entry in entries:
                 if entry["is_dir"] and entry["remote"]:
                     remote_folder_count += 1
-                    child = posixpath.join(rel_path, entry["name"]) if rel_path else entry["name"]
-                    full_remote = remote_target(self.remote, child)
+                    child = _child_rel_path(rel_path, entry["name"])
+                    try:
+                        full_remote = remote_target(self.remote, child)
+                    except UnsupportedPathError:
+                        folder_cache_map[entry["name"]] = None
+                        entry["cached_size"] = None
+                        entry["cached_mtime"] = None
+                        continue
                     if force_refresh:
                         cache.invalidate(full_remote)
                     cached_data = cache.get(full_remote)
@@ -1110,12 +1166,20 @@ class DropboxBrowser:
             folder_cache_map: dict[str, Any] = {}
             for entry in entries:
                 if entry["is_dir"] and entry["remote"]:
-                    child_rel_path = posixpath.join(current_rel_path, entry["name"]) if current_rel_path else entry["name"]
-                    child_remote_path = remote_target(self.remote, child_rel_path)
-                    child_folder_data = record_lookup(child_remote_path)
-                    folder_cache_map[entry["name"]] = child_folder_data
-                    entry["cached_size"] = child_folder_data.get("size") if isinstance(child_folder_data, dict) else None
-                    entry["cached_mtime"] = child_folder_data.get("newest_mtime") if isinstance(child_folder_data, dict) else None
+                    child_rel_path = _child_rel_path(current_rel_path, entry["name"])
+                    try:
+                        child_remote_path = remote_target(self.remote, child_rel_path)
+                    except UnsupportedPathError:
+                        child_remote_path = ""
+                    if child_remote_path:
+                        child_folder_data = record_lookup(child_remote_path)
+                        folder_cache_map[entry["name"]] = child_folder_data
+                        entry["cached_size"] = child_folder_data.get("size") if isinstance(child_folder_data, dict) else None
+                        entry["cached_mtime"] = child_folder_data.get("newest_mtime") if isinstance(child_folder_data, dict) else None
+                    else:
+                        folder_cache_map[entry["name"]] = None
+                        entry["cached_size"] = None
+                        entry["cached_mtime"] = None
                 entry["status_label"] = self.status_label_for_entry(
                     entry,
                     folder_cache_map,
@@ -1130,7 +1194,7 @@ class DropboxBrowser:
                 if folder.get("name") and folder.get("remote_path")
             }
             for entry in entries:
-                child_rel_path = posixpath.join(current_rel_path, entry["name"]) if current_rel_path else entry["name"]
+                child_rel_path = _child_rel_path(current_rel_path, entry["name"])
                 result_row = dict(entry)
                 result_row["path"] = child_rel_path
                 result_row["relative_path"] = root_relative_path(child_rel_path)
@@ -1141,8 +1205,13 @@ class DropboxBrowser:
                     on_result(dict(result_row))
 
                 if recursive and entry["is_dir"] and entry["remote"]:
-                    child_remote_path = remote_child_paths.get(entry["name"], remote_target(self.remote, child_rel_path))
-                    queue.append((child_rel_path, child_remote_path))
+                    try:
+                        fallback_remote = remote_target(self.remote, child_rel_path)
+                    except UnsupportedPathError:
+                        fallback_remote = ""
+                    child_remote_path = remote_child_paths.get(entry["name"], fallback_remote)
+                    if child_remote_path:
+                        queue.append((child_rel_path, child_remote_path))
 
             # A folder can be a candidate only because a descendant path
             # matches. Continue discovering every remote child even when the
@@ -1155,7 +1224,7 @@ class DropboxBrowser:
                 }
                 for child_name, child_remote_path in remote_child_paths.items():
                     if child_name not in hydrated_remote_names:
-                        child_rel_path = posixpath.join(current_rel_path, child_name) if current_rel_path else child_name
+                        child_rel_path = _child_rel_path(current_rel_path, child_name)
                         queue.append((child_rel_path, child_remote_path))
 
             if on_progress is not None:
@@ -1224,15 +1293,15 @@ class DropboxBrowser:
         """
         if self.local_root is None:
             return None
-        return resolve_matching_local_path(self.local_root, rel_path)
+        return _representable_local_path(self.local_root, rel_path)
 
     def invalidate_folder_metadata(self, rel_path: str) -> None:
         """Invalidate cached folder totals for this folder and its ancestors."""
         if not self.folder_cache:
             return
-        parts = [part for part in rel_path.split("/") if part]
-        rel_paths = ["/".join(parts[:i]) for i in range(len(parts), -1, -1)]
-        for path in rel_paths:
+        segments = logical_segments(rel_path) if rel_path else []
+        for index in range(len(segments), -1, -1):
+            path = canonical_path(segments[:index])
             self.folder_cache.invalidate(remote_target(self.remote, path))
 
     def sort_entries(self, entries: list[dict[str, Any]], sort_key: str, direction: str) -> list[dict[str, Any]]:
@@ -1315,48 +1384,94 @@ class DropboxBrowser:
                 statuses[name] = {"diff_status": "synced"}
         return statuses
 
+    def _sync_local_path(self, child_path: str, row: dict[str, Any]) -> str:
+        """Resolve the local file sync may read or write.
+
+        An existing exact or compatibility path is kept. A missing native path
+        is validated with ``safe_join_local``. Unsupported and ambiguous names
+        fail closed instead of creating a truncated destination.
+        """
+        if row.get("ambiguous"):
+            raise AmbiguousPathError(f"Sibling name match is ambiguous for {row.get('name')!r}.")
+        stored = row.get("local_path")
+        if stored:
+            return str(stored)
+        if self.local_root is None:
+            raise UnsupportedPathError("Path cannot be represented as a local file name.")
+        source = resolve_local_source(self.local_root, child_path)
+        if source.status in {ResolutionStatus.EXACT, ResolutionStatus.COMPATIBILITY} and isinstance(source.physical_path, Path):
+            return str(source.physical_path)
+        if source.status == ResolutionStatus.MISSING:
+            return str(safe_join_local(self.local_root, child_path))
+        raise UnsupportedPathError("Path cannot be represented as a local file name.")
+
+    def _batch_remote_path(self, child_path: str, *, from_local: bool) -> str:
+        """Rclone target for one batch row.
+
+        Local-only names may still carry rclone's literal marker. Decode that
+        marker the same way ``single_sync_operation`` does before building the
+        remote target. Dropbox-only rows are already logical listing names.
+        """
+        remote_rel_path = decode_rclone_literal_escapes_path(child_path) if from_local else child_path
+        return remote_target(self.remote, remote_rel_path)
+
+    def _optional_sync_local_path(self, child_path: str, row: dict[str, Any]) -> tuple[str | None, bool]:
+        """Resolve a Dropbox-only destination without failing unrelated plans.
+
+        ``UnsupportedPathError`` is recorded on the row. ``plan_batch_sync``
+        raises it only when the action would create that local path.
+        """
+        try:
+            return self._sync_local_path(child_path, row), False
+        except UnsupportedPathError:
+            return None, True
+
     def _direct_batch_rows_from_entries(self, rel_path: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for row in entries:
             name = row["name"]
-            child_path = f"{rel_path}/{name}" if rel_path else name
+            child_path = _child_rel_path(rel_path, name)
             if row["is_dir"]:
                 if not row["remote"]:
                     rows.append({
                         "status": "local_only_dir",
                         "path": child_path,
-                        "local_path": row.get("local_path") or str(safe_join_local(self.local_root, child_path)),
-                        "remote_path": remote_target(self.remote, child_path),
+                        "local_path": self._sync_local_path(child_path, row),
+                        "remote_path": self._batch_remote_path(child_path, from_local=True),
                     })
                 elif not row["local"]:
+                    local_path, unsupported_local = self._optional_sync_local_path(child_path, row)
                     rows.append({
                         "status": "dropbox_only_dir",
                         "path": child_path,
-                        "local_path": str(safe_join_local(self.local_root, child_path)),
-                        "remote_path": remote_target(self.remote, child_path),
+                        "local_path": local_path,
+                        "remote_path": self._batch_remote_path(child_path, from_local=False),
+                        "unsupported_local": unsupported_local,
                     })
                 continue
             if not row["remote"]:
                 rows.append({
                     "status": "local_only",
                     "path": child_path,
-                    "local_path": row.get("local_path") or str(safe_join_local(self.local_root, child_path)),
-                    "remote_path": remote_target(self.remote, child_path),
+                    "local_path": self._sync_local_path(child_path, row),
+                    "remote_path": self._batch_remote_path(child_path, from_local=True),
                     "size": row.get("local_size") or 0,
                 })
             elif not row["local"]:
+                local_path, unsupported_local = self._optional_sync_local_path(child_path, row)
                 rows.append({
                     "status": "dropbox_only",
                     "path": child_path,
-                    "local_path": str(safe_join_local(self.local_root, child_path)),
-                    "remote_path": remote_target(self.remote, child_path),
+                    "local_path": local_path,
+                    "remote_path": self._batch_remote_path(child_path, from_local=False),
                     "size": row.get("remote_size") or 0,
+                    "unsupported_local": unsupported_local,
                 })
             elif (row.get("remote_size") or 0) != (row.get("local_size") or 0):
                 rows.append({
                     "status": "has_diffs",
                     "path": child_path,
-                    "local_path": row.get("local_path") or str(safe_join_local(self.local_root, child_path)),
+                    "local_path": self._sync_local_path(child_path, row),
                     "remote_path": remote_target(self.remote, child_path),
                     "local_size": row.get("local_size") or 0,
                     "remote_size": row.get("remote_size") or 0,
@@ -1412,7 +1527,7 @@ class DropboxBrowser:
         if self._is_confirmed_synced_subtree(rel_path):
             return [], []
         remote = remote_target(self.remote, rel_path)
-        local_folder = resolve_matching_local_path(self.local_root, rel_path) if self.local_root else None
+        local_folder = _representable_local_path(self.local_root, rel_path)
         try:
             remote_items = self._planning_lsjson(remote, progress, status_id=status_id)
         except BrowserError:
@@ -1420,11 +1535,13 @@ class DropboxBrowser:
                 raise
             remote_items = []
         entries = self._entries_from_remote_items(rel_path, remote_items)
-        children = [
-            f"{rel_path}/{row['name']}" if rel_path else row["name"]
-            for row in entries
-            if row["is_dir"] and not self._is_confirmed_synced_subtree(f"{rel_path}/{row['name']}" if rel_path else row["name"])
-        ]
+        children = []
+        for row in entries:
+            if not row["is_dir"]:
+                continue
+            child_path = _child_rel_path(rel_path, row["name"])
+            if not self._is_confirmed_synced_subtree(child_path):
+                children.append(child_path)
         return sorted(dict.fromkeys(children), key=str.casefold), self._direct_batch_rows_from_entries(rel_path, entries)
 
     def _child_folder_paths(self, rel_path: str) -> list[str]:
@@ -1433,19 +1550,20 @@ class DropboxBrowser:
         try:
             for item in self.rclone.lsjson(remote):
                 name = item.get("Name") or item.get("Path") or ""
-                if name and "/" not in name and not is_ignored_name(name) and item.get("IsDir"):
-                    remote_children[name] = f"{rel_path}/{name}" if rel_path else name
+                if name and "/" not in name and "\\" not in name and not is_ignored_name(name) and item.get("IsDir"):
+                    remote_children[name] = _child_rel_path(rel_path, name)
         except BrowserError:
             pass
         local_children: dict[str, str] = {}
-        local_folder = resolve_matching_local_path(self.local_root, rel_path) if self.local_root else None
+        local_folder = _representable_local_path(self.local_root, rel_path)
         if local_folder is not None and local_folder.exists() and local_folder.is_dir():
             for child in local_folder.iterdir():
                 if child.is_dir() and not is_ignored_name(child.name):
-                    local_children[child.name] = f"{rel_path}/{child.name}" if rel_path else child.name
-        matches = match_dropbox_names_to_local_names(remote_children, local_children)
+                    local_children[child.name] = _child_rel_path(rel_path, decode_rclone_literal_escapes(child.name))
+        sibling_match = match_sibling_names(remote_children, local_children)
+        matched_local = set(sibling_match.matched_names().values())
         paths = [remote_children[name] for name in remote_children]
-        paths.extend(local_children[name] for name in local_children if name not in set(matches.values()))
+        paths.extend(local_children[name] for name in local_children if name not in matched_local)
         return sorted(dict.fromkeys(paths), key=str.casefold)
 
     def _batch_rows(self, rel_path: str, recursive: bool, workers: int = 1, status_id: str | None = None) -> list[dict[str, Any]]:
@@ -1519,6 +1637,8 @@ class DropboxBrowser:
                     item["size"] = row.get("local_size", row.get("size", 0))
                     groups["local_to_dropbox"].append(item)
             elif action == "dropbox_only_to_local_all":
+                if row["status"] in {"dropbox_only_dir", "dropbox_only"} and row.get("unsupported_local"):
+                    raise UnsupportedPathError("Path cannot be represented as a local file name.")
                 if row["status"] == "dropbox_only_dir":
                     groups["dropbox_dir_to_local"].append(item)
                 elif row["status"] == "dropbox_only":
@@ -1641,10 +1761,23 @@ class DropboxBrowser:
         if direction not in {"local_to_dropbox", "dropbox_to_local"}:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported sync direction.")
         if direction == "dropbox_to_local":
-            local_path = safe_join_local(self.local_root, rel_path)
+            source = resolve_local_source(self.local_root, rel_path)
+            if source.status in {ResolutionStatus.EXACT, ResolutionStatus.COMPATIBILITY} and isinstance(source.physical_path, Path):
+                local_path = source.physical_path
+            elif source.status == ResolutionStatus.MISSING:
+                local_path = safe_join_local(self.local_root, rel_path)
+            else:
+                raise UnsupportedPathError("Path cannot be represented as a local file name.")
             remote_rel_path = rel_path
         else:
-            local_path = self.local_display_path(rel_path) or safe_join_local(self.local_root, rel_path)
+            source = resolve_local_source(self.local_root, rel_path)
+            if source.status == ResolutionStatus.MISSING or not isinstance(source.physical_path, Path):
+                if source.status == ResolutionStatus.UNSUPPORTED:
+                    raise UnsupportedPathError("Path cannot be represented as a local file name.")
+                raise MissingPathError("Local file not found.")
+            if source.status == ResolutionStatus.UNSUPPORTED:
+                raise UnsupportedPathError("Path cannot be represented as a local file name.")
+            local_path = source.physical_path
             remote_rel_path = decode_rclone_literal_escapes_path(rel_path)
         return (
             direction,
@@ -1666,9 +1799,9 @@ class DropboxBrowser:
         elif kind == "local_dir_to_dropbox":
             if not local_path.is_dir():
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Local folder not found.")
-            parts = [part for part in item["path"].split("/") if part]
-            for index in range(1, len(parts) + 1):
-                self.rclone.mkdir(remote_target(self.remote, "/".join(parts[:index])))
+            segments = logical_segments(item["path"]) if item.get("path") else []
+            for index in range(1, len(segments) + 1):
+                self.rclone.mkdir(remote_target(self.remote, canonical_path(segments[:index])))
         elif kind == "dropbox_to_local":
             local_path.parent.mkdir(parents=True, exist_ok=True)
             size_bytes = int(item["size"]) if item.get("size") is not None else None
@@ -1682,13 +1815,13 @@ class DropboxBrowser:
         for parent in parents:
             normalized = parent or ""
             if self.listing_cache:
-                parts = [part for part in normalized.split("/") if part]
-                for index in range(len(parts), -1, -1):
-                    ancestor = "/".join(parts[:index])
+                segments = logical_segments(normalized) if normalized else []
+                for index in range(len(segments), -1, -1):
+                    ancestor = canonical_path(segments[:index])
                     self.listing_cache.invalidate(remote_target(self.remote, ancestor))
             self.invalidate_folder_metadata(normalized)
 
     def sync_item(self, rel_path: str, direction: str) -> None:
         kind, item = self.single_sync_operation(rel_path, direction)
         self.execute_sync_operation(kind, item)
-        self.invalidate_sync_parents({str(Path(rel_path).parent).replace("\\", "/") if str(Path(rel_path).parent) != "." else ""})
+        self.invalidate_sync_parents({parent_canonical_path(rel_path)})

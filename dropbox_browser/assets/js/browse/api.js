@@ -1,5 +1,27 @@
 import {normalizeBrowseFilters} from './search.js';
 
+export function canonicalSegmentToLogical(segment) {
+  var encoded = String(segment || '');
+  var out = '';
+  var index;
+  for (index = 0; index < encoded.length; index += 1) {
+    if (encoded.charAt(index) === '%' && index + 2 < encoded.length) {
+      var token = encoded.slice(index + 1, index + 3);
+      if (token === '25') { out += '%'; index += 2; continue; }
+      if (token === '2F') { out += '/'; index += 2; continue; }
+      if (token === '5C') { out += '\\'; index += 2; continue; }
+    }
+    out += encoded.charAt(index);
+  }
+  return out;
+}
+
+export function logicalBasename(canonicalPath) {
+  var encoded = String(canonicalPath || '');
+  var slash = encoded.lastIndexOf('/');
+  return canonicalSegmentToLogical(slash >= 0 ? encoded.slice(slash + 1) : encoded);
+}
+
 function appendStateParams(params, state, includeSort) {
   if (state.path) params.set('path', state.path);
   if (state.reveal) params.set('reveal', state.reveal);
@@ -20,16 +42,112 @@ function appendFilterParams(params, filters) {
   return params;
 }
 
+var CANONICAL_ESCAPE_HEX = { '25': true, '2F': true, '5C': true };
+
+function rejectBadPathScalars(text) {
+  var index;
+  var code;
+  var next;
+  for (index = 0; index < text.length; index += 1) {
+    code = text.charCodeAt(index);
+    if (code === 0 || code === 0x7F) {
+      throw new Error('Invalid canonical path.');
+    }
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      next = text.charCodeAt(index + 1);
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) {
+        throw new Error('Invalid canonical path.');
+      }
+      index += 1;
+      continue;
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) {
+      throw new Error('Invalid canonical path.');
+    }
+  }
+}
+
+function isDrivePrefix(segment) {
+  return segment.length === 2
+    && segment.charAt(1) === ':'
+    && /[A-Za-z]/.test(segment.charAt(0));
+}
+
+function encodeCanonicalSegment(logical) {
+  if (logical === '' || logical === '.' || logical === '..') {
+    throw new Error('Invalid canonical path.');
+  }
+  rejectBadPathScalars(logical);
+  return logical.replace(/%/g, '%25').replace(/\//g, '%2F').replace(/\\/g, '%5C');
+}
+
+function decodeCanonicalSegment(encoded) {
+  if (encoded === '' || encoded === '.' || encoded === '..') {
+    throw new Error('Invalid canonical path.');
+  }
+  rejectBadPathScalars(encoded);
+  var decoded = '';
+  var index = 0;
+  while (index < encoded.length) {
+    if (encoded.charAt(index) !== '%') {
+      decoded += encoded.charAt(index);
+      index += 1;
+      continue;
+    }
+    var token = encoded.slice(index + 1, index + 3);
+    if (!CANONICAL_ESCAPE_HEX[token]) {
+      throw new Error('Invalid canonical path.');
+    }
+    decoded += token === '25' ? '%' : token === '2F' ? '/' : '\\';
+    index += 3;
+  }
+  if (decoded === '' || decoded === '.' || decoded === '..') {
+    throw new Error('Invalid canonical path.');
+  }
+  rejectBadPathScalars(decoded);
+  if (encodeCanonicalSegment(decoded) !== encoded) {
+    throw new Error('Invalid canonical path.');
+  }
+  return decoded;
+}
+
+function canonicalizeHttpEscapes(value) {
+  if (value.indexOf('\\') >= 0) {
+    throw new Error('Invalid canonical path.');
+  }
+  var rewritten = '';
+  var index = 0;
+  while (index < value.length) {
+    if (value.charAt(index) !== '%') {
+      rewritten += value.charAt(index);
+      index += 1;
+      continue;
+    }
+    var token = value.slice(index + 1, index + 3);
+    if (!/^[0-9A-Fa-f]{2}$/.test(token) || !CANONICAL_ESCAPE_HEX[token.toUpperCase()]) {
+      throw new Error('Invalid canonical path.');
+    }
+    rewritten += '%' + token.toUpperCase();
+    index += 3;
+  }
+  return rewritten;
+}
+
 export function normalizeBrowsePath(rawPath) {
   if (!rawPath) return '';
-  var normalized = String(rawPath).replace(/\\/g, '/');
-  var parts = normalized.split('/').filter(function (part) {
-    return part && part !== '.';
-  });
-  if (parts.some(function (part) { return part === '..'; })) {
-    throw new Error('Parent path segments are not allowed.');
+  var canonical = canonicalizeHttpEscapes(String(rawPath));
+  if (
+    canonical.charAt(0) === '/'
+    || canonical.charAt(canonical.length - 1) === '/'
+    || canonical.indexOf('//') >= 0
+  ) {
+    throw new Error('Invalid canonical path.');
   }
-  return parts.join('/');
+  var logical = canonical.split('/').map(decodeCanonicalSegment);
+  if (logical.length && isDrivePrefix(logical[0])) {
+    throw new Error('Invalid canonical path.');
+  }
+  return canonical;
 }
 
 export function normalizeSortKey(sortKey) {

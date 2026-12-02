@@ -4,7 +4,6 @@ import json as _json
 import ipaddress
 import mimetypes
 from pathlib import Path
-import posixpath
 import tempfile
 import time
 from http import HTTPStatus
@@ -18,7 +17,20 @@ from .formatting import display_date, file_type, human_size, status_class
 from .music import MUSIC_ENDPOINT_PREFIX, handle_music_get
 from .namekeys import filename_compare_key
 from .photo_map_cache import normalize_cache_path
-from .paths import clean_rel_path, remote_target, safe_join_local
+from .paths import (
+    AmbiguousPathError,
+    ResolutionStatus,
+    UnsupportedPathError,
+    canonical_basename,
+    canonical_path,
+    child_canonical_path,
+    clean_rel_path,
+    logical_segments,
+    parent_canonical_path,
+    remote_target,
+    safe_join_local,
+)
+from .windows_names import resolve_local_source
 from .services import REMOTE_UNKNOWN_LISTING_SOURCES, DropboxBrowser, diff_label
 from .streaming import (
     RangeNotSatisfiable,
@@ -399,31 +411,36 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if size is not None:
                     return rel_path, int(size)
 
-        parent = posixpath.dirname(rel_path)
-        name = posixpath.basename(rel_path)
+        parent = parent_canonical_path(rel_path)
+        name = canonical_basename(rel_path)
         normalized_name = filename_compare_key(name)
-        normalized_match: dict | None = None
+        exact_matches: list[dict] = []
+        key_matches: list[dict] = []
         listing = self.app._list_entries_with_state(parent)
         for entry in listing.entries:
             if not entry.get("remote") or entry.get("is_dir"):
                 continue
             entry_name = entry.get("name")
+            if not isinstance(entry_name, str):
+                continue
             if entry_name == name:
-                size = entry.get("remote_size")
-                if size is None:
-                    break
-                return (posixpath.join(parent, entry_name) if parent else entry_name, int(size))
-            if (
-                normalized_match is None
-                and isinstance(entry_name, str)
-                and filename_compare_key(entry_name) == normalized_name
-            ):
-                normalized_match = entry
-        if normalized_match is not None:
-            size = normalized_match.get("remote_size")
-            entry_name = normalized_match.get("name")
+                exact_matches.append(entry)
+            elif filename_compare_key(entry_name) == normalized_name:
+                key_matches.append(entry)
+        chosen: dict | None = None
+        if len(exact_matches) > 1:
+            raise AmbiguousPathError("Remote file match is ambiguous.")
+        if len(exact_matches) == 1:
+            chosen = exact_matches[0]
+        elif len(key_matches) > 1:
+            raise AmbiguousPathError("Remote file match is ambiguous.")
+        elif len(key_matches) == 1:
+            chosen = key_matches[0]
+        if chosen is not None:
+            size = chosen.get("remote_size")
+            entry_name = chosen.get("name")
             if isinstance(entry_name, str) and size is not None:
-                return (posixpath.join(parent, entry_name) if parent else entry_name, int(size))
+                return (child_canonical_path(parent, entry_name), int(size))
         # A failed live listing can come back as local-only or stale rows.
         # Those rows do not prove the remote file is absent.
         if listing.source in REMOTE_UNKNOWN_LISTING_SOURCES or listing.stale:
@@ -459,13 +476,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         source = params.get("source", ["remote"])[0]
         video_session_id = params.get("video_session_id", [""])[0].strip() or None
         tagged_request = source != "local" and video_session_id is not None
-        name = Path(rel_path).name
+        name = canonical_basename(rel_path)
         content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
         disposition = "inline" if inline else "attachment"
 
         if source == "local" and self.app.local_root:
-            local_file = self.app.local_display_path(rel_path) or safe_join_local(self.app.local_root, rel_path)
-            if not local_file.is_file():
+            local_source = resolve_local_source(self.app.local_root, rel_path)
+            local_file = local_source.physical_path if isinstance(local_source.physical_path, Path) else None
+            if local_source.status == ResolutionStatus.UNSUPPORTED or local_file is None and local_source.status != ResolutionStatus.MISSING:
+                raise UnsupportedPathError("Path cannot be represented as a local file name.")
+            if local_source.status == ResolutionStatus.MISSING or local_file is None or not local_file.is_file():
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.")
             file_size = local_file.stat().st_size
             try:
@@ -743,11 +763,9 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _browse_breadcrumb_items(self, rel_path: str) -> list[dict[str, str]]:
         items = [{"name": "Dropbox", "path": "", "href": "/"}]
-        current = ""
-        for part in rel_path.split("/"):
-            if not part:
-                continue
-            current = posixpath.join(current, part) if current else part
+        segments = logical_segments(rel_path) if rel_path else []
+        for index, part in enumerate(segments, start=1):
+            current = canonical_path(segments[:index])
             items.append({
                 "name": part,
                 "path": current,
@@ -764,7 +782,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         folder_cache_map: dict[str, object] | None,
     ) -> dict[str, object]:
         name = str(row["name"])
-        child_path = posixpath.join(rel_path, name) if rel_path else name
+        child_path = child_canonical_path(rel_path, name)
         is_dir = bool(row["is_dir"])
         status = str(row.get("status_label") or ("Both" if row["remote"] and row["local"] else "Dropbox Only" if row["remote"] else "Local Only"))
         type_label = file_type(name, is_dir)
@@ -784,7 +802,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         local_copy_path = None
         if self.app.local_root and row.get("local"):
-            local_copy_path = row.get("local_path") or str(self.app.local_display_path(child_path) or safe_join_local(self.app.local_root, child_path))
+            local_copy_path = row.get("local_path")
+            if not local_copy_path:
+                display_path = self.app.local_display_path(child_path)
+                local_copy_path = str(display_path) if display_path is not None else None
 
         if is_dir:
             cached_folder = (folder_cache_map or {}).get(name) if row.get("remote") else None
@@ -848,8 +869,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             if is_dir
             else row.get("remote_size") or row.get("local_size") or 0
         )
+        ambiguous = bool(row.get("ambiguous"))
+        if ambiguous:
+            sync_directions = []
 
-        return {
+        payload = {
             "id": f'{"folder" if is_dir else "file"}:{child_path}',
             "display_name": name,
             "path": child_path,
@@ -885,10 +909,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             "download_href": download_href,
             "folder_href": folder_href,
             "sync": {
-                "allowed": bool(self.app.local_root and not is_dir and bool(sync_directions)),
+                "allowed": bool(self.app.local_root and not is_dir and not ambiguous and bool(sync_directions)),
                 "directions": sync_directions,
             },
         }
+        if ambiguous:
+            payload["ambiguous"] = True
+        return payload
 
     def serve_browse_listing_endpoint(self, query: str) -> None:
         started = time.perf_counter()
@@ -911,7 +938,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         local_root_prefix = None
         local_root_name = None
         if self.app.local_root:
-            current_local_folder = str(self.app.local_display_path(snapshot.rel_path) or self.app.local_root)
+            display_path = self.app.local_display_path(snapshot.rel_path)
+            current_local_folder = str(display_path) if display_path is not None else None
             local_note = f"Comparing with {self.app.local_root}"
             parent = str(self.app.local_root.parent)
             local_root_name = self.app.local_root.name or str(self.app.local_root)
@@ -930,7 +958,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             for key in ("name", "type", "status", "size", "date")
         }
         pending_metadata_paths = [
-            posixpath.join(snapshot.rel_path, entry["name"]) if snapshot.rel_path else str(entry["name"])
+            child_canonical_path(snapshot.rel_path, str(entry["name"]))
             for entry in snapshot.entries
             if (
                 bool(entry["is_dir"])
@@ -1056,7 +1084,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         serialized_results = [
             dict(
                 self._serialize_browse_row(
-                    posixpath.dirname(str(row["path"])),
+                    parent_canonical_path(str(row["path"])),
                     row,
                     current_folder_cache=None,
                     folder_cache_map=(
@@ -1144,12 +1172,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             params.get("query", [""])[0],
             recursive=True,
         )
-        root_label = posixpath.basename(snapshot.rel_path) if snapshot.rel_path else "Dropbox"
+        root_label = canonical_basename(snapshot.rel_path) or "Dropbox"
         result_serialization_started = time.perf_counter()
         serialized_results = [
             dict(
                 self._serialize_browse_row(
-                    posixpath.dirname(str(row["path"])),
+                    parent_canonical_path(str(row["path"])),
                     row,
                     current_folder_cache=None,
                     folder_cache_map=(
@@ -1292,20 +1320,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
 
-        def _folder_info_rel_path(raw: str) -> str:
-            parts: list[str] = []
-            for part in raw.split("/"):
-                if not part or part == ".":
-                    continue
-                if part == "..":
-                    raise BrowserError(HTTPStatus.BAD_REQUEST, "Parent path segments are not allowed.")
-                parts.append(part)
-            return "/".join(parts)
-
         rel_paths: list[str] = []
         seen_paths: set[str] = set()
         for rel_path_raw in params.get("paths", []):
-            rel_path = _folder_info_rel_path(rel_path_raw)
+            rel_path = clean_rel_path(rel_path_raw)
             if rel_path not in seen_paths:
                 rel_paths.append(rel_path)
                 seen_paths.add(rel_path)
@@ -1926,7 +1944,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise BrowserError(HTTPStatus.FORBIDDEN, "Enable sync to local before downloading delete commands.")
         script, total = self.app.local_only_delete_batch(rel_path, recursive)
         body = script.encode("utf-8-sig")
-        safe_name = (Path(rel_path).name if rel_path else "root") or "root"
+        safe_name = canonical_basename(rel_path) or "root"
         safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in safe_name)
         filename = f"delete-local-only-{safe_name}.bat"
         self.send_response(HTTPStatus.OK)

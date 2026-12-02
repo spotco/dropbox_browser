@@ -1,4 +1,4 @@
-import {playlistAbsolutePathKey} from './playlist-store.js';
+import {logicalBasename, playlistAbsolutePathKey} from './playlist-store.js';
 
 export var RECENT_HISTORY_VERSION = 1;
 export var RECENT_HISTORY_LIMIT = 100;
@@ -26,17 +26,17 @@ function finiteTimestamp(value, fallback) {
 function cloneItem(item) {
   if (!item || typeof item !== 'object') return null;
   var copied = {
-    display_name: String(item.display_name || item.filename || '').trim(),
+    display_name: String(item.display_name || item.filename || ''),
     extension: String(item.extension || ''),
-    filename: String(item.filename || item.display_name || '').trim(),
+    filename: String(item.filename || item.display_name || ''),
     rel_path: String(item.rel_path || ''),
     remote_path: String(item.remote_path || ''),
-    stream_path: String(item.stream_path || item.rel_path || '').trim()
+    stream_path: String(item.stream_path || item.rel_path || '')
   };
   if (!copied.remote_path && copied.stream_path) copied.remote_path = copied.stream_path;
   if (!copied.stream_path && copied.remote_path) copied.stream_path = copied.remote_path;
   if (!copied.rel_path) copied.rel_path = copied.stream_path;
-  if (!copied.display_name) copied.display_name = copied.filename || copied.stream_path.split('/').pop() || '';
+  if (!copied.display_name) copied.display_name = copied.filename || logicalBasename(copied.stream_path) || '';
   if (!copied.filename) copied.filename = copied.display_name;
   if (!copied.remote_path || !playlistAbsolutePathKey(copied)) return null;
   return copied;

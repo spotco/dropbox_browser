@@ -7,6 +7,7 @@ import {
 } from '../browse/virtual-list.js';
 import {
   DEFAULT_PLAYLIST_NAME,
+  canonicalSegmentToLogical,
   parseM3uPlaylistText,
   playlistNameFromFilename,
   playlistAbsolutePathKey
@@ -1948,7 +1949,8 @@ export function initPlaylist(ctx) {
   function dropboxHomeUrl(path) {
     var encoded = String(path || '')
       .split('/')
-      .map(function (segment) { return encodeURIComponent(segment); })
+      .filter(function (segment) { return segment; })
+      .map(function (segment) { return encodeURIComponent(canonicalSegmentToLogical(segment)); })
       .join('/');
     return 'https://www.dropbox.com/home' + (encoded ? '/' + encoded : '');
   }

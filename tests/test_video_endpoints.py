@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from dropbox_browser.config import VideoToolsConfig
 from dropbox_browser.errors import BrowserError
+from dropbox_browser.paths import CanonicalPathError
 from dropbox_browser.video import (
     HLS_MIN_READY_SEGMENTS,
     SUBTITLE_CACHE_VERSION,
@@ -4054,7 +4055,7 @@ class VideoEndpointTests(AppTestCase):
 
     def test_build_subtitle_window_request_normalizes_path_and_shape(self) -> None:
         payload = build_subtitle_window_request(
-            rel_path="Videos//movie.mkv",
+            rel_path="Videos/movie.mkv",
             subtitle_stream_index=4,
             file_size=123,
             window_start_seconds=25.0,
@@ -4072,6 +4073,16 @@ class VideoEndpointTests(AppTestCase):
             "window_end_seconds": 250.0,
             "window_status": "startup",
         })
+        with self.assertRaises(CanonicalPathError):
+            build_subtitle_window_request(
+                rel_path="Videos//movie.mkv",
+                subtitle_stream_index=4,
+                file_size=123,
+                window_start_seconds=25.0,
+                window_duration_seconds=SUBTITLE_WINDOW_DURATION_SECONDS,
+                window_status="startup",
+                media_duration_seconds=250.0,
+            )
 
     def test_build_startup_subtitle_window_request_uses_initial_policy(self) -> None:
         payload = build_startup_subtitle_window_request(

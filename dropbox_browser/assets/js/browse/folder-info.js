@@ -1,3 +1,5 @@
+import {logicalBasename} from './api.js';
+
 export function buildFolderInfoQuery(paths, currentPath) {
   var params = new URLSearchParams();
   (paths || []).forEach(function (path) {
@@ -115,7 +117,7 @@ function applyCurrentResult(info, state) {
   (state.rows || []).forEach(function (stateRow) {
     if (!(stateRow.kind === 'file' && stateRow.remote && stateRow.local)) return;
     var relPath = stateRow.path || '';
-    var name = relPath.split('/').pop();
+    var name = logicalBasename(relPath);
     var statusInfo = info.file_statuses[name];
     if (!statusInfo) return;
     var label = labelForDiff(statusInfo.diff_status);

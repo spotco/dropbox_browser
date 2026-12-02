@@ -417,13 +417,12 @@ class BatchConfirmationTests(AppTestCase):
 
 class PathSafetyTests(AppTestCase):
     def test_clean_rel_path_rejects_parent_backslash_and_encoded_traversal(self) -> None:
-        for raw in ("..", "foo/../bar", "foo\\..\\bar", "%2e%2e", "a/%2e%2e/b", "%2E%2E/%2e%2e/windows"):
+        for raw in ("..", "foo/../bar", "foo\\..\\bar", "%2e%2e", "a/%2e%2e/b", "%2E%2E/%2e%2e/windows", "%2e/%2e"):
             with self.subTest(raw=raw):
                 with self.assertRaises(BrowserError) as ctx:
                     clean_rel_path(raw)
                 self.assertEqual(ctx.exception.status, HTTPStatus.BAD_REQUEST)
-        self.assertEqual(clean_rel_path("%2e/%2e"), "")
-        self.assertEqual(clean_rel_path("100%25"), "100%")
+        self.assertEqual(clean_rel_path("100%25"), "100%25")
         self.assertEqual(clean_rel_path("CON"), "CON")
 
     def test_safe_join_local_rejects_parent_escape_and_symlink_escape(self) -> None:

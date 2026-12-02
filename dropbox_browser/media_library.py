@@ -5,14 +5,21 @@ Music and video library endpoints both use ``build_recursive_library_payload``.
 from __future__ import annotations
 
 import inspect
-import posixpath
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlencode
 
-from .paths import child_remote_path, clean_rel_path, remote_target
+from .paths import (
+    CanonicalPathError,
+    UnsupportedPathError,
+    canonical_basename,
+    canonical_from_remote_path,
+    child_canonical_path,
+    clean_rel_path,
+    remote_target,
+)
 
 FileEnricher = Callable[[dict[str, Any]], dict[str, Any] | None]
 
@@ -46,7 +53,12 @@ class MediaLibrarySnapshotCache:
 
 
 def display_name_for_root(rel_path: str) -> str:
-    return posixpath.basename(rel_path) if rel_path else "Dropbox"
+    if not rel_path:
+        return "Dropbox"
+    try:
+        return canonical_basename(rel_path) or "Dropbox"
+    except CanonicalPathError:
+        return "Dropbox"
 
 
 def is_supported_media(name: str, supported_extensions: Sequence[str]) -> bool:
@@ -117,17 +129,29 @@ def _accepts_keyword(function: Callable[..., Any], name: str) -> bool:
     )
 
 
-def _remote_rel_path(remote_root: str, remote_path: str) -> str:
-    remote_root = remote_root.rstrip("/")
-    if remote_path == remote_root:
-        return ""
-    if remote_root.endswith(":"):
-        prefix = remote_root
-    else:
-        prefix = remote_root.rstrip("/") + "/"
-    if remote_path.startswith(prefix):
-        return remote_path[len(prefix):].lstrip("/")
-    return ""
+def _canonical_stream_path(remote_root: str, remote_path: str) -> str | None:
+    """Return the canonical path for an rclone target, or None when it cannot be addressed."""
+    if not isinstance(remote_path, str) or not remote_path:
+        return None
+    canonical = canonical_from_remote_path(remote_root, remote_path)
+    if not canonical:
+        return None
+    try:
+        remote_target(remote_root, canonical)
+    except (CanonicalPathError, UnsupportedPathError):
+        return None
+    return canonical
+
+
+def _library_relative_path(stream_path: str, root_rel_path: str, name: str) -> str:
+    if not root_rel_path:
+        return stream_path
+    if stream_path == root_rel_path:
+        return child_canonical_path("", name)
+    prefix = root_rel_path + "/"
+    if stream_path.startswith(prefix):
+        return stream_path[len(prefix):]
+    return stream_path
 
 
 def _direct_files(folder_data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -156,19 +180,18 @@ def _media_from_direct_file(
         return None
     if not is_supported_media(name, supported_extensions):
         return None
-    stream_path = _remote_rel_path(app.remote, remote_path)
+    stream_path = _canonical_stream_path(app.remote, remote_path)
     if not stream_path:
         return None
-    if root_rel_path and stream_path.startswith(root_rel_path.rstrip("/") + "/"):
-        rel_path = stream_path[len(root_rel_path.rstrip("/") + "/"):]
-    elif stream_path == root_rel_path:
-        rel_path = name
-    else:
-        rel_path = stream_path
+    rel_path = _library_relative_path(stream_path, root_rel_path, name)
+    try:
+        exact_remote = remote_target(app.remote, stream_path)
+    except (CanonicalPathError, UnsupportedPathError):
+        return None
     row: dict[str, Any] = {
-        "id": media_file_id(remote_path, id_prefix=id_prefix),
+        "id": media_file_id(exact_remote, id_prefix=id_prefix),
         "parent_id": parent_id,
-        "remote_path": remote_path,
+        "remote_path": exact_remote,
         "stream_path": stream_path,
         "rel_path": rel_path,
         "display_name": name,
@@ -371,32 +394,32 @@ def build_recursive_library_payload(
             "recursive_mtime": folder_data.get("newest_mtime") if folder_data else None,
         }
 
-    def child_remote_path_for_display(parent_rel_path: str, remote_path: str, name: str) -> str:
-        stream_path = _remote_rel_path(app.remote, remote_path)
-        if root_rel_path and stream_path.startswith(root_rel_path.rstrip("/") + "/"):
-            return stream_path[len(root_rel_path.rstrip("/") + "/"):]
-        return child_remote_path(parent_rel_path, name)
-
     def visit_folder(parent_id: str, folder_rel_path: str, folder_remote_path: str, folder_data: dict[str, Any]) -> None:
         nonlocal incomplete_folder_count, traversal_folder_count
+        del folder_rel_path, folder_remote_path
         traversal_folder_count += 1
         append_direct_media(parent_id, folder_data)
         for child_folder in _direct_folders(folder_data):
             name = child_folder.get("name") or child_folder.get("path") or ""
             child_remote = child_folder.get("remote_path") or ""
             child_folder_mtime = child_folder.get("mtime")
-            if (
-                not isinstance(name, str)
-                or not isinstance(child_remote, str)
-                or not name
-                or child_remote in seen_folder_remote_paths
-            ):
+            if not isinstance(name, str) or not isinstance(child_remote, str) or not name:
                 continue
-            item_rel_path = child_remote_path_for_display(folder_rel_path, child_remote, name)
-            item_stream_path = _remote_rel_path(app.remote, child_remote)
-            child_data = _folder_cache_data(app, child_remote, record_lookup)
-            child_status = _folder_cache_status(app, child_remote, record_lookup)
-            seen_folder_remote_paths.add(child_remote)
+            item_stream_path = _canonical_stream_path(app.remote, child_remote)
+            if not item_stream_path:
+                continue
+            try:
+                exact_remote = remote_target(app.remote, item_stream_path)
+            except (CanonicalPathError, UnsupportedPathError):
+                continue
+            if exact_remote in seen_folder_remote_paths:
+                continue
+            item_rel_path = _library_relative_path(item_stream_path, root_rel_path, name)
+            child_data = _folder_cache_data(app, exact_remote, record_lookup)
+            if child_data is None and exact_remote != child_remote:
+                child_data = _folder_cache_data(app, child_remote, record_lookup)
+            child_status = _folder_cache_status(app, exact_remote if child_data else child_remote, record_lookup)
+            seen_folder_remote_paths.add(exact_remote)
             if child_data and not child_data.get("complete"):
                 incomplete_folder_count += 1
             folders.append(
@@ -404,7 +427,7 @@ def build_recursive_library_payload(
                     parent_id,
                     item_rel_path,
                     item_stream_path,
-                    child_remote,
+                    exact_remote,
                     name,
                     child_folder_mtime if isinstance(child_folder_mtime, (int, float)) else None,
                     child_data or None,
@@ -412,7 +435,7 @@ def build_recursive_library_payload(
                 )
             )
             if child_data:
-                visit_folder(folder_id(child_remote), item_rel_path, child_remote, child_data)
+                visit_folder(folder_id(exact_remote), item_rel_path, exact_remote, child_data)
 
     if not root_data.get("complete"):
         incomplete_folder_count += 1

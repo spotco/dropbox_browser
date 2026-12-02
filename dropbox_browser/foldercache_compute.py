@@ -34,7 +34,7 @@ def parse_direct_listing(items: list[dict[str, Any]], remote_path: str) -> Direc
 
     for item in items:
         name = item.get("Name") or item.get("Path") or ""
-        if not name or "/" in name or is_ignored_name(name):
+        if not name or "/" in name or "\\" in name or is_ignored_name(name):
             continue
         remote_children[name] = item
         direct_items.append(dict(item))

@@ -1,3 +1,4 @@
+import {logicalBasename} from './browse/api.js';
 import {initBrowseColumnResizing} from './browse/columns.js';
 import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js';
 
@@ -106,7 +107,7 @@ import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js
   function applyCurrent(info) {
     if (!info || !info.file_statuses) return;
     Object.keys(fileStatusCells).forEach(function (relPath) {
-      var name = relPath.split('/').pop();
+      var name = logicalBasename(relPath);
       var statusInfo = info.file_statuses[name];
       if (statusInfo) {
         var label = labelForDiff(statusInfo.diff_status);

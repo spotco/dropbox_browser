@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 import threading
 
 from .errors import BrowserError
-from .paths import remote_target
+from .paths import canonical_path, logical_segments, remote_target
 from .priorityqueue import PriorityQueue
 from .rclone import is_retryable_dropbox_throttle_error
 from . import syncstate
@@ -363,9 +363,10 @@ class SyncJobManager:
         local_path = Path(job.item["local_path"])
         if not local_path.is_dir():
             raise BrowserError(HTTPStatus.NOT_FOUND, "Local folder not found.")
-        parts = [part for part in job.item["path"].split("/") if part]
-        for index in range(1, len(parts) + 1):
-            self._ensure_remote_mkdir_once(job.op_id, remote_target(self.app.remote, "/".join(parts[:index])))
+        segments = logical_segments(job.item["path"]) if job.item.get("path") else []
+        for index in range(1, len(segments) + 1):
+            prefix = canonical_path(segments[:index])
+            self._ensure_remote_mkdir_once(job.op_id, remote_target(self.app.remote, prefix))
 
     def _ensure_remote_mkdir_once(self, op_id: str, target: str) -> None:
         owner = False

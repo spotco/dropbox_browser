@@ -1,3 +1,4 @@
+import {canonicalSegmentToLogical} from './browse/api.js';
 import {buildFileSearchEndpoint} from './file-search-api.js';
 import {filenameCompareKey} from './filename-compare-key.js';
 import {
@@ -215,7 +216,8 @@ export function dropboxHomeHrefForRow(row) {
   var path = String((row && row.path) || '');
   var encoded = path
     .split('/')
-    .map(function (segment) { return encodeURIComponent(segment); })
+    .filter(function (segment) { return segment; })
+    .map(function (segment) { return encodeURIComponent(canonicalSegmentToLogical(segment)); })
     .join('/');
   return 'https://www.dropbox.com/home' + (encoded ? '/' + encoded : '');
 }

@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from dropbox_browser.errors import BrowserError
 from dropbox_browser.photo_map_cache import (
     MAX_BATCH_ENTRIES,
     PhotoMapCache,
@@ -60,13 +61,15 @@ def post_json(server: TestServer, path: str, payload: dict) -> dict:
 class PhotoMapCacheTests(AppTestCase):
     def test_cache_key_includes_normalized_path_and_listing_identity(self) -> None:
         first = photo_map_cache_key("Camera Uploads/IMG.JPG", 100, 1_700_000_000.0)
-        equivalent = photo_map_cache_key("Camera%20Uploads/IMG.JPG", 100, 1_700_000_000.0)
         changed_size = photo_map_cache_key("Camera Uploads/IMG.JPG", 101, 1_700_000_000.0)
         changed_time = photo_map_cache_key("Camera Uploads/IMG.JPG", 100, 1_700_000_001.0)
+        encoded_percent = photo_map_cache_key("Camera Uploads/100%25.JPG", 100, 1_700_000_000.0)
 
-        self.assertEqual(first, equivalent)
         self.assertNotEqual(first, changed_size)
         self.assertNotEqual(first, changed_time)
+        self.assertNotEqual(first, encoded_percent)
+        with self.assertRaises(BrowserError):
+            photo_map_cache_key("Camera%20Uploads/IMG.JPG", 100, 1_700_000_000.0)
 
     def test_batch_write_replaces_stale_identity_for_same_path(self) -> None:
         cache = PhotoMapCache()

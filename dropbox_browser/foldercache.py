@@ -51,7 +51,8 @@ from .foldercache_compute import parse_direct_listing
 from .listingcache import ListingCacheManager
 from .priorityqueue import PriorityQueue
 from .rclone import RcloneCancelled, RcloneCancelToken, is_directory_not_found_message
-from .windows_names import resolve_matching_local_path
+from .paths import AmbiguousPathError, ResolutionStatus, canonical_from_remote_path
+from .windows_names import resolve_local_source
 from . import workertrace
 
 CACHE_DIR = PROJECT_ROOT / "Cache" / "FolderInfo"
@@ -243,16 +244,7 @@ class FolderCacheManager:
     def _remote_rel_path(self, remote_path: str) -> str | None:
         if not self.remote:
             return None
-        if remote_path == self.remote:
-            return ""
-        if self.remote.endswith(":"):
-            if remote_path.startswith(self.remote):
-                return remote_path[len(self.remote):].lstrip("/")
-            return None
-        prefix = self.remote.rstrip("/") + "/"
-        if remote_path.startswith(prefix):
-            return remote_path[len(prefix):]
-        return None
+        return canonical_from_remote_path(self.remote, remote_path)
 
     def _local_folder_for_remote(self, remote_path: str) -> Path | None:
         if self.local_root is None:
@@ -260,7 +252,13 @@ class FolderCacheManager:
         rel_path = self._remote_rel_path(remote_path)
         if rel_path is None:
             return None
-        return resolve_matching_local_path(self.local_root, rel_path)
+        try:
+            source = resolve_local_source(self.local_root, rel_path)
+        except AmbiguousPathError:
+            return None
+        if source.status in {ResolutionStatus.EXACT, ResolutionStatus.COMPATIBILITY, ResolutionStatus.MISSING} and isinstance(source.physical_path, Path):
+            return source.physical_path
+        return None
 
 
     def get(self, remote_path: str) -> dict | None:

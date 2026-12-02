@@ -2,8 +2,9 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: Phase 0 path contract is on `feature/spotco-cloud-browser`.
-Media startup and seek latency were not measured. Phase 0a is not started.
+Status: M0a.1 canonical path and source identity is complete on `feature/spotco-cloud-browser`.
+M0a.2 and later phases have not started. Media startup and seek latency were not measured.
+Topbar and search-session baseline defects remain unresolved.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -107,18 +108,18 @@ or an independent cleanup campaign. Keep each step small and reviewable.
 
 #### 0a.1 — Canonical path and source identity (very high)
 
-- [ ] Consolidate path normalization, matching, validation and exact local
+- [x] Consolidate path normalization, matching, validation and exact local
   resolution behind the Phase 0 canonical contract; remove redundant call-site
   transformations only after parity is established.
-- [ ] Separate canonical path, comparison key, and exact physical source
+- [x] Separate canonical path, comparison key, and exact physical source
   reference; preserve legacy Windows matching and existing URL/playlist
   behavior. Validate escaping, traversal and collisions without changing
   user filenames. Keep the current pair behind a compatibility boundary;
   introduce registry configuration in Phase 1 rather than twice.
-- [ ] Add/extend focused path unit and HTTP/streaming integration tests for
+- [x] Add/extend focused path unit and HTTP/streaming integration tests for
   each uncovered branch; E2E browse/open/sync complex-name fixtures in the
   existing harness when not already covered.
-- [ ] Gate: names, rclone, web, streaming, diff and file-sync focused suites;
+- [x] Gate: names, rclone, web, streaming, diff and file-sync focused suites;
   existing paths and resolved bytes unchanged except explicit defect fixes.
 
 #### 0a.2 — Folder-cache and background management (very high)

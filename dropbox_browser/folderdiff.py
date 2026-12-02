@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .ignored import is_ignored_name
-from .windows_names import match_dropbox_names_to_local_names
+from .windows_names import match_sibling_names
 
 DIFF_LOADING = "loading"
 DIFF_SYNCED = "synced"
@@ -92,7 +92,15 @@ def compare_direct_children(
             diff_reason = reason
             diff_status = status
 
-    matches = match_dropbox_names_to_local_names(remote_children, local_children)
+    sibling_match = match_sibling_names(remote_children, local_children)
+    if sibling_match.ambiguous:
+        labels: list[str] = []
+        for item in sibling_match.ambiguous:
+            labels.extend(item.remote_names)
+            labels.extend(item.local_names)
+        shown = ", ".join(dict.fromkeys(labels))
+        set_direct_diff(f"Ambiguous name collision: {shown}")
+    matches = sibling_match.matched_names()
     matched_local_names = set(matches.values())
     missing_local = sorted((name for name in remote_children if name not in matches), key=str.casefold)
     missing_remote = sorted((name for name in local_children if name not in matched_local_names), key=str.casefold)

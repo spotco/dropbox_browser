@@ -14,9 +14,9 @@ from typing import Any
 
 from .config import TEMP_DIR, THUMBNAIL_CACHE_DIR, ThumbnailConfig
 from .errors import BrowserError
-from .paths import child_remote_path, clean_rel_path, remote_target, safe_join_local
+from .paths import CanonicalPathError, canonical_basename, child_remote_path, clean_rel_path, remote_target
 from .rclone import RcloneClient
-from .windows_names import resolve_matching_local_path
+from .windows_names import ResolutionStatus, resolve_local_source
 from . import workertrace
 
 
@@ -72,7 +72,14 @@ class ThumbnailResult:
 
 
 def thumbnailable_image_extension(path: str) -> str:
-    return PurePosixPath(path or "").suffix.lower()
+    name = path or ""
+    try:
+        decoded = canonical_basename(name)
+        if decoded:
+            name = decoded
+    except CanonicalPathError:
+        name = PurePosixPath(name).name
+    return PurePosixPath(name).suffix.lower()
 
 
 def is_thumbnailable_image(path: str, is_dir: bool) -> bool:
@@ -317,9 +324,11 @@ class ThumbnailService:
     def _local_descriptor(self, rel_path: str) -> ThumbnailDescriptor | None:
         if self.local_root is None:
             return None
-        safe_join_local(self.local_root, rel_path)
-        local_path = resolve_matching_local_path(self.local_root, rel_path)
-        if not local_path.exists() or not local_path.is_file():
+        source = resolve_local_source(self.local_root, rel_path)
+        local_path = source.physical_path if isinstance(source.physical_path, Path) else None
+        if source.status in {ResolutionStatus.MISSING, ResolutionStatus.UNSUPPORTED} or local_path is None:
+            return None
+        if not local_path.is_file():
             return None
         stat = local_path.stat()
         return _descriptor_from_parts(

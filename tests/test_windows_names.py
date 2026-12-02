@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
 from unittest.mock import patch
 
@@ -152,8 +153,8 @@ class WindowsSafeNameIntegrationTests(IsolatedPathsTestCase):
         return wait_until(_ready, description=f"folder info for {path}")
 
     def test_combined_windows_safe_folder_name_keeps_single_row_link_and_synced_status(self) -> None:
-        remote_name = 'combo <>"\\|?*: <>:"\\|?* cafe Ωß'
-        local_name = 'combo ＜＞＂＼｜？＊_ ＜＞_＂＼｜？＊ cafe Ωß'
+        remote_name = 'combo <>"|?*: <>:"|?* cafe Ωß'
+        local_name = 'combo ＜＞＂｜？＊_ ＜＞_＂｜？＊ cafe Ωß'
         remote_path = f"music/{remote_name}"
         local_root = self.create_local_root({
             f"music/{local_name}/track.txt": b"audio",
@@ -177,6 +178,19 @@ class WindowsSafeNameIntegrationTests(IsolatedPathsTestCase):
         self.assertEqual(folder_rows[0]["status_label"], "Synced")
         self.assertEqual(app.local_display_path(remote_path), local_root / "music" / local_name)
         self.assertEqual(results[remote_path]["diff_status"], "synced")
+
+    def test_literal_backslash_folder_name_fails_closed_on_folder_info(self) -> None:
+        canonical_path = "music/a%5Cb"
+        local_root = self.create_local_root({})
+        rclone = SimulatedRclone({"dropbox:music": [SimulatedLsjsonResponse(items=[])]})
+        app = self._build_app(rclone, local_root=local_root, workers=1)
+        with TestServer(app) as server:
+            with self.assertRaises(HTTPError) as ctx:
+                server.get_json(
+                    "/folder-info?paths=" + quote(canonical_path, safe="") + "&current=" + quote("music", safe="")
+                )
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertNotIn("music/a/b", ctx.exception.read().decode("utf-8"))
 
     def test_rclone_escaped_literal_fullwidth_question_keeps_single_row_and_actual_local_path(self) -> None:
         remote_name = "0287 - U.N.オーエンは彼女なのか？(TO-HOlic mix) - Copy.mp3"

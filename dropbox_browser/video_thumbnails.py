@@ -14,9 +14,9 @@ from typing import Any
 
 from .config import TEMP_DIR, VideoToolsConfig
 from .errors import BrowserError
-from .paths import clean_rel_path, remote_target, safe_join_local
+from .paths import CanonicalPathError, canonical_basename, clean_rel_path, remote_target
 from .rclone import RcloneClient
-from .windows_names import resolve_matching_local_path
+from .windows_names import ResolutionStatus, resolve_local_source
 from . import workertrace
 
 
@@ -61,7 +61,14 @@ class VideoThumbnailResult:
 def is_video_thumbnailable(path: str, is_dir: bool = False) -> bool:
     if is_dir:
         return False
-    return PurePosixPath(path or "").suffix.casefold() in VIDEO_THUMBNAIL_EXTENSIONS
+    name = path or ""
+    try:
+        decoded = canonical_basename(name)
+        if decoded:
+            name = decoded
+    except CanonicalPathError:
+        name = PurePosixPath(name).name
+    return PurePosixPath(name).suffix.casefold() in VIDEO_THUMBNAIL_EXTENSIONS
 
 
 def video_thumbnail_source_for_row(row: dict[str, Any], status_label: str | None = None) -> str | None:
@@ -187,9 +194,11 @@ class VideoThumbnailService:
     def _local_descriptor(self, rel_path: str) -> VideoThumbnailDescriptor | None:
         if self.local_root is None:
             return None
-        safe_join_local(self.local_root, rel_path)
-        local_path = resolve_matching_local_path(self.local_root, rel_path)
-        if not local_path.exists() or not local_path.is_file():
+        source = resolve_local_source(self.local_root, rel_path)
+        local_path = source.physical_path if isinstance(source.physical_path, Path) else None
+        if source.status in {ResolutionStatus.MISSING, ResolutionStatus.UNSUPPORTED} or local_path is None:
+            return None
+        if not local_path.is_file():
             return None
         stat = local_path.stat()
         return self._descriptor("local", rel_path, local_path, stat.st_size, stat.st_mtime)

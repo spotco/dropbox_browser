@@ -89,3 +89,24 @@ test("computeHoverPreviewPosition centers on the pointer and clamps into the vie
     {left: 402, top: 292},
   );
 });
+
+test("readPathFromHref does not decode canonical percent escapes a second time", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/image-hover-preview.js");
+
+  assert.equal(
+    mod.readPathFromHref("/file?path=Music%2F100%2525.jpg&source=remote", "http://127.0.0.1:8000/"),
+    "Music/100%25.jpg",
+  );
+  assert.equal(
+    mod.isPreviewableImageHref("/file?path=Music%2F100%2525.jpg&source=remote", "http://127.0.0.1:8000/"),
+    true,
+  );
+  assert.equal(
+    mod.readPathFromHref("/file?path=notes.txt%252Ejpg&source=remote", "http://127.0.0.1:8000/"),
+    "notes.txt%2Ejpg",
+  );
+  assert.equal(
+    mod.isPreviewableImageHref("/file?path=notes.txt%252Ejpg&source=remote", "http://127.0.0.1:8000/"),
+    false,
+  );
+});

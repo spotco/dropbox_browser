@@ -8,11 +8,53 @@ async function importModuleFromWorkspace(relativePath) {
   return import(pathToFileURL(absolutePath).href);
 }
 
-test("normalizeBrowsePath matches server path cleanup assumptions", async () => {
+test("normalizeBrowsePath accepts canonical spelling and rejects malformed paths", async () => {
   const browseApi = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/api.js");
 
-  assert.equal(browseApi.normalizeBrowsePath("music\\albums/./disc 1"), "music/albums/disc 1");
-  assert.throws(() => browseApi.normalizeBrowsePath("../music"), /Parent path segments/);
+  assert.equal(browseApi.normalizeBrowsePath(""), "");
+  assert.equal(browseApi.normalizeBrowsePath("Music/Album"), "Music/Album");
+  assert.equal(browseApi.normalizeBrowsePath("Music/100%25.txt"), "Music/100%25.txt");
+  assert.equal(browseApi.normalizeBrowsePath("Music/%2541.txt"), "Music/%2541.txt");
+  assert.equal(browseApi.normalizeBrowsePath("a%2Fb"), "a%2Fb");
+  assert.equal(browseApi.normalizeBrowsePath("a%5Cb"), "a%5Cb");
+  assert.equal(browseApi.normalizeBrowsePath("a%2fb/b%5cc"), "a%2Fb/b%5Cc");
+  assert.equal(browseApi.normalizeBrowsePath("Music/song.mp3 "), "Music/song.mp3 ");
+  assert.equal(browseApi.normalizeBrowsePath("  song.mp3"), "  song.mp3");
+  assert.equal(browseApi.normalizeBrowsePath("track: live"), "track: live");
+  assert.equal(browseApi.normalizeBrowsePath("C:foo"), "C:foo");
+  assert.equal(browseApi.normalizeBrowsePath("\u97f3\u697d/\u{1F3B5}"), "\u97f3\u697d/\u{1F3B5}");
+  assert.equal(browseApi.canonicalSegmentToLogical("100%25"), "100%");
+  assert.equal(browseApi.canonicalSegmentToLogical("%2541"), "%41");
+  assert.equal(browseApi.canonicalSegmentToLogical("%2525"), "%25");
+  assert.equal(browseApi.canonicalSegmentToLogical("%2F"), "/");
+  assert.equal(browseApi.canonicalSegmentToLogical("%5C"), "\\");
+  assert.equal(browseApi.logicalBasename("Music/100%25.txt"), "100%.txt");
+  assert.equal(browseApi.logicalBasename("Music/%2541.txt"), "%41.txt");
+
+  for (const rejected of [
+    "music\\albums",
+    "/Music",
+    "Music/",
+    "Music//Album",
+    "Music/./Album",
+    "..",
+    "Music/../Album",
+    ".",
+    "C:",
+    "c:",
+    "C:/Windows",
+    "100%",
+    "%41",
+    "%2e",
+    "%2e/%2e",
+    "%",
+    "100%2",
+    "a%",
+    "a/\u0000",
+    "a/\u007f",
+  ]) {
+    assert.throws(() => browseApi.normalizeBrowsePath(rejected), /Invalid canonical path/, rejected);
+  }
 });
 
 test("buildBrowseListingEndpoint emits canonical browse query params", async () => {
@@ -25,6 +67,10 @@ test("buildBrowseListingEndpoint emits canonical browse query params", async () 
   assert.equal(
     browseApi.buildBrowseListingEndpoint({ path: "", sort: "bogus", dir: "sideways", refresh: false }),
     "/browse/endpoints/listing",
+  );
+  assert.equal(
+    browseApi.buildBrowseListingEndpoint({ path: "Music/100%25.txt" }),
+    "/browse/endpoints/listing?path=Music%2F100%2525.txt",
   );
 });
 
@@ -94,6 +140,17 @@ test("readBrowseLocation ignores legacy sort state in URL search", async () => {
     {
       path: "Music/Album",
       reveal: "Music/Album/Track.m4a",
+      sort: "name",
+      dir: "asc",
+      refresh: false,
+      filters: { query: "", kind: "all", status: "all", type: "all" },
+    },
+  );
+  assert.deepEqual(
+    navigation.readBrowseLocation("?path=Music%2F100%2525.txt"),
+    {
+      path: "Music/100%25.txt",
+      reveal: "",
       sort: "name",
       dir: "asc",
       refresh: false,

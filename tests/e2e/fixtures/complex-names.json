@@ -1,0 +1,12 @@
+{
+  "entries": [
+    {"path": "100%.txt", "type": "file", "content": "REMOTE-PERCENT"},
+    {"path": "%41.txt", "type": "file", "content": "REMOTE-PERCENT41"},
+    {"path": "café.txt", "type": "file", "content": "REMOTE-CAFE"},
+    {"path": "CON", "type": "dir"},
+    {"path": "track: live", "type": "dir"}
+  ],
+  "local_files": [
+    {"path": "100%.txt", "content": "LOCAL-PERCENT!"}
+  ]
+}
