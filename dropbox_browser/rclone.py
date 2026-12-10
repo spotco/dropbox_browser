@@ -31,12 +31,16 @@ class RcloneCancelToken:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cancelled = False
+        self._cancel_event = threading.Event()
         self._process: subprocess.Popen[bytes] | None = None
 
     @property
     def cancelled(self) -> bool:
         with self._lock:
             return self._cancelled
+
+    def wait(self, timeout: float) -> bool:
+        return self._cancel_event.wait(timeout)
 
     def attach(self, process: subprocess.Popen[bytes]) -> bool:
         with self._lock:
@@ -51,6 +55,7 @@ class RcloneCancelToken:
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
+            self._cancel_event.set()
             process = self._process
         if process is not None and process.poll() is None:
             try:
@@ -151,14 +156,27 @@ def write_retry_policy_from_config(config: dict[str, Any] | None = None) -> Rclo
     )
 
 
-_RETRYABLE_DROPBOX_THROTTLE_MARKERS = (
+_RETRYABLE_PROVIDER_THROTTLE_MARKERS = (
     "too_many_write_operations",
     "too many write operations",
     "too_many_requests",
-    "rate limit",
     "too many requests",
+    "rate limit",
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "http 429",
+    "status 429",
+    "429 too many",
     "please retry",
 )
+
+_NON_RETRYABLE_QUOTA_MARKERS = (
+    "storagequotaexceeded",
+    "insufficient_space",
+    "insufficient space",
+)
+
+_RETRYABLE_DROPBOX_THROTTLE_MARKERS = _RETRYABLE_PROVIDER_THROTTLE_MARKERS
 
 
 def _looks_like_rclone_remote(value: str) -> bool:
@@ -179,15 +197,37 @@ def _is_local_upload(source: str | Path, destination: str | Path) -> bool:
     return not _is_remote_target(source) and _is_remote_target(destination)
 
 
-def is_retryable_dropbox_throttle_message(message: str) -> bool:
+def _is_remote_to_remote(source: str | Path, destination: str | Path) -> bool:
+    return _is_remote_target(source) and _is_remote_target(destination)
+
+
+def is_retryable_provider_throttle_message(message: str) -> bool:
     normalized = (message or "").strip().casefold()
     if not normalized:
         return False
-    return any(marker in normalized for marker in _RETRYABLE_DROPBOX_THROTTLE_MARKERS)
+    if any(marker in normalized for marker in _NON_RETRYABLE_QUOTA_MARKERS):
+        return False
+    return any(marker in normalized for marker in _RETRYABLE_PROVIDER_THROTTLE_MARKERS)
+
+
+def is_retryable_provider_throttle_error(exc: BaseException) -> bool:
+    if isinstance(exc, BrowserError) and exc.status in {
+        HTTPStatus.BAD_REQUEST,
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.CONFLICT,
+        HTTPStatus.NOT_IMPLEMENTED,
+    }:
+        return False
+    return is_retryable_provider_throttle_message(str(exc))
+
+
+def is_retryable_dropbox_throttle_message(message: str) -> bool:
+    return is_retryable_provider_throttle_message(message)
 
 
 def is_retryable_dropbox_throttle_error(exc: BaseException) -> bool:
-    return is_retryable_dropbox_throttle_message(str(exc))
+    return is_retryable_provider_throttle_error(exc)
 
 
 def is_directory_not_found_message(message: str) -> bool:
@@ -345,6 +385,23 @@ class RcloneClient:
                 except OSError:
                     pass
 
+    def _wait_retry_sleep(self, sleep_seconds: float, cancel_token: RcloneCancelToken | None) -> bool:
+        if sleep_seconds <= 0:
+            return self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled)
+        deadline = time.monotonic() + sleep_seconds
+        while True:
+            if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            step = min(0.05, remaining)
+            if cancel_token is not None:
+                if cancel_token.wait(step):
+                    return True
+            elif self._shutdown_event.wait(step):
+                return True
+
     def _run_with_retry(
         self,
         cmd: list[str],
@@ -354,24 +411,29 @@ class RcloneClient:
         started_at: float,
         before_attempt: Callable[[], None] | None = None,
         open_input: Callable[[], Any] | None = None,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> tuple[subprocess.CompletedProcess[bytes], int]:
         attempts = max(1, policy.max_attempts)
         command_text = shlex.join(cmd)
         last_timeout = 0.0
         last_stderr = b""
         for attempt in range(1, attempts + 1):
-            if self._shutdown_event.is_set():
+            if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
                 raise RcloneCancelled()
             sleep_seconds = policy.sleep_before_attempt(attempt)
-            if sleep_seconds > 0 and self._shutdown_event.wait(sleep_seconds):
+            if sleep_seconds > 0 and self._wait_retry_sleep(sleep_seconds, cancel_token):
                 raise RcloneCancelled()
             timeout = policy.timeout_for_attempt(attempt, size_bytes)
             if attempt > 1:
                 self._log_retry_event(
                     f"[retry attempt={attempt}/{attempts} timeout={timeout:.2f}s size={size_bytes or 0}B] {command_text}"
                 )
+            if cancel_token is not None and cancel_token.cancelled:
+                raise RcloneCancelled()
             if before_attempt is not None:
                 before_attempt()
+            if cancel_token is not None and cancel_token.cancelled:
+                raise RcloneCancelled()
             opened_handle: Any | None = None
             attempt_input = input_file
             if open_input is not None:
@@ -389,9 +451,14 @@ class RcloneClient:
                     stderr=subprocess.PIPE,
                 )
                 self._track_process(process)
+                if cancel_token is not None and not cancel_token.attach(process):
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
                 try:
                     stdout, stderr = process.communicate(timeout=timeout)
-                    if self._shutdown_event.is_set():
+                    if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
                         raise RcloneCancelled()
                 except subprocess.TimeoutExpired:
                     last_timeout = timeout
@@ -403,6 +470,8 @@ class RcloneClient:
                         stdout, stderr = process.communicate()
                     except Exception:
                         stderr = b""
+                    if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
+                        raise RcloneCancelled()
                     last_stderr = stderr or b""
                     next_timeout = policy.timeout_for_attempt(attempt + 1, size_bytes) if attempt < attempts else 0.0
                     if attempt < attempts:
@@ -420,7 +489,17 @@ class RcloneClient:
                         attempts,
                     )
                 finally:
+                    if cancel_token is not None:
+                        cancel_token.detach(process)
                     self._untrack_process(process)
+                    if (
+                        (self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled))
+                        and process.poll() is None
+                    ):
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
                 return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr), attempt
             finally:
                 if opened_handle is not None:
@@ -482,9 +561,7 @@ class RcloneClient:
         t0 = time.monotonic()
         attempt_count = 1
         try:
-            if cancel_token is not None:
-                result = self._run_cancelable(cmd, input_file, cancel_token)
-            elif retry_policy is not None:
+            if retry_policy is not None:
                 result, attempt_count = self._run_with_retry(
                     cmd,
                     input_file,
@@ -493,7 +570,10 @@ class RcloneClient:
                     t0,
                     before_attempt=before_attempt,
                     open_input=open_input,
+                    cancel_token=cancel_token,
                 )
+            elif cancel_token is not None:
+                result = self._run_cancelable(cmd, input_file, cancel_token)
             else:
                 result = subprocess.run(
                     cmd,
@@ -594,6 +674,8 @@ class RcloneClient:
         size_bytes: int | None = None,
         *,
         before_attempt: Callable[[], None] | None = None,
+        ignore_times: bool = False,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> None:
         if _is_local_upload(source, destination):
             source_path = Path(str(source))
@@ -622,24 +704,37 @@ class RcloneClient:
                 size_bytes=upload_size,
                 before_attempt=before_attempt,
                 open_input=_open_upload_handle,
+                cancel_token=cancel_token,
             )
             if proc.returncode != 0:
                 message = proc.stderr.decode("utf-8", "replace").strip() or "File sync failed."
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
             return
-        args = ["copyto", "--", str(source), str(destination)]
+        force_ignore_times = bool(ignore_times) or _is_remote_to_remote(source, destination)
+        args = ["copyto"]
+        if force_ignore_times:
+            args.append("--ignore-times")
+        args += ["--", str(source), str(destination)]
         proc = self.run(
             *args,
             retry_policy=self.write_retry_policy,
             size_bytes=size_bytes,
             before_attempt=before_attempt,
+            cancel_token=cancel_token,
         )
         if proc.returncode != 0:
             message = proc.stderr.decode("utf-8", "replace").strip() or "File sync failed."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
 
-    def mkdir(self, target: str) -> None:
-        proc = self.run("mkdir", "--", target, retry_policy=self.write_retry_policy, size_bytes=0)
+    def mkdir(self, target: str, *, cancel_token: RcloneCancelToken | None = None) -> None:
+        proc = self.run(
+            "mkdir",
+            "--",
+            target,
+            retry_policy=self.write_retry_policy,
+            size_bytes=0,
+            cancel_token=cancel_token,
+        )
         if proc.returncode != 0:
             message = proc.stderr.decode("utf-8", "replace").strip() or "Folder sync failed."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)

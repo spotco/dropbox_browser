@@ -59,6 +59,63 @@ After a successful copy, affected listing and folder-cache parents are
 invalidated. The UI can then refresh metadata and status without relying on a
 stale snapshot.
 
+## Generalized explicit any-to-any sync (Phase 4)
+
+In addition to the preserved legacy `local_to_dropbox` / `dropbox_to_local`
+and `local_to_dropbox_all` / `dropbox_only_to_local_all` actions, sync supports
+explicit any-to-any single-file and recursive multi-target copy across any
+configured readable source backend and one or more distinct writable
+destination backends (including all six Local/Dropbox/GDrive directions and
+arbitrary configured backend instances):
+
+- **Explicit binding & capabilities**: callers pass `source_backend=<id>` and
+  one or more distinct `dest_backend=<id>` (or `dest_backends=<csv>`). Self-copy
+  and overlapping roots are rejected (`400`); unreadable sources and
+  non-writable destinations are rejected (`403`). No implicit fallback to local
+  or another cloud is ever used as a sync source.
+- **Per-destination write gates**: every destination requires its explicit
+  registry-driven gate (`enable_write_<backend_id>=1`, plus legacy
+  `enable_to_local=1` / `enable_write_dropbox=1` compatibility). All gates
+  default off in the UI and are re-verified on the server (`403` when off).
+- **Symmetric overwrite confirmation & no-delete**: matching files (under the
+  `name_type_size` policy) are skipped; missing files/folders are created;
+  differing files in every direction (including remote-to-local) require
+  explicit confirmation. Destination-only items are never deleted.
+  - Generalized `POST /sync` returns `409` (`code: "overwrite_confirmation_required"`)
+    with a one-use expiring bound `confirm_token` and target plan whenever any
+    destination would be overwritten; confirming with `confirm_token` atomically
+    consumes the token and live-revalidates before queuing.
+  - Generalized `POST /sync-batch-plan` (`action=copy_all`) scans source and
+    every destination live (resolving unknown/stale/error states before
+    planning), stores an immutable `GeneralizedSyncPlanSnapshot` under a
+    one-use expiring `plan_token`, and `POST /sync-batch` consumes the token
+    and live-revalidates all affected parents before queuing.
+- **Case sensitivity, collisions, and unsupported items**: `case_sensitive=True`
+  backends (such as Google Drive) use exact matching; `case_sensitive=False`
+  backends (Dropbox) and local roots enforce `filename_compare_key` collision
+  checks and fail closed on colliding source siblings. Duplicate remote
+  siblings, file/folder type conflicts, provider native documents/shortcuts
+  (`Size < 0` or Google native MIME types), and local symlinks/reparse points
+  fail closed before writes.
+- **Cross-cloud transfers & execution guards**: `local -> remote` uses
+  `rclone rcat --size N`, `remote -> local` uses `rclone copyto` (with
+  `--ignore-times` on overwrites), `remote -> remote` uses
+  `rclone copyto --ignore-times` directly without full local disk staging, and
+  `local -> local` uses atomic temp-file copy + `os.replace`. Every write
+  attempt (attempt 1 and retries) re-runs `before_attempt` live source/dest
+  and local confinement/reparse guards.
+- **Concurrency, retries, cancellation, and invalidation**: single-file jobs
+  retain priority over batch jobs; each destination target runs independently
+  with per-target progress and errors in `/sync-status`; remote ancestor
+  `mkdir` creation is serialized manager-wide per `(dest_backend, target)` to
+  prevent duplicate folders on `allows_duplicate_names=True` backends; provider
+  throttle retries apply to all remote writes; `POST /sync-cancel` cancels
+  active/queued operations cleanly while explicit jobs survive page navigation.
+  Completion or cancellation invalidates every touched `(dest_backend, ancestor)`
+  listing/folder cache (plus paired diff-cache entries when local is mutated),
+  and the browser refreshes in place only when still viewing the original
+  folder and backend.
+
 ## rclone operations
 
 `RcloneClient` owns all subprocess invocation:

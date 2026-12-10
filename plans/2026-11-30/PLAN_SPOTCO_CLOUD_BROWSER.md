@@ -33,8 +33,8 @@ refactor commits separable from intentional product behavior changes.
   identity and batch planning); full existing-functionality regression gate.
 - [x] M1 — Backend registry, source resolution and request identity.
 - [x] M2 — Independent hierarchy caches, comparison and demand scheduling.
-- [ ] M3 — Scalable merged browse/status/backend/sync UI.
-- [ ] M4 — Generalized copy-only sync and batch operations.
+- [x] M3 — Scalable merged browse/status/backend/sync UI.
+- [x] M4 — Generalized copy-only sync and batch operations.
 - [ ] M5 — All media/search/Photo Map/playlist functionality on all initial backends.
 - [ ] M6 — Shared media artifact identity and cache migration.
 - [ ] M7 — Full regression, live provider validation, docs and release readiness.
@@ -370,25 +370,27 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 ### Phase 4 — Generalized sync
 
-- [ ] Extend the Phase 0a separated sync planner/executor to replace pair-specific
+- [x] Extend the Phase 0a separated sync planner/executor to replace pair-specific
   plans, jobs, progress and gate contracts with explicit source + destination
   IDs and canonical/exact source refs. Keep safe snapshot reuse/revalidation.
-- [ ] Support all six directions among Local/Dropbox/GDrive and arbitrary
+- [x] Support all six directions among Local/Dropbox/GDrive and arbitrary
   configured writable pairs; validate gates on server, not just UI.
-- [ ] Keep single-file and recursive batch confirmation/revalidation, same
+- [x] Keep single-file and recursive batch confirmation/revalidation, same
   source per target, skip matches, copy differing/missing, no deletions.
   Explicitly test and communicate the approved symmetric overwrite semantics
   (including differing remote→local batch files); no implicit legacy action
   broadening without the new explicit confirmation contract.
-- [ ] Block unknown/ambiguous/type-conflict/unsupported paths before write;
+- [x] Block unknown/ambiguous/type-conflict/unsupported paths before write;
   handle directory creation and provider encoding consistently.
-- [ ] Verify rclone transfer/overwrite behavior including cross-cloud copies
+- [x] Verify rclone transfer/overwrite behavior including cross-cloud copies
   without complete local staging; generalize provider throttle/retry policy.
-- [ ] Preserve bounded concurrency, single-file priority, independent
+  (Note: live real-provider cloud writes remain `NOT-EVALUATED`; simulated
+  multi-remote & `fake_rclone` verification covers transfer/overwrite/encoding.)
+- [x] Preserve bounded concurrency, single-file priority, independent
   destination failures and per-target progress; explicit jobs survive navigation.
-- [ ] Invalidate target ancestor listings, comparison revisions and artifact
+- [x] Invalidate target ancestor listings, comparison revisions and artifact
   identities; refresh UI in place; preserve review-only delete script.
-- [ ] Gate: sync routes/jobs/refresh tests, multi-target confirmation/cancel,
+- [x] Gate: sync routes/jobs/refresh tests, multi-target confirmation/cancel,
   gates and no-delete assertions, all directions and partial failures.
 
 ### Phase 5 — Feature parity and shared playlists

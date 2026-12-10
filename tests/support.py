@@ -170,13 +170,20 @@ class SimulatedRclone:
             destination = args[-1]
             self._record_call(destination, args, cancelable=cancel_token is not None)
             self._record_progress_snapshot()
-            source_path = Path(source)
-            destination_path = Path(destination)
-            if source_path.exists():
-                self.cat_data[destination] = source_path.read_bytes()
-            elif source in self.cat_data:
-                destination_path.parent.mkdir(parents=True, exist_ok=True)
-                destination_path.write_bytes(self.cat_data[source])
+            dest_is_remote = ":" in destination and not (len(destination) > 1 and destination[1] == ":" and destination[0].isalpha())
+            source_is_remote = ":" in source and not (len(source) > 1 and source[1] == ":" and source[0].isalpha())
+            if source_is_remote and dest_is_remote:
+                if source in self.cat_data:
+                    self.cat_data[destination] = self.cat_data[source]
+            elif not source_is_remote and dest_is_remote:
+                source_path = Path(source)
+                if source_path.exists():
+                    self.cat_data[destination] = source_path.read_bytes()
+            elif source_is_remote and not dest_is_remote:
+                if source in self.cat_data:
+                    destination_path = Path(destination)
+                    destination_path.parent.mkdir(parents=True, exist_ok=True)
+                    destination_path.write_bytes(self.cat_data[source])
             return CompletedProcess(list(args), 0, b"", b"")
         if args[0] == "rcat":
             if input_file is None:
@@ -241,13 +248,19 @@ class SimulatedRclone:
         size_bytes: int | None = None,
         *,
         before_attempt: Any = None,
+        ignore_times: bool = False,
+        cancel_token: Any | None = None,
     ) -> None:
         if callable(before_attempt):
             before_attempt()
-        self.run("copyto", "--", str(source), str(destination))
+        args = ["copyto"]
+        if ignore_times:
+            args.append("--ignore-times")
+        args += ["--", str(source), str(destination)]
+        self.run(*args, cancel_token=cancel_token)
 
-    def mkdir(self, target: str) -> None:
-        self.run("mkdir", "--", target)
+    def mkdir(self, target: str, *, cancel_token: Any | None = None) -> None:
+        self.run("mkdir", "--", target, cancel_token=cancel_token)
 
     def open_cat(self, target: str, offset: int | None = None, count: int | None = None) -> SimulatedCatProcess:
         if target not in self.cat_data:

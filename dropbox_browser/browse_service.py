@@ -71,7 +71,7 @@ def remote_siblings(items: list[dict[str, Any]], *, include_ignored: bool = Fals
     siblings: dict[str, list[dict[str, Any]]] = {}
     for item in items:
         name = item.get("Name") or item.get("Path") or ""
-        if name and "/" not in name and (include_ignored or not is_ignored_name(name)):
+        if name and "/" not in name and "\\" not in name and (include_ignored or not is_ignored_name(name)):
             siblings.setdefault(name, []).append(item)
     return siblings
 

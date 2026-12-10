@@ -178,9 +178,10 @@ endpoint root.
 | Method | Path | Body/parameters | Result |
 | --- | --- | --- | --- |
 | `POST` | `/local-file` | Query `path`, `path_schema`, and `enable_write_dropbox=1`. The body is raw bytes, up to 8 MiB, with `Content-Length`. | `200` after an atomic replace under the local Dropbox folder. This does not call rclone. |
-| `POST` | `/sync` | `path`, `path_schema`, `kind=file`, `direction=local_to_dropbox` or `dropbox_to_local`, plus the matching explicit enable flag | `202` with an operation `id`. |
-| `POST` | `/sync-batch-plan` | `path`, `path_schema`, `action`, `recursive=1`, and the matching enable flag | `202` with a plan-operation `id`; poll `/sync-status`. |
-| `POST` | `/sync-batch` | Same selection, plus a confirmed `plan_token` | `202` with operation `id` and total count. |
+| `POST` | `/sync` | Legacy `direction=local_to_dropbox\|dropbox_to_local` or generalized `source_backend=<id>` + repeatable `dest_backend=<id>` (`dest_backends=<csv>`), `path`, `path_schema=2`, `kind=file`, per-destination write gates, optional bound `confirm_token`. | `202` with operation `id` (or `409` JSON with `code="overwrite_confirmation_required"`, `confirm_token`, and `plan`). |
+| `POST` | `/sync-batch-plan` | Legacy `action` or generalized `action=copy_all`, `source_backend`, `dest_backend(s)`, `path`, `path_schema=2`, `recursive=0\|1`, optional `kind=folder\|file`, and per-destination write gates. | `202` with plan-operation `id`; poll `/sync-status`. |
+| `POST` | `/sync-batch` | Same selection plus confirmed one-use `plan_token`. | `202` with operation `id` and `total`. |
+| `POST` | `/sync-cancel` | Form `id=<op_id>`. | `200` JSON `{"id": ..., "cancelled": true\|false}`. |
 | `POST` | `/local-only-delete-bat` | `path`, `path_schema`, optional `recursive=1`, and `enable_to_local=1` | Downloads a UTF-8-BOM `.bat`; the server does not execute it. |
 | `POST` | `/refresh-cache` | `path`, `path_schema`, optional `recursive=1` | `202` with invalidated paths; the client reloads the listing. |
 | `POST` | `/client-log` | Form fields including `subsystem`, `level`, `message`, and JSON `details` | `200` with whether the event was accepted. |

@@ -32,7 +32,13 @@ from .paths import (
     remote_target,
     safe_join_local,
 )
-from .rclone import is_directory_not_found_message
+from .rclone import RcloneCancelToken, is_directory_not_found_message
+from .sync_generalized import (
+    GeneralizedSyncEngine,
+    GeneralizedSyncOp,
+    GeneralizedSyncPlanSnapshot,
+    StoredGeneralizedPlan,
+)
 from .windows_names import (
     decode_rclone_literal_escapes,
     decode_rclone_literal_escapes_path,
@@ -210,6 +216,7 @@ class SyncService:
         self.app = app
         self._batch_plan_lock = threading.Lock()
         self._batch_plans: dict[str, StoredBatchPlan] = {}
+        self.generalized = GeneralizedSyncEngine(app)
 
     def _planning_lsjson(
         self,
@@ -1434,7 +1441,24 @@ class SyncService:
         before_attempt()
         copy_fn(source, destination, size_bytes=size_bytes)
 
-    def execute_sync_operation(self, kind: str, item: dict[str, Any], *, attempt: int = 1) -> None:
+    def execute_sync_operation(
+        self,
+        kind: str,
+        item: dict[str, Any],
+        *,
+        attempt: int = 1,
+        cancel_token: RcloneCancelToken | None = None,
+        ensure_remote_mkdir: Any = None,
+    ) -> None:
+        if kind in {"dir_copy", "file_copy"}:
+            self.generalized.execute_operation(
+                kind,
+                item,
+                attempt=attempt,
+                cancel_token=cancel_token,
+                ensure_remote_mkdir=ensure_remote_mkdir,
+            )
+            return
         rel_path = str(item.get("path") or "")
         local_path = self.verify_execution_local_path(Path(item["local_path"]), rel_path)
         remote_path = str(item["remote_path"])
@@ -1522,6 +1546,88 @@ class SyncService:
             self.verify_execution_local_path(local_path, rel_path)
         else:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported sync direction.")
+
+    def start_generalized_batch_plan(
+        self,
+        rel_path: str,
+        source_backend_id: str,
+        dest_backend_ids: list[str] | tuple[str, ...],
+        *,
+        recursive: bool = False,
+        kind: str = "folder",
+    ) -> str:
+        # Validate endpoints synchronously before spawning the background planner.
+        self.generalized.validate_endpoints(source_backend_id, dest_backend_ids)
+        dest_list = tuple(dest_backend_ids)
+        label = f"sync plan {source_backend_id} -> {', '.join(dest_list)}: {rel_path or '/'}"
+        op_id = syncstate.start(label)
+        syncstate.update(
+            op_id,
+            percent=0,
+            current=0,
+            total=0,
+            message="Batch planning",
+            command=f"Preparing live scan for {rel_path or '/'}",
+        )
+
+        def run_plan() -> None:
+            try:
+                snapshot = self.generalized.build_batch_plan_snapshot(
+                    rel_path,
+                    source_backend_id,
+                    dest_list,
+                    recursive=recursive,
+                    kind=kind,
+                    status_id=op_id,
+                )
+                token = self.generalized.store_plan(snapshot)
+                public_plan = snapshot.to_public_dict(self.app.backend_registry)
+                syncstate.update(op_id, plan=public_plan, plan_token=token, total=snapshot.total, command="")
+                syncstate.complete(op_id, "Batch plan complete")
+            except Exception as exc:
+                syncstate.fail(op_id, str(exc))
+
+        thread = threading.Thread(target=run_plan, daemon=True, name="sync-generalized-plan")
+        thread.start()
+        return op_id
+
+    def invalidate_sync_targets(self, touched: set[tuple[str, str]] | list[tuple[str, str]]) -> None:
+        """Invalidate listing, ancestor, and diff caches for every touched ``(backend_id, parent_rel)``."""
+        registry = getattr(self.app, "backend_registry", None)
+        if registry is None:
+            self.invalidate_sync_parents({parent for _, parent in touched})
+            return
+        local_adapter = registry.local_backend
+        local_touched_parents: set[str] = set()
+        seen_backend_ancestors: set[tuple[str, str]] = set()
+        for backend_id, parent in touched:
+            normalized = parent or ""
+            if not registry.has(backend_id):
+                continue
+            adapter = registry.get(backend_id)
+            segments = logical_segments(normalized) if normalized else []
+            for index in range(len(segments), -1, -1):
+                ancestor = canonical_path(segments[:index])
+                pair = (adapter.backend_id, ancestor)
+                if pair in seen_backend_ancestors:
+                    continue
+                seen_backend_ancestors.add(pair)
+                self.app.invalidate_backend_cache(
+                    adapter.backend_id,
+                    ancestor,
+                    recursive=False,
+                    include_ancestors=False,
+                )
+            if local_adapter is not None and adapter.backend_id == local_adapter.backend_id:
+                local_touched_parents.add(normalized)
+        # When local is mutated (e.g. gdrive -> local), paired folder-cache diff
+        # status records on other backends (such as default dropbox) also become stale.
+        if local_touched_parents and getattr(self.app, "folder_cache", None) is not None:
+            for other in registry.backends:
+                if other.is_local:
+                    continue
+                for parent in local_touched_parents:
+                    self.app.invalidate_folder_metadata(parent, backend_id=other.backend_id)
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         default_adapter = (

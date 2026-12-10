@@ -501,16 +501,20 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/refresh-cache":
                 if query_params:
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
+            elif parsed.path in {"/sync", "/sync-batch-plan", "/sync-batch", "/sync-cancel"}:
+                pass
             else:
                 self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
             if parsed.path == "/sync":
-                self.handle_sync()
+                self.handle_sync(query_params)
             elif parsed.path == "/local-file":
                 self.handle_local_file()
             elif parsed.path == "/sync-batch-plan":
-                self.handle_sync_batch_plan()
+                self.handle_sync_batch_plan(query_params)
             elif parsed.path == "/sync-batch":
-                self.handle_sync_batch()
+                self.handle_sync_batch(query_params)
+            elif parsed.path == "/sync-cancel":
+                self.handle_sync_cancel()
             elif parsed.path == "/local-only-delete-bat":
                 self.handle_local_only_delete_bat()
             elif parsed.path == "/refresh-cache":
@@ -525,7 +529,20 @@ class RequestHandler(BaseHTTPRequestHandler):
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         except BrowserError as exc:
             self._drain_unread_request_body()
-            self.render_error(exc.status, exc.message)
+            if isinstance(exc.details, dict) and exc.details.get("json_error"):
+                payload = {"error": exc.message}
+                for key, value in exc.details.items():
+                    if key != "json_error":
+                        payload[key] = value
+                body = _json.dumps(payload).encode("utf-8")
+                self.send_response(exc.status)
+                self.send_header("Content-Type", "application/json")
+                self._send_no_store_headers()
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.render_error(exc.status, exc.message)
         except Exception as exc:
             self._drain_unread_request_body()
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
@@ -2600,8 +2617,159 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def handle_sync(self) -> None:
-        params = self._read_form()
+    @staticmethod
+    def _single_form_value(params: dict[str, list[str]], key: str, *, json_error: bool = False) -> str:
+        values = params.get(key)
+        if not values:
+            return ""
+        if len(values) > 1:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                f"Repeated {key!r} parameter is not allowed.",
+                {"json_error": json_error, "code": "repeated_param"} if json_error else None,
+            )
+        return values[0]
+
+    @staticmethod
+    def _is_generalized_sync_request(params: dict[str, list[str]]) -> bool:
+        return bool(
+            params.get("source_backend")
+            or params.get("dest_backend")
+            or params.get("dest_backends")
+            or params.get("confirm_token")
+            or (params.get("action") and params["action"][0] == "copy_all")
+        )
+
+    def _parse_generalized_sync_request(
+        self,
+        params: dict[str, list[str]],
+        query_params: dict[str, list[str]] | None = None,
+    ) -> tuple[str, tuple[str, ...]]:
+        if params.get("direction") or params.get("backend") or (query_params and query_params.get("backend")):
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                "Cannot mix legacy direction/backend parameters with generalized source_backend/dest_backend.",
+                {"json_error": True, "code": "mixed_sync_params"},
+            )
+        source_id = self._single_form_value(params, "source_backend", json_error=True).strip()
+        if not source_id:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                "source_backend is required.",
+                {"json_error": True, "code": "missing_source_backend"},
+            )
+        dest_ids: list[str] = []
+        for raw in params.get("dest_backend", []):
+            item = raw.strip()
+            if item:
+                dest_ids.append(item)
+        for raw_csv in params.get("dest_backends", []):
+            for part in raw_csv.split(","):
+                item = part.strip()
+                if item:
+                    dest_ids.append(item)
+        if not dest_ids:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                "At least one destination backend is required.",
+                {"json_error": True, "code": "missing_dest_backend"},
+            )
+        try:
+            source_adapter, dest_adapters = self.app.generalized_sync.validate_endpoints(source_id, dest_ids)
+        except BrowserError as exc:
+            details = dict(exc.details) if isinstance(exc.details, dict) else {}
+            details["json_error"] = True
+            raise BrowserError(exc.status, exc.message, details) from exc
+
+        registry = self.app.backend_registry
+        for dest in dest_adapters:
+            gate_key = f"enable_write_{dest.backend_id}"
+            enabled = params.get(gate_key, [""])[0] == "1"
+            if not enabled and dest.is_local and dest.backend_id == registry.local_backend_id:
+                enabled = params.get("enable_to_local", [""])[0] == "1"
+            if not enabled and dest.backend_id == "dropbox":
+                enabled = params.get("enable_write_dropbox", [""])[0] == "1"
+            if not enabled:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Enable write to {dest.label} before starting a copy.",
+                    {"json_error": True, "code": "write_gate_disabled", "backend": dest.backend_id},
+                )
+        return source_adapter.backend_id, tuple(d.backend_id for d in dest_adapters)
+
+    def _send_json_response(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+        body = _json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self._send_no_store_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_sync(self, query_params: dict[str, list[str]] | None = None) -> None:
+        params = self._read_form(skip_backend_guard=True)
+        if self._is_generalized_sync_request(params):
+            source_id, dest_ids = self._parse_generalized_sync_request(params, query_params)
+            kind = self._single_form_value(params, "kind", json_error=True) or "file"
+            if kind != "file":
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Single sync endpoint only supports files.",
+                    {"json_error": True, "code": "invalid_kind"},
+                )
+            try:
+                rel_path = http_path_param(params, remote=None)
+                confirm_token = self._single_form_value(params, "confirm_token", json_error=True).strip()
+                if confirm_token:
+                    snapshot = self.app.generalized_sync.consume_plan(
+                        confirm_token,
+                        rel_path=rel_path,
+                        action="copy_file",
+                        recursive=False,
+                        source_backend_id=source_id,
+                        dest_backend_ids=dest_ids,
+                    )
+                    operations = self.app.generalized_sync.revalidate_plan(snapshot)
+                else:
+                    snapshot = self.app.generalized_sync.build_single_file_plan(rel_path, source_id, dest_ids)
+                    if snapshot.overwrite_count > 0:
+                        token = self.app.generalized_sync.store_plan(snapshot)
+                        raise BrowserError(
+                            HTTPStatus.CONFLICT,
+                            "Overwrite confirmation required before replacing existing file(s).",
+                            {
+                                "json_error": True,
+                                "code": "overwrite_confirmation_required",
+                                "confirm_token": token,
+                                "plan": snapshot.to_public_dict(self.app.backend_registry),
+                            },
+                        )
+                    operations = [(op.kind, op.to_dict()) for op in snapshot.operations]
+            except BrowserError as exc:
+                details = dict(exc.details) if isinstance(exc.details, dict) else {}
+                details["json_error"] = True
+                raise BrowserError(exc.status, exc.message, details) from exc
+
+            label = f"copy {source_id} -> {', '.join(dest_ids)}: {rel_path or '/'}"
+            op_id = self.sync_jobs.submit(
+                label,
+                operations,
+                batch=False,
+                success_message="Sync complete",
+            )
+            self._send_json_response(
+                HTTPStatus.ACCEPTED,
+                {
+                    "id": op_id,
+                    "total": len(operations),
+                    "skipped_matches": snapshot.skipped_matches,
+                },
+            )
+            return
+
+        if query_params:
+            self._enforce_legacy_route_backend_access(query_params, operation="/sync")
+        self._enforce_legacy_route_backend_access(params, operation="/sync")
         rel_path = http_path_param(params, remote=self.app.remote)
         direction = params.get("direction", [""])[0]
         kind = params.get("kind", [""])[0]
@@ -2624,24 +2792,23 @@ class RequestHandler(BaseHTTPRequestHandler):
             batch=False,
             success_message="Sync complete",
         )
-        body = _json.dumps({"id": op_id}).encode("utf-8")
-        self.send_response(HTTPStatus.ACCEPTED)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.ACCEPTED, {"id": op_id})
 
     def _read_form(
         self,
         *,
         allow_local_default: bool = False,
         allow_any_readable_backend: bool = False,
+        skip_backend_guard: bool = False,
     ) -> dict[str, list[str]]:
         length = int(self.headers.get("Content-Length") or "0")
+        if length < 0 or length > 1024 * 1024:
+            raise BrowserError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Form request body is too large.")
         raw = self.rfile.read(length) if length > 0 else b""
         self._request_body_consumed = True
         params = parse_qs(raw.decode("utf-8") if raw else "", keep_blank_values=True)
+        if skip_backend_guard:
+            return params
         op = urlparse(self.path).path
         if allow_any_readable_backend:
             self._resolve_browse_backend_access(params, operation=op)
@@ -2663,23 +2830,100 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported batch sync action.")
 
-    def handle_sync_batch_plan(self) -> None:
-        params = self._read_form()
+    def handle_sync_batch_plan(self, query_params: dict[str, list[str]] | None = None) -> None:
+        params = self._read_form(skip_backend_guard=True)
+        if self._is_generalized_sync_request(params):
+            source_id, dest_ids = self._parse_generalized_sync_request(params, query_params)
+            action = self._single_form_value(params, "action", json_error=True) or "copy_all"
+            if action != "copy_all":
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Unsupported generalized batch sync action.",
+                    {"json_error": True, "code": "invalid_action"},
+                )
+            kind = self._single_form_value(params, "kind", json_error=True) or "folder"
+            recursive = self._single_form_value(params, "recursive", json_error=True) == "1"
+            try:
+                rel_path = http_path_param(params, remote=None)
+                op_id = self.app.start_generalized_batch_plan(
+                    rel_path,
+                    source_id,
+                    dest_ids,
+                    recursive=recursive,
+                    kind=kind,
+                )
+            except BrowserError as exc:
+                details = dict(exc.details) if isinstance(exc.details, dict) else {}
+                details["json_error"] = True
+                raise BrowserError(exc.status, exc.message, details) from exc
+            self._send_json_response(HTTPStatus.ACCEPTED, {"id": op_id})
+            return
+
+        if query_params:
+            self._enforce_legacy_route_backend_access(query_params, operation="/sync-batch-plan")
+        self._enforce_legacy_route_backend_access(params, operation="/sync-batch-plan")
         rel_path = http_path_param(params, remote=self.app.remote)
         action = params.get("action", [""])[0]
         recursive = params.get("recursive", [""])[0] == "1"
         self._validate_batch_gate(action, params)
         op_id = self.app.start_batch_plan(rel_path, action, recursive)
-        body = _json.dumps({"id": op_id}).encode("utf-8")
-        self.send_response(HTTPStatus.ACCEPTED)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.ACCEPTED, {"id": op_id})
 
-    def handle_sync_batch(self) -> None:
-        params = self._read_form()
+    def handle_sync_batch(self, query_params: dict[str, list[str]] | None = None) -> None:
+        params = self._read_form(skip_backend_guard=True)
+        if self._is_generalized_sync_request(params):
+            source_id, dest_ids = self._parse_generalized_sync_request(params, query_params)
+            action = self._single_form_value(params, "action", json_error=True) or "copy_all"
+            if action != "copy_all":
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Unsupported generalized batch sync action.",
+                    {"json_error": True, "code": "invalid_action"},
+                )
+            kind = self._single_form_value(params, "kind", json_error=True) or "folder"
+            if kind not in {"folder", "file"}:
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Unsupported generalized batch sync kind.",
+                    {"json_error": True, "code": "invalid_kind"},
+                )
+            recursive = self._single_form_value(params, "recursive", json_error=True) == "1"
+            plan_token = self._single_form_value(params, "plan_token", json_error=True).strip()
+            if not plan_token:
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Batch plan token is required.",
+                    {"json_error": True, "code": "missing_plan_token"},
+                )
+            expected_action = "copy_file" if kind == "file" else action
+            try:
+                rel_path = http_path_param(params, remote=None)
+                snapshot = self.app.generalized_sync.consume_plan(
+                    plan_token,
+                    rel_path=rel_path,
+                    action=expected_action,
+                    recursive=recursive,
+                    source_backend_id=source_id,
+                    dest_backend_ids=dest_ids,
+                )
+                operations = self.app.generalized_sync.revalidate_plan(snapshot)
+            except BrowserError as exc:
+                details = dict(exc.details) if isinstance(exc.details, dict) else {}
+                details["json_error"] = True
+                raise BrowserError(exc.status, exc.message, details) from exc
+            label = f"copy {source_id} -> {', '.join(dest_ids)}: {rel_path or '/'}"
+            op_id = self.sync_jobs.submit(
+                label,
+                operations,
+                batch=(snapshot.kind != "file"),
+                success_message="Batch sync complete" if snapshot.kind != "file" else "Sync complete",
+            )
+            self._send_json_response(HTTPStatus.ACCEPTED, {"id": op_id, "total": snapshot.total})
+            return
+
+        if query_params:
+            self._enforce_legacy_route_backend_access(query_params, operation="/sync-batch")
+        self._enforce_legacy_route_backend_access(params, operation="/sync-batch")
         rel_path = http_path_param(params, remote=self.app.remote)
         action = params.get("action", [""])[0]
         recursive = params.get("recursive", [""])[0] == "1"
@@ -2696,13 +2940,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             batch=True,
             success_message="Batch sync complete",
         )
-        body = _json.dumps({"id": op_id, "total": snapshot.total}).encode("utf-8")
-        self.send_response(HTTPStatus.ACCEPTED)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.ACCEPTED, {"id": op_id, "total": snapshot.total})
+
+    def handle_sync_cancel(self) -> None:
+        params = self._read_form(skip_backend_guard=True)
+        op_id = self._single_form_value(params, "id", json_error=True).strip()
+        if not op_id:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                "Sync operation id is required.",
+                {"json_error": True, "code": "missing_op_id"},
+            )
+        cancelled = bool(self.sync_jobs.cancel(op_id))
+        self._send_json_response(HTTPStatus.OK, {"id": op_id, "cancelled": cancelled})
 
     def handle_local_only_delete_bat(self) -> None:
         params = self._read_form()

@@ -235,6 +235,8 @@ class FakeRemoteState:
 
     def mkdir(self, remote_path: str) -> None:
         remote_key, rel_path = self._split_target(remote_path)
+        if remote_key in self.remote_errors:
+            raise RuntimeError(self.remote_errors[remote_key])
         if rel_path:
             self._ensure_parent_dirs(rel_path, remote_key=remote_key)
             self.remotes.setdefault(remote_key, {})[rel_path] = {"type": "dir", "mod_time": DEFAULT_MOD_TIME}
@@ -242,6 +244,18 @@ class FakeRemoteState:
     def copyto(self, source: str, destination: str) -> None:
         dest_is_remote = _is_remote_target(destination)
         source_is_remote = _is_remote_target(source)
+        if source_is_remote and dest_is_remote:
+            data = self.cat(source)
+            remote_key, rel_path = self._split_target(destination)
+            if remote_key in self.remote_errors:
+                raise RuntimeError(self.remote_errors[remote_key])
+            self._ensure_parent_dirs(rel_path, remote_key=remote_key)
+            self.remotes.setdefault(remote_key, {})[rel_path] = {
+                "type": "file",
+                "content": data,
+                "mod_time": DEFAULT_MOD_TIME,
+            }
+            return
         if source_is_remote and not dest_is_remote:
             target = Path(destination)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +265,8 @@ class FakeRemoteState:
             source_path = Path(source)
             data = source_path.read_bytes()
             remote_key, rel_path = self._split_target(destination)
+            if remote_key in self.remote_errors:
+                raise RuntimeError(self.remote_errors[remote_key])
             self._ensure_parent_dirs(rel_path, remote_key=remote_key)
             self.remotes.setdefault(remote_key, {})[rel_path] = {
                 "type": "file",
@@ -264,6 +280,8 @@ class FakeRemoteState:
         if not _is_remote_target(destination):
             raise SystemExit(f"Unsupported fake rcat destination: {destination!r}")
         remote_key, rel_path = self._split_target(destination)
+        if remote_key in self.remote_errors:
+            raise RuntimeError(self.remote_errors[remote_key])
         self._ensure_parent_dirs(rel_path, remote_key=remote_key)
         self.remotes.setdefault(remote_key, {})[rel_path] = {
             "type": "file",
@@ -345,11 +363,45 @@ def _consume_lsjson_fault(target: str) -> str | None:
     return _with_faults_lock(consume)
 
 
+def _with_state_lock(callback):
+    state_path = _state_path()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_name(state_path.name + ".lock")
+    deadline = time.monotonic() + 10.0
+    fd = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out acquiring fake_rclone state lock")
+            time.sleep(0.01)
+    try:
+        return callback()
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+
 def _load_state() -> FakeRemoteState:
     state_path = _state_path()
     if state_path.exists():
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
-        return FakeRemoteState(payload)
+        last_exc: Exception | None = None
+        for _ in range(25):
+            try:
+                text = state_path.read_text(encoding="utf-8")
+                if text.strip():
+                    return FakeRemoteState(json.loads(text))
+            except (OSError, ValueError) as exc:
+                last_exc = exc
+            time.sleep(0.02)
+        if last_exc is not None:
+            raise last_exc
     payload = json.loads(_fixture_path().read_text(encoding="utf-8"))
     state = FakeRemoteState(payload)
     _save_state(state)
@@ -359,7 +411,16 @@ def _load_state() -> FakeRemoteState:
 def _save_state(state: FakeRemoteState) -> None:
     state_path = _state_path()
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state.to_json(), indent=2), encoding="utf-8")
+    tmp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(state.to_json(), indent=2), encoding="utf-8")
+    for attempt in range(25):
+        try:
+            os.replace(tmp_path, state_path)
+            return
+        except PermissionError:
+            if attempt == 24:
+                raise
+            time.sleep(0.02)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -436,22 +497,33 @@ def main(argv: list[str] | None = None) -> int:
     if command == "copyto":
         source = rest[-2]
         destination = rest[-1]
-        state.copyto(source, destination)
-        _save_state(state)
+        def _do_copyto() -> None:
+            locked_state = _load_state()
+            locked_state.copyto(source, destination)
+            _save_state(locked_state)
+        _with_state_lock(_do_copyto)
         if _is_remote_target(destination):
             _arm_faults_after_write()
         return 0
 
     if command == "rcat":
         destination = rest[-1]
-        state.rcat(destination, sys.stdin.buffer.read())
-        _save_state(state)
+        data = sys.stdin.buffer.read()
+        def _do_rcat() -> None:
+            locked_state = _load_state()
+            locked_state.rcat(destination, data)
+            _save_state(locked_state)
+        _with_state_lock(_do_rcat)
         _arm_faults_after_write()
         return 0
 
     if command == "mkdir":
-        state.mkdir(rest[-1])
-        _save_state(state)
+        target = rest[-1]
+        def _do_mkdir() -> None:
+            locked_state = _load_state()
+            locked_state.mkdir(target)
+            _save_state(locked_state)
+        _with_state_lock(_do_mkdir)
         return 0
 
     raise SystemExit(f"Unsupported fake rclone command: {command!r}")

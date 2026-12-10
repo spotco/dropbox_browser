@@ -1,0 +1,48 @@
+{
+  "backends_config": {
+    "DefaultBackend": "dropbox",
+    "Backends": {
+      "local": {
+        "Type": "local",
+        "Label": "Local",
+        "ShortLabel": "L",
+        "Root": "__LOCAL_ROOT__",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "dropbox": {
+        "Type": "rclone",
+        "Label": "Dropbox",
+        "ShortLabel": "D",
+        "Root": "dropbox:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "gdrive": {
+        "Type": "rclone",
+        "Label": "GDrive",
+        "ShortLabel": "G",
+        "Root": "gdrive:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      }
+    }
+  },
+  "local_files": [
+    {"path": "shared-diff.txt", "content": "old-local"},
+    {"path": "local-keep.txt", "content": "never-delete-local"}
+  ],
+  "remotes": {
+    "dropbox:": {
+      "entries": [
+        {"path": "cross-cloud.txt", "type": "file", "content": "dropbox-to-gdrive-exact-bytes"},
+        {"path": "shared-diff.txt", "type": "file", "content": "dropbox-new-content-longer"},
+        {"path": "FolderA", "type": "dir"},
+        {"path": "FolderA/nested.txt", "type": "file", "content": "nested-dropbox-bytes"}
+      ]
+    },
+    "gdrive:": {
+      "entries": [
+        {"path": "shared-diff.txt", "type": "file", "content": "gdrive-v1-short"},
+        {"path": "gdrive-keep.txt", "type": "file", "content": "never-delete-gdrive"}
+      ]
+    }
+  }
+}

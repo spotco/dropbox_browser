@@ -464,23 +464,8 @@ def _render_backend_controls_html(
 
 def _render_sync_toggles_html(app: Any, public_backends: dict[str, Any]) -> str:
     backends = public_backends.get("backends") or []
-    default_id = str(public_backends.get("default_backend") or "dropbox")
     local_id = public_backends.get("local_backend")
     writable = [item for item in backends if _backend_is_writable(item)]
-    if not writable and not getattr(app, "local_root", None):
-        return ""
-    if len(writable) <= 2 and getattr(app, "local_root", None) and default_id == "dropbox":
-        return (
-            '<div class="sync-toggles" role="group" aria-label="Sync permissions">'
-            '<span class="sync-toggles-caption" aria-hidden="true">Sync</span>'
-            '<label class="sync-toggle sync-toggle-local" title="Enable sync to local">'
-            '<input type="checkbox" id="enable-to-local" data-write-gate-backend="local" aria-label="Enable sync to local">'
-            '<span class="sync-toggle-text" aria-hidden="true">To local</span></label>'
-            '<label class="sync-toggle sync-toggle-dropbox" title="Enable sync to Dropbox">'
-            '<input type="checkbox" id="enable-write-dropbox" data-write-gate-backend="dropbox" aria-label="Enable sync to Dropbox">'
-            '<span class="sync-toggle-text" aria-hidden="true">To Dropbox</span></label>'
-            "</div>"
-        )
     if not writable:
         return ""
 
@@ -499,7 +484,7 @@ def _render_sync_toggles_html(app: Any, public_backends: dict[str, Any]) -> str:
             else (" sync-toggle-dropbox" if bid == "dropbox" else " sync-toggle-remote")
         )
         text = "To local" if is_local else f"To {display}"
-        title = f"Enable sync to {display}"
+        title = "Enable sync to local" if is_local else f"Enable sync to {display}"
         return (
             f'<label class="sync-toggle{extra_class}" title="{html.escape(title, quote=True)}">'
             f'<input type="checkbox" id="{html.escape(input_id, quote=True)}" '
@@ -530,6 +515,40 @@ def _render_sync_toggles_html(app: Any, public_backends: dict[str, Any]) -> str:
         )
     parts.append("</div>")
     return "".join(parts)
+
+
+def _render_generalized_batch_sync_html(public_backends: dict[str, Any], active_backend_id: str) -> str:
+    backends = public_backends.get("backends") or []
+    readable = [item for item in backends if _backend_is_readable(item)]
+    writable = [item for item in backends if _backend_is_writable(item)]
+    if len(backends) < 2 or not readable or not writable:
+        return ""
+    source_options = "".join(
+        f'<option value="{html.escape(str(item.get("id") or ""), quote=True)}"'
+        f'{" selected" if str(item.get("id") or "") == active_backend_id else ""}>'
+        f'{html.escape(_backend_display_label(item))}</option>'
+        for item in readable
+    )
+    dest_checks = "".join(
+        f'<label class="gen-batch-dest-option" data-gen-dest-row="{html.escape(str(item.get("id") or ""), quote=True)}">'
+        f'<input type="checkbox" class="gen-batch-dest-checkbox" value="{html.escape(str(item.get("id") or ""), quote=True)}"> '
+        f'<span>{html.escape(_backend_display_label(item))}</span></label>'
+        for item in writable
+    )
+    return (
+        '<div class="gen-batch-sync" data-gen-batch-sync>'
+        '<button type="button" id="gen-batch-sync-toggle" class="gen-batch-sync-toggle" '
+        'aria-expanded="false" aria-controls="gen-batch-sync-menu">Sync Folder &#9662;</button>'
+        '<div id="gen-batch-sync-menu" class="gen-batch-sync-menu hidden" role="dialog" '
+        'aria-label="Sync current folder" hidden>'
+        '<label class="gen-batch-field">Source '
+        f'<select id="gen-batch-source">{source_options}</select></label>'
+        '<fieldset class="gen-batch-dests"><legend>Destinations</legend>'
+        f'{dest_checks}</fieldset>'
+        '<div class="gen-batch-actions">'
+        '<button type="button" id="gen-batch-sync-plan-btn" class="batch-sync-gen">Plan Folder Sync</button>'
+        '</div></div></div>'
+    )
 
 
 def page_html(
@@ -581,7 +600,9 @@ def page_html(
         client_render=client_render,
     )
     sync_toggles = _render_sync_toggles_html(app, public_backends)
-    if app.local_root:
+    gen_batch_html = _render_generalized_batch_sync_html(public_backends, effective_backend_id)
+    has_legacy_pair = bool(app.local_root) and default_backend_id == "dropbox"
+    if has_legacy_pair:
         topbar_actions = (
             '<div class="topbar-actions">'
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
@@ -592,13 +613,23 @@ def page_html(
             '<button type="button" class="batch-sync batch-to-dropbox" data-batch-action="local_to_dropbox_all">Sync All Local to Dropbox</button>'
             '<button type="button" class="batch-sync batch-to-local batch-delete-command" data-batch-action="download_local_only_delete_bat">DL .bat file to delete all local-only files</button>'
             '<button type="button" class="batch-sync batch-to-local" data-batch-action="dropbox_only_to_local_all">Copy all Dropbox-Only Files to Local</button>'
+            f'{gen_batch_html}'
             '</div>'
         )
-    elif client_render:
+    elif gen_batch_html or client_render:
+        recursive_html = '<label class="recursive-toggle"><input type="checkbox" id="batch-recursive"> Recursive</label>' if gen_batch_html else ''
+        copy_html = (
+            f'<button type="button" class="copy-path" data-copy-path="{html.escape(current_local_folder)}">Copy Folder Path</button>'
+            if app.local_root
+            else ''
+        )
         topbar_actions = (
             '<div class="topbar-actions">'
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
             '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
+            f'{copy_html}'
+            f'{recursive_html}'
+            f'{gen_batch_html}'
             '</div>'
         )
     else:

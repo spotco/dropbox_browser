@@ -4,31 +4,39 @@ Design decisions:
 
 - Keep sync work separate from folder metadata workers. Metadata jobs are
   page-driven, cancelable, and read-only; sync jobs are side-effecting
-  and should keep running once accepted.
-- Use one fixed-size worker pool with one queued job per file/path operation so
-  batch sync is no longer single-threaded.
-- Preserve one browser-visible operation id per user action. A batch request is
-  shown as one operation in ``syncstate`` while many child jobs run underneath.
+  and should keep running once accepted (surviving page navigation, cancelled
+  only on explicit user cancel or shutdown).
+- Use one fixed-size worker pool with one queued job per file/path/target
+  operation so batch and multi-target sync run with bounded concurrency.
+- Preserve one browser-visible operation id per user action. A batch or
+  multi-target request is shown as one operation in ``syncstate`` with
+  per-target progress and independent failure reporting.
 - Give single-file sync requests higher priority than batch jobs.
-- Keep logging/error handling uniform across all sync work by driving
-  browser progress and completion from this manager rather than raw threads in
-  request handlers.
+- Serialize remote ancestor ``mkdir`` calls manager-wide per
+  ``(dest_backend_id, remote_target)`` so concurrent workers or operations
+  never race duplicate folder creation on ``allows_duplicate_names=True``
+  backends (such as Google Drive).
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from http import HTTPStatus
 import inspect
 from pathlib import Path
-from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any
 import threading
+from typing import TYPE_CHECKING, Any
 
+from . import syncstate
 from .errors import BrowserError
 from .paths import canonical_path, logical_segments, remote_target
 from .priorityqueue import PriorityQueue
-from .rclone import is_retryable_dropbox_throttle_error
-from . import syncstate
+from .rclone import (
+    RcloneCancelToken,
+    RcloneCancelled,
+    _is_remote_target,
+    is_retryable_provider_throttle_error,
+)
 
 if TYPE_CHECKING:
     from .services import DropboxBrowser
@@ -42,7 +50,7 @@ class SyncJob:
     submit_order: int
     op_id: str = field(compare=False)
     kind: str = field(compare=False)
-    item: dict[str, str] = field(compare=False)
+    item: dict[str, Any] = field(compare=False)
     message: str = field(compare=False)
     command: str = field(compare=False)
     parent_rel: str = field(compare=False)
@@ -64,6 +72,26 @@ class RemoteMkdirState:
 
 
 @dataclass
+class TargetProgress:
+    dest_backend: str
+    total: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dest_backend": self.dest_backend,
+            "total": self.total,
+            "completed": self.completed,
+            "succeeded": self.succeeded,
+            "failed": self.failed,
+            "errors": list(self.errors),
+        }
+
+
+@dataclass
 class SyncGroup:
     total: int
     batch: bool
@@ -71,15 +99,56 @@ class SyncGroup:
     completed: int = 0
     running: int = 0
     pending_retries: int = 0
+    cancelled: bool = False
     errors: list[str] = field(default_factory=list)
     touched_parents: set[str] = field(default_factory=set)
-    remote_mkdirs: dict[str, RemoteMkdirState] = field(default_factory=dict)
+    touched_targets: set[tuple[str, str]] = field(default_factory=set)
+    remote_mkdirs: dict[tuple[str, str], RemoteMkdirState] = field(default_factory=dict)
+    targets: dict[str, TargetProgress] = field(default_factory=dict)
+    active_tokens: set[RcloneCancelToken] = field(default_factory=set)
+    retry_timers: set[threading.Timer] = field(default_factory=set)
+    dir_pending: set[tuple[str, str]] = field(default_factory=set)
+    dir_waiters: dict[tuple[str, str], list[SyncJob]] = field(default_factory=dict)
+    dir_errors: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def targets_snapshot(self) -> dict[str, dict[str, Any]]:
+        return {bid: tp.to_dict() for bid, tp in self.targets.items()}
 
 
-def _job_message(kind: str, item: dict[str, str]) -> tuple[str, str]:
-    rel_path = item["path"]
-    local_path = item["local_path"]
-    remote_path = item["remote_path"]
+def _job_message(kind: str, item: dict[str, Any]) -> tuple[str, str]:
+    rel_path = str(item.get("path") or "")
+    if kind in {"dir_copy", "file_copy"}:
+        src_id = str(item.get("source_backend") or "")
+        dst_id = str(item.get("dest_backend") or "")
+        src_target = str(item.get("source_target") or "")
+        dst_target = str(item.get("dest_target") or "")
+        if kind == "dir_copy":
+            if _is_remote_target(dst_target):
+                return (
+                    f"Creating {dst_id} folder: {rel_path}",
+                    f"rclone mkdir -- {dst_target}",
+                )
+            return (
+                f"Creating {dst_id} folder: {rel_path}",
+                f"mkdir -- {dst_target}",
+            )
+        if not _is_remote_target(src_target) and _is_remote_target(dst_target):
+            size_text = str(int(item.get("source_size", item.get("size")) or 0))
+            return (
+                f"Copying {src_id} to {dst_id}: {rel_path}",
+                f"rclone rcat --size {size_text} -- {dst_target}",
+            )
+        if _is_remote_target(src_target) or _is_remote_target(dst_target):
+            return (
+                f"Copying {src_id} to {dst_id}: {rel_path}",
+                f"rclone copyto -- {src_target} {dst_target}",
+            )
+        return (
+            f"Copying {src_id} to {dst_id}: {rel_path}",
+            f"copy -- {src_target} {dst_target}",
+        )
+    local_path = str(item.get("local_path") or "")
+    remote_path = str(item.get("remote_path") or "")
     if kind == "local_dir_to_dropbox":
         return (
             f"Creating Dropbox folder: {rel_path}",
@@ -104,6 +173,14 @@ def _job_message(kind: str, item: dict[str, str]) -> tuple[str, str]:
     return (f"Unsupported sync operation: {rel_path}", "")
 
 
+def _is_remote_write_job(job: SyncJob) -> bool:
+    if job.kind in {"local_to_dropbox", "local_dir_to_dropbox"}:
+        return True
+    if job.kind in {"file_copy", "dir_copy"}:
+        return _is_remote_target(str(job.item.get("dest_target") or ""))
+    return False
+
+
 class SyncJobManager:
     DEFAULT_THROTTLE_RETRY_DELAYS = (2.0, 5.0) + (10.0,) * 18
 
@@ -116,6 +193,8 @@ class SyncJobManager:
         self._shutdown = False
         self._workers: list[threading.Thread] = []
         self._retry_timers: set[threading.Timer] = set()
+        self._global_mkdir_lock = threading.Lock()
+        self._global_mkdir_locks: dict[tuple[str, str], threading.Lock] = {}
         self.throttle_retry_delays = self.DEFAULT_THROTTLE_RETRY_DELAYS
         worker_count = max(1, workers)
         self.worker_count = worker_count
@@ -133,6 +212,13 @@ class SyncJobManager:
             if self._shutdown:
                 return
             self._shutdown = True
+            tokens = [
+                tok
+                for group in self._groups.values()
+                for tok in group.active_tokens
+            ]
+        for tok in tokens:
+            tok.cancel()
         for _ in self._workers:
             self._queue.put(SyncShutdownJob())
         with self._lock:
@@ -144,7 +230,14 @@ class SyncJobManager:
         for worker in self._workers:
             worker.join(timeout=per_thread_timeout)
 
-    def submit(self, label: str, operations: list[tuple[str, dict[str, str]]], *, batch: bool, success_message: str) -> str:
+    def submit(
+        self,
+        label: str,
+        operations: list[tuple[str, dict[str, Any]]],
+        *,
+        batch: bool,
+        success_message: str,
+    ) -> str:
         op_id = syncstate.start(label)
         total = len(operations)
         syncstate.update(op_id, percent=0, total=total, errors=[])
@@ -156,22 +249,74 @@ class SyncJobManager:
             if self._shutdown:
                 syncstate.fail(op_id, "Sync job manager is shutting down.")
                 return op_id
-            self._groups[op_id] = SyncGroup(total=total, batch=batch, success_message=success_message)
+            group = SyncGroup(total=total, batch=batch, success_message=success_message)
             for kind, item in operations:
+                dest_bid = str(item.get("dest_backend") or "")
+                if dest_bid:
+                    tp = group.targets.get(dest_bid)
+                    if tp is None:
+                        tp = TargetProgress(dest_backend=dest_bid)
+                        group.targets[dest_bid] = tp
+                    tp.total += 1
+                if kind == "dir_copy" and dest_bid:
+                    dir_path = str(item.get("path") or "")
+                    if dir_path:
+                        group.dir_pending.add((dest_bid, dir_path))
                 self._submit_order += 1
                 jobs.append(self._make_job(op_id, kind, item, batch=batch, submit_order=self._submit_order))
+            self._groups[op_id] = group
+            if group.targets:
+                syncstate.update(op_id, targets=group.targets_snapshot())
         for job in jobs:
             self._queue.put(job)
         return op_id
 
-    def _make_job(self, op_id: str, kind: str, item: dict[str, str], *, batch: bool, submit_order: int) -> SyncJob:
+    def cancel(self, op_id: str) -> bool:
+        """Cancel a running/queued sync operation. Returns True if the op existed and was active."""
+        finalize: tuple[SyncGroup, list[str], set[tuple[str, str]]] | None = None
+        with self._lock:
+            group = self._groups.get(op_id)
+            if group is None:
+                return False
+            group.cancelled = True
+            timers = list(group.retry_timers)
+            group.retry_timers.clear()
+            for timer in timers:
+                self._retry_timers.discard(timer)
+                timer.cancel()
+            group.pending_retries = 0
+            tokens = list(group.active_tokens)
+            group.dir_pending.clear()
+            group.dir_waiters.clear()
+            if group.running == 0:
+                finalize = (
+                    group,
+                    sorted(group.touched_parents, key=str.casefold),
+                    set(group.touched_targets),
+                )
+                self._groups.pop(op_id, None)
+        for tok in tokens:
+            tok.cancel()
+        if finalize is not None:
+            group, parents, targets = finalize
+            self._invalidate_after_group(parents, targets)
+            syncstate.update(
+                op_id,
+                errors=list(group.errors),
+                targets=group.targets_snapshot() if group.targets else None,
+            )
+            syncstate.cancel(op_id, "Sync cancelled")
+        return True
+
+    def _make_job(self, op_id: str, kind: str, item: dict[str, Any], *, batch: bool, submit_order: int) -> SyncJob:
         phase_rank = 0
         depth_rank = 0
-        if kind in {"local_dir_to_dropbox", "dropbox_dir_to_local"}:
+        rel_path = str(item.get("path") or "")
+        if kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
             phase_rank = -1
-            depth_rank = len(Path(item["path"]).parts)
+            depth_rank = len(Path(rel_path).parts)
         message, command = _job_message(kind, item)
-        parent_rel = str(Path(item["path"]).parent).replace("\\", "/")
+        parent_rel = str(Path(rel_path).parent).replace("\\", "/")
         if parent_rel == ".":
             parent_rel = ""
         return SyncJob(
@@ -199,25 +344,60 @@ class SyncJobManager:
             finally:
                 self._queue.task_done()
 
+    def _pending_or_failed_ancestor_locked(
+        self,
+        job: SyncJob,
+        group: SyncGroup,
+    ) -> tuple[tuple[str, str] | None, str | None]:
+        if job.kind != "file_copy":
+            return None, None
+        dest_bid = str(job.item.get("dest_backend") or "")
+        if not dest_bid or not job.parent_rel:
+            return None, None
+        segments = logical_segments(job.parent_rel)
+        for index in range(1, len(segments) + 1):
+            prefix = canonical_path(segments[:index])
+            key = (dest_bid, prefix)
+            if key in group.dir_pending:
+                return key, None
+            dir_err = group.dir_errors.get(key)
+            if dir_err:
+                return None, f"Parent folder creation failed for {prefix!r}: {dir_err}"
+        return None, None
+
     def _run_job(self, job: SyncJob) -> None:
+        cancel_token = RcloneCancelToken()
+        ancestor_error: str | None = None
         with self._lock:
             group = self._groups.get(job.op_id)
-            if group is None:
+            if group is None or group.cancelled:
+                return
+            pending_key, ancestor_error = self._pending_or_failed_ancestor_locked(job, group)
+            if pending_key is not None:
+                # Non-blocking deferral: release this worker thread immediately and
+                # re-enqueue the file job when its ancestor dir_copy resolves.
+                group.dir_waiters.setdefault(pending_key, []).append(job)
                 return
             group.running += 1
-            syncstate.update(
-                job.op_id,
-                message=job.message,
-                command=job.command,
-                percent=int(group.completed / group.total * 100) if group.total else 100,
-                current=self._current_progress(group),
-                total=group.total,
-                errors=list(group.errors),
-            )
+            group.active_tokens.add(cancel_token)
+            update_fields: dict[str, Any] = {
+                "message": job.message,
+                "command": job.command,
+                "percent": int(group.completed / group.total * 100) if group.total else 100,
+                "current": self._current_progress(group),
+                "total": group.total,
+                "errors": list(group.errors),
+            }
+            if group.targets:
+                update_fields["targets"] = group.targets_snapshot()
+            syncstate.update(job.op_id, **update_fields)
         error_message: str | None = None
         retry_job: SyncJob | None = None
         retry_delay = 0.0
+        was_cancelled = False
         try:
+            if ancestor_error is not None:
+                raise BrowserError(HTTPStatus.BAD_GATEWAY, ancestor_error)
             rclone = getattr(self.app, "rclone", None)
             context_factory = getattr(rclone, "progress_context", None)
             context = (
@@ -226,67 +406,141 @@ class SyncJobManager:
                 else nullcontext()
             )
             with context:
-                self._execute_job_operation(job)
+                self._execute_job_operation(job, cancel_token=cancel_token)
+        except RcloneCancelled:
+            was_cancelled = True
         except Exception as exc:
-            if group.batch and self._should_retry_throttled_job(job, exc):
+            dest_bid = str(job.item.get("dest_backend") or "")
+            is_multi = group.batch or len(group.targets) > 1
+            if (group.batch or job.kind in {"file_copy", "dir_copy"}) and self._should_retry_throttled_job(job, exc):
                 retry_delay = self._retry_delay_for_attempt(job.attempt)
                 if retry_delay > 0:
                     retry_job = self._clone_job_for_retry(job)
                 else:
-                    error_message = f"{job.item['path']}: {exc}"
-            elif group.batch:
-                error_message = f"{job.item['path']}: {exc}"
+                    prefix = f"[{dest_bid}] " if dest_bid else ""
+                    error_message = f"{prefix}{job.item['path']}: {exc}" if is_multi else str(exc)
+            elif is_multi:
+                prefix = f"[{dest_bid}] " if dest_bid else ""
+                error_message = f"{prefix}{job.item['path']}: {exc}"
             else:
                 error_message = str(exc)
-        finalize: tuple[SyncGroup, list[str]] | None = None
+
+        finalize: tuple[SyncGroup, list[str], set[tuple[str, str]], bool] | None = None
+        released_waiters: list[SyncJob] = []
         with self._lock:
             group = self._groups.get(job.op_id)
             if group is None:
                 return
+            group.active_tokens.discard(cancel_token)
             group.running = max(0, group.running - 1)
+            dest_bid = str(job.item.get("dest_backend") or "")
+            if group.cancelled:
+                was_cancelled = True
+                retry_job = None
+
+            # Record touched parents even on cancel/partial failure so cache invalidation stays accurate.
+            if job.parent_rel or job.parent_rel == "":
+                group.touched_parents.add(job.parent_rel)
+                if dest_bid:
+                    group.touched_targets.add((dest_bid, job.parent_rel))
+            if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
+                dir_path = str(job.item.get("path") or "")
+                group.touched_parents.add(dir_path)
+                if dest_bid:
+                    group.touched_targets.add((dest_bid, dir_path))
+                    if retry_job is None:
+                        key = (dest_bid, dir_path)
+                        group.dir_pending.discard(key)
+                        if error_message is not None:
+                            group.dir_errors[key] = error_message
+                        waiters = group.dir_waiters.pop(key, [])
+                        if not group.cancelled:
+                            released_waiters.extend(waiters)
+
             if retry_job is not None:
                 group.pending_retries += 1
-            else:
+            elif not was_cancelled:
                 group.completed += 1
-                group.touched_parents.add(job.parent_rel)
-                if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local"}:
-                    group.touched_parents.add(job.item["path"])
                 if error_message is not None:
                     group.errors.append(error_message)
-            if self._group_is_complete(group):
-                finalize = (group, sorted(group.touched_parents, key=str.casefold))
+                if dest_bid and dest_bid in group.targets:
+                    tp = group.targets[dest_bid]
+                    tp.completed += 1
+                    if error_message is not None:
+                        tp.failed += 1
+                        tp.errors.append(error_message)
+                    else:
+                        tp.succeeded += 1
+
+            if group.cancelled:
+                if group.running == 0 and group.pending_retries == 0:
+                    finalize = (
+                        group,
+                        sorted(group.touched_parents, key=str.casefold),
+                        set(group.touched_targets),
+                        True,
+                    )
+                    self._groups.pop(job.op_id, None)
+            elif self._group_is_complete(group):
+                finalize = (
+                    group,
+                    sorted(group.touched_parents, key=str.casefold),
+                    set(group.touched_targets),
+                    False,
+                )
                 self._groups.pop(job.op_id, None)
             elif retry_job is not None:
-                syncstate.update(
-                    job.op_id,
-                    message=f"Retrying throttled Dropbox writes ({group.pending_retries} pending)",
-                    command=f"{retry_job.command} (retry {retry_job.attempt}/{self._max_throttle_attempts()} in {retry_delay:.2f}s)",
-                    percent=int(group.completed / group.total * 100),
-                    current=self._current_progress(group),
-                    total=group.total,
-                    errors=list(group.errors),
-                )
+                retry_target_label = "Dropbox" if retry_job.kind == "local_to_dropbox" else "remote"
+                retry_fields: dict[str, Any] = {
+                    "message": f"Retrying throttled {retry_target_label} writes ({group.pending_retries} pending)",
+                    "command": f"{retry_job.command} (retry {retry_job.attempt}/{self._max_throttle_attempts()} in {retry_delay:.2f}s)",
+                    "percent": int(group.completed / group.total * 100),
+                    "current": self._current_progress(group),
+                    "total": group.total,
+                    "errors": list(group.errors),
+                }
+                if group.targets:
+                    retry_fields["targets"] = group.targets_snapshot()
+                syncstate.update(job.op_id, **retry_fields)
             else:
-                syncstate.update(
-                    job.op_id,
-                    percent=int(group.completed / group.total * 100),
-                    current=self._current_progress(group),
-                    total=group.total,
-                    errors=list(group.errors),
-                )
+                prog_fields: dict[str, Any] = {
+                    "percent": int(group.completed / group.total * 100),
+                    "current": self._current_progress(group),
+                    "total": group.total,
+                    "errors": list(group.errors),
+                }
+                if group.targets:
+                    prog_fields["targets"] = group.targets_snapshot()
+                syncstate.update(job.op_id, **prog_fields)
+
+        for waiter in released_waiters:
+            self._queue.put(waiter)
         if retry_job is not None:
             self._schedule_retry(retry_job, retry_delay)
         if finalize is not None:
-            group, parents = finalize
-            self.app.invalidate_sync_parents(parents)
-            if group.errors:
-                if group.batch:
+            group, parents, targets, cancelled = finalize
+            self._invalidate_after_group(parents, targets)
+            if group.targets:
+                syncstate.update(job.op_id, targets=group.targets_snapshot(), errors=list(group.errors))
+            if cancelled:
+                syncstate.cancel(job.op_id, "Sync cancelled")
+            elif group.errors:
+                if group.batch or len(group.targets) > 1:
                     syncstate.update(job.op_id, errors=list(group.errors))
-                    syncstate.complete(job.op_id, f"Batch complete with {len(group.errors)} error(s)")
+                    syncstate.complete(
+                        job.op_id,
+                        f"{'Batch' if group.batch else 'Sync'} complete with {len(group.errors)} error(s)",
+                    )
                 else:
                     syncstate.fail(job.op_id, group.errors[0])
             else:
                 syncstate.complete(job.op_id, group.success_message)
+
+    def _invalidate_after_group(self, parents: list[str], targets: set[tuple[str, str]]) -> None:
+        if targets and callable(getattr(self.app, "invalidate_sync_targets", None)):
+            self.app.invalidate_sync_targets(targets)
+        elif parents and callable(getattr(self.app, "invalidate_sync_parents", None)):
+            self.app.invalidate_sync_parents(parents)
 
     def _progress_text(self, op_id: str) -> str:
         with self._lock:
@@ -305,8 +559,8 @@ class SyncJobManager:
 
     def _should_retry_throttled_job(self, job: SyncJob, exc: Exception) -> bool:
         return (
-            job.kind == "local_to_dropbox"
-            and is_retryable_dropbox_throttle_error(exc)
+            _is_remote_write_job(job)
+            and is_retryable_provider_throttle_error(exc)
             and job.attempt < self._max_throttle_attempts()
         )
 
@@ -342,38 +596,47 @@ class SyncJobManager:
         timer = threading.Timer(delay, self._enqueue_retry_job, args=(job,))
         timer.daemon = True
         with self._lock:
-            if self._shutdown:
+            group = self._groups.get(job.op_id)
+            if self._shutdown or group is None or group.cancelled:
                 return
             self._retry_timers.add(timer)
+            group.retry_timers.add(timer)
         timer.start()
 
     def _enqueue_retry_job(self, job: SyncJob) -> None:
         with self._lock:
             self._retry_timers = {timer for timer in self._retry_timers if timer.is_alive()}
             group = self._groups.get(job.op_id)
-            if group is None or self._shutdown:
+            if group is None or group.cancelled or self._shutdown:
                 return
+            group.retry_timers = {timer for timer in group.retry_timers if timer.is_alive()}
             group.pending_retries = max(0, group.pending_retries - 1)
         self._queue.put(job)
 
     @staticmethod
-    def _accepts_attempt_kwarg(func: Any) -> bool:
+    def _supported_executor_kwargs(func: Any) -> tuple[set[str], bool]:
         try:
             sig = inspect.signature(func)
         except (TypeError, ValueError):
-            return False
-        return any(
-            param.name == "attempt" or param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in sig.parameters.values()
-        )
+            return set(), False
+        names = set(sig.parameters.keys())
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        return names, has_var_kw
 
-    def _execute_job_operation(self, job: SyncJob) -> None:
+    def _execute_job_operation(self, job: SyncJob, *, cancel_token: RcloneCancelToken | None = None) -> None:
         if job.kind != "local_dir_to_dropbox":
             executor = self.app.execute_sync_operation
-            if self._accepts_attempt_kwarg(executor):
-                executor(job.kind, job.item, attempt=job.attempt)
-            else:
-                executor(job.kind, job.item)
+            names, has_var_kw = self._supported_executor_kwargs(executor)
+            kwargs: dict[str, Any] = {}
+            if "attempt" in names or has_var_kw:
+                kwargs["attempt"] = job.attempt
+            if "cancel_token" in names or has_var_kw:
+                kwargs["cancel_token"] = cancel_token
+            if "ensure_remote_mkdir" in names or has_var_kw:
+                kwargs["ensure_remote_mkdir"] = lambda bid, target, cancel_token=None: self._ensure_remote_mkdir_once(
+                    job.op_id, target, backend_id=bid, cancel_token=cancel_token
+                )
+            executor(job.kind, job.item, **kwargs)
             return
 
         rel_path = str(job.item.get("path") or "")
@@ -386,27 +649,64 @@ class SyncJobManager:
         segments = logical_segments(rel_path) if rel_path else []
         for index in range(1, len(segments) + 1):
             prefix = canonical_path(segments[:index])
-            self._ensure_remote_mkdir_once(job.op_id, remote_target(self.app.remote, prefix))
+            self._ensure_remote_mkdir_once(
+                job.op_id,
+                remote_target(self.app.remote, prefix),
+                backend_id="dropbox",
+                cancel_token=cancel_token,
+            )
 
-    def _ensure_remote_mkdir_once(self, op_id: str, target: str) -> None:
+    def _global_mkdir_lock_for(self, key: tuple[str, str]) -> threading.Lock:
+        with self._global_mkdir_lock:
+            lock = self._global_mkdir_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._global_mkdir_locks[key] = lock
+            return lock
+
+    def _ensure_remote_mkdir_once(
+        self,
+        op_id: str,
+        target: str,
+        *,
+        backend_id: str = "dropbox",
+        cancel_token: RcloneCancelToken | None = None,
+    ) -> None:
+        key = (backend_id, target)
         owner = False
         with self._lock:
             group = self._groups.get(op_id)
             if group is None:
                 return
-            state = group.remote_mkdirs.get(target)
+            state = group.remote_mkdirs.get(key)
             if state is None:
                 state = RemoteMkdirState()
-                group.remote_mkdirs[target] = state
+                group.remote_mkdirs[key] = state
                 owner = True
 
         if owner:
+            global_lock = self._global_mkdir_lock_for(key)
+            failed = False
             try:
-                self.app.rclone.mkdir(target)
+                with global_lock:
+                    if cancel_token is not None and cancel_token.cancelled:
+                        raise RcloneCancelled()
+                    mkdir_fn = self.app.rclone.mkdir
+                    names, has_var_kw = self._supported_executor_kwargs(mkdir_fn)
+                    if "cancel_token" in names or has_var_kw:
+                        mkdir_fn(target, cancel_token=cancel_token)
+                    else:
+                        mkdir_fn(target)
             except Exception as exc:
+                failed = True
                 state.error = exc
                 raise
             finally:
+                if failed:
+                    with self._lock:
+                        group = self._groups.get(op_id)
+                        if group is not None and group.remote_mkdirs.get(key) is state:
+                            group.remote_mkdirs.pop(key, None)
                 state.event.set()
             return
 

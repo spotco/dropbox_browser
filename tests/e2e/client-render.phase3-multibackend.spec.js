@@ -75,12 +75,12 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await pageA.keyboard.press("Escape");
       await expect(popover).toBeHidden();
 
-      // Row sync menu disables Phase 4 any-to-any actions and never enables writes automatically.
+      // Row sync menu keeps actions disabled while destination write gates are off (default off).
       const sharedSyncTrigger = pageA.locator('tr[data-row-path="shared.txt"] .row-sync-menu-trigger');
       await sharedSyncTrigger.click();
-      const disabledPhase4Btn = pageA.locator('tr[data-row-path="shared.txt"] .row-sync-menu-item-disabled').first();
-      await expect(disabledPhase4Btn).toBeVisible();
-      await expect(disabledPhase4Btn).toBeDisabled();
+      const disabledSyncBtn = pageA.locator('tr[data-row-path="shared.txt"] .row-sync-menu-item').first();
+      await expect(disabledSyncBtn).toBeVisible();
+      await expect(disabledSyncBtn).toBeDisabled();
       await pageA.keyboard.press("Escape");
 
       // Navigate into Projects folder, then switch backend to GDrive -> keeps canonical folder Projects!

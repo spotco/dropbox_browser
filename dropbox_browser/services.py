@@ -672,11 +672,49 @@ class DropboxBrowser:
     def verify_execution_local_path(self, local_path: Path, rel_path: str) -> Path:
         return self._sync.verify_execution_local_path(local_path, rel_path)
 
-    def execute_sync_operation(self, kind: str, item: dict[str, Any], *, attempt: int = 1) -> None:
-        self._sync.execute_sync_operation(kind, item, attempt=attempt)
+    def execute_sync_operation(
+        self,
+        kind: str,
+        item: dict[str, Any],
+        *,
+        attempt: int = 1,
+        cancel_token: Any | None = None,
+        ensure_remote_mkdir: Any = None,
+    ) -> None:
+        self._sync.execute_sync_operation(
+            kind,
+            item,
+            attempt=attempt,
+            cancel_token=cancel_token,
+            ensure_remote_mkdir=ensure_remote_mkdir,
+        )
+
+    def invalidate_sync_targets(self, touched: set[tuple[str, str]] | list[tuple[str, str]]) -> None:
+        self._sync.invalidate_sync_targets(touched)
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         self._sync.invalidate_sync_parents(parents)
+
+    def start_generalized_batch_plan(
+        self,
+        rel_path: str,
+        source_backend_id: str,
+        dest_backend_ids: list[str] | tuple[str, ...],
+        *,
+        recursive: bool = False,
+        kind: str = "folder",
+    ) -> str:
+        return self._sync.start_generalized_batch_plan(
+            rel_path,
+            source_backend_id,
+            dest_backend_ids,
+            recursive=recursive,
+            kind=kind,
+        )
+
+    @property
+    def generalized_sync(self) -> Any:
+        return self._sync.generalized
 
     def sync_item(self, rel_path: str, direction: str) -> None:
         self._sync.sync_item(rel_path, direction)

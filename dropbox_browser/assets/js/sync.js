@@ -3,6 +3,7 @@
   var enableWriteDropbox = document.getElementById('enable-write-dropbox');
   var popup = document.getElementById('sync-popup');
   var hide = document.getElementById('sync-popup-hide');
+  var cancelBtn = document.getElementById('sync-popup-cancel');
   var message = document.getElementById('sync-popup-message');
   var command = document.getElementById('sync-popup-command');
   var bar = document.getElementById('sync-progress-bar');
@@ -12,16 +13,41 @@
   var batchRun = document.getElementById('batch-confirm-run');
   var batchCancel = document.getElementById('batch-confirm-cancel');
   var batchRecursive = document.getElementById('batch-recursive');
+  var genBatchToggle = document.getElementById('gen-batch-sync-toggle');
+  var genBatchMenu = document.getElementById('gen-batch-sync-menu');
+  var genBatchSource = document.getElementById('gen-batch-source');
+  var genBatchPlanBtn = document.getElementById('gen-batch-sync-plan-btn');
   var pageState = document.body ? document.body.dataset : {};
   var pendingBatch = null;
+  var pendingConfirmAction = null;
   var syncBusyCount = 0;
   var activeSyncForm = null;
+  var activeOpId = '';
   var popupGeneration = 0;
   var POPUP_SUCCESS_HIDE_MS = 1800;
   var SERVER_RENDER_RELOAD_DELAY_MS = 700;
+  var UNRESOLVED_DEST_STATES = {
+    unknown: true,
+    stale: true,
+    error: true,
+    pending: true,
+    offline: true,
+  };
 
   function esc(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function currentActiveBackend() {
+    var selector = document.getElementById('browse-backend-select');
+    if (selector && selector.value) return String(selector.value);
+    if (document.body && document.body.dataset && document.body.dataset.activeBackend) {
+      return String(document.body.dataset.activeBackend);
+    }
+    if (document.body && document.body.dataset && document.body.dataset.defaultBackend) {
+      return String(document.body.dataset.defaultBackend);
+    }
+    return '';
   }
 
   function labelForDirection(direction) {
@@ -36,12 +62,27 @@
     return [];
   }
 
+  function gateInputForBackend(backendId) {
+    if (!backendId) return null;
+    var escaped = String(backendId).replace(/"/g, '\\"');
+    var input = document.querySelector('input[data-write-gate-backend="' + escaped + '"]');
+    if (input) return input;
+    if (backendId === 'local' && enableToLocal) return enableToLocal;
+    if (backendId === 'dropbox' && enableWriteDropbox) return enableWriteDropbox;
+    return null;
+  }
+
   function isDestinationGateEnabled(backendId) {
-    if (!backendId) return false;
-    if (backendId === 'local' && enableToLocal) return !!enableToLocal.checked;
-    if (backendId === 'dropbox' && enableWriteDropbox) return !!enableWriteDropbox.checked;
-    var input = document.querySelector('input[data-write-gate-backend="' + String(backendId).replace(/"/g, '\\"') + '"]');
+    var input = gateInputForBackend(backendId);
     return !!(input && input.checked);
+  }
+
+  function areAllDestinationGatesEnabled(destIds) {
+    if (!Array.isArray(destIds) || destIds.length === 0) return false;
+    for (var i = 0; i < destIds.length; i += 1) {
+      if (!isDestinationGateEnabled(destIds[i])) return false;
+    }
+    return true;
   }
 
   function computeRowSyncActions(row, context) {
@@ -79,8 +120,9 @@
       destinations.forEach(function (dest) {
         if (src.id === dest.id) return;
         var destRep = replicas[dest.id];
+        var destState = destRep && destRep.state ? String(destRep.state) : 'unknown';
         var destGroup = groupFor(dest.id);
-        if (destRep && destRep.state === 'present' && srcGroup && destGroup && srcGroup === destGroup) {
+        if (destState === 'present' && srcGroup && destGroup && srcGroup === destGroup) {
           return;
         }
         var legacyDirection = '';
@@ -88,19 +130,26 @@
           if (src.id === localBackend && dest.id === 'dropbox') legacyDirection = 'local_to_dropbox';
           else if (src.id === 'dropbox' && dest.id === localBackend) legacyDirection = 'dropbox_to_local';
         }
-        var executable = !!legacyDirection;
         var srcName = src.label || src.display_name || src.id;
         var destName = dest.label || dest.display_name || dest.id;
+        var destUnresolved = !!UNRESOLVED_DEST_STATES[destState];
+        var isOverwrite = destState === 'present';
+        var label = destUnresolved
+          ? ('Check & Copy ' + srcName + ' -> ' + destName)
+          : ('Copy ' + srcName + ' -> ' + destName);
         actions.push({
           sourceId: src.id,
           destId: dest.id,
           sourceLabel: srcName,
           destLabel: destName,
-          label: 'Copy ' + srcName + ' -> ' + destName,
+          label: label,
           legacyDirection: legacyDirection,
-          executable: executable,
+          executable: true,
+          destState: destState,
+          destUnresolved: destUnresolved,
+          isOverwrite: isOverwrite,
           gateEnabled: isDestinationGateEnabled(dest.id),
-          disabledReason: executable ? '' : 'Not yet enabled (Phase 4)',
+          disabledReason: isDestinationGateEnabled(dest.id) ? '' : ('Enable sync to ' + destName + ' first'),
         });
       });
     });
@@ -123,42 +172,96 @@
     }).join('');
   }
 
+  function renderGeneralizedMenuItem(relPath, item) {
+    var gateOk = isDestinationGateEnabled(item.destId);
+    var disabledAttr = gateOk ? '' : ' disabled data-base-disabled="1"';
+    var titleText = gateOk
+      ? (item.destUnresolved ? 'Destination state is ' + item.destState + '; will verify live before writing' : item.label)
+      : ('Enable sync to ' + item.destLabel + ' first');
+    return '<form class="sync-form row-sync-menu-form" data-sync-mode="generalized" ' +
+      'data-sync-source="' + esc(item.sourceId) + '" ' +
+      'data-sync-dest="' + esc(item.destId) + '" ' +
+      'data-sync-dests="' + esc(item.destId) + '" ' +
+      'data-sync-unresolved="' + (item.destUnresolved ? '1' : '0') + '" ' +
+      'action="/sync" method="post">' +
+      '<input type="hidden" name="path" value="' + esc(relPath) + '">' +
+      '<input type="hidden" name="path_schema" value="2">' +
+      '<input type="hidden" name="kind" value="file">' +
+      '<input type="hidden" name="source_backend" value="' + esc(item.sourceId) + '">' +
+      '<input type="hidden" name="dest_backend" value="' + esc(item.destId) + '">' +
+      '<button type="submit" class="row-sync-menu-item"' + disabledAttr + ' title="' + esc(titleText) + '">' +
+      esc(item.label) + '</button></form>';
+  }
+
+  function renderMultiTargetMenuItems(relPath, actions) {
+    var bySource = {};
+    actions.forEach(function (item) {
+      if (!bySource[item.sourceId]) {
+        bySource[item.sourceId] = { sourceLabel: item.sourceLabel, items: [] };
+      }
+      bySource[item.sourceId].items.push(item);
+    });
+    var html = '';
+    Object.keys(bySource).forEach(function (srcId) {
+      var group = bySource[srcId];
+      if (group.items.length < 2) return;
+      var destIds = group.items.map(function (it) { return it.destId; });
+      var destLabels = group.items.map(function (it) { return it.destLabel; });
+      var anyUnresolved = group.items.some(function (it) { return it.destUnresolved; });
+      var allGatesOk = areAllDestinationGatesEnabled(destIds);
+      var disabledAttr = allGatesOk ? '' : ' disabled data-base-disabled="1"';
+      var titleText = allGatesOk
+        ? ('Copy ' + group.sourceLabel + ' to ' + destLabels.join(', '))
+        : ('Enable write gates for ' + destLabels.join(' & ') + ' first');
+      var destInputs = destIds.map(function (did) {
+        return '<input type="hidden" name="dest_backend" value="' + esc(did) + '">';
+      }).join('');
+      html += '<form class="sync-form row-sync-menu-form row-sync-menu-multi" data-sync-mode="generalized" ' +
+        'data-sync-source="' + esc(srcId) + '" ' +
+        'data-sync-dests="' + esc(destIds.join(',')) + '" ' +
+        'data-sync-unresolved="' + (anyUnresolved ? '1' : '0') + '" ' +
+        'action="/sync" method="post">' +
+        '<input type="hidden" name="path" value="' + esc(relPath) + '">' +
+        '<input type="hidden" name="path_schema" value="2">' +
+        '<input type="hidden" name="kind" value="file">' +
+        '<input type="hidden" name="source_backend" value="' + esc(srcId) + '">' +
+        destInputs +
+        '<button type="submit" class="row-sync-menu-item"' + disabledAttr + ' title="' + esc(titleText) + '">' +
+        esc('Copy ' + group.sourceLabel + ' -> All (' + destLabels.join(' + ') + ')') + '</button></form>';
+    });
+    return html;
+  }
+
   function renderCell(relPath, kind, status, row, context) {
     if (kind !== 'file') return '';
     var backends = context && Array.isArray(context.backends) ? context.backends : [];
-    var isMulti = !!(row && row.replicas && (backends.length > 2 || (context && context.defaultBackend && context.defaultBackend !== 'dropbox')));
-    if (!isMulti) {
+    var hasLegacyPair = !!(context && context.defaultBackend === 'dropbox' && context.localBackend);
+    var isLegacyOnly = !row || !row.replicas || (backends.length === 2 && hasLegacyPair);
+    if (isLegacyOnly && (!row || !row.replicas)) {
       return renderLegacySyncForms(relPath, kind, directionsForStatus(status));
     }
     var actions = computeRowSyncActions(row, context);
     if (!actions.length) return '';
+    if (isLegacyOnly) {
+      var legacyOnlyDirs = actions
+        .filter(function (item) { return item.legacyDirection; })
+        .map(function (item) { return item.legacyDirection; });
+      if (legacyOnlyDirs.length === actions.length) {
+        return renderLegacySyncForms(relPath, kind, legacyOnlyDirs);
+      }
+    }
     var legacyDirs = actions
-      .filter(function (item) { return item.executable && item.legacyDirection; })
+      .filter(function (item) { return item.legacyDirection && !item.destUnresolved; })
       .map(function (item) { return item.legacyDirection; });
     var legacyHtml = renderLegacySyncForms(relPath, kind, legacyDirs);
-    var nonLegacyActions = actions.filter(function (item) { return !item.executable; });
-    if (!nonLegacyActions.length) return legacyHtml;
-    var menuSource = legacyHtml ? nonLegacyActions : actions;
-    var menuItems = menuSource.map(function (item) {
-      if (item.executable && item.legacyDirection) {
-        var gateOk = isDestinationGateEnabled(item.destId);
-        var toLocalVal = enableToLocal && enableToLocal.checked ? '1' : '0';
-        var writeDropboxVal = enableWriteDropbox && enableWriteDropbox.checked ? '1' : '0';
-        return '<form class="sync-form row-sync-menu-form" data-sync-direction="' + esc(item.legacyDirection) + '" action="/sync" method="post">' +
-          '<input type="hidden" name="path" value="' + esc(relPath) + '">' +
-          '<input type="hidden" name="path_schema" value="2">' +
-          '<input type="hidden" name="kind" value="file">' +
-          '<input type="hidden" name="direction" value="' + esc(item.legacyDirection) + '">' +
-          '<input type="hidden" name="enable_to_local" value="' + toLocalVal + '">' +
-          '<input type="hidden" name="enable_write_dropbox" value="' + writeDropboxVal + '">' +
-          '<button type="submit" class="row-sync-menu-item"' + (gateOk ? '' : ' disabled title="Enable destination write gate first"') + '>' +
-          esc(item.label) + '</button></form>';
-      }
-      return '<button type="button" class="row-sync-menu-item row-sync-menu-item-disabled" disabled ' +
-        'data-sync-source="' + esc(item.sourceId) + '" data-sync-dest="' + esc(item.destId) + '" ' +
-        'title="' + esc(item.disabledReason) + '">' +
-        esc(item.label) + ' <span class="row-sync-phase-tag">(Phase 4)</span></button>';
-    }).join('');
+    var menuActions = legacyHtml
+      ? actions.filter(function (item) { return !item.legacyDirection || item.destUnresolved; })
+      : actions;
+    var multiHtml = renderMultiTargetMenuItems(relPath, actions);
+    if (!menuActions.length && !multiHtml) return legacyHtml;
+    var menuItems = menuActions.map(function (item) {
+      return renderGeneralizedMenuItem(relPath, item);
+    }).join('') + multiHtml;
     return legacyHtml +
       '<div class="row-sync-menu" data-row-sync-menu>' +
       '<button type="button" class="row-sync-menu-trigger" aria-expanded="false" aria-haspopup="menu" title="Available sync targets">Sync &#9662;</button>' +
@@ -176,6 +279,10 @@
   function applySyncBusyState() {
     var busy = syncBusyCount > 0;
     document.querySelectorAll('.sync-form button, .batch-sync, #batch-confirm-run, #batch-confirm-cancel').forEach(function (button) {
+      var baseDisabled = button.getAttribute('data-base-disabled') === '1';
+      button.disabled = busy || baseDisabled;
+    });
+    document.querySelectorAll('.batch-sync-gen').forEach(function (button) {
       var baseDisabled = button.getAttribute('data-base-disabled') === '1';
       button.disabled = busy || baseDisabled;
     });
@@ -198,6 +305,46 @@
     activeSyncForm = null;
   }
 
+  function setActiveOpId(opId) {
+    activeOpId = opId ? String(opId) : '';
+    if (!cancelBtn) return;
+    if (activeOpId) {
+      cancelBtn.hidden = false;
+      cancelBtn.classList.remove('hidden');
+      cancelBtn.disabled = false;
+    } else {
+      cancelBtn.hidden = true;
+      cancelBtn.classList.add('hidden');
+      cancelBtn.disabled = true;
+    }
+  }
+
+  function syncGeneralizedBatchDestStates() {
+    if (!genBatchMenu) return;
+    var srcId = genBatchSource ? String(genBatchSource.value || '') : '';
+    var anyCheckedEnabled = false;
+    genBatchMenu.querySelectorAll('.gen-batch-dest-checkbox').forEach(function (cb) {
+      var bid = String(cb.value || '');
+      var rowEl = cb.closest('[data-gen-dest-row]');
+      var isSelf = bid === srcId;
+      var gateOk = isDestinationGateEnabled(bid);
+      if (rowEl) {
+        rowEl.hidden = isSelf;
+        rowEl.classList.toggle('hidden', isSelf);
+      }
+      if (isSelf || !gateOk) {
+        cb.checked = false;
+        cb.disabled = true;
+      } else {
+        cb.disabled = false;
+        if (cb.checked) anyCheckedEnabled = true;
+      }
+    });
+    if (genBatchPlanBtn) {
+      setBaseDisabled(genBatchPlanBtn, !srcId || !anyCheckedEnabled);
+    }
+  }
+
   function applyToggle() {
     var toLocal = !!(enableToLocal && enableToLocal.checked);
     var writeDropbox = !!(enableWriteDropbox && enableWriteDropbox.checked);
@@ -210,12 +357,22 @@
       input.value = writeDropbox ? '1' : '0';
     });
     document.querySelectorAll('.row-sync-menu-form').forEach(function (form) {
-      var direction = form.getAttribute('data-sync-direction') || '';
       var btn = form.querySelector('button[type="submit"]');
       if (!btn) return;
-      var gateOk = direction === 'local_to_dropbox' ? writeDropbox : direction === 'dropbox_to_local' ? toLocal : false;
+      var mode = form.getAttribute('data-sync-mode') || '';
+      var gateOk = false;
+      if (mode === 'generalized') {
+        var destCsv = form.getAttribute('data-sync-dests') || form.getAttribute('data-sync-dest') || '';
+        var destIds = destCsv.split(',').filter(Boolean);
+        gateOk = areAllDestinationGatesEnabled(destIds);
+      } else {
+        var direction = form.getAttribute('data-sync-direction') || '';
+        gateOk = direction === 'local_to_dropbox' ? writeDropbox : direction === 'dropbox_to_local' ? toLocal : false;
+      }
+      btn.setAttribute('data-base-disabled', gateOk ? '0' : '1');
       btn.disabled = syncBusyCount > 0 || !gateOk;
     });
+    syncGeneralizedBatchDestStates();
   }
 
   // Dynamic destination write gates (all non-legacy gates start off by default).
@@ -244,6 +401,51 @@
     });
   }
 
+  function setGenBatchMenuOpen(open) {
+    if (!genBatchToggle || !genBatchMenu) return;
+    genBatchToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    genBatchMenu.hidden = !open;
+    genBatchMenu.classList.toggle('hidden', !open);
+    if (open) {
+      var active = currentActiveBackend();
+      if (genBatchSource && active) {
+        for (var i = 0; i < genBatchSource.options.length; i += 1) {
+          if (genBatchSource.options[i].value === active) {
+            genBatchSource.value = active;
+            break;
+          }
+        }
+      }
+      syncGeneralizedBatchDestStates();
+      if (typeof genBatchToggle.getBoundingClientRect === 'function') {
+        var rect = genBatchToggle.getBoundingClientRect();
+        var menuWidth = genBatchMenu.offsetWidth || 240;
+        var menuHeight = genBatchMenu.offsetHeight || 180;
+        var left = Math.max(8, Math.min(rect.left, (window.innerWidth || 1280) - menuWidth - 8));
+        var top = rect.bottom + 4;
+        if (top + menuHeight > (window.innerHeight || 800) - 8) {
+          top = Math.max(8, rect.top - menuHeight - 4);
+        }
+        genBatchMenu.style.left = Math.round(left) + 'px';
+        genBatchMenu.style.top = Math.round(top) + 'px';
+      }
+    }
+  }
+  if (genBatchToggle && genBatchMenu) {
+    genBatchToggle.addEventListener('click', function (event) {
+      event.stopPropagation();
+      setGenBatchMenuOpen(genBatchMenu.hidden);
+    });
+    if (genBatchSource) {
+      genBatchSource.addEventListener('change', syncGeneralizedBatchDestStates);
+    }
+    genBatchMenu.addEventListener('change', function (event) {
+      if (event.target && event.target.classList && event.target.classList.contains('gen-batch-dest-checkbox')) {
+        syncGeneralizedBatchDestStates();
+      }
+    });
+  }
+
   function closeAllRowSyncMenus() {
     document.querySelectorAll('.row-sync-menu-popover:not(.hidden)').forEach(function (popover) {
       popover.hidden = true;
@@ -266,6 +468,18 @@
       if (willOpen) {
         popover.hidden = false;
         popover.classList.remove('hidden');
+        if (typeof trigger.getBoundingClientRect === 'function') {
+          var rect = trigger.getBoundingClientRect();
+          var popWidth = popover.offsetWidth || 220;
+          var popHeight = popover.offsetHeight || 120;
+          var left = Math.max(8, Math.min(rect.right - popWidth, (window.innerWidth || 1280) - popWidth - 8));
+          var top = rect.bottom + 4;
+          if (top + popHeight > (window.innerHeight || 800) - 8) {
+            top = Math.max(8, rect.top - popHeight - 4);
+          }
+          popover.style.left = Math.round(left) + 'px';
+          popover.style.top = Math.round(top) + 'px';
+        }
         trigger.setAttribute('aria-expanded', 'true');
         applyToggle();
       }
@@ -277,12 +491,16 @@
     if (overflowMenu && !overflowMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-sync-gates-overflow]'))) {
       setOverflowMenuOpen(false);
     }
+    if (genBatchMenu && !genBatchMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-gen-batch-sync]'))) {
+      setGenBatchMenuOpen(false);
+    }
   });
 
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape') {
       closeAllRowSyncMenus();
       setOverflowMenuOpen(false);
+      setGenBatchMenuOpen(false);
     }
   });
 
@@ -308,6 +526,14 @@
     });
   }
 
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', function () {
+      if (!activeOpId) return;
+      cancelBtn.disabled = true;
+      fetch('/sync-cancel', { method: 'POST', body: formBody({ id: activeOpId }) }).catch(function () {});
+    });
+  }
+
   function showPopup(text, cmd) {
     popupGeneration += 1;
     if (!popup) return;
@@ -321,6 +547,7 @@
   }
 
   function finishPopup(text, cmd, ok) {
+    setActiveOpId('');
     if (!popup) return;
     popup.classList.remove('hidden');
     message.textContent = text;
@@ -339,7 +566,6 @@
     }, 1800);
   }
 
-  // Hide a finished popup after a moment unless another sync reused it.
   function hidePopupLater(delayMs) {
     var generation = popupGeneration;
     setTimeout(function () {
@@ -358,16 +584,6 @@
     );
   }
 
-  // After a sync finishes, show the new statuses. The client-rendered browse
-  // view re-fetches the current folder in place (rows, scroll position,
-  // filters, sort, column widths, sync toggles and the bottom panel with any
-  // playing music/video stay as they are). The server already invalidated
-  // the listing/folder caches of the synced paths' parents, so a normal
-  // (non-?refresh=1) listing returns fresh statuses. Server-rendered pages
-  // have no client-side listing to update, so they still reload.
-  //   context.folderPath: folder shown when the sync started; if the user has
-  //                       navigated elsewhere since, that view is left alone.
-  //   context.path:       the synced row, kept visible after the re-render.
   function refreshAfterSync(context, ok) {
     if (!clientBrowseRefreshAvailable()) {
       setTimeout(function () { window.location.reload(); }, SERVER_RENDER_RELOAD_DELAY_MS);
@@ -377,22 +593,25 @@
     try {
       refresh = window.DropboxBrowseClient.refreshCurrentFolderInPlace({
         expectedPath: context && typeof context.folderPath === 'string' ? context.folderPath : undefined,
+        expectedBackend: context && typeof context.expectedBackend === 'string' && context.expectedBackend ? context.expectedBackend : undefined,
         revealPath: context && context.path ? context.path : '',
       });
     } catch (_error) {
-      // Last resort: the client refresh is broken, fall back to a reload.
       window.location.reload();
       return;
     }
-    // A failed refresh keeps the old rows and shows the listing warning
-    // banner above the table (handled by the browse client). That banner may
-    // be scrolled out of view, so the popup says so too and stays open.
     var generation = popupGeneration;
-    Promise.resolve(refresh).then(function () {
-      if (document.body.dataset.browseInPlaceRefresh === 'error') {
-        if (message && generation === popupGeneration) {
-          message.textContent += ' (the folder listing could not be refreshed; statuses shown may be out of date)';
+    Promise.resolve(refresh).then(function (refreshed) {
+      if (refreshed === false) {
+        if (document.body.dataset.browseInPlaceRefresh === 'error' &&
+            (!context || context.folderPath === (pageState.currentFolderPath || '')) &&
+            (!context || !context.expectedBackend || context.expectedBackend === currentActiveBackend())) {
+          if (message && generation === popupGeneration) {
+            message.textContent += ' (the folder listing could not be refreshed; statuses shown may be out of date)';
+          }
+          return;
         }
+        if (ok) hidePopupLater(POPUP_SUCCESS_HIDE_MS);
         return;
       }
       if (ok) hidePopupLater(POPUP_SUCCESS_HIDE_MS);
@@ -400,15 +619,29 @@
   }
 
   function gateParams() {
-    return {
+    var result = {
       enable_to_local: enableToLocal && enableToLocal.checked ? '1' : '0',
       enable_write_dropbox: enableWriteDropbox && enableWriteDropbox.checked ? '1' : '0'
     };
+    document.querySelectorAll('input[data-write-gate-backend]').forEach(function (input) {
+      var bid = input.getAttribute('data-write-gate-backend') || '';
+      if (bid) {
+        result['enable_write_' + bid] = input.checked ? '1' : '0';
+      }
+    });
+    return result;
   }
 
   function formBody(fields) {
     var params = new URLSearchParams();
-    Object.keys(fields).forEach(function (key) { params.set(key, fields[key]); });
+    Object.keys(fields).forEach(function (key) {
+      var val = fields[key];
+      if (Array.isArray(val)) {
+        val.forEach(function (entry) { params.append(key, String(entry)); });
+      } else if (val !== undefined && val !== null) {
+        params.set(key, String(val));
+      }
+    });
     if (Object.prototype.hasOwnProperty.call(fields, 'path')) params.set('path_schema', '2');
     return params;
   }
@@ -446,6 +679,46 @@
   }
 
   function renderPlan(plan) {
+    if (plan && plan.generalized) {
+      var srcLabel = (plan.source_backend && plan.source_backend.label) || '';
+      var destLabels = Array.isArray(plan.dest_backends)
+        ? plan.dest_backends.map(function (d) { return d.label || d.id; }).join(', ')
+        : '';
+      var summaryParts = [
+        'Source: ' + srcLabel + ' -> ' + destLabels,
+        plan.total + ' item(s)',
+      ];
+      if (plan.overwrite_count > 0) {
+        summaryParts.push(plan.overwrite_count + ' overwrite(s)');
+      }
+      if (plan.skipped_matches > 0) {
+        summaryParts.push(plan.skipped_matches + ' matching skipped');
+      }
+      batchSummary.textContent = summaryParts.join(' | ');
+      var html = '';
+      (plan.targets || []).forEach(function (target) {
+        html += '<h3>Target: ' + esc(target.label || target.dest_backend) + ' (' + esc(target.total) + ')</h3>';
+        html += '<p class="batch-target-summary">' +
+          esc(target.create_count) + ' new file(s), ' +
+          esc(target.overwrite_count) + ' overwrite(s), ' +
+          esc(target.dir_count) + ' folder(s)</p>';
+        if (target.operations && target.operations.length) {
+          html += '<ul>';
+          target.operations.forEach(function (op) {
+            var tag = op.kind === 'dir_copy'
+              ? ' <span>(folder)</span>'
+              : (op.overwrite ? '<span class="batch-overwrite-tag">OVERWRITE</span>' : '');
+            html += '<li>' + esc(op.path) + tag + '</li>';
+          });
+          html += '</ul>';
+        } else {
+          html += '<p>No changes needed for this target.</p>';
+        }
+      });
+      batchList.innerHTML = html || '<p>No items will be changed.</p>';
+      setBaseDisabled(batchRun, !plan.total);
+      return;
+    }
     batchSummary.textContent = plan.total + ' item(s) will be affected.';
     var html = '';
     ['local_dir_to_dropbox', 'local_to_dropbox', 'dropbox_dir_to_local', 'dropbox_to_local'].forEach(function (key) {
@@ -461,16 +734,38 @@
     setBaseDisabled(batchRun, !plan.total);
   }
 
-  function pollPlanStatus(id, fields) {
+  function parseErrorText(response) {
+    return response.text().then(function (text) {
+      var parsed = null;
+      var msg = '';
+      try {
+        parsed = JSON.parse(text);
+        msg = parsed && (parsed.error || parsed.message) ? String(parsed.error || parsed.message) : '';
+      } catch (_e) {
+        var trimmed = (text || '').trim();
+        if (trimmed && /^<(!doctype|html)/i.test(trimmed) && typeof DOMParser === 'function') {
+          var doc = new DOMParser().parseFromString(trimmed, 'text/html');
+          var para = doc && doc.querySelector('p');
+          msg = (para && para.textContent ? para.textContent : (doc && doc.body ? doc.body.textContent : '')).trim();
+        } else {
+          msg = trimmed;
+        }
+      }
+      return { parsed: parsed, message: msg };
+    });
+  }
+
+  function pollPlanStatus(id, fields, confirmEndpoint) {
     fetch('/sync-status?id=' + encodeURIComponent(id))
       .then(function (r) { return r.json(); })
       .then(function (data) {
         var progressText = data.current && data.total ? '[' + data.current + '/' + data.total + '] ' : '';
         message.textContent = progressText + (data.message || 'Batch planning');
-        command.textContent = data.command || data.label || ('Preparing recursive scan for ' + (fields.path || '/'));
+        command.textContent = data.command || data.label || ('Preparing scan for ' + (fields.path || '/'));
         if (data.status === 'complete') {
           if (!data.plan || !data.plan_token) throw new Error('Batch plan response was incomplete');
           pendingBatch = Object.assign({}, fields, { plan_token: data.plan_token });
+          pendingConfirmAction = confirmEndpoint || '/sync-batch';
           renderPlan(data.plan);
           batchConfirm.classList.remove('hidden');
           finishPopup(data.message || 'Batch plan complete', data.command || data.label || '', true);
@@ -482,7 +777,7 @@
           setSyncBusy(false);
           return;
         }
-        setTimeout(function () { pollPlanStatus(id, fields); }, 300);
+        setTimeout(function () { pollPlanStatus(id, fields, confirmEndpoint); }, 300);
       })
       .catch(function (err) {
         finishPopup(err.message || 'Batch plan failed', '', false);
@@ -492,18 +787,20 @@
 
   function openBatchConfirm(action) {
     var gates = gateParams();
-    var fields = {
+    var fields = Object.assign({}, gates, {
       path: pageState.currentFolderPath || '',
       action: action,
       recursive: batchRecursive && batchRecursive.checked ? '1' : '0',
-      enable_to_local: gates.enable_to_local,
-      enable_write_dropbox: gates.enable_write_dropbox
-    };
+    });
     setSyncBusy(true);
     showPopup('Batch planning', 'Preparing recursive scan for ' + (fields.path || '/'));
     fetch('/sync-batch-plan', { method: 'POST', body: formBody(fields) })
       .then(function (r) {
-        if (!r.ok) throw new Error('Could not start batch plan');
+        if (!r.ok) {
+          return parseErrorText(r).then(function (info) {
+            throw new Error(info.message || 'Could not start batch plan');
+          });
+        }
         return r.json();
       })
       .then(function (payload) {
@@ -515,7 +812,29 @@
       });
   }
 
+  function openGeneralizedPlan(fields) {
+    setSyncBusy(true);
+    showPopup('Sync planning', 'Resolving live state for ' + (fields.path || '/'));
+    fetch('/sync-batch-plan', { method: 'POST', body: formBody(fields) })
+      .then(function (r) {
+        if (!r.ok) {
+          return parseErrorText(r).then(function (info) {
+            throw new Error(info.message || 'Could not start sync plan');
+          });
+        }
+        return r.json();
+      })
+      .then(function (payload) {
+        pollPlanStatus(payload.id, fields);
+      })
+      .catch(function (err) {
+        finishPopup(err.message || 'Sync plan failed', '', false);
+        setSyncBusy(false);
+      });
+  }
+
   function pollStatus(id, context) {
+    setActiveOpId(id);
     fetch('/sync-status?id=' + encodeURIComponent(id))
       .then(function (r) { return r.json(); })
       .then(function (data) {
@@ -528,6 +847,13 @@
           if (!ok) msg += ': ' + data.errors.join('; ');
           finishPopup(msg, data.command || data.label || '', ok);
           refreshAfterSync(context, ok);
+          return;
+        }
+        if (data.status === 'cancelled') {
+          clearActiveSyncForm();
+          setSyncBusy(false);
+          finishPopup(data.message || 'Sync cancelled', data.command || data.label || '', false);
+          refreshAfterSync(context, false);
           return;
         }
         if (data.status === 'error') {
@@ -547,19 +873,99 @@
     var form = event.target;
     if (!form || !form.classList || !form.classList.contains('sync-form')) return;
     event.preventDefault();
+    if (syncBusyCount > 0) return;
+    if (form.getAttribute('data-sync-running') === '1') return;
+
+    var mode = form.getAttribute('data-sync-mode') || '';
+    var folderPath = pageState.currentFolderPath || '';
+    var activeBackend = currentActiveBackend();
+
+    if (mode === 'generalized') {
+      closeAllRowSyncMenus();
+      var sourceId = form.getAttribute('data-sync-source') || '';
+      var destCsv = form.getAttribute('data-sync-dests') || form.getAttribute('data-sync-dest') || '';
+      var destIds = destCsv.split(',').filter(Boolean);
+      if (!sourceId || !destIds.length || !areAllDestinationGatesEnabled(destIds)) return;
+      var formData = new FormData(form);
+      var relPath = String(formData.get('path') || '');
+      var unresolved = form.getAttribute('data-sync-unresolved') === '1';
+      var gates = gateParams();
+      if (unresolved) {
+        openGeneralizedPlan(Object.assign({}, gates, {
+          path: relPath,
+          action: 'copy_all',
+          kind: 'file',
+          recursive: '0',
+          source_backend: sourceId,
+          dest_backend: destIds,
+          _expected_backend: activeBackend,
+          _folder_path: folderPath,
+        }));
+        return;
+      }
+      activeSyncForm = form;
+      activeSyncForm.setAttribute('data-sync-running', '1');
+      setSyncBusy(true);
+      var cmd = 'Copy ' + sourceId + ' -> ' + destIds.join(', ') + ': ' + relPath;
+      var context = { folderPath: folderPath, path: relPath, expectedBackend: activeBackend };
+      var reqFields = Object.assign({}, gates, {
+        path: relPath,
+        kind: 'file',
+        source_backend: sourceId,
+        dest_backend: destIds,
+      });
+      showPopup('Sync running', cmd);
+      fetch('/sync', { method: 'POST', body: formBody(reqFields) })
+        .then(function (r) {
+          if (r.status === 409) {
+            return parseErrorText(r).then(function (info) {
+              if (info.parsed && info.parsed.code === 'overwrite_confirmation_required' && info.parsed.confirm_token && info.parsed.plan) {
+                clearActiveSyncForm();
+                setSyncBusy(false);
+                pendingBatch = Object.assign({}, reqFields, {
+                  confirm_token: info.parsed.confirm_token,
+                  _expected_backend: activeBackend,
+                  _folder_path: folderPath,
+                });
+                pendingConfirmAction = '/sync';
+                renderPlan(info.parsed.plan);
+                batchConfirm.classList.remove('hidden');
+                finishPopup('Overwrite confirmation required', cmd, true);
+                return null;
+              }
+              throw new Error(info.message || 'Sync conflict');
+            });
+          }
+          if (!r.ok) {
+            return parseErrorText(r).then(function (info) {
+              throw new Error(info.message || 'Sync request failed');
+            });
+          }
+          return r.json();
+        })
+        .then(function (payload) {
+          if (!payload) return;
+          pollStatus(payload.id, context);
+        })
+        .catch(function (err) {
+          clearActiveSyncForm();
+          setSyncBusy(false);
+          finishPopup(err.message || 'Sync failed', cmd, false);
+        });
+      return;
+    }
+
     var direction = form.getAttribute('data-sync-direction') || '';
     if (direction === 'local_to_dropbox' && (!enableWriteDropbox || !enableWriteDropbox.checked)) return;
     if (direction === 'dropbox_to_local' && (!enableToLocal || !enableToLocal.checked)) return;
-    if (syncBusyCount > 0) return;
-    if (form.getAttribute('data-sync-running') === '1') return;
     applyToggle();
     activeSyncForm = form;
     activeSyncForm.setAttribute('data-sync-running', '1');
     setSyncBusy(true);
     var data = new FormData(form);
-    var cmd = labelForDirection(data.get('direction')) + ': ' + data.get('path');
-    var context = {folderPath: pageState.currentFolderPath || '', path: String(data.get('path') || '')};
-    showPopup('Sync running', cmd);
+    var legacyCmd = labelForDirection(data.get('direction')) + ': ' + data.get('path');
+    var legacyContext = { folderPath: folderPath, path: String(data.get('path') || ''), expectedBackend: activeBackend };
+    showPopup('Sync running', legacyCmd);
     fetch('/sync', {
       method: 'POST',
       body: new URLSearchParams(data)
@@ -568,13 +974,39 @@
         if (!r.ok) throw new Error('Sync request failed');
         return r.json();
       })
-      .then(function (payload) { pollStatus(payload.id, context); })
+      .then(function (payload) { pollStatus(payload.id, legacyContext); })
       .catch(function (err) {
         clearActiveSyncForm();
         setSyncBusy(false);
-        finishPopup(err.message || 'Sync failed', cmd, false);
+        finishPopup(err.message || 'Sync failed', legacyCmd, false);
       });
   });
+
+  if (genBatchPlanBtn) {
+    genBatchPlanBtn.addEventListener('click', function () {
+      if (syncBusyCount > 0) return;
+      var srcId = genBatchSource ? String(genBatchSource.value || '') : '';
+      var destIds = [];
+      if (genBatchMenu) {
+        genBatchMenu.querySelectorAll('.gen-batch-dest-checkbox:checked').forEach(function (cb) {
+          if (!cb.disabled && cb.value) destIds.push(String(cb.value));
+        });
+      }
+      if (!srcId || !destIds.length || !areAllDestinationGatesEnabled(destIds)) return;
+      setGenBatchMenuOpen(false);
+      var gates = gateParams();
+      openGeneralizedPlan(Object.assign({}, gates, {
+        path: pageState.currentFolderPath || '',
+        action: 'copy_all',
+        kind: 'folder',
+        recursive: batchRecursive && batchRecursive.checked ? '1' : '0',
+        source_backend: srcId,
+        dest_backend: destIds,
+        _expected_backend: currentActiveBackend(),
+        _folder_path: pageState.currentFolderPath || '',
+      }));
+    });
+  }
 
   document.addEventListener('click', function (event) {
     var button = event.target;
@@ -599,6 +1031,7 @@
   if (batchCancel) {
     batchCancel.addEventListener('click', function () {
       pendingBatch = null;
+      pendingConfirmAction = null;
       batchConfirm.classList.add('hidden');
     });
   }
@@ -607,31 +1040,26 @@
     batchRun.addEventListener('click', function () {
       if (syncBusyCount > 0) return;
       if (!pendingBatch) return;
-      var submittedBatch = pendingBatch;
+      var submittedBatch = Object.assign({}, pendingBatch, gateParams());
+      var endpoint = pendingConfirmAction || '/sync-batch';
+      var expectedBackend = submittedBatch._expected_backend || currentActiveBackend();
+      var folderPath = typeof submittedBatch._folder_path === 'string'
+        ? submittedBatch._folder_path
+        : (submittedBatch.kind === 'file' ? (pageState.currentFolderPath || '') : (submittedBatch.path || ''));
+      var revealPath = submittedBatch.kind === 'file' ? (submittedBatch.path || '') : '';
+      delete submittedBatch._expected_backend;
+      delete submittedBatch._folder_path;
       pendingBatch = null;
+      pendingConfirmAction = null;
       setSyncBusy(true);
       batchConfirm.classList.add('hidden');
-      showPopup('Batch sync starting', '');
-      var batchContext = {folderPath: submittedBatch.path || '', path: ''};
-      fetch('/sync-batch', { method: 'POST', body: formBody(submittedBatch) })
+      showPopup('Sync starting', '');
+      var batchContext = { folderPath: folderPath, path: revealPath, expectedBackend: expectedBackend };
+      fetch(endpoint, { method: 'POST', body: formBody(submittedBatch) })
         .then(function (r) {
           if (!r.ok) {
-            return r.text().then(function (text) {
-              var msg = '';
-              try {
-                var parsed = JSON.parse(text);
-                msg = parsed && (parsed.error || parsed.message) ? String(parsed.error || parsed.message) : '';
-              } catch (_e) {
-                var trimmed = (text || '').trim();
-                if (trimmed && /^<(!doctype|html)/i.test(trimmed) && typeof DOMParser === 'function') {
-                  var doc = new DOMParser().parseFromString(trimmed, 'text/html');
-                  var para = doc && doc.querySelector('p');
-                  msg = (para && para.textContent ? para.textContent : (doc && doc.body ? doc.body.textContent : '')).trim();
-                } else {
-                  msg = trimmed;
-                }
-              }
-              throw new Error(msg || 'Batch sync request failed');
+            return parseErrorText(r).then(function (info) {
+              throw new Error(info.message || 'Sync request failed');
             });
           }
           return r.json();
@@ -639,7 +1067,7 @@
         .then(function (payload) { pollStatus(payload.id, batchContext); })
         .catch(function (err) {
           setSyncBusy(false);
-          finishPopup(err.message || 'Batch sync failed', '', false);
+          finishPopup(err.message || 'Sync failed', '', false);
         });
     });
   }
