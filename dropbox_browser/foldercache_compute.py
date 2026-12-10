@@ -242,9 +242,11 @@ def enumerate_local_directory(
     rel_path: str,
     *,
     backend_id: str = "local",
+    sibling_names_for_parent: Any = None,
 ) -> LocalDirectoryEnumeration:
     """Enumerate one local backend directory with explicit error/missing/unsupported semantics.
 
+    - Uses exact-first sibling reservation when ``sibling_names_for_parent`` is provided.
     - Confirmed absence -> ``presence="missing"`` (never empty ``present``).
     - ``OSError`` / ``PermissionError`` -> ``presence="error"`` (never empty ``present``).
     - Symlink / reparse point escaping ``local_root`` -> ``presence="unsupported"`` (never followed).
@@ -252,14 +254,19 @@ def enumerate_local_directory(
     """
     resolved_root = local_root.resolve()
     try:
-        resolved = resolve_local_source(resolved_root, rel_path, legacy_when_unlisted=True)
+        resolved = resolve_local_source(
+            resolved_root,
+            rel_path,
+            sibling_names_for_parent=sibling_names_for_parent,
+            legacy_when_unlisted=True,
+        )
     except AmbiguousPathError as exc:
         return LocalDirectoryEnumeration(presence=PRESENCE_AMBIGUOUS, error=str(exc))
 
     if resolved.status == ResolutionStatus.UNSUPPORTED:
         return LocalDirectoryEnumeration(
             presence=PRESENCE_UNSUPPORTED,
-            error=resolved.reason or "Local path is not representable.",
+            error=getattr(resolved, "reason", None) or "Local path is not representable.",
         )
     if resolved.status == ResolutionStatus.MISSING or not isinstance(resolved.physical_path, Path):
         return LocalDirectoryEnumeration(presence=PRESENCE_MISSING)

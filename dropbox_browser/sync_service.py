@@ -1524,14 +1524,38 @@ class SyncService:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported sync direction.")
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
+        default_adapter = (
+            self.app.backend_registry.default_backend
+            if getattr(self.app, "backend_registry", None) is not None
+            and not self.app.backend_registry.default_backend.is_local
+            else None
+        )
+        local_adapter = (
+            self.app.backend_registry.local_backend
+            if getattr(self.app, "backend_registry", None) is not None
+            else None
+        )
         for parent in parents:
             normalized = parent or ""
-            if self.app.listing_cache:
+            if default_adapter is not None:
                 segments = logical_segments(normalized) if normalized else []
                 for index in range(len(segments), -1, -1):
                     ancestor = canonical_path(segments[:index])
-                    self.app.listing_cache.invalidate(remote_target(self.app.remote, ancestor))
-            self.app.invalidate_folder_metadata(normalized)
+                    self.app.invalidate_backend_cache(
+                        default_adapter.backend_id,
+                        ancestor,
+                        recursive=False,
+                        include_ancestors=False,
+                    )
+            else:
+                if self.app.listing_cache:
+                    segments = logical_segments(normalized) if normalized else []
+                    for index in range(len(segments), -1, -1):
+                        ancestor = canonical_path(segments[:index])
+                        self.app.listing_cache.invalidate(remote_target(self.app.remote, ancestor))
+                self.app.invalidate_folder_metadata(normalized)
+            if local_adapter is not None:
+                self.app.invalidate_folder_metadata(normalized, backend_id=local_adapter.backend_id)
 
     def sync_item(self, rel_path: str, direction: str) -> None:
         kind, item = self.single_sync_operation(rel_path, direction)

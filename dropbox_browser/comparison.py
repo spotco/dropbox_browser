@@ -229,6 +229,72 @@ def _direct_entries_provably_differ(
     return False
 
 
+def assign_recursive_equality_groups(
+    *,
+    backends: tuple[BackendConfig, ...],
+    rel_path: str,
+    replicas: Mapping[str, dict[str, Any]],
+    local_backend_id: str | None,
+    record_reader: Callable[[str, str], dict[str, Any] | None] | None = None,
+) -> dict[str, list[str]]:
+    """Assign deterministic A/B/C recursive folder equality groups across complete present replicas.
+
+    Shared by both ``compare_folder_replicas`` (browse listing) and
+    ``poll_folder_info_for_backend`` (folder-info poll) so both endpoints apply
+    identical exact-digest + local-only compatibility-matching rules.
+    """
+    group_representatives: list[tuple[str, str, dict[str, Any]]] = []
+    equality_groups: dict[str, list[str]] = {}
+
+    for cfg in backends:
+        bid = cfg.backend_id
+        rep = replicas.get(bid)
+        if rep is None:
+            continue
+        digest = rep.get("_subtree_digest") if "_subtree_digest" in rep else rep.get("subtree_digest")
+        has_compat = bool(rep.get("_has_compat") if "_has_compat" in rep else rep.get("has_compat_names", False))
+        has_ambig = bool(rep.get("has_internal_ambiguity", False))
+        if (
+            rep.get("state") != PRESENCE_PRESENT
+            or not rep.get("complete")
+            or not digest
+            or has_ambig
+        ):
+            rep["equality_group"] = None
+            continue
+        matched_group: str | None = None
+        for grp_label, rep_bid, rep_exemplar in group_representatives:
+            ex_digest = (
+                rep_exemplar.get("_subtree_digest")
+                if "_subtree_digest" in rep_exemplar
+                else rep_exemplar.get("subtree_digest")
+            )
+            ex_compat = bool(
+                rep_exemplar.get("_has_compat")
+                if "_has_compat" in rep_exemplar
+                else rep_exemplar.get("has_compat_names", False)
+            )
+            if digest == ex_digest:
+                matched_group = grp_label
+                break
+            if (
+                (rep_bid == local_backend_id or bid == local_backend_id)
+                and (has_compat or ex_compat)
+                and record_reader is not None
+                and _cached_subtrees_compat_equal(rep_bid, bid, rel_path, record_reader)
+            ):
+                matched_group = grp_label
+                break
+        if matched_group is None:
+            matched_group = _group_label(len(group_representatives))
+            group_representatives.append((matched_group, bid, rep))
+            equality_groups[matched_group] = []
+        rep["equality_group"] = matched_group
+        equality_groups[matched_group].append(bid)
+
+    return equality_groups
+
+
 def compare_folder_replicas(
     *,
     backends: tuple[BackendConfig, ...],

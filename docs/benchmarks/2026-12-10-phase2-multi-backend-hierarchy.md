@@ -23,9 +23,17 @@ run\win\run_python.bat unittest tests.test_phase2_hierarchy.Phase2MultiBackendRu
 
 | Configuration | Cold total (ms) | Cold `rclone lsjson` calls | Warm browse (ms) | Warm extra `rclone` calls | Peak global concurrency | Worker limit | Pure comparison (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 backends (`local`, `dropbox`) | 73.5 | 5 | 4.9 | 0 | 2 | 2 | 1.66 |
-| 3 backends (`local`, `dropbox`, `gdrive`) | 118.9 | 10 | 3.9 | 0 | 2 | 2 | 1.75 |
-| 4 backends (`local`, `dropbox`, `gdrive`, `archive`) | 144.9 | 15 | 4.2 | 0 | 2 | 2 | 1.54 |
+| 2 backends (`local`, `dropbox`) | 71.2 | 5 | 8.8 | 0 | 2 | 2 | 4.16 |
+| 3 backends (`local`, `dropbox`, `gdrive`) | 119.5 | 10 | 11.1 | 0 | 2 | 2 | 1.70 |
+| 4 backends (`local`, `dropbox`, `gdrive`, `archive`) | 137.3 | 15 | 14.0 | 0 | 2 | 2 | 1.77 |
+
+## Delayed/Held Inactive Backend Benchmark (Progressive Non-Blocking Browse)
+
+Measured via `test_delayed_inactive_backend_does_not_stall_active_browse_and_global_io_stays_bounded`
+with `workers=2` and inactive `archive` held indefinitely on a barrier:
+
+- **First active HTTP browse response (`backend=dropbox`)**: **16–103 ms** (active view returns immediately with `pending_comparison_backends: ["gdrive", "archive"]` while `archive` remains held).
+- **Peak total in-flight I/O (foreground HTTP + background workers combined)**: **2 / 2** (`peak_in_flight_io_count <= worker_limit`).
 
 ## Key Invariants Verified
 

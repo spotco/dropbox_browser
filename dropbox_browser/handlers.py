@@ -1482,6 +1482,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         }
         if snapshot.backend_states is not None:
             selection_payload["backend_states"] = snapshot.backend_states
+        if snapshot.pending_comparison_backends:
+            selection_payload["pending_comparison_backends"] = list(snapshot.pending_comparison_backends)
         payload = {
             "page": {
                 "title": folder_page_title(self.app.remote, snapshot.rel_path),
@@ -2637,24 +2639,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not active_adapter.is_local
             else f"{active_adapter.backend_id}:{rel_path}"
         )
-        invalidated: list[str] = []
-        if self.app.listing_cache and not active_adapter.is_local:
-            cache_ns = active_adapter.cache_namespace
-            if recursive and hasattr(self.app.listing_cache, "invalidate_tree"):
-                try:
-                    invalidated.extend(self.app.listing_cache.invalidate_tree(full_target, namespace=cache_ns))
-                except TypeError:
-                    invalidated.extend(self.app.listing_cache.invalidate_tree(full_target))
-                if backend_id is None:
-                    self.app.listing_cache.invalidate_tree(full_target)
-            else:
-                try:
-                    self.app.listing_cache.invalidate(full_target, namespace=cache_ns)
-                except TypeError:
-                    self.app.listing_cache.invalidate(full_target)
-                if backend_id is None:
-                    self.app.listing_cache.invalidate(full_target)
-                invalidated.append(full_target)
+        invalidated = self.app.invalidate_backend_cache(
+            active_adapter.backend_id,
+            rel_path,
+            recursive=recursive,
+            include_ancestors=bool(backend_id is not None),
+        )
         cache = self.app.folder_cache
         page_time = time.time()
         if cache:
@@ -2669,19 +2659,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
             except TypeError:
                 cache.notify_page_load(page_time, page_key=rel_path, force=True)
-            if backend_id is not None or active_adapter.is_local:
-                if recursive and hasattr(cache, "invalidate_tree_for_backend"):
-                    invalidated.extend(cache.invalidate_tree_for_backend(active_adapter.backend_id, rel_path))
-                elif hasattr(cache, "invalidate_for_backend"):
-                    cache.invalidate_for_backend(active_adapter.backend_id, rel_path)
-                    invalidated.append(full_target)
-                    cache.request_for_backend(active_adapter.backend_id, rel_path, page_time, priority_tier=0)
-            else:
-                if recursive and hasattr(cache, "invalidate_tree"):
-                    invalidated.extend(cache.invalidate_tree(full_target))
+            if not recursive:
+                if backend_id is not None or active_adapter.is_local:
+                    if hasattr(cache, "request_for_backend"):
+                        cache.request_for_backend(active_adapter.backend_id, rel_path, page_time, priority_tier=0)
                 else:
-                    cache.invalidate(full_target)
-                    invalidated.append(full_target)
                     cache.request(full_target, page_time)
         body = _json.dumps({
             "status": "refreshing",

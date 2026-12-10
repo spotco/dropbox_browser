@@ -166,7 +166,19 @@ def cached_direct_items_for_search(
             if isinstance(direct_items, list) and all(isinstance(item, dict) for item in direct_items):
                 return folder_data, [dict(item) for item in direct_items]
     if app.listing_cache is not None:
-        direct_items = app.listing_cache.get(remote_path)
+        default_ns = (
+            app.backend_registry.default_backend.cache_namespace
+            if getattr(app, "backend_registry", None) is not None and not app.backend_registry.default_backend.is_local
+            else None
+        )
+        direct_items = None
+        if default_ns is not None:
+            try:
+                direct_items = app.listing_cache.get(remote_path, namespace=default_ns)
+            except TypeError:
+                direct_items = None
+        if direct_items is None:
+            direct_items = app.listing_cache.get(remote_path)
         if direct_items is not None:
             return folder_data, [dict(item) for item in direct_items]
     return folder_data, None

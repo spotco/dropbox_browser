@@ -105,11 +105,9 @@ def listing_cache_key_for_backend(
     registry: BackendRegistry,
     adapter: RcloneBackendAdapter,
     remote_path: str,
-) -> str:
-    """Return a backend-isolated listing-cache key (preserving default key shape)."""
-    if adapter.backend_id == registry.default_backend_id:
-        return remote_path
-    return f"backend:{adapter.backend_id}:{adapter.fingerprint}|{remote_path}"
+) -> tuple[str, str]:
+    """Return the unified ``(remote_path, cache_namespace)`` pair for one rclone backend."""
+    return (remote_path, adapter.cache_namespace)
 
 
 def _fresh_backend_directory_listing(
@@ -128,30 +126,40 @@ def _fresh_backend_directory_listing(
             publish_cache=publish_cache,
         )
     target = adapter.target(rel_dir)
-    cache_key = listing_cache_key_for_backend(registry, adapter, target)
+    cache_ns = adapter.cache_namespace
     listing_cache = getattr(app, "listing_cache", None)
     if not bypass_cache and listing_cache is not None:
-        cached = listing_cache.get(cache_key)
+        try:
+            cached = listing_cache.get(target, namespace=cache_ns)
+        except TypeError:
+            cached = listing_cache.get(target)
         if cached is not None:
             app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
             return cached
-    listing_gen = (
-        listing_cache.generation(cache_key)
-        if publish_cache and listing_cache is not None and hasattr(listing_cache, "generation")
-        else None
-    )
+    listing_gen = None
+    if publish_cache and listing_cache is not None and hasattr(listing_cache, "generation"):
+        try:
+            listing_gen = listing_cache.generation(target, namespace=cache_ns)
+        except TypeError:
+            listing_gen = listing_cache.generation(target)
     rclone = adapter.rclone or app.rclone
     items = live_lsjson_with_retry(
         rclone,
         target,
         rel_dir,
         retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
-        flight_key=(adapter.backend_id, adapter.fingerprint, listing_gen),
+        flight_key=(adapter.fingerprint, listing_gen),
         bypass_singleflight=bypass_cache,
     )
     app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
     if publish_cache and listing_cache is not None:
-        publish_listing_cache(listing_cache, cache_key, items, listing_gen)
+        try:
+            if listing_gen is not None:
+                listing_cache.set(target, items, expected_generation=listing_gen, namespace=cache_ns)
+            else:
+                listing_cache.set(target, items, namespace=cache_ns)
+        except TypeError:
+            publish_listing_cache(listing_cache, target, items, listing_gen)
     return items
 
 

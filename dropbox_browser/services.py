@@ -211,6 +211,23 @@ class DropboxBrowser:
     # Common listing, local resolution, and cache invalidation
     # ------------------------------------------------------------------
 
+    def _default_rclone_namespace(self) -> tuple[str | None, bool]:
+        default_adapter = (
+            self.backend_registry.default_backend
+            if getattr(self, "backend_registry", None) is not None and not self.backend_registry.default_backend.is_local
+            else None
+        )
+        if default_adapter is None:
+            return None, False
+        caps = default_adapter.capabilities
+        allow_legacy = (
+            default_adapter.backend_id == "dropbox"
+            and caps.encoding == "dropbox"
+            and not caps.skip_native_docs
+            and not caps.skip_shortcuts
+        )
+        return default_adapter.cache_namespace, allow_legacy
+
     def fresh_directory_listing(
         self,
         rel_path: str,
@@ -220,19 +237,45 @@ class DropboxBrowser:
     ) -> list[dict[str, Any]]:
         """Return directory entries from fresh listing cache or live rclone lsjson.
 
-        ``publish_cache=False`` keeps live pre-write confirmation reads separate
-        from read-cache publication while preserving generation-fenced cache
-        population for ordinary reads.
+        Uses the default backend's unified ``cache_namespace`` so browse,
+        read-resolution, background workers, and refresh/sync invalidations share
+        one authoritative cache entry without cross-instance leakage.
+        ``publish_cache=False`` keeps live pre-write/pinned confirmation reads
+        separate from read-cache publication.
         """
         remote = remote_target(self.remote, rel_path)
+        default_ns, allow_legacy = self._default_rclone_namespace()
         if not bypass_cache and self.listing_cache is not None:
-            cached = self.listing_cache.get(remote)
+            cached = None
+            try:
+                if default_ns is not None:
+                    cached = self.listing_cache.get(remote, namespace=default_ns)
+            except TypeError:
+                cached = self.listing_cache.get(remote)
+            if cached is None and (default_ns is None or allow_legacy):
+                cached = self.listing_cache.get(remote)
             if cached is not None:
                 self.cached_identity_listings += 1
                 return cached
-        listing_gen = (
-            self.listing_cache.generation(remote)
-            if publish_cache and self.listing_cache is not None and hasattr(self.listing_cache, "generation")
+        listing_gen = None
+        legacy_gen = None
+        if publish_cache and self.listing_cache is not None and hasattr(self.listing_cache, "generation"):
+            try:
+                listing_gen = (
+                    self.listing_cache.generation(remote, namespace=default_ns)
+                    if default_ns is not None
+                    else self.listing_cache.generation(remote)
+                )
+            except TypeError:
+                listing_gen = self.listing_cache.generation(remote)
+            if default_ns is not None and allow_legacy:
+                try:
+                    legacy_gen = self.listing_cache.generation(remote, namespace=None)
+                except TypeError:
+                    legacy_gen = None
+        default_fp = (
+            self.backend_registry.default_backend.fingerprint
+            if getattr(self, "backend_registry", None) is not None and not self.backend_registry.default_backend.is_local
             else None
         )
         items = _live_lsjson_with_retry(
@@ -240,12 +283,37 @@ class DropboxBrowser:
             remote,
             rel_path,
             retry_delay_seconds=self.listing_retry_delay_seconds,
-            flight_key=listing_gen,
+            flight_key=(default_fp, listing_gen) if default_fp is not None else listing_gen,
             bypass_singleflight=bypass_cache,
         )
         self.live_identity_listings += 1
-        if publish_cache:
-            _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
+        if publish_cache and self.listing_cache is not None:
+            stored = True
+            try:
+                if default_ns is not None:
+                    if listing_gen is not None:
+                        stored = bool(
+                            self.listing_cache.set(
+                                remote,
+                                items,
+                                expected_generation=listing_gen,
+                                namespace=default_ns,
+                            )
+                        )
+                    else:
+                        self.listing_cache.set(remote, items, namespace=default_ns)
+                else:
+                    stored = _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
+            except TypeError:
+                stored = _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
+            if stored and default_ns is not None and allow_legacy:
+                try:
+                    if legacy_gen is not None:
+                        self.listing_cache.set(remote, items, expected_generation=legacy_gen, namespace=None)
+                    else:
+                        self.listing_cache.set(remote, items, namespace=None)
+                except TypeError:
+                    pass
         return items
 
     def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
@@ -290,14 +358,102 @@ class DropboxBrowser:
             return None
         return _local_directory(self, rel_path)
 
-    def invalidate_folder_metadata(self, rel_path: str) -> None:
-        """Invalidate cached folder totals for this folder and its ancestors."""
+    def invalidate_folder_metadata(self, rel_path: str, *, backend_id: str | None = None) -> None:
+        """Invalidate cached folder totals for this folder and its ancestors on one backend."""
         if not self.folder_cache:
             return
         segments = logical_segments(rel_path) if rel_path else []
+        if backend_id is not None and hasattr(self.folder_cache, "invalidate_for_backend"):
+            for index in range(len(segments), -1, -1):
+                path = canonical_path(segments[:index])
+                self.folder_cache.invalidate_for_backend(backend_id, path)
+            return
+        default_adapter = (
+            self.backend_registry.default_backend
+            if getattr(self, "backend_registry", None) is not None
+            else None
+        )
+        if default_adapter is not None and hasattr(self.folder_cache, "invalidate_for_backend"):
+            for index in range(len(segments), -1, -1):
+                path = canonical_path(segments[:index])
+                self.folder_cache.invalidate_for_backend(default_adapter.backend_id, path)
+            return
         for index in range(len(segments), -1, -1):
             path = canonical_path(segments[:index])
             self.folder_cache.invalidate(remote_target(self.remote, path))
+
+    def invalidate_backend_cache(
+        self,
+        backend_id: str,
+        rel_path: str,
+        *,
+        recursive: bool = False,
+        include_ancestors: bool = True,
+    ) -> list[str]:
+        """Invalidate listing and folder caches for one backend without touching other instances."""
+        adapter = self.backend_registry.get(backend_id)
+        invalidated: list[str] = []
+        full_target = (
+            remote_target(adapter.root, rel_path)
+            if not adapter.is_local
+            else f"{adapter.backend_id}:{rel_path}"
+        )
+        if self.listing_cache is not None and not adapter.is_local:
+            cache_ns = adapter.cache_namespace
+            if recursive and hasattr(self.listing_cache, "invalidate_tree"):
+                try:
+                    invalidated.extend(self.listing_cache.invalidate_tree(full_target, namespace=cache_ns))
+                except TypeError:
+                    invalidated.extend(self.listing_cache.invalidate_tree(full_target))
+            else:
+                try:
+                    self.listing_cache.invalidate(full_target, namespace=cache_ns)
+                except TypeError:
+                    self.listing_cache.invalidate(full_target)
+                invalidated.append(full_target)
+            # Only invalidate unscoped legacy entry for unmodified default Dropbox.
+            _, allow_legacy = self._default_rclone_namespace()
+            if allow_legacy and backend_id == self.backend_registry.default_backend_id:
+                try:
+                    if recursive and hasattr(self.listing_cache, "invalidate_tree"):
+                        self.listing_cache.invalidate_tree(full_target, namespace="legacy")
+                    else:
+                        self.listing_cache.invalidate(full_target, namespace="legacy")
+                except TypeError:
+                    pass
+        if self.folder_cache is not None:
+            if recursive and hasattr(self.folder_cache, "invalidate_tree_for_backend"):
+                invalidated.extend(self.folder_cache.invalidate_tree_for_backend(backend_id, rel_path))
+            elif recursive and hasattr(self.folder_cache, "invalidate_tree"):
+                invalidated.extend(self.folder_cache.invalidate_tree(full_target))
+            elif hasattr(self.folder_cache, "invalidate_for_backend"):
+                self.folder_cache.invalidate_for_backend(backend_id, rel_path)
+                invalidated.append(full_target)
+            else:
+                self.folder_cache.invalidate(full_target)
+                invalidated.append(full_target)
+        if include_ancestors and rel_path:
+            segments = logical_segments(rel_path)
+            for index in range(len(segments) - 1, -1, -1):
+                ancestor = canonical_path(segments[:index])
+                if self.listing_cache is not None and not adapter.is_local:
+                    anc_target = remote_target(adapter.root, ancestor)
+                    try:
+                        self.listing_cache.invalidate(anc_target, namespace=adapter.cache_namespace)
+                    except TypeError:
+                        self.listing_cache.invalidate(anc_target)
+                    _, allow_legacy = self._default_rclone_namespace()
+                    if allow_legacy and backend_id == self.backend_registry.default_backend_id:
+                        try:
+                            self.listing_cache.invalidate(anc_target, namespace="legacy")
+                        except TypeError:
+                            pass
+                if self.folder_cache is not None:
+                    if hasattr(self.folder_cache, "invalidate_for_backend"):
+                        self.folder_cache.invalidate_for_backend(backend_id, ancestor)
+                    elif not adapter.is_local:
+                        self.folder_cache.invalidate(remote_target(adapter.root, ancestor))
+        return sorted(set(invalidated), key=str.casefold)
 
     # ------------------------------------------------------------------
     # Browse facade

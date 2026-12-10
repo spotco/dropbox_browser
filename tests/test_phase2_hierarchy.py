@@ -362,7 +362,16 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             self.assertEqual(payload["selection"]["comparison_policy"], COMPARISON_POLICY)
             self.assertFalse(payload["selection"]["content_identity"])
 
-            rows_by_name = {r["display_name"]: r for r in payload["rows"]}
+            # Wait for progressive background comparison of inactive clouds to converge.
+            for bid in ("dropbox", "archive"):
+                wait_until(
+                    lambda b=bid: (app.folder_cache.get_for_backend(b, "") or {}).get("complete"),
+                    description=f"progressive comparison {bid} root complete",
+                )
+            st_warm, payload_warm = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=&path_schema=2&client_id=tab1&nav_seq=1")
+            self.assertEqual(st_warm, HTTPStatus.OK)
+
+            rows_by_name = {r["display_name"]: r for r in payload_warm["rows"]}
             self.assertEqual(set(rows_by_name.keys()), {"shared.txt", "gd-only.txt", "sub"})
             shared = rows_by_name["shared.txt"]
             self.assertEqual(shared["comparison"]["equality_groups"], {"A": ["local", "dropbox", "archive"], "B": ["gdrive"]})
@@ -580,6 +589,11 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
         with TestServer(app) as server:
             st1, _ = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=&path_schema=2")
             self.assertEqual(st1, HTTPStatus.OK)
+            for bid in ("dropbox", "gdrive", "archive"):
+                wait_until(
+                    lambda b=bid: (app.folder_cache.get_for_backend(b, "") or {}).get("complete"),
+                    description=f"{bid} initial root complete",
+                )
             db_calls_before = sum(1 for c in rclone.calls if c["target"].startswith("dropbox:"))
             ar_calls_before = sum(1 for c in rclone.calls if c["target"].startswith("archive:"))
 
@@ -621,18 +635,36 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             },
         )
         app.listing_retry_delay_seconds = 0.0
+        assert app.folder_cache is not None
+        app.folder_cache.listing_retry_delays = ()
         with TestServer(app) as server:
-            # First call primes archive last-good, while gdrive fails with no prior listing.
-            st1, payload1 = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2")
+            # First cold browse triggers progressive background comparison for inactive gdrive + archive.
+            st1, _ = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2")
             self.assertEqual(st1, HTTPStatus.OK)
+            wait_until(
+                lambda: app.folder_cache.record_presence_for_backend("gdrive", "")[0] == PRESENCE_ERROR,
+                description="gdrive background error recorded",
+            )
+            wait_until(
+                lambda: (app.folder_cache.get_for_backend("archive", "") or {}).get("complete"),
+                description="archive initial complete",
+            )
+            st1b, payload1 = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2")
+            self.assertEqual(st1b, HTTPStatus.OK)
             row1 = payload1["rows"][0]
             self.assertEqual(row1["replicas"]["gdrive"]["state"], PRESENCE_ERROR)
             self.assertIsNone(row1["replicas"]["gdrive"]["equality_group"])
             self.assertEqual(row1["replicas"]["archive"]["state"], PRESENCE_PRESENT)
 
             # Force refresh: archive now fails -> falls back to last-good marked STALE (never present/empty!).
-            st2, payload2 = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&refresh=1&path_schema=2")
+            st2, _ = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&refresh=1&path_schema=2")
             self.assertEqual(st2, HTTPStatus.OK)
+            wait_until(
+                lambda: app.folder_cache.record_presence_for_backend("archive", "")[0] == PRESENCE_ERROR,
+                description="archive background refresh error recorded",
+            )
+            st2b, payload2 = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2")
+            self.assertEqual(st2b, HTTPStatus.OK)
             row2 = payload2["rows"][0]
             self.assertEqual(row2["replicas"]["gdrive"]["state"], PRESENCE_ERROR)
             self.assertEqual(row2["replicas"]["archive"]["state"], PRESENCE_STALE)
@@ -809,6 +841,211 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
         snap = app.build_browse_snapshot("", "name", "asc", backend_id="gdrive")
         self.assertEqual([e["name"] for e in snap.entries], ["fresh-gdrive.txt"])
         self.assertEqual(len(rclone.calls), 1)
+
+    def test_browse_file_range_refresh_file_unified_namespace_and_same_root_isolation(self) -> None:
+        """Browse -> /file (range) -> /refresh-cache -> /file shares one namespace and isolates same-root configs."""
+        local_root = self.create_local_root({"local.txt": b"loc"})
+        rclone = SimulatedRclone(
+            {
+                "gdrive:": [
+                    SimulatedLsjsonResponse(items=[_file("doc.txt", 5, item_id="id-v1")]),
+                    SimulatedLsjsonResponse(items=[_file("doc.txt", 5, item_id="id-v1")]),
+                    SimulatedLsjsonResponse(items=[_file("doc.txt", 11, item_id="id-v2")]),
+                    SimulatedLsjsonResponse(items=[_file("doc.txt", 11, item_id="id-v2")]),
+                ],
+                "dropbox:": [SimulatedLsjsonResponse(items=[_file("doc.txt", 5)])],
+            },
+            cat_data={"gdrive:doc.txt": b"12345"},
+        )
+        registry = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root)},
+                    "dropbox": {"Type": "rclone", "Root": "dropbox:"},
+                    "gdrive_a": {"Type": "rclone", "Root": "gdrive:", "Capabilities": {"SkipNativeDocs": True}},
+                    "gdrive_b": {"Type": "rclone", "Root": "gdrive:", "Capabilities": {"SkipNativeDocs": False}},
+                },
+            },
+            rclone=rclone,
+        )
+        lc = ListingCacheManager(ttl_seconds=300)
+        fc = FolderCacheManager(rclone, workers=2, ttl_seconds=300, listing_cache=lc, local_root=local_root, remote="dropbox:", backend_registry=registry)
+        self.addCleanup(fc.shutdown)
+        app = DropboxBrowser(rclone, "dropbox:", local_root, folder_cache=fc, listing_cache=lc, backend_registry=registry)
+
+        with TestServer(app) as server:
+            # 1. Cold browse on gdrive_a populates unified namespaced ListingCache.
+            st_b, _ = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=gdrive_a&path=&path_schema=2")
+            self.assertEqual(st_b, HTTPStatus.OK)
+            wait_until(lambda: (fc.get_for_backend("gdrive_b", "") or {}).get("complete"), description="gdrive_b complete")
+            gd_lsjson_before_read = sum(1 for c in rclone.calls if c["target"] == "gdrive:" and c.get("op", "lsjson") == "lsjson")
+
+            # 2. Warm /file + Range on gdrive_a MUST reuse browse's namespaced ListingCache (0 extra lsjson!).
+            req = urllib.request.Request(
+                f"{server.base_url}/file?backend=gdrive_a&path=doc.txt&path_schema=2",
+                headers={"Range": "bytes=1-3"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                self.assertEqual(resp.status, HTTPStatus.PARTIAL_CONTENT)
+                self.assertEqual(resp.read(), b"234")
+                v1 = resp.headers.get("X-Source-Version")
+                self.assertTrue(v1)
+            self.assertEqual(
+                sum(1 for c in rclone.calls if c["target"] == "gdrive:" and c.get("op", "lsjson") == "lsjson"),
+                gd_lsjson_before_read,
+            )
+
+            # 3. Provider mutates doc.txt on gdrive: (5 -> 11 bytes). Refresh ONLY gdrive_a!
+            rclone.cat_data["gdrive:doc.txt"] = b"UPDATED-123"
+            st_ref, _ = _http_json(
+                f"{server.base_url}/refresh-cache",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"backend=gdrive_a&path=&path_schema=2",
+            )
+            self.assertEqual(st_ref, HTTPStatus.ACCEPTED)
+            wait_until(
+                lambda: (fc.get_for_backend("gdrive_a", "") or {}).get("size") == 11,
+                description="gdrive_a refreshed to size 11",
+            )
+
+            # 4. /file on gdrive_a immediately serves updated 11-byte content (no stale read identity!).
+            with urllib.request.urlopen(f"{server.base_url}/file?backend=gdrive_a&path=doc.txt&path_schema=2", timeout=15) as resp2:
+                self.assertEqual(resp2.status, HTTPStatus.OK)
+                self.assertEqual(resp2.read(), b"UPDATED-123")
+                self.assertNotEqual(resp2.headers.get("X-Source-Version"), v1)
+
+            # 5. Same-root differently configured gdrive_b was NOT invalidated by gdrive_a refresh!
+            self.assertEqual((fc.get_for_backend("gdrive_b", "") or {}).get("size"), 11 if False else 5)
+
+            # 6. Phase 1 live pinned revalidation STILL rejects old v1 with 409!
+            st_pin, _ = _http_json(
+                f"{server.base_url}/file?backend=gdrive_a&path=doc.txt&pinned_backend=gdrive_a&pinned_version={v1}&path_schema=2"
+            )
+            self.assertEqual(st_pin, HTTPStatus.CONFLICT)
+
+    def test_nested_canonical_binding_duplicate_parents_translated_local_and_poll_browse_parity(self) -> None:
+        """Duplicate parents fail closed as ambiguous; translated local dirs respect reservations; poll == browse."""
+        local_root = self.create_local_root({
+            "colon_dir/note.txt": b"12345",
+            "res_dir/exact.txt": b"99",
+        })
+        rclone = SimulatedRclone({
+            "dropbox:": [
+                SimulatedLsjsonResponse(items=[_dir("colon:dir"), _dir("res:dir"), _dir("res_dir")]),
+            ],
+            "dropbox:colon:dir": [SimulatedLsjsonResponse(items=[_file("note.txt", 5)])],
+            "dropbox:res:dir": [SimulatedLsjsonResponse(items=[_file("other.txt", 7)])],
+            "dropbox:res_dir": [SimulatedLsjsonResponse(items=[_file("exact.txt", 2)])],
+            "gdrive:": [
+                SimulatedLsjsonResponse(items=[_dir("dup_dir", item_id="d1"), _dir("dup_dir", item_id="d2"), _dir("colon:dir")]),
+            ],
+            "gdrive:colon:dir": [SimulatedLsjsonResponse(items=[_file("note.txt", 5)])],
+            "archive:vault": [SimulatedLsjsonResponse(items=[_dir("colon:dir")])],
+            "archive:vault/colon:dir": [SimulatedLsjsonResponse(items=[_file("note.txt", 5)])],
+        })
+        app, _, _ = self._build_four_backend_app(
+            local_files={
+                "colon_dir/note.txt": b"12345",
+                "res_dir/exact.txt": b"99",
+            },
+            rclone_responses=rclone._responses if hasattr(rclone, "_responses") else {
+                "dropbox:": [SimulatedLsjsonResponse(items=[_dir("colon:dir"), _dir("res:dir"), _dir("res_dir")])],
+                "dropbox:colon:dir": [SimulatedLsjsonResponse(items=[_file("note.txt", 5)])],
+                "dropbox:res:dir": [SimulatedLsjsonResponse(items=[_file("other.txt", 7)])],
+                "dropbox:res_dir": [SimulatedLsjsonResponse(items=[_file("exact.txt", 2)])],
+                "gdrive:": [SimulatedLsjsonResponse(items=[_dir("dup_dir", item_id="d1"), _dir("dup_dir", item_id="d2"), _dir("colon:dir")])],
+                "gdrive:colon:dir": [SimulatedLsjsonResponse(items=[_file("note.txt", 5)])],
+                "archive:vault": [SimulatedLsjsonResponse(items=[_dir("colon:dir")])],
+                "archive:vault/colon:dir": [SimulatedLsjsonResponse(items=[_file("note.txt", 5)])],
+            },
+            workers=2,
+        )
+        fc = app.folder_cache
+        assert fc is not None
+
+        with TestServer(app) as server:
+            # 1. Duplicate parent on gdrive fails closed as ambiguous (never blindly lists gdrive:dup_dir/child).
+            st_dup, body_dup = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=dup_dir/child&path_schema=2")
+            self.assertEqual(st_dup, HTTPStatus.OK)
+            self.assertEqual(body_dup["selection"]["backend_states"]["gdrive"]["presence"], PRESENCE_AMBIGUOUS)
+
+            # 2. Populate root so cloud siblings (res:dir + res_dir) are cached for exact-first local reservation.
+            st_root, _ = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2")
+            self.assertEqual(st_root, HTTPStatus.OK)
+            for bid in ("local", "dropbox", "gdrive", "archive"):
+                wait_until(lambda b=bid: (fc.get_for_backend(b, "") or {}).get("complete"), description=f"{bid} root complete")
+
+            # 3. Exact-first reservation: browsing res:dir MUST NOT steal local res_dir!
+            st_res, body_res = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=res:dir&path_schema=2")
+            self.assertEqual(st_res, HTTPStatus.OK)
+            self.assertIn(
+                body_res["selection"]["backend_states"]["local"]["presence"],
+                {PRESENCE_MISSING, PRESENCE_UNSUPPORTED},
+            )
+
+            # 4. Translated nested local dir (colon:dir <-> colon_dir): poll & browse AGREE on equality across all 4!
+            fc.request_for_backend("local", "colon:dir", 10.0)
+            for bid in ("local", "dropbox", "gdrive", "archive"):
+                wait_until(lambda b=bid: (fc.get_for_backend(b, "colon:dir") or {}).get("complete"), description=f"{bid} colon:dir complete")
+            st_poll, poll_body = _http_json(f"{server.base_url}/folder-info?backend=dropbox&paths=colon:dir&path_schema=2")
+            self.assertEqual(st_poll, HTTPStatus.OK)
+            poll_groups = poll_body["results"]["colon:dir"]["comparison"]["equality_groups"]
+            st_browse_root, root_body = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2")
+            self.assertEqual(st_browse_root, HTTPStatus.OK)
+            colon_row = next(r for r in root_body["rows"] if r["display_name"] == "colon:dir")
+            self.assertEqual(poll_groups, {"A": ["local", "dropbox", "gdrive", "archive"]})
+            self.assertEqual(colon_row["comparison"]["equality_groups"], poll_groups)
+
+    def test_delayed_inactive_backend_does_not_stall_active_browse_and_global_io_stays_bounded(self) -> None:
+        """Held inactive cloud must not stall active HTTP browse; total in-flight I/O (fg+bg) <= workers."""
+        archive_started = threading.Event()
+        archive_release = threading.Event()
+        app, _, _ = self._build_four_backend_app(
+            local_files={"fast.txt": b"12345"},
+            rclone_responses={
+                "dropbox:": [SimulatedLsjsonResponse(items=[_file("fast.txt", 5)])],
+                "gdrive:": [SimulatedLsjsonResponse(items=[_file("fast.txt", 5)])],
+                "archive:vault": [
+                    SimulatedLsjsonResponse(
+                        items=[_file("fast.txt", 5)],
+                        started_event=archive_started,
+                        wait_event=archive_release,
+                    )
+                ],
+            },
+            workers=2,
+        )
+        fc = app.folder_cache
+        assert fc is not None
+
+        with TestServer(app) as server:
+            t0 = time.perf_counter()
+            st, payload = _http_json(
+                f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=&path_schema=2&client_id=c1&nav_seq=1"
+            )
+            first_active_ms = round((time.perf_counter() - t0) * 1000, 3)
+            self.assertEqual(st, HTTPStatus.OK)
+            self.assertEqual(payload["selection"]["active_backend"], "dropbox")
+            self.assertIn("archive", payload["selection"].get("pending_comparison_backends", []))
+            self.assertFalse(archive_release.is_set())
+            self.assertLess(first_active_ms, 2000.0)
+
+            # Release held inactive archive and verify total foreground+background I/O never exceeded worker_limit!
+            wait_until(archive_started.is_set, description="background archive comparison started")
+            archive_release.set()
+            wait_until(lambda: (fc.get_for_backend("archive", "") or {}).get("complete"), description="archive converged")
+            self.assertLessEqual(fc.peak_in_flight_io_count, 2)
+            print(
+                "PHASE2_DELAYED_INACTIVE_BENCHMARK "
+                + json.dumps({
+                    "first_active_response_ms": first_active_ms,
+                    "peak_in_flight_io_count": fc.peak_in_flight_io_count,
+                    "worker_limit": fc.worker_limit,
+                }),
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Browse snapshot construction, pure row comparison/sorting, and common listing/identity helpers."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 import inspect
@@ -13,6 +14,7 @@ from .backends import BaseBackendAdapter, LocalBackendAdapter, RcloneBackendAdap
 from .comparison import (
     BackendDirectorySnapshot,
     COMPARISON_POLICY,
+    assign_recursive_equality_groups,
     compare_folder_replicas,
 )
 from .errors import BrowserError
@@ -123,6 +125,7 @@ class BrowseSnapshot:
     active_backend_id: str | None = None
     active_only: bool = False
     backend_states: dict[str, dict[str, Any]] | None = None
+    pending_comparison_backends: tuple[str, ...] = ()
     multi_backend: bool = False
 
 
@@ -830,6 +833,136 @@ def _listing_cache_generation(
     return gen_fn(remote)
 
 
+def _merged_cached_cloud_siblings(app: Any, parent_rel: str) -> list[str] | None:
+    """Return cached non-local sibling names for exact-first local reservation (zero network I/O)."""
+    fc = getattr(app, "folder_cache", None)
+    helper = getattr(fc, "_merged_cloud_sibling_names", None)
+    if callable(helper):
+        return helper(parent_rel)
+    names: list[str] = []
+    found = False
+    registry = getattr(app, "backend_registry", None)
+    if registry is None:
+        return None
+    for adapter in registry.backends:
+        if adapter.is_local or not isinstance(adapter, RcloneBackendAdapter) or not adapter.capabilities.readable:
+            continue
+        items = None
+        if getattr(app, "listing_cache", None) is not None:
+            try:
+                items = _get_namespaced_listing_cache(
+                    app.listing_cache,
+                    adapter.target(parent_rel),
+                    namespace=adapter.cache_namespace,
+                    allow_legacy_fallback=False,
+                )
+            except Exception:
+                items = None
+        if items is not None:
+            found = True
+            for item in items:
+                if isinstance(item, dict):
+                    name = item.get("Name") or item.get("Path") or ""
+                    if isinstance(name, str) and name and "/" not in name:
+                        names.append(name)
+    return list(dict.fromkeys(names)) if found else None
+
+
+def _validate_rclone_directory_ancestors(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    rel_path: str,
+    *,
+    force_refresh: bool = False,
+    cache_only: bool = False,
+) -> tuple[str, str | None, str | None]:
+    """Validate nested ancestor segments for exact-first binding, duplicate parents, and dir type.
+
+    Returns ``(status, resolved_rel_path, error_message)`` where status is one of
+    ``'ok'``, ``'missing'``, ``'ambiguous'``, ``'unknown'``, or ``'error'``.
+    When ``cache_only=True``, never performs live network I/O; returns
+    ``'unknown'`` if any ancestor listing is uncached so background work can
+    validate it.
+    """
+    if not rel_path:
+        return ("ok", "", None)
+    segments = logical_segments(rel_path)
+    parent = ""
+    rclone_client = adapter.rclone if adapter.rclone is not None else app.rclone
+    cache_ns = adapter.cache_namespace
+    fc = getattr(app, "folder_cache", None)
+    io_ctx_factory = getattr(fc, "track_io", None)
+
+    for index, name in enumerate(segments):
+        parent_target = adapter.target(parent)
+        items = None
+        if not force_refresh and app.listing_cache is not None:
+            items = _get_namespaced_listing_cache(
+                app.listing_cache,
+                parent_target,
+                namespace=cache_ns,
+                allow_legacy_fallback=False,
+            )
+        if items is None and not force_refresh and fc is not None:
+            get_direct = getattr(fc, "get_direct_listing_for_backend", None)
+            if callable(get_direct):
+                items = get_direct(adapter.backend_id, parent)
+        if items is None:
+            if cache_only:
+                return ("unknown", None, None)
+            listing_gen = _listing_cache_generation(app.listing_cache, parent_target, namespace=cache_ns)
+            try:
+                with (io_ctx_factory() if callable(io_ctx_factory) else nullcontext()):
+                    items = live_lsjson_with_retry(
+                        rclone_client,
+                        parent_target,
+                        parent,
+                        retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
+                        flight_key=(adapter.fingerprint, listing_gen),
+                        bypass_singleflight=force_refresh,
+                    )
+            except BrowserError as exc:
+                if is_directory_not_found_message(exc.message):
+                    return ("missing", None, None)
+                return ("error", None, exc.message)
+            else:
+                _publish_namespaced_listing_cache(
+                    app.listing_cache,
+                    parent_target,
+                    items,
+                    listing_gen,
+                    namespace=cache_ns,
+                )
+
+        siblings = remote_siblings(items, include_ignored=True)
+        exact = siblings.get(name)
+        if exact is not None:
+            if len(exact) > 1:
+                return ("ambiguous", None, f"Remote path is ambiguous: more than one sibling is named {name!r}.")
+            actual_name = name
+            item = exact[0]
+        else:
+            key = filename_compare_key(name)
+            matches = [
+                (sibling, row)
+                for sibling, rows in siblings.items()
+                if filename_compare_key(sibling) == key
+                for row in rows
+            ]
+            if len(matches) > 1:
+                return ("ambiguous", None, f"Remote name match for {name!r} is ambiguous.")
+            if matches:
+                actual_name, item = matches[0]
+            else:
+                return ("missing", None, None)
+
+        if not bool(item.get("IsDir")):
+            return ("missing", None, f"Remote path {actual_name!r} is not a directory.")
+        parent = child_canonical_path(parent, actual_name)
+
+    return ("ok", parent, None)
+
+
 def list_backend_directory(
     app: Any,
     adapter: BaseBackendAdapter,
@@ -837,8 +970,16 @@ def list_backend_directory(
     *,
     force_refresh: bool = False,
     page_time: float | None = None,
+    cache_only: bool = False,
 ) -> BackendDirectorySnapshot:
-    """List one canonical directory on one registered backend without cross-backend leakage."""
+    """List one canonical directory on one registered backend without cross-backend leakage.
+
+    When ``cache_only=True`` (used for cold inactive cloud backends during
+    progressive browse), never blocks on live network I/O; returns
+    ``PRESENCE_UNKNOWN`` (or ``PRESENCE_STALE`` / ``PRESENCE_ERROR`` /
+    ``PRESENCE_MISSING`` if already known) so the caller can enqueue background
+    comparison on the globally bounded worker pool.
+    """
     if not adapter.capabilities.readable:
         return BackendDirectorySnapshot(
             backend_id=adapter.backend_id,
@@ -848,8 +989,17 @@ def list_backend_directory(
             listing_source="unsupported",
         )
 
+    fc = getattr(app, "folder_cache", None)
+    io_ctx_factory = getattr(fc, "track_io", None)
+
     if isinstance(adapter, LocalBackendAdapter):
-        enum = enumerate_local_directory(adapter.root_path, rel_path, backend_id=adapter.backend_id)
+        with (io_ctx_factory() if callable(io_ctx_factory) else nullcontext()):
+            enum = enumerate_local_directory(
+                adapter.root_path,
+                rel_path,
+                backend_id=adapter.backend_id,
+                sibling_names_for_parent=lambda p: _merged_cached_cloud_siblings(app, p),
+            )
         entries = tuple(enum.listing.normalized_entries) if enum.listing is not None else ()
         return BackendDirectorySnapshot(
             backend_id=adapter.backend_id,
@@ -870,9 +1020,65 @@ def list_backend_directory(
         )
 
     rclone_client = adapter.rclone if adapter.rclone is not None else app.rclone
-    target = adapter.target(rel_path)
     cache_ns = adapter.cache_namespace
-    is_default = adapter.backend_id == app.backend_registry.default_backend_id
+    resolved_rel = rel_path
+
+    if rel_path:
+        anc_status, anc_rel, anc_err = _validate_rclone_directory_ancestors(
+            app,
+            adapter,
+            rel_path,
+            force_refresh=force_refresh,
+            cache_only=cache_only,
+        )
+        if anc_status == "unknown":
+            return BackendDirectorySnapshot(
+                backend_id=adapter.backend_id,
+                presence=PRESENCE_UNKNOWN,
+                entries=(),
+                listing_source="pending_background",
+            )
+        if anc_status == "ambiguous":
+            return BackendDirectorySnapshot(
+                backend_id=adapter.backend_id,
+                presence=PRESENCE_AMBIGUOUS,
+                entries=(),
+                error=anc_err,
+                listing_source="ancestor_ambiguous",
+            )
+        if anc_status == "missing":
+            return BackendDirectorySnapshot(
+                backend_id=adapter.backend_id,
+                presence=PRESENCE_MISSING,
+                entries=(),
+                listing_source="ancestor_missing",
+            )
+        if anc_status == "error":
+            target_fallback = adapter.target(rel_path)
+            last_good = _get_namespaced_last_good(app.listing_cache, target_fallback, namespace=cache_ns)
+            if last_good is not None:
+                stale_items, stale_cached_at = last_good
+                parsed_stale = parse_direct_listing(stale_items, target_fallback, rel_path=rel_path)
+                return BackendDirectorySnapshot(
+                    backend_id=adapter.backend_id,
+                    presence=PRESENCE_STALE,
+                    entries=tuple(parsed_stale.normalized_entries),
+                    error=anc_err,
+                    stale=True,
+                    cached_at=stale_cached_at,
+                    listing_source="stale_after_remote_error",
+                )
+            return BackendDirectorySnapshot(
+                backend_id=adapter.backend_id,
+                presence=PRESENCE_ERROR,
+                entries=(),
+                error=anc_err,
+                listing_source="remote_error",
+            )
+        if anc_rel is not None:
+            resolved_rel = anc_rel
+
+    target = adapter.target(resolved_rel)
     items: list[dict[str, Any]] | None = None
     source = "rclone"
 
@@ -886,29 +1092,84 @@ def list_backend_directory(
         if items is not None:
             source = "listing_cache"
 
-    if items is None and not force_refresh and app.folder_cache is not None:
-        get_direct = getattr(app.folder_cache, "get_direct_listing_for_backend", None)
-        if callable(get_direct):
-            items = get_direct(adapter.backend_id, rel_path)
-            if items is not None:
-                source = "folder_cache_direct"
+    if items is None and not force_refresh and fc is not None:
+        get_for_backend = getattr(fc, "get_for_backend", None)
+        if callable(get_for_backend):
+            cached_rec = get_for_backend(adapter.backend_id, resolved_rel)
+            if cached_rec is not None:
+                rec_presence = str(cached_rec.get("presence") or PRESENCE_PRESENT)
+                if rec_presence == PRESENCE_MISSING:
+                    return BackendDirectorySnapshot(
+                        backend_id=adapter.backend_id,
+                        presence=PRESENCE_MISSING,
+                        entries=(),
+                        cached_at=cached_rec.get("cached_at"),
+                        listing_source="folder_cache_missing",
+                    )
+                if rec_presence in {PRESENCE_AMBIGUOUS, PRESENCE_UNSUPPORTED}:
+                    return BackendDirectorySnapshot(
+                        backend_id=adapter.backend_id,
+                        presence=rec_presence,
+                        entries=(),
+                        error=cached_rec.get("last_error"),
+                        cached_at=cached_rec.get("cached_at"),
+                        listing_source="folder_cache_direct",
+                    )
+                direct_items = cached_rec.get("direct_items")
+                if isinstance(direct_items, list):
+                    items = [dict(i) for i in direct_items if isinstance(i, dict)]
+                    source = "folder_cache_direct"
+
+    if items is None and cache_only:
+        # Non-blocking progressive mode for inactive clouds: report cooldown error,
+        # stale last-good (when refreshing), or unknown so caller enqueues background work.
+        if fc is not None and hasattr(fc, "record_presence_for_backend"):
+            rec_pres, rec_err, in_cooldown = fc.record_presence_for_backend(adapter.backend_id, resolved_rel)
+            if rec_pres == PRESENCE_ERROR and in_cooldown:
+                last_good = _get_namespaced_last_good(app.listing_cache, target, namespace=cache_ns)
+                if last_good is not None:
+                    stale_items, stale_cached_at = last_good
+                    parsed_stale = parse_direct_listing(stale_items, target, rel_path=rel_path)
+                    return BackendDirectorySnapshot(
+                        backend_id=adapter.backend_id,
+                        presence=PRESENCE_STALE,
+                        entries=tuple(parsed_stale.normalized_entries),
+                        error=rec_err,
+                        stale=True,
+                        cached_at=stale_cached_at,
+                        listing_source="stale_after_remote_error",
+                    )
+                return BackendDirectorySnapshot(
+                    backend_id=adapter.backend_id,
+                    presence=PRESENCE_ERROR,
+                    entries=(),
+                    error=rec_err,
+                    listing_source="remote_error",
+                )
+        return BackendDirectorySnapshot(
+            backend_id=adapter.backend_id,
+            presence=PRESENCE_UNKNOWN,
+            entries=(),
+            listing_source="pending_background",
+        )
 
     if items is None:
         listing_gen = _listing_cache_generation(app.listing_cache, target, namespace=cache_ns)
         folder_gen = (
-            app.folder_cache.generation_for_backend(adapter.backend_id, rel_path)
-            if app.folder_cache is not None and hasattr(app.folder_cache, "generation_for_backend")
+            fc.generation_for_backend(adapter.backend_id, resolved_rel)
+            if fc is not None and hasattr(fc, "generation_for_backend")
             else None
         )
         try:
-            items = live_lsjson_with_retry(
-                rclone_client,
-                target,
-                rel_path,
-                retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
-                flight_key=(adapter.fingerprint, listing_gen),
-                bypass_singleflight=force_refresh,
-            )
+            with (io_ctx_factory() if callable(io_ctx_factory) else nullcontext()):
+                items = live_lsjson_with_retry(
+                    rclone_client,
+                    target,
+                    resolved_rel,
+                    retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
+                    flight_key=(adapter.fingerprint, listing_gen),
+                    bypass_singleflight=force_refresh,
+                )
         except BrowserError as exc:
             if is_directory_not_found_message(exc.message):
                 return BackendDirectorySnapshot(
@@ -945,11 +1206,11 @@ def list_backend_directory(
                 listing_gen,
                 namespace=cache_ns,
             )
-            prime_fn = getattr(app.folder_cache, "prime_direct_listing_for_backend", None)
+            prime_fn = getattr(fc, "prime_direct_listing_for_backend", None)
             if published and callable(prime_fn):
                 prime_fn(
                     adapter.backend_id,
-                    rel_path,
+                    resolved_rel,
                     items,
                     page_time,
                     expected_generation=folder_gen,
@@ -1056,25 +1317,62 @@ def build_multi_backend_browse_snapshot(
             notify_kwargs["backend_id"] = active_id
         notify_fn(page_time_value, **notify_kwargs)
         if force_refresh and not stale_nav:
-            inv_for_backend = getattr(cache, "invalidate_for_backend", None)
-            if callable(inv_for_backend):
+            inv_backend_fn = getattr(app, "invalidate_backend_cache", None)
+            if callable(inv_backend_fn):
                 for adapter in registry.backends:
                     if adapter.capabilities.readable:
-                        inv_for_backend(adapter.backend_id, rel_path)
+                        inv_backend_fn(
+                            adapter.backend_id,
+                            rel_path,
+                            recursive=False,
+                            include_ancestors=False,
+                        )
             else:
-                cache.invalidate(current_target)
+                inv_for_backend = getattr(cache, "invalidate_for_backend", None)
+                if callable(inv_for_backend):
+                    for adapter in registry.backends:
+                        if adapter.capabilities.readable:
+                            inv_for_backend(adapter.backend_id, rel_path)
+                else:
+                    cache.invalidate(current_target)
     notify_elapsed_ms = round((time.perf_counter() - notify_started) * 1000, 3)
 
     list_started = time.perf_counter()
     directory_states: dict[str, BackendDirectorySnapshot] = {}
+    pending_comparison_backends: list[str] = []
+
+    # 1. Prioritize active backend direct listing (never stalled by slow/offline inactive clouds).
+    directory_states[active_id] = list_backend_directory(
+        app,
+        active_adapter,
+        rel_path,
+        force_refresh=force_refresh,
+        page_time=page_time_value,
+        cache_only=False,
+    )
+
+    # 2. Gather other backends: local runs fast with merged sibling reservations;
+    # inactive cloud backends use cached state immediately when warm and queue
+    # cold/refresh comparison work onto the globally bounded FolderCacheManager
+    # worker pool instead of blocking the active HTTP browse response.
     for adapter in registry.backends:
-        directory_states[adapter.backend_id] = list_backend_directory(
+        bid = adapter.backend_id
+        if bid == active_id:
+            continue
+        is_inactive_cloud = not adapter.is_local
+        use_cache_only = bool(is_inactive_cloud and cache is not None)
+        dstate = list_backend_directory(
             app,
             adapter,
             rel_path,
             force_refresh=force_refresh,
             page_time=page_time_value,
+            cache_only=use_cache_only,
         )
+        directory_states[bid] = dstate
+        if dstate.presence == PRESENCE_UNKNOWN and adapter.capabilities.readable:
+            pending_comparison_backends.append(bid)
+
     active_dir_state = directory_states[active_id]
     list_elapsed_ms = round((time.perf_counter() - list_started) * 1000, 3)
 
@@ -1197,7 +1495,7 @@ def build_multi_backend_browse_snapshot(
                 if not adapter.capabilities.readable:
                     continue
                 dstate = directory_states[adapter.backend_id]
-                if dstate.presence not in {PRESENCE_PRESENT, PRESENCE_STALE}:
+                if dstate.presence not in {PRESENCE_PRESENT, PRESENCE_STALE, PRESENCE_UNKNOWN}:
                     continue
                 tier = 0 if adapter.backend_id == active_id else 2
                 if req_for_backend(
@@ -1259,6 +1557,7 @@ def build_multi_backend_browse_snapshot(
         active_backend_id=active_id,
         active_only=active_only,
         backend_states=backend_states_summary,
+        pending_comparison_backends=tuple(pending_comparison_backends),
         multi_backend=True,
     )
 
@@ -1347,7 +1646,19 @@ def poll_folder_info_for_backend(
             data = cache.get_for_backend(bid, rel_path)
             if data is not None and st in ("complete", "partial"):
                 pres = str(data.get("presence") or PRESENCE_PRESENT)
-                is_comp = bool(data.get("complete", st == "complete"))
+                has_ambig = bool(data.get("has_internal_ambiguity", False))
+                digest = data.get("subtree_digest")
+                raw_comp = bool(data.get("complete", st == "complete"))
+                # Never claim complete equality/evidence for unknown-size, ambiguous,
+                # error, or unsupported subtrees (where subtree_digest is None).
+                is_comp = bool(
+                    raw_comp
+                    and not has_ambig
+                    and (
+                        pres == PRESENCE_MISSING
+                        or (pres == PRESENCE_PRESENT and bool(digest))
+                    )
+                )
                 if pres == PRESENCE_ERROR:
                     error_backends.append(bid)
                 elif pres == PRESENCE_MISSING:
@@ -1356,6 +1667,8 @@ def poll_folder_info_for_backend(
                         complete_backends.append(bid)
                 elif pres == PRESENCE_UNSUPPORTED:
                     unsupported_backends.append(bid)
+                elif pres == PRESENCE_AMBIGUOUS or has_ambig:
+                    pres = PRESENCE_AMBIGUOUS
                 elif is_comp:
                     complete_backends.append(bid)
                 else:
@@ -1368,9 +1681,9 @@ def poll_folder_info_for_backend(
                     "size": data.get("size"),
                     "file_count": data.get("file_count"),
                     "newest_mtime": data.get("newest_mtime"),
-                    "subtree_digest": data.get("subtree_digest"),
+                    "subtree_digest": digest,
                     "has_compat_names": bool(data.get("has_compat_names", False)),
-                    "has_internal_ambiguity": bool(data.get("has_internal_ambiguity", False)),
+                    "has_internal_ambiguity": has_ambig,
                     "error": data.get("last_error"),
                 }
                 if st == "partial" and not stale_nav:
@@ -1410,34 +1723,26 @@ def poll_folder_info_for_backend(
                     "subtree_digest": None,
                 }
 
-        # Assign recursive equality groups across complete present replicas only.
-        equality_groups: dict[str, list[str]] = {}
-        group_digests: list[tuple[str, str]] = []
-        for adapter in registry.backends:
-            bid = adapter.backend_id
-            rep = replicas[bid]
-            if rep["state"] != PRESENCE_PRESENT or not rep["complete"] or not rep.get("subtree_digest"):
-                rep["equality_group"] = None
-                continue
-            digest = str(rep["subtree_digest"])
-            matched_grp: str | None = None
-            for grp_label, grp_digest in group_digests:
-                if grp_digest == digest:
-                    matched_grp = grp_label
-                    break
-            if matched_grp is None:
-                matched_grp = chr(ord("A") + len(group_digests)) if len(group_digests) < 26 else f"G{len(group_digests) + 1}"
-                group_digests.append((matched_grp, digest))
-                equality_groups[matched_grp] = []
-            rep["equality_group"] = matched_grp
-            equality_groups[matched_grp].append(bid)
+        # Assign recursive equality groups using the SAME shared helper as browse
+        # (exact digest + local-only compatibility matching, no false equality for
+        # unknown-size, ambiguous, or unsupported subtrees).
+        local_adapter = registry.local_backend
+        local_id = local_adapter.backend_id if local_adapter is not None else None
+        equality_groups = assign_recursive_equality_groups(
+            backends=tuple(adapter.config for adapter in registry.backends),
+            rel_path=rel_path,
+            replicas=replicas,
+            local_backend_id=local_id,
+            record_reader=cache.get_for_backend,
+        )
+        ambiguous_backends = [bid for bid, rep in replicas.items() if rep.get("state") == PRESENCE_AMBIGUOUS]
 
         active_rep = replicas[active_id]
         sz = active_rep.get("size")
         fc = active_rep.get("file_count")
         mtime = active_rep.get("newest_mtime")
         active_data = cache.get_for_backend(active_id, rel_path) or {}
-        all_complete = not pending_backends and not error_backends
+        all_complete = not pending_backends and not error_backends and not ambiguous_backends and not unsupported_backends
         overall_status = (
             "complete"
             if all_complete
@@ -1469,6 +1774,7 @@ def poll_folder_info_for_backend(
                 "error_backends": error_backends,
                 "missing_backends": missing_backends,
                 "unsupported_backends": unsupported_backends,
+                "ambiguous_backends": ambiguous_backends,
             },
         }
 

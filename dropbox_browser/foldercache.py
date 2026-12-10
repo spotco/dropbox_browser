@@ -25,6 +25,7 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -303,6 +304,12 @@ class FolderCacheManager:
         self._active_job_count: int = 0
         self._peak_active_job_count: int = 0
         self._in_progress_count: int = 0
+        # Global I/O concurrency budget shared across background workers AND foreground listings.
+        worker_count = max(1, workers)
+        self._io_semaphore = threading.BoundedSemaphore(worker_count)
+        self._io_counter_lock = threading.Lock()
+        self._in_flight_io_count: int = 0
+        self._peak_in_flight_io_count: int = 0
         # Consumer demand ownership (strictly separate from record validity).
         self._demand = DemandTracker(max_consumers=256, idle_ttl_seconds=_BROWSE_CLIENT_IDLE_TTL_SECONDS)
         # Per-client browse state: client_key -> (page_key, nav_seq, page_epoch, last_seen_monotonic)
@@ -327,7 +334,6 @@ class FolderCacheManager:
         self._cleanup_threads: set[threading.Thread] = set()
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        worker_count = max(1, workers)
         self.worker_limit = worker_count
         workertrace.append(
             "manager_started",
@@ -434,6 +440,68 @@ class FolderCacheManager:
     def peak_active_jobs(self) -> int:
         with self._lock:
             return self._peak_active_job_count
+
+    @property
+    def in_flight_io_count(self) -> int:
+        with self._io_counter_lock:
+            return self._in_flight_io_count
+
+    @property
+    def peak_in_flight_io_count(self) -> int:
+        with self._io_counter_lock:
+            return self._peak_in_flight_io_count
+
+    @contextmanager
+    def track_io(self):
+        """Acquire one global I/O slot shared by foreground and background listings."""
+        self._io_semaphore.acquire()
+        with self._io_counter_lock:
+            self._in_flight_io_count += 1
+            if self._in_flight_io_count > self._peak_in_flight_io_count:
+                self._peak_in_flight_io_count = self._in_flight_io_count
+        try:
+            yield
+        finally:
+            with self._io_counter_lock:
+                self._in_flight_io_count = max(0, self._in_flight_io_count - 1)
+            self._io_semaphore.release()
+
+    def _merged_cloud_sibling_names(self, parent_rel: str) -> list[str] | None:
+        """Return cached non-local sibling names for exact-first local reservation (zero network I/O)."""
+        names: list[str] = []
+        found_any = False
+        for adapter in self.backend_registry.backends:
+            if adapter.is_local or not isinstance(adapter, RcloneBackendAdapter) or not adapter.capabilities.readable:
+                continue
+            items = None
+            if self.listing_cache is not None:
+                try:
+                    target = adapter.target(parent_rel)
+                    items = self.listing_cache.get(target, namespace=adapter.cache_namespace)
+                except Exception:
+                    items = None
+            if items is None:
+                items = self.get_direct_listing_for_backend(adapter.backend_id, parent_rel)
+            if items is not None:
+                found_any = True
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("Name") or item.get("Path") or ""
+                    if isinstance(name, str) and name and "/" not in name:
+                        names.append(name)
+        return list(dict.fromkeys(names)) if found_any else None
+
+    def record_presence_for_backend(self, backend_id: str, rel_path: str) -> tuple[str, str | None, bool]:
+        """Return ``(presence, last_error, in_cooldown)`` for one backend path without disk I/O."""
+        key, _, _ = self._key_for_backend(backend_id, rel_path)
+        now_mono = time.monotonic()
+        with self._lock:
+            record = self._records.get(key)
+            if record is None:
+                return ("unknown", None, False)
+            in_cooldown = bool(record.failure_cooldown_until is not None and now_mono < record.failure_cooldown_until)
+            return (record.presence, record.last_error, in_cooldown)
 
     def _set_record_state_locked(self, record: DirectoryRecord, new_state: str) -> None:
         old_in_progress = record.state in {STATE_QUEUED, STATE_RUNNING}
@@ -2170,10 +2238,11 @@ class FolderCacheManager:
         cancel_token: RcloneCancelToken,
     ):
         context_factory = getattr(rclone_client, "progress_context", None)
-        if context_factory is None:
-            return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
-        with context_factory(lambda: self._progress_text_for_epoch(page_time)):
-            return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
+        with self.track_io():
+            if context_factory is None:
+                return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
+            with context_factory(lambda: self._progress_text_for_epoch(page_time)):
+                return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
 
     def _sleep_before_listing_retry(self, delay: float, cancel_token: RcloneCancelToken) -> None:
         deadline = time.monotonic() + delay
@@ -2343,7 +2412,13 @@ class FolderCacheManager:
         if isinstance(adapter, LocalBackendAdapter):
             if cancel_token.cancelled or self._shutdown:
                 raise RcloneCancelled()
-            enum = enumerate_local_directory(adapter.root_path, key[2], backend_id=adapter.backend_id)
+            with self.track_io():
+                enum = enumerate_local_directory(
+                    adapter.root_path,
+                    key[2],
+                    backend_id=adapter.backend_id,
+                    sibling_names_for_parent=self._merged_cloud_sibling_names,
+                )
             presence = enum.presence
             last_error = enum.error
             if presence == PRESENCE_ERROR:
