@@ -1,0 +1,78 @@
+{
+  "backends_config": {
+    "DefaultBackend": "dropbox",
+    "Backends": {
+      "local": {
+        "Type": "local",
+        "Label": "Local",
+        "ShortLabel": "L",
+        "Root": "__LOCAL_ROOT__",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "dropbox": {
+        "Type": "rclone",
+        "Label": "Dropbox",
+        "ShortLabel": "D",
+        "Root": "dropbox:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "gdrive": {
+        "Type": "rclone",
+        "Label": "GDrive",
+        "ShortLabel": "G",
+        "Root": "gdrive:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "onedrive": {
+        "Type": "rclone",
+        "Label": "OneDrive",
+        "ShortLabel": "O",
+        "Root": "onedrive:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "b2": {
+        "Type": "rclone",
+        "Label": "Backblaze",
+        "ShortLabel": "B",
+        "Root": "b2:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "s3": {
+        "Type": "rclone",
+        "Label": "Amazon S3",
+        "ShortLabel": "S",
+        "Root": "s3:",
+        "Capabilities": {"Readable": true, "Writable": false}
+      }
+    }
+  },
+  "local_files": [
+    {"path": "common.txt", "content": "ten-bytes!"}
+  ],
+  "remotes": {
+    "dropbox:": {
+      "entries": [
+        {"path": "common.txt", "type": "file", "content": "ten-bytes!"},
+        {"path": "notes.md", "type": "file", "content": "# Hello"}
+      ]
+    },
+    "gdrive:": {
+      "entries": [
+        {"path": "common.txt", "type": "file", "content": "ten-bytes!"}
+      ]
+    },
+    "onedrive:": {
+      "entries": [
+        {"path": "common.txt", "type": "file", "content": "different-size-onedrive"}
+      ]
+    },
+    "b2:": {
+      "entries": []
+    },
+    "s3:": {
+      "entries": [
+        {"path": "common.txt", "type": "file", "content": "ten-bytes!"}
+      ]
+    }
+  }
+}

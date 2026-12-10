@@ -359,8 +359,196 @@ def _subtitle_style_attr(app: Any) -> str:
     )
 
 
-def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: str, direction: str, msg: str, folder_cache_map: dict | None = None, current_folder_cache: dict | None = None) -> str:
+def _public_backends_for_page(app: Any) -> dict[str, Any]:
+    getter = getattr(app, "public_backend_metadata", None)
+    if callable(getter):
+        data = getter()
+        if isinstance(data, dict):
+            return data
+    backends: list[dict[str, Any]] = []
+    if getattr(app, "local_root", None):
+        backends.append({
+            "id": "local",
+            "display_name": "Local",
+            "short_label": "L",
+            "kind": "local",
+            "is_local": True,
+            "readable": True,
+            "writable": True,
+            "is_default": False,
+        })
+    backends.append({
+        "id": "dropbox",
+        "display_name": "Dropbox",
+        "short_label": "D",
+        "kind": "dropbox",
+        "is_local": False,
+        "readable": True,
+        "writable": True,
+        "is_default": True,
+    })
+    return {
+        "default_backend": "dropbox",
+        "local_backend": "local" if getattr(app, "local_root", None) else None,
+        "backends": backends,
+    }
+
+
+def _backend_display_label(item: dict[str, Any]) -> str:
+    return str(item.get("label") or item.get("display_name") or item.get("id") or "")
+
+
+def _backend_is_readable(item: dict[str, Any]) -> bool:
+    caps = item.get("capabilities")
+    if isinstance(caps, dict) and "readable" in caps:
+        return bool(caps["readable"])
+    return bool(item.get("readable", True))
+
+
+def _backend_is_writable(item: dict[str, Any]) -> bool:
+    caps = item.get("capabilities")
+    if isinstance(caps, dict) and "writable" in caps:
+        return bool(caps["writable"])
+    return bool(item.get("writable", False))
+
+
+def _render_backend_controls_html(
+    public_backends: dict[str, Any],
+    active_backend_id: str,
+    *,
+    client_render: bool,
+) -> str:
+    if not client_render:
+        return ""
+    backends = public_backends.get("backends") or []
+    if len(backends) <= 1:
+        return ""
+    default_id = str(public_backends.get("default_backend") or "dropbox")
+    local_id = public_backends.get("local_backend")
+    if (
+        len(backends) == 2
+        and default_id == "dropbox"
+        and local_id == "local"
+        and active_backend_id == default_id
+    ):
+        return ""
+    options: list[str] = []
+    for item in backends:
+        bid = str(item.get("id") or "")
+        label = _backend_display_label(item)
+        short_label = str(item.get("short_label") or "")
+        readable = _backend_is_readable(item)
+        suffix = "" if readable else " (Not readable)"
+        display = f"{label} [{short_label}]{suffix}" if short_label else f"{label}{suffix}"
+        selected = " selected" if bid == active_backend_id else ""
+        disabled = " disabled" if not readable else ""
+        options.append(
+            f'<option value="{html.escape(bid, quote=True)}"{selected}{disabled}>'
+            f'{html.escape(display)}</option>'
+        )
+    return (
+        '<div class="browse-backend-controls" role="group" aria-label="Active backend selection">'
+        '<label class="browse-backend-picker" title="Select active read backend">'
+        '<span class="browse-backend-picker-label" aria-hidden="true">Backend</span>'
+        '<select id="browse-backend-select" class="browse-backend-select" aria-label="Active backend">'
+        + "".join(options)
+        + "</select>"
+        "</label>"
+        '<label class="browse-active-only-toggle" title="Show only items confirmed present on the active backend (excludes local fallback and inactive-only items)">'
+        '<input type="checkbox" id="browse-active-only" aria-label="Active backend only">'
+        '<span class="browse-active-only-text" aria-hidden="true">Active only</span>'
+        "</label>"
+        "</div>"
+    )
+
+
+def _render_sync_toggles_html(app: Any, public_backends: dict[str, Any]) -> str:
+    backends = public_backends.get("backends") or []
+    default_id = str(public_backends.get("default_backend") or "dropbox")
+    local_id = public_backends.get("local_backend")
+    writable = [item for item in backends if _backend_is_writable(item)]
+    if not writable and not getattr(app, "local_root", None):
+        return ""
+    if len(writable) <= 2 and getattr(app, "local_root", None) and default_id == "dropbox":
+        return (
+            '<div class="sync-toggles" role="group" aria-label="Sync permissions">'
+            '<span class="sync-toggles-caption" aria-hidden="true">Sync</span>'
+            '<label class="sync-toggle sync-toggle-local" title="Enable sync to local">'
+            '<input type="checkbox" id="enable-to-local" data-write-gate-backend="local" aria-label="Enable sync to local">'
+            '<span class="sync-toggle-text" aria-hidden="true">To local</span></label>'
+            '<label class="sync-toggle sync-toggle-dropbox" title="Enable sync to Dropbox">'
+            '<input type="checkbox" id="enable-write-dropbox" data-write-gate-backend="dropbox" aria-label="Enable sync to Dropbox">'
+            '<span class="sync-toggle-text" aria-hidden="true">To Dropbox</span></label>'
+            "</div>"
+        )
+    if not writable:
+        return ""
+
+    def gate_label_html(item: dict[str, Any]) -> str:
+        bid = str(item.get("id") or "")
+        display = _backend_display_label(item)
+        is_local = bool(item.get("is_local", False)) or bid == local_id
+        input_id = (
+            "enable-to-local"
+            if is_local
+            else ("enable-write-dropbox" if bid == "dropbox" else f"enable-write-backend-{bid}")
+        )
+        extra_class = (
+            " sync-toggle-local"
+            if is_local
+            else (" sync-toggle-dropbox" if bid == "dropbox" else " sync-toggle-remote")
+        )
+        text = "To local" if is_local else f"To {display}"
+        title = f"Enable sync to {display}"
+        return (
+            f'<label class="sync-toggle{extra_class}" title="{html.escape(title, quote=True)}">'
+            f'<input type="checkbox" id="{html.escape(input_id, quote=True)}" '
+            f'data-write-gate-backend="{html.escape(bid, quote=True)}" '
+            f'aria-label="{html.escape(title, quote=True)}">'
+            f'<span class="sync-toggle-text" aria-hidden="true">{html.escape(text)}</span>'
+            "</label>"
+        )
+
+    inline_items = writable[:2]
+    overflow_items = writable[2:]
+    parts = [
+        '<div class="sync-toggles" role="group" aria-label="Sync permissions">',
+        '<span class="sync-toggles-caption" aria-hidden="true">Sync</span>',
+    ]
+    for item in inline_items:
+        parts.append(gate_label_html(item))
+    if overflow_items:
+        parts.append(
+            '<div class="sync-gates-overflow" data-sync-gates-overflow>'
+            '<button type="button" id="sync-gates-overflow-toggle" class="sync-gates-overflow-toggle" '
+            'aria-expanded="false" aria-controls="sync-gates-overflow-menu" '
+            f'title="More sync write gates">+{len(overflow_items)} Sync</button>'
+            '<div id="sync-gates-overflow-menu" class="sync-gates-overflow-menu hidden" role="group" '
+            'aria-label="Additional sync write gates" hidden>'
+            + "".join(gate_label_html(item) for item in overflow_items)
+            + "</div></div>"
+        )
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def page_html(
+    app: Any,
+    rel_path: str,
+    entries: list[dict[str, Any]],
+    sort_key: str,
+    direction: str,
+    msg: str,
+    folder_cache_map: dict | None = None,
+    current_folder_cache: dict | None = None,
+    *,
+    active_backend_id: str | None = None,
+) -> str:
     client_render = bool(getattr(app, "client_render", False))
+    public_backends = _public_backends_for_page(app)
+    default_backend_id = str(public_backends.get("default_backend") or "dropbox")
+    local_backend_id = str(public_backends.get("local_backend") or "")
+    effective_backend_id = str(active_backend_id or default_backend_id)
     if client_render:
         rows_html = client_browse_rows_html()
         tbody_attrs = ' id="browse-rows"'
@@ -370,7 +558,10 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
     browse_filter_html = client_browse_filter_html() if client_render else ""
     crumbs = breadcrumbs(rel_path)
     page_title = folder_page_title(app.remote, rel_path)
-    refresh_href = "/?" + urlencode({"path": rel_path, "refresh": "1", "path_schema": 2})
+    refresh_params: dict[str, Any] = {"path": rel_path, "refresh": "1", "path_schema": 2}
+    if effective_backend_id != default_backend_id:
+        refresh_params["backend"] = effective_backend_id
+    refresh_href = "/?" + urlencode(refresh_params)
     local_note = (
         f"Comparing with {html.escape(str(app.local_root))}"
         if app.local_root
@@ -384,33 +575,34 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
     if app.local_root:
         display_path = app.local_display_path(rel_path)
         current_local_folder = str(display_path) if display_path is not None else ""
-    sync_toggles = (
-        '<div class="sync-toggles" role="group" aria-label="Sync permissions">'
-        '<span class="sync-toggles-caption" aria-hidden="true">Sync</span>'
-        '<label class="sync-toggle sync-toggle-local" title="Enable sync to local">'
-        '<input type="checkbox" id="enable-to-local" aria-label="Enable sync to local">'
-        '<span class="sync-toggle-text" aria-hidden="true">To local</span></label>'
-        '<label class="sync-toggle sync-toggle-dropbox" title="Enable sync to Dropbox">'
-        '<input type="checkbox" id="enable-write-dropbox" aria-label="Enable sync to Dropbox">'
-        '<span class="sync-toggle-text" aria-hidden="true">To Dropbox</span></label>'
-        '</div>'
-        if app.local_root
-        else ""
+    backend_controls = _render_backend_controls_html(
+        public_backends,
+        effective_backend_id,
+        client_render=client_render,
     )
-    topbar_actions = (
-        '<div class="topbar-actions">'
-        '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
-        '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
-        f'<button type="button" class="copy-path" data-copy-path="{html.escape(current_local_folder)}">Copy Folder Path</button>'
-        f'<a class="dropbox-link" href="{html.escape(dropbox_home_url(rel_path))}" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>'
-        '<label class="recursive-toggle"><input type="checkbox" id="batch-recursive"> Recursive</label>'
-        '<button type="button" class="batch-sync batch-to-dropbox" data-batch-action="local_to_dropbox_all">Sync All Local to Dropbox</button>'
-        '<button type="button" class="batch-sync batch-to-local batch-delete-command" data-batch-action="download_local_only_delete_bat">DL .bat file to delete all local-only files</button>'
-        '<button type="button" class="batch-sync batch-to-local" data-batch-action="dropbox_only_to_local_all">Copy all Dropbox-Only Files to Local</button>'
-        '</div>'
-        if app.local_root
-        else ""
-    )
+    sync_toggles = _render_sync_toggles_html(app, public_backends)
+    if app.local_root:
+        topbar_actions = (
+            '<div class="topbar-actions">'
+            '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
+            '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
+            f'<button type="button" class="copy-path" data-copy-path="{html.escape(current_local_folder)}">Copy Folder Path</button>'
+            f'<a class="dropbox-link" href="{html.escape(dropbox_home_url(rel_path))}" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>'
+            '<label class="recursive-toggle"><input type="checkbox" id="batch-recursive"> Recursive</label>'
+            '<button type="button" class="batch-sync batch-to-dropbox" data-batch-action="local_to_dropbox_all">Sync All Local to Dropbox</button>'
+            '<button type="button" class="batch-sync batch-to-local batch-delete-command" data-batch-action="download_local_only_delete_bat">DL .bat file to delete all local-only files</button>'
+            '<button type="button" class="batch-sync batch-to-local" data-batch-action="dropbox_only_to_local_all">Copy all Dropbox-Only Files to Local</button>'
+            '</div>'
+        )
+    elif client_render:
+        topbar_actions = (
+            '<div class="topbar-actions">'
+            '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
+            '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
+            '</div>'
+        )
+    else:
+        topbar_actions = ""
     music_library_poll_delay_ms = int(getattr(app, "music_library_poll_delay_ms", 4000) or 4000)
     client_log_subsystems = getattr(app, "client_log_subsystems", {}) or {}
 
@@ -438,6 +630,7 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
         header_meta_html=header_meta,
         up_level_href=html.escape(up_level_href, quote=True),
         up_level_state=up_level_state,
+        backend_controls=backend_controls,
         sync_toggles=sync_toggles,
         crumbs=crumbs,
         refresh_href=html.escape(refresh_href, quote=True),
@@ -461,6 +654,10 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
         current_folder_attr=html.escape(rel_path, quote=True),
         current_sort_key_attr=html.escape(sort_key, quote=True),
         current_sort_direction_attr=html.escape(direction, quote=True),
+        active_backend_attr=html.escape(effective_backend_id, quote=True),
+        default_backend_attr=html.escape(default_backend_id, quote=True),
+        local_backend_attr=html.escape(local_backend_id, quote=True),
+        backends_json_attr=html.escape(json.dumps(public_backends, separators=(",", ":")), quote=True),
         music_library_poll_delay_ms_attr=html.escape(str(music_library_poll_delay_ms), quote=True),
         subtitle_style_attr=_subtitle_style_attr(app),
         client_render_attr="1" if client_render else "0",

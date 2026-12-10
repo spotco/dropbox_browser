@@ -1465,6 +1465,8 @@ def build_multi_backend_browse_snapshot(
             "local_mtime": local_rep.get("mtime") if (local_rep and local_present) else None,
             "cached_size": mrow["size"] if is_dir else None,
             "cached_mtime": mrow["mtime"] if is_dir else None,
+            "display_size": mrow["size"],
+            "display_mtime": mrow["mtime"],
             "status_label": status_label,
             # Phase 2 multi-backend contract fields:
             "replicas": replicas,
@@ -1620,6 +1622,7 @@ def poll_folder_info_for_backend(
 
         replicas: dict[str, dict[str, Any]] = {}
         pending_backends: list[str] = []
+        direct_pending_backends: list[str] = []
         complete_backends: list[str] = []
         error_backends: list[str] = []
         missing_backends: list[str] = []
@@ -1699,7 +1702,26 @@ def poll_folder_info_for_backend(
                     ):
                         requested_count += 1
             else:
+                rec_pres_fn = getattr(cache, "record_presence_for_backend", None)
+                rec_pres, rec_err, in_cooldown = (
+                    rec_pres_fn(bid, rel_path) if callable(rec_pres_fn) else (PRESENCE_UNKNOWN, None, False)
+                )
+                if rec_pres == PRESENCE_ERROR and in_cooldown:
+                    error_backends.append(bid)
+                    replicas[bid] = {
+                        "backend_id": bid,
+                        "state": PRESENCE_ERROR,
+                        "status": "error",
+                        "complete": False,
+                        "size": None,
+                        "file_count": None,
+                        "newest_mtime": None,
+                        "subtree_digest": None,
+                        "error": rec_err,
+                    }
+                    continue
                 pending_backends.append(bid)
+                direct_pending_backends.append(bid)
                 if not stale_nav:
                     tier = 0 if bid == active_id else 2
                     if cache.request_for_backend(
@@ -1770,6 +1792,7 @@ def poll_folder_info_for_backend(
                 "complete": all_complete,
                 "equality_groups": equality_groups,
                 "pending_backends": pending_backends,
+                "direct_pending_backends": direct_pending_backends,
                 "complete_backends": complete_backends,
                 "error_backends": error_backends,
                 "missing_backends": missing_backends,

@@ -19,8 +19,20 @@ export function hasActiveBrowseFilters(filters) {
   return !!(normalized.query || normalized.kind !== 'all' || normalized.status !== 'all' || normalized.type !== 'all');
 }
 
-export function rowMatchesBrowseFilters(row, filters) {
+export function isConfirmedActivePresent(row, activeBackend) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.replicas && typeof row.replicas === 'object' && activeBackend) {
+    var replica = row.replicas[activeBackend];
+    return !!(replica && replica.state === 'present');
+  }
+  return !!row.remote;
+}
+
+export function rowMatchesBrowseFilters(row, filters, options) {
   var normalized = normalizeBrowseFilters(filters);
+  if (options && options.activeOnly && !isConfirmedActivePresent(row, options.activeBackend || '')) {
+    return false;
+  }
   if (normalized.kind !== 'all' && row.kind !== normalized.kind) return false;
   if (normalized.status !== 'all' && row.status_label !== normalized.status) return false;
   if (normalized.type !== 'all' && row.type_label !== normalized.type) return false;
@@ -29,11 +41,11 @@ export function rowMatchesBrowseFilters(row, filters) {
   return haystack.indexOf(normalizeFilterText(normalized.query)) !== -1;
 }
 
-export function filterBrowseRows(rows, filters) {
+export function filterBrowseRows(rows, filters, options) {
   var list = Array.isArray(rows) ? rows : [];
   var normalized = normalizeBrowseFilters(filters);
   return list.filter(function (row) {
-    return rowMatchesBrowseFilters(row, normalized);
+    return rowMatchesBrowseFilters(row, normalized, options);
   });
 }
 

@@ -36,22 +36,142 @@
     return [];
   }
 
-  function renderCell(relPath, kind, status) {
-    if (kind !== 'file') return '';
-    return directionsForStatus(status).map(function (direction) {
+  function isDestinationGateEnabled(backendId) {
+    if (!backendId) return false;
+    if (backendId === 'local' && enableToLocal) return !!enableToLocal.checked;
+    if (backendId === 'dropbox' && enableWriteDropbox) return !!enableWriteDropbox.checked;
+    var input = document.querySelector('input[data-write-gate-backend="' + String(backendId).replace(/"/g, '\\"') + '"]');
+    return !!(input && input.checked);
+  }
+
+  function computeRowSyncActions(row, context) {
+    if (!row || row.kind !== 'file' || row.ambiguous || row.type_conflict) return [];
+    var replicas = row.replicas && typeof row.replicas === 'object' ? row.replicas : null;
+    var backends = context && Array.isArray(context.backends) ? context.backends : [];
+    if (!replicas || backends.length === 0) return [];
+    var defaultBackend = context && context.defaultBackend ? String(context.defaultBackend) : '';
+    var localBackend = context && context.localBackend ? String(context.localBackend) : '';
+    var equalityGroups = (row.comparison && row.comparison.equality_groups) || {};
+    var sources = backends.filter(function (b) {
+      if (!b || (b.capabilities ? b.capabilities.readable === false : b.readable === false)) return false;
+      var rep = replicas[b.id];
+      return !!(rep && rep.state === 'present');
+    });
+    var destinations = backends.filter(function (b) {
+      if (!b || !(b.capabilities ? b.capabilities.writable : b.writable)) return false;
+      var rep = replicas[b.id];
+      if (rep && (rep.state === 'ambiguous' || rep.state === 'unsupported')) return false;
+      return true;
+    });
+    var actions = [];
+    function groupFor(bid) {
+      var rep = replicas[bid];
+      if (rep && typeof rep.equality_group === 'string' && rep.equality_group) return rep.equality_group;
+      if (typeof equalityGroups[bid] === 'string') return equalityGroups[bid];
+      var gkeys = Object.keys(equalityGroups);
+      for (var i = 0; i < gkeys.length; i += 1) {
+        if (Array.isArray(equalityGroups[gkeys[i]]) && equalityGroups[gkeys[i]].indexOf(bid) !== -1) return gkeys[i];
+      }
+      return '';
+    }
+    sources.forEach(function (src) {
+      var srcGroup = groupFor(src.id);
+      destinations.forEach(function (dest) {
+        if (src.id === dest.id) return;
+        var destRep = replicas[dest.id];
+        var destGroup = groupFor(dest.id);
+        if (destRep && destRep.state === 'present' && srcGroup && destGroup && srcGroup === destGroup) {
+          return;
+        }
+        var legacyDirection = '';
+        if (defaultBackend === 'dropbox' && localBackend) {
+          if (src.id === localBackend && dest.id === 'dropbox') legacyDirection = 'local_to_dropbox';
+          else if (src.id === 'dropbox' && dest.id === localBackend) legacyDirection = 'dropbox_to_local';
+        }
+        var executable = !!legacyDirection;
+        var srcName = src.label || src.display_name || src.id;
+        var destName = dest.label || dest.display_name || dest.id;
+        actions.push({
+          sourceId: src.id,
+          destId: dest.id,
+          sourceLabel: srcName,
+          destLabel: destName,
+          label: 'Copy ' + srcName + ' -> ' + destName,
+          legacyDirection: legacyDirection,
+          executable: executable,
+          gateEnabled: isDestinationGateEnabled(dest.id),
+          disabledReason: executable ? '' : 'Not yet enabled (Phase 4)',
+        });
+      });
+    });
+    return actions;
+  }
+
+  function renderLegacySyncForms(relPath, kind, directions) {
+    var toLocalVal = enableToLocal && enableToLocal.checked ? '1' : '0';
+    var writeDropboxVal = enableWriteDropbox && enableWriteDropbox.checked ? '1' : '0';
+    return (directions || []).map(function (direction) {
       return '<form class="sync-form" data-sync-direction="' + esc(direction) + '" action="/sync" method="post">' +
         '<input type="hidden" name="path" value="' + esc(relPath) + '">' +
         '<input type="hidden" name="path_schema" value="2">' +
         '<input type="hidden" name="kind" value="' + esc(kind) + '">' +
         '<input type="hidden" name="direction" value="' + esc(direction) + '">' +
-        '<input type="hidden" name="enable_to_local" value="0">' +
-        '<input type="hidden" name="enable_write_dropbox" value="0">' +
+        '<input type="hidden" name="enable_to_local" value="' + toLocalVal + '">' +
+        '<input type="hidden" name="enable_write_dropbox" value="' + writeDropboxVal + '">' +
         '<button type="submit">' + esc(labelForDirection(direction)) + '</button>' +
         '</form>';
     }).join('');
   }
 
-  window.SyncControls = { renderCell: renderCell };
+  function renderCell(relPath, kind, status, row, context) {
+    if (kind !== 'file') return '';
+    var backends = context && Array.isArray(context.backends) ? context.backends : [];
+    var isMulti = !!(row && row.replicas && (backends.length > 2 || (context && context.defaultBackend && context.defaultBackend !== 'dropbox')));
+    if (!isMulti) {
+      return renderLegacySyncForms(relPath, kind, directionsForStatus(status));
+    }
+    var actions = computeRowSyncActions(row, context);
+    if (!actions.length) return '';
+    var legacyDirs = actions
+      .filter(function (item) { return item.executable && item.legacyDirection; })
+      .map(function (item) { return item.legacyDirection; });
+    var legacyHtml = renderLegacySyncForms(relPath, kind, legacyDirs);
+    var nonLegacyActions = actions.filter(function (item) { return !item.executable; });
+    if (!nonLegacyActions.length) return legacyHtml;
+    var menuSource = legacyHtml ? nonLegacyActions : actions;
+    var menuItems = menuSource.map(function (item) {
+      if (item.executable && item.legacyDirection) {
+        var gateOk = isDestinationGateEnabled(item.destId);
+        var toLocalVal = enableToLocal && enableToLocal.checked ? '1' : '0';
+        var writeDropboxVal = enableWriteDropbox && enableWriteDropbox.checked ? '1' : '0';
+        return '<form class="sync-form row-sync-menu-form" data-sync-direction="' + esc(item.legacyDirection) + '" action="/sync" method="post">' +
+          '<input type="hidden" name="path" value="' + esc(relPath) + '">' +
+          '<input type="hidden" name="path_schema" value="2">' +
+          '<input type="hidden" name="kind" value="file">' +
+          '<input type="hidden" name="direction" value="' + esc(item.legacyDirection) + '">' +
+          '<input type="hidden" name="enable_to_local" value="' + toLocalVal + '">' +
+          '<input type="hidden" name="enable_write_dropbox" value="' + writeDropboxVal + '">' +
+          '<button type="submit" class="row-sync-menu-item"' + (gateOk ? '' : ' disabled title="Enable destination write gate first"') + '>' +
+          esc(item.label) + '</button></form>';
+      }
+      return '<button type="button" class="row-sync-menu-item row-sync-menu-item-disabled" disabled ' +
+        'data-sync-source="' + esc(item.sourceId) + '" data-sync-dest="' + esc(item.destId) + '" ' +
+        'title="' + esc(item.disabledReason) + '">' +
+        esc(item.label) + ' <span class="row-sync-phase-tag">(Phase 4)</span></button>';
+    }).join('');
+    return legacyHtml +
+      '<div class="row-sync-menu" data-row-sync-menu>' +
+      '<button type="button" class="row-sync-menu-trigger" aria-expanded="false" aria-haspopup="menu" title="Available sync targets">Sync &#9662;</button>' +
+      '<div class="row-sync-menu-popover hidden" role="menu" hidden>' + menuItems + '</div>' +
+      '</div>';
+  }
+
+  window.SyncControls = {
+    renderCell: renderCell,
+    isDestinationGateEnabled: isDestinationGateEnabled,
+    computeRowSyncActions: computeRowSyncActions,
+    applyToggle: applyToggle,
+  };
 
   function applySyncBusyState() {
     var busy = syncBusyCount > 0;
@@ -89,7 +209,82 @@
     document.querySelectorAll('input[name="enable_write_dropbox"]').forEach(function (input) {
       input.value = writeDropbox ? '1' : '0';
     });
+    document.querySelectorAll('.row-sync-menu-form').forEach(function (form) {
+      var direction = form.getAttribute('data-sync-direction') || '';
+      var btn = form.querySelector('button[type="submit"]');
+      if (!btn) return;
+      var gateOk = direction === 'local_to_dropbox' ? writeDropbox : direction === 'dropbox_to_local' ? toLocal : false;
+      btn.disabled = syncBusyCount > 0 || !gateOk;
+    });
   }
+
+  // Dynamic destination write gates (all non-legacy gates start off by default).
+  document.querySelectorAll('input[data-write-gate-backend]').forEach(function (input) {
+    var bid = input.getAttribute('data-write-gate-backend') || '';
+    if (input === enableToLocal || input === enableWriteDropbox) return;
+    input.checked = false;
+    input.addEventListener('change', function () {
+      document.body.setAttribute('data-write-gate-' + bid, input.checked ? '1' : '0');
+      applyToggle();
+    });
+  });
+
+  var overflowToggle = document.getElementById('sync-gates-overflow-toggle');
+  var overflowMenu = document.getElementById('sync-gates-overflow-menu');
+  function setOverflowMenuOpen(open) {
+    if (!overflowToggle || !overflowMenu) return;
+    overflowToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    overflowMenu.hidden = !open;
+    overflowMenu.classList.toggle('hidden', !open);
+  }
+  if (overflowToggle && overflowMenu) {
+    overflowToggle.addEventListener('click', function (event) {
+      event.stopPropagation();
+      setOverflowMenuOpen(overflowMenu.hidden);
+    });
+  }
+
+  function closeAllRowSyncMenus() {
+    document.querySelectorAll('.row-sync-menu-popover:not(.hidden)').forEach(function (popover) {
+      popover.hidden = true;
+      popover.classList.add('hidden');
+      var trigger = popover.parentElement && popover.parentElement.querySelector('.row-sync-menu-trigger');
+      if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  document.addEventListener('click', function (event) {
+    var trigger = event.target && event.target.closest ? event.target.closest('.row-sync-menu-trigger') : null;
+    if (trigger) {
+      event.preventDefault();
+      event.stopPropagation();
+      var wrapper = trigger.closest('.row-sync-menu');
+      var popover = wrapper && wrapper.querySelector('.row-sync-menu-popover');
+      if (!popover) return;
+      var willOpen = popover.hidden;
+      closeAllRowSyncMenus();
+      if (willOpen) {
+        popover.hidden = false;
+        popover.classList.remove('hidden');
+        trigger.setAttribute('aria-expanded', 'true');
+        applyToggle();
+      }
+      return;
+    }
+    if (!event.target || !event.target.closest || !event.target.closest('.row-sync-menu')) {
+      closeAllRowSyncMenus();
+    }
+    if (overflowMenu && !overflowMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-sync-gates-overflow]'))) {
+      setOverflowMenuOpen(false);
+    }
+  });
+
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      closeAllRowSyncMenus();
+      setOverflowMenuOpen(false);
+    }
+  });
 
   if (enableToLocal) {
     enableToLocal.checked = Settings.get('sync-enable-to-local', false);

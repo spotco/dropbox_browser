@@ -1,4 +1,5 @@
 import {logicalBasename} from './api.js';
+import {renderStatusCellHtml} from './status.js';
 
 export function buildFolderInfoQuery(paths, currentPath, options) {
   var params = new URLSearchParams();
@@ -7,6 +8,7 @@ export function buildFolderInfoQuery(paths, currentPath, options) {
   });
   params.set('current', currentPath || '');
   params.set('path_schema', '2');
+  if (options && options.backend) params.set('backend', String(options.backend));
   if (options && options.clientId) params.set('client_id', String(options.clientId));
   if (options && typeof options.navSeq === 'number' && isFinite(options.navSeq)) {
     params.set('nav_seq', String(Math.max(0, Math.floor(options.navSeq))));
@@ -57,12 +59,20 @@ function findMountedRow(selectorPrefix, relPath) {
   return document.querySelector(selectorPrefix + CSS.escape(relPath) + '"]');
 }
 
-function patchMountedFileStatusRow(row, relPath, label) {
+function patchMountedFileStatusRow(row, relPath, label, stateRow, state) {
   if (!row) return;
   var statusCell = row.querySelector('.status');
   var syncCell = findSyncCell(relPath);
-  applyStatusCell(statusCell, label);
-  if (syncCell && window.SyncControls) syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'file', label);
+  if (statusCell) applyStatusCell(statusCell, label);
+  if (syncCell && window.SyncControls) {
+    var context = state ? {
+      backends: state.backends || [],
+      activeBackend: state.backend || '',
+      defaultBackend: state.defaultBackend || '',
+      localBackend: state.localBackend || '',
+    } : undefined;
+    syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'file', label, stateRow, context);
+  }
 }
 
 function applyFolderResult(relPath, info, state) {
@@ -72,9 +82,19 @@ function applyFolderResult(relPath, info, state) {
   var sizeCell = row ? row.querySelector('.col-size') : null;
   var dateCell = row ? row.querySelector('.col-date') : null;
   var statusCell = row ? row.querySelector('.status') : null;
+  var statusTd = row ? row.querySelector('.col-status') : null;
   var prefix = info.complete ? '' : '<span class="spinner"></span> ';
   var affected = {};
-  if (statusCell && info.diff_complete) {
+  if (stateRow && info.replicas && typeof info.replicas === 'object') {
+    stateRow.replicas = info.replicas;
+    if (info.comparison && typeof info.comparison === 'object') {
+      stateRow.comparison = info.comparison;
+    }
+    if (statusTd) {
+      statusTd.innerHTML = renderStatusCellHtml(stateRow, state.backends || [], state.backend || '');
+    }
+    affected.status = true;
+  } else if (statusCell && info.diff_complete) {
     var label = labelForDiff(info.diff_status);
     applyStatusCell(statusCell, label);
     var syncCell = findSyncCell(relPath);
@@ -126,7 +146,7 @@ function applyCurrentResult(info, state) {
     var statusInfo = info.file_statuses[name];
     if (!statusInfo) return;
     var label = labelForDiff(statusInfo.diff_status);
-    patchMountedFileStatusRow(findMountedRow('tr[data-file-status-path="', relPath), relPath, label);
+    patchMountedFileStatusRow(findMountedRow('tr[data-file-status-path="', relPath), relPath, label, stateRow, state);
     if (statusInfo.diff_status === 'loading') waiting = true;
     stateRow.status_label = label;
     stateRow.status_class = statusClassFromLabel(label);
@@ -137,27 +157,45 @@ function applyCurrentResult(info, state) {
 
 export function startFolderInfoPolling(state, options) {
   var onRowsChanged = options && typeof options.onRowsChanged === 'function' ? options.onRowsChanged : null;
+  var onCurrentComparisonProgressed = options && typeof options.onCurrentComparisonProgressed === 'function'
+    ? options.onCurrentComparisonProgressed
+    : null;
   var pending = Array.isArray(state.pendingMetadataPaths) ? state.pendingMetadataPaths.slice() : [];
-  var pollCurrent = !!(state.pollCurrentFileStatuses);
+  var pendingComparison = Array.isArray(state.pendingComparisonBackends)
+    ? state.pendingComparisonBackends.slice()
+    : [];
+  var pollCurrent = !!(state.pollCurrentFileStatuses || pendingComparison.length > 0);
+  var expectedPath = state.path;
+  var expectedBackend = state.backend || '';
+  var expectedNavSeq = state.navSeq;
   var stopped = false;
   var timeoutId = null;
   if (pending.length === 0 && !pollCurrent) return function () {};
 
+  function isStaleContext() {
+    if (stopped) return true;
+    if (state.path !== expectedPath) return true;
+    if ((state.backend || '') !== expectedBackend) return true;
+    if (typeof expectedNavSeq === 'number' && state.navSeq !== expectedNavSeq) return true;
+    return false;
+  }
+
   function scheduleNext(delayMs) {
-    if (stopped) return;
+    if (isStaleContext()) return;
     timeoutId = window.setTimeout(poll, delayMs);
   }
 
   function poll() {
-    if (stopped) return;
+    if (isStaleContext()) return;
     if (pending.length === 0 && !pollCurrent) return;
-    fetch(buildFolderInfoQuery(pending, state.path, {
+    fetch(buildFolderInfoQuery(pending, expectedPath, {
+      backend: (expectedBackend && expectedBackend !== state.defaultBackend) ? expectedBackend : null,
       clientId: (options && options.clientId) || state.clientId || null,
-      navSeq: (options && typeof options.navSeq === 'number') ? options.navSeq : state.navSeq,
+      navSeq: (options && typeof options.navSeq === 'number') ? options.navSeq : expectedNavSeq,
     }))
       .then(function (response) { return response.json(); })
       .then(function (data) {
-        if (stopped) return;
+        if (isStaleContext()) return;
         var results = data.results || {};
         var nextPending = [];
         var affected = {};
@@ -173,27 +211,55 @@ export function startFolderInfoPolling(state, options) {
           if (!info.complete) nextPending.push(relPath);
         });
         pending = nextPending;
+        var progressedBackends = [];
         if (pollCurrent) {
-          var currentUpdate = applyCurrentResult(results[state.path], state);
-          pollCurrent = currentUpdate.waiting;
+          var currentInfo = results[expectedPath];
+          var currentUpdate = applyCurrentResult(currentInfo, state);
+          var nextDirectPending = [];
+          if (currentInfo && currentInfo.comparison && Array.isArray(currentInfo.comparison.direct_pending_backends)) {
+            nextDirectPending = currentInfo.comparison.direct_pending_backends.slice();
+            if (pendingComparison.length > 0) {
+              var nextSet = {};
+              nextDirectPending.forEach(function (bid) { nextSet[bid] = true; });
+              progressedBackends = pendingComparison.filter(function (bid) { return !nextSet[bid]; });
+            }
+            pendingComparison = nextDirectPending;
+            state.pendingComparisonBackends = nextDirectPending.slice();
+          } else {
+            if (pendingComparison.length > 0 && currentInfo) {
+              progressedBackends = pendingComparison.slice();
+              pendingComparison = [];
+              state.pendingComparisonBackends = [];
+            }
+          }
+          pollCurrent = currentUpdate.waiting || pendingComparison.length > 0;
           Object.keys(currentUpdate.affected || {}).forEach(function (key) { affected[key] = true; });
         }
         if (onRowsChanged && Object.keys(affected).length) {
           onRowsChanged(affected);
         }
+        if (progressedBackends.length > 0 && onCurrentComparisonProgressed) {
+          onCurrentComparisonProgressed({
+            completedBackends: progressedBackends,
+            remainingBackends: pendingComparison.slice(),
+            path: expectedPath,
+            backend: expectedBackend,
+          });
+          return;
+        }
         if (pending.length > 0 || pollCurrent) {
-          scheduleNext(2000);
+          scheduleNext(pendingComparison.length > 0 ? 600 : 2000);
         }
       })
       .catch(function () {
-        if (stopped) return;
+        if (isStaleContext()) return;
         if (pending.length > 0 || pollCurrent) {
           scheduleNext(5000);
         }
       });
   }
 
-  scheduleNext(500);
+  scheduleNext(pendingComparison.length > 0 ? 350 : 500);
   return function stopFolderInfoPolling() {
     stopped = true;
     if (timeoutId !== null) {

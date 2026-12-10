@@ -99,5 +99,39 @@ available. Folder rows link to the child folder and show background metadata
 status. `local_path` values are taken from actual filesystem resolution so names
 that Dropbox displays with Windows-invalid characters continue to work.
 
+## Multi-backend selection, merged status UI, and dynamic write gates (Phase 3)
+
+When multiple backends are configured:
+
+- The topbar renders a registry-driven **Backend** selector (defaulting to the
+  configured default backend, `Dropbox` in legacy mode) and an **Active only**
+  filter toggle. Per-client selection is persisted in `localStorage` and
+  captured in URL/history (`?backend=<id>`, `active_only=1`) while keeping the
+  canonical folder path stable across switches and Back/Forward navigation.
+- `Active only` requires confirmed presence on the active backend
+  (`replicas[active].state === "present"`), never local fallback or stale/missing
+  rows.
+- Active rows render immediately; late/inactive rows and comparison metadata
+  reconcile progressively in place from `/folder-info` and
+  `/browse/endpoints/listing` without full navigation, duplicates, or stale
+  context updates after a backend or folder switch.
+- The **Status** column renders a compact stable-order replica strip (`L`/`D`/`G`
+  or configured `short_label`), equality groups (`A`/`B`/`C`, explicitly labeled
+  as name/type/size comparison rather than content identity), missing/unknown/
+  stale/error/unsupported/ambiguous/type-conflict indicators, folder completeness,
+  compact aggregate chips for 5+ backends, and an accessible click/keyboard
+  detail popover (`Escape` or outside click to close).
+- Metadata and read source are attributed per row; inactive-cloud-only files
+  render no Preview/Download links. Unsupported Phase 4/5 controls (legacy
+  Dropbox batch sync, `Go to Dropbox`, and non-default bottom-panel search/media
+  modes) are explicitly disabled or hidden rather than silently routed to
+  Dropbox.
+- Topbar destination write gates are generated dynamically from writable
+  backends (with an accessible `+N Sync` overflow menu when >2 writable
+  destinations exist), all default **off**, and never enable writes merely by
+  selecting a read backend. Per-row Sync menus list only valid, unambiguous,
+  non-self-copy targets, keeping Phase 4 any-to-any actions explicitly disabled
+  until Phase 4.
+
 See [Windows Name Matching](windows-name-matching.md) and [Sync and rclone](sync-and-rclone.md)
 before changing row actions or path serialization.

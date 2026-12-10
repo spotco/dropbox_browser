@@ -61,6 +61,8 @@ def main() -> int:
 
     # Windows uses the .cmd wrapper; POSIX runs the Python fake rclone directly.
     fake_rclone = repo_root / "tests" / ("fake_rclone.cmd" if os.name == "nt" else "fake_rclone.py")
+    if os.name != "nt":
+        fake_rclone.chmod(fake_rclone.stat().st_mode | 0o111)
 
     sys.argv = [
         str(Path(__file__).resolve()),
@@ -68,13 +70,21 @@ def main() -> int:
         "127.0.0.1",
         "--port",
         os.environ.get("PLAYWRIGHT_PORT", "8010"),
-        "--remote",
-        "dropbox:",
         "--rclone",
         str(fake_rclone),
-        "--local-root",
-        str(local_root),
     ]
+    backends_cfg = fixture.get("backends_config")
+    if isinstance(backends_cfg, dict):
+        from dropbox_browser import config as config_module
+
+        rendered_cfg = json.loads(
+            json.dumps(backends_cfg).replace("__LOCAL_ROOT__", str(local_root).replace("\\", "\\\\"))
+        )
+        merged_cfg = config_module._merge_app_config_layers(rendered_cfg)
+        config_module.load_app_config = lambda: dict(merged_cfg)
+        cli.load_app_config = config_module.load_app_config
+    else:
+        sys.argv.extend(["--remote", "dropbox:", "--local-root", str(local_root)])
     return cli.main()
 
 

@@ -22,6 +22,7 @@ import {
   readBrowseSortState,
   writeBrowseSortState,
 } from './sort-settings.js';
+import {buildStatusDetailModel} from './status.js';
 import {initBrowseThumbnails} from './thumbnails.js';
 import {
   DEFAULT_VIRTUAL_OVERSCAN,
@@ -43,15 +44,17 @@ function escapeHtml(value) {
 }
 
 function renderHeaderMetaHtml(page, breadcrumbs) {
+  var items = Array.isArray(breadcrumbs) ? breadcrumbs : [];
+  var rootHref = items.length > 0 && items[0] && items[0].href ? items[0].href : '/';
   if (!page || !page.local_root_name) {
-    return escapeHtml(page.remote) + ' / ' + renderBreadcrumbs(breadcrumbs || []);
+    return escapeHtml(page.remote) + ' / ' + renderBreadcrumbs(items);
   }
-  var items = [];
-  items.push(escapeHtml((page.local_root_prefix || '') + ' ') + '<a href="/">' + escapeHtml(page.local_root_name) + '</a>');
-  (breadcrumbs || []).slice(1).forEach(function (item) {
-    items.push('<a href="' + escapeHtml(item.href) + '">' + escapeHtml(item.name) + '</a>');
+  var parts = [];
+  parts.push(escapeHtml((page.local_root_prefix || '') + ' ') + '<a href="' + escapeHtml(rootHref) + '">' + escapeHtml(page.local_root_name) + '</a>');
+  items.slice(1).forEach(function (item) {
+    parts.push('<a href="' + escapeHtml(item.href) + '">' + escapeHtml(item.name) + '</a>');
   });
-  return items.join(' \\ ');
+  return parts.join(' \\ ');
 }
 
 function updateUpLevelLink(breadcrumbs) {
@@ -127,11 +130,13 @@ function syncTopbarFit() {
   var rowGap = parseFloat(rowStyle.columnGap || rowStyle.gap) || 0;
   var path = row.querySelector('.browse-topbar-path');
   var pathGap = path ? (parseFloat(window.getComputedStyle(path).columnGap || window.getComputedStyle(path).gap) || 0) : 0;
+  var backendControls = row.querySelector('.browse-backend-controls');
   var toggles = row.querySelector('.sync-toggles');
   var up = row.querySelector('.browse-up-level');
+  var backendWidth = backendControls ? backendControls.getBoundingClientRect().width : 0;
   var toggleWidth = contentWidth(toggles);
   var upWidth = up ? up.getBoundingClientRect().width : 0;
-  var available = row.clientWidth - pad - toggleWidth - upWidth - pathGap - (toggles ? rowGap : 0);
+  var available = row.clientWidth - pad - backendWidth - toggleWidth - upWidth - pathGap - (backendControls ? rowGap : 0) - (toggles ? rowGap : 0);
   var tight = pathTextWidth(meta) > available + 1;
   var changed = header.classList.contains('is-tight') !== tight;
   header.classList.toggle('is-tight', tight);
@@ -365,6 +370,84 @@ function getEffectiveBrowseFilters(state) {
   return normalizeBrowseFilters(state.filters);
 }
 
+function browseRenderContext(state) {
+  return {
+    backends: Array.isArray(state && state.backends) ? state.backends : [],
+    activeBackend: state && state.backend ? String(state.backend) : '',
+    defaultBackend: state && state.defaultBackend ? String(state.defaultBackend) : '',
+    localBackend: state && state.localBackend ? String(state.localBackend) : '',
+  };
+}
+
+function updateBackendControlsAndGuards(state) {
+  var body = document.body;
+  var select = document.getElementById('browse-backend-select');
+  var activeOnlyInput = document.getElementById('browse-active-only');
+  var activeBackend = state && state.backend ? String(state.backend) : '';
+  var defaultBackend = state && state.defaultBackend ? String(state.defaultBackend) : '';
+  var localBackend = state && state.localBackend ? String(state.localBackend) : '';
+  if (select && activeBackend && select.value !== activeBackend) {
+    select.value = activeBackend;
+  }
+  if (activeOnlyInput) {
+    activeOnlyInput.checked = !!(state && state.activeOnly);
+  }
+  var isLegacyDefaultRemote = !!(
+    activeBackend
+    && defaultBackend
+    && activeBackend === defaultBackend
+    && activeBackend !== localBackend
+  );
+  var unsupportedForNonDefault = !isLegacyDefaultRemote && !!(activeBackend || defaultBackend);
+  if (body) {
+    body.dataset.activeBackend = activeBackend;
+    body.dataset.defaultBackend = defaultBackend;
+    body.dataset.localBackend = localBackend;
+    body.dataset.activeOnly = state && state.activeOnly ? '1' : '0';
+    body.dataset.nonDefaultBackend = unsupportedForNonDefault ? '1' : '0';
+  }
+  var activeLabel = activeBackend || 'active backend';
+  (Array.isArray(state && state.backends) ? state.backends : []).forEach(function (b) {
+    if (b && b.id === activeBackend && (b.label || b.display_name)) activeLabel = b.label || b.display_name;
+  });
+  var dropboxLink = document.querySelector('.topbar-actions .dropbox-link');
+  if (dropboxLink) {
+    dropboxLink.hidden = activeBackend !== 'dropbox';
+  }
+  document.querySelectorAll('.topbar-actions .batch-sync').forEach(function (btn) {
+    if (unsupportedForNonDefault) {
+      btn.disabled = true;
+      btn.setAttribute('data-backend-unsupported', '1');
+      btn.setAttribute('title', 'Legacy Dropbox batch sync is not available while browsing ' + activeLabel + ' (Phase 4)');
+    } else if (btn.getAttribute('data-backend-unsupported') === '1') {
+      btn.removeAttribute('data-backend-unsupported');
+      btn.removeAttribute('title');
+      btn.disabled = false;
+    }
+  });
+  var paneModeSelect = document.getElementById('bottom-pane-mode');
+  if (paneModeSelect) {
+    var unsupportedModes = {'file-search': 'File Search', 'music-player': 'Music Player', 'video-player': 'Video Player', 'photo-map': 'Photo Map'};
+    Object.keys(unsupportedModes).forEach(function (mode) {
+      var opt = paneModeSelect.querySelector('option[value="' + mode + '"]');
+      if (!opt) return;
+      if (unsupportedForNonDefault) {
+        opt.disabled = true;
+        opt.setAttribute('data-backend-unsupported', '1');
+        opt.textContent = unsupportedModes[mode] + ' (Default backend only)';
+      } else if (opt.getAttribute('data-backend-unsupported') === '1') {
+        opt.disabled = false;
+        opt.removeAttribute('data-backend-unsupported');
+        opt.textContent = unsupportedModes[mode];
+      }
+    });
+    if (unsupportedForNonDefault && unsupportedModes[paneModeSelect.value]) {
+      paneModeSelect.value = 'server-log';
+      paneModeSelect.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+  }
+}
+
 function updateBodyDataset(state) {
   var body = document.body;
   if (!body) return;
@@ -375,6 +458,7 @@ function updateBodyDataset(state) {
   body.dataset.browseEndpoint = buildBrowseListingEndpoint(state);
   body.dataset.browseRowCount = String((state.rows || []).length);
   body.dataset.browseFilterActive = hasActiveBrowseFilters(effectiveFilters) ? '1' : '0';
+  updateBackendControlsAndGuards(state);
 }
 
 function updateRefreshHref(state) {
@@ -382,6 +466,9 @@ function updateRefreshHref(state) {
   if (!refreshLink) return;
   refreshLink.setAttribute('href', buildBrowsePageHref({
     path: state.path,
+    backend: state.backend,
+    defaultBackend: state.defaultBackend,
+    activeOnly: state.activeOnly,
     sort: state.sort,
     dir: state.dir,
     filters: getEffectiveBrowseFilters(state),
@@ -396,6 +483,9 @@ function updateSortControls(state) {
     var nextState = nextBrowseSortState(state.sort, state.dir, key);
     link.setAttribute('href', buildBrowsePageHref({
       path: state.path,
+      backend: state.backend,
+      defaultBackend: state.defaultBackend,
+      activeOnly: state.activeOnly,
       sort: nextState.sort,
       dir: nextState.dir,
       filters: getEffectiveBrowseFilters(state),
@@ -410,6 +500,9 @@ function currentBrowsePageHref(state) {
   return buildBrowsePageHref({
     path: state.path,
     reveal: state.reveal,
+    backend: state.backend,
+    defaultBackend: state.defaultBackend,
+    activeOnly: state.activeOnly,
     sort: state.sort,
     dir: state.dir,
     filters: getEffectiveBrowseFilters(state),
@@ -450,7 +543,10 @@ function setVirtualizationDataset(body, virtualState, windowState, renderCount) 
 }
 
 function getFilteredRows(state) {
-  return filterBrowseRows(state.rows, getEffectiveBrowseFilters(state));
+  return filterBrowseRows(state.rows, getEffectiveBrowseFilters(state), {
+    activeOnly: !!(state && state.activeOnly),
+    activeBackend: state && state.backend ? state.backend : '',
+  });
 }
 
 function getSortedFilteredRows(state) {
@@ -569,7 +665,7 @@ function renderRows(mount, state, virtualState, options) {
     setVirtualizationDataset(body, virtualState, windowState, windowState.endIndex - windowState.startIndex);
   } else {
     destroyBrowseVirtualRecycler(virtualState);
-    mount.innerHTML = renderBrowseRowsBody(sortedRows);
+    mount.innerHTML = renderBrowseRowsBody(sortedRows, browseRenderContext(state));
     virtualState.enabled = false;
     virtualState.windowKey = 'full:' + String(sortedRows.length);
     setVirtualizationDataset(body, virtualState, null, sortedRows.length);
@@ -599,6 +695,9 @@ function renderSnapshot(mount, state, payload, virtualState, onRendered, options
       renderRows(mount, state, virtualState, {force: true, reason: 'folder-info'});
       if (typeof onRendered === 'function') onRendered();
     },
+    onCurrentComparisonProgressed: options && typeof options.onCurrentComparisonProgressed === 'function'
+      ? options.onCurrentComparisonProgressed
+      : null,
   });
 }
 
@@ -635,8 +734,44 @@ function initBrowse() {
   var scrollPreviewDetail = document.getElementById('browse-scroll-preview-detail');
   var pageScrollEl = document.querySelector('main');
 
+  var initialBackendsPayload = null;
+  try {
+    initialBackendsPayload = body.dataset.backendsJson ? JSON.parse(body.dataset.backendsJson) : null;
+  } catch (_err) {
+    initialBackendsPayload = null;
+  }
+  var initialBackends = initialBackendsPayload && Array.isArray(initialBackendsPayload.backends)
+    ? initialBackendsPayload.backends
+    : [];
+  var initialDefaultBackend = (initialBackendsPayload && initialBackendsPayload.default_backend)
+    || body.dataset.defaultBackend
+    || '';
+  var initialLocalBackend = (initialBackendsPayload && initialBackendsPayload.local_backend)
+    || body.dataset.localBackend
+    || '';
+  function isSelectableReadableBackend(backendId) {
+    if (!backendId) return false;
+    if (!initialBackends.length) return true;
+    return initialBackends.some(function (b) {
+      if (!b || b.id !== backendId) return false;
+      if (b.capabilities && typeof b.capabilities.readable === 'boolean') return b.capabilities.readable;
+      return b.readable !== false;
+    });
+  }
+
   var locationState = readBrowseLocation(window.location.search);
-  var state = createBrowseState(locationState);
+  var urlHadExplicitBackend = new URLSearchParams(window.location.search || '').has('backend');
+  var persistedBackend = readSetting('browse-active-backend', '');
+  var initialBackend = locationState.backend
+    || (!urlHadExplicitBackend && isSelectableReadableBackend(persistedBackend) ? persistedBackend : '')
+    || body.dataset.activeBackend
+    || initialDefaultBackend;
+  var state = createBrowseState(Object.assign({}, locationState, {
+    backend: initialBackend,
+    defaultBackend: initialDefaultBackend,
+    localBackend: initialLocalBackend,
+    backends: initialBackends,
+  }));
   var initialSortState = persistedBrowseSortState(state.path);
   state.sort = initialSortState.key;
   state.dir = initialSortState.direction;
@@ -926,7 +1061,7 @@ function initBrowse() {
       getViewport: function () { return readTableViewport(mount, virtualState.rowHeight); },
       createRow: createBrowseRow,
       mountRow: function (row) { insertBeforeChild(mount, row, bottomSpacer); },
-      updateRow: updateBrowseRow,
+      updateRow: function (element, row) { return updateBrowseRow(element, row, browseRenderContext(state)); },
       measureRowHeight: function (row) {
         if (!row || typeof row.getBoundingClientRect !== 'function') return 0;
         return Number(row.getBoundingClientRect().height) || 0;
@@ -1146,7 +1281,117 @@ function initBrowse() {
     }, FILTER_URL_DEBOUNCE_MS);
   }
 
+  var statusPopoverEl = null;
+  var statusPopoverTrigger = null;
+
+  function ensureStatusPopover() {
+    if (statusPopoverEl) return statusPopoverEl;
+    statusPopoverEl = document.createElement('div');
+    statusPopoverEl.id = 'browse-status-popover';
+    statusPopoverEl.className = 'browse-status-popover hidden';
+    statusPopoverEl.setAttribute('role', 'dialog');
+    statusPopoverEl.setAttribute('aria-modal', 'false');
+    statusPopoverEl.hidden = true;
+    document.body.appendChild(statusPopoverEl);
+    return statusPopoverEl;
+  }
+
+  function closeStatusPopover() {
+    if (statusPopoverTrigger) {
+      statusPopoverTrigger.setAttribute('aria-expanded', 'false');
+      statusPopoverTrigger = null;
+    }
+    if (statusPopoverEl) {
+      statusPopoverEl.hidden = true;
+      statusPopoverEl.classList.add('hidden');
+      statusPopoverEl.textContent = '';
+    }
+  }
+
+  function openStatusPopover(trigger, row) {
+    var popover = ensureStatusPopover();
+    if (statusPopoverTrigger === trigger && !popover.hidden) {
+      closeStatusPopover();
+      return;
+    }
+    closeStatusPopover();
+    var model = buildStatusDetailModel(row, state.backends, state.backend);
+    popover.textContent = '';
+
+    var header = document.createElement('div');
+    header.className = 'browse-status-popover-header';
+    var titleEl = document.createElement('strong');
+    titleEl.textContent = model.title || 'Replica details';
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'browse-status-popover-close';
+    closeBtn.setAttribute('aria-label', 'Close status details');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', closeStatusPopover);
+    header.appendChild(titleEl);
+    header.appendChild(closeBtn);
+    popover.appendChild(header);
+
+    var metaLine = document.createElement('div');
+    metaLine.className = 'browse-status-popover-meta';
+    var metaParts = [];
+    if (model.metadataSourceLabel) metaParts.push('Metadata: ' + model.metadataSourceLabel);
+    if (model.readSourceLabel) metaParts.push('Read: ' + model.readSourceLabel);
+    if (model.kind === 'folder') metaParts.push(model.complete ? 'Folder scan complete' : 'Folder scan in progress');
+    metaLine.textContent = metaParts.join(' · ');
+    popover.appendChild(metaLine);
+
+    var list = document.createElement('ul');
+    list.className = 'browse-status-popover-list';
+    model.items.forEach(function (item) {
+      var li = document.createElement('li');
+      li.className = 'browse-status-popover-item' + (item.isActive ? ' is-active' : '');
+      var nameSpan = document.createElement('span');
+      nameSpan.className = 'browse-status-popover-backend';
+      nameSpan.textContent = item.displayName + ' [' + item.shortLabel + ']' + (item.isActive ? ' (Active)' : '');
+      var stateSpan = document.createElement('span');
+      stateSpan.className = 'browse-status-popover-state';
+      stateSpan.textContent = item.stateText + (item.sizeText && item.sizeText !== '—' ? (' · ' + item.sizeText) : '');
+      li.appendChild(nameSpan);
+      li.appendChild(stateSpan);
+      if (item.detailReason) {
+        var reasonEl = document.createElement('div');
+        reasonEl.className = 'browse-status-popover-reason';
+        reasonEl.textContent = item.detailReason;
+        li.appendChild(reasonEl);
+      }
+      list.appendChild(li);
+    });
+    popover.appendChild(list);
+
+    var note = document.createElement('div');
+    note.className = 'browse-status-popover-note';
+    note.textContent = model.nonContentIdentityNote;
+    popover.appendChild(note);
+
+    popover.hidden = false;
+    popover.classList.remove('hidden');
+    var rect = trigger.getBoundingClientRect();
+    var popRect = popover.getBoundingClientRect();
+    var logPanel = document.getElementById('log-panel');
+    var logPanelRect = logPanel && !logPanel.hidden ? logPanel.getBoundingClientRect() : null;
+    var bottomLimit = logPanelRect && logPanelRect.top > 120
+      ? Math.min(window.innerHeight - 12, logPanelRect.top - 8)
+      : (window.innerHeight - 12);
+    var top = rect.bottom + 6;
+    if (top + popRect.height > bottomLimit) {
+      var aboveTop = rect.top - popRect.height - 6;
+      top = aboveTop >= 12 ? aboveTop : Math.max(12, bottomLimit - popRect.height);
+    }
+    var left = Math.min(window.innerWidth - popRect.width - 12, Math.max(12, rect.left));
+    popover.style.top = String(Math.round(top)) + 'px';
+    popover.style.left = String(Math.round(left)) + 'px';
+    trigger.setAttribute('aria-expanded', 'true');
+    statusPopoverTrigger = trigger;
+  }
+
   function stopActiveWork() {
+    closeStatusPopover();
     cancelFilterUrlTimer();
     previewScrollbarDragActive = false;
     hideScrollPreview();
@@ -1171,6 +1416,8 @@ function initBrowse() {
       var filterState = resolveBrowseFilterState(nextState.path, nextState.filters || state.filters);
       state.path = nextState.path;
       state.reveal = nextState.reveal || '';
+      state.backend = typeof nextState.backend === 'string' && nextState.backend ? nextState.backend : state.backend;
+      state.activeOnly = typeof nextState.activeOnly === 'boolean' ? nextState.activeOnly : state.activeOnly;
       state.sort = nextState.sort;
       state.dir = nextState.dir;
       state.filters = filterState.filters;
@@ -1184,9 +1431,18 @@ function initBrowse() {
 
   function loadBrowseState(nextState, options) {
     var nextSortState = persistedBrowseSortState(nextState.path);
+    var resolvedBackend = typeof nextState.backend === 'string' && nextState.backend
+      ? nextState.backend
+      : (options && options.useDefaultBackendIfEmpty ? state.defaultBackend : state.backend);
+    var resolvedActiveOnly = typeof nextState.activeOnly === 'boolean'
+      ? nextState.activeOnly
+      : (options && options.useDefaultActiveOnlyIfEmpty ? false : state.activeOnly);
     var normalized = {
       path: nextState.path,
       reveal: nextState.reveal || '',
+      backend: resolvedBackend,
+      defaultBackend: state.defaultBackend,
+      activeOnly: resolvedActiveOnly,
       sort: nextSortState.key,
       dir: nextSortState.direction,
       refresh: !!nextState.refresh,
@@ -1219,7 +1475,8 @@ function initBrowse() {
     state.navSeq = version;
     window.__dropboxBrowseNavSeq = version;
     var previousPath = state.path;
-    if (normalized.path !== previousPath) hideListingWarning();
+    var previousBackend = state.backend;
+    if (normalized.path !== previousPath || normalized.backend !== previousBackend) hideListingWarning();
     if (inPlace) {
       // Supersede any in-flight load, but keep folder-info polling for the
       // rows still shown until the new listing arrives.
@@ -1265,7 +1522,20 @@ function initBrowse() {
             return;
           }
           hideScrollPreview();
-        }, {keepMeasurement: inPlace});
+        }, {
+          keepMeasurement: inPlace,
+          onCurrentComparisonProgressed: function (progress) {
+            if (version !== requestVersion) return;
+            if (!progress || progress.path !== state.path || progress.backend !== state.backend) return;
+            if (window.DropboxBrowseClient && typeof window.DropboxBrowseClient.refreshCurrentFolderInPlace === 'function') {
+              window.DropboxBrowseClient.refreshCurrentFolderInPlace({
+                expectedPath: progress.path,
+                expectedBackend: progress.backend,
+                refresh: false,
+              });
+            }
+          },
+        });
         body.dataset.browseClient = 'ready';
         notifyBrowseFolderChanged(previousPath, state.path);
         if (inPlace) {
@@ -1316,6 +1586,10 @@ function initBrowse() {
     getCurrentListing: function () {
       return {
         path: state.path,
+        backend: state.backend,
+        defaultBackend: state.defaultBackend,
+        activeOnly: !!state.activeOnly,
+        backends: Array.isArray(state.backends) ? state.backends.slice() : [],
         rows: Array.isArray(state.rows) ? state.rows.slice() : [],
         loading: !!state.loading,
         error: state.error || null,
@@ -1327,6 +1601,7 @@ function initBrowse() {
     reloadCurrentFolder: function (options) {
       var settings = options || {};
       var nextState = readBrowseLocation(window.location.search);
+      if (!nextState.backend) nextState.backend = state.backend;
       if (settings.refresh !== false) nextState.refresh = true;
       return loadBrowseState(nextState, {
         history: settings.history || 'replace',
@@ -1347,6 +1622,9 @@ function initBrowse() {
       if (typeof settings.expectedPath === 'string' && settings.expectedPath !== state.path) {
         return Promise.resolve(false);
       }
+      if (typeof settings.expectedBackend === 'string' && settings.expectedBackend !== state.backend) {
+        return Promise.resolve(false);
+      }
       // A folder navigation (click, Back/Forward) is still loading: never
       // supersede it. Aborting it would drop its history push (the URL would
       // keep the old folder and Back would skip it, losing its saved scroll
@@ -1357,6 +1635,8 @@ function initBrowse() {
       }
       return loadBrowseState({
         path: state.path,
+        backend: state.backend,
+        activeOnly: state.activeOnly,
         filters: state.filters,
         refresh: settings.refresh === true,
       }, {
@@ -1502,6 +1782,36 @@ function initBrowse() {
 
   document.addEventListener('change', function (event) {
     if (!event.target) return;
+    if (event.target.id === 'browse-backend-select') {
+      var nextBackend = String(event.target.value || '').trim();
+      if (!nextBackend || nextBackend === state.backend) return;
+      rememberBrowseScrollPosition();
+      writeSetting('browse-active-backend', nextBackend);
+      loadBrowseState({
+        path: state.path,
+        backend: nextBackend,
+        activeOnly: state.activeOnly,
+        filters: state.filters,
+      }, {
+        history: 'push',
+        scroll: false,
+      });
+      return;
+    }
+    if (event.target.id === 'browse-active-only') {
+      var nextActiveOnly = !!event.target.checked;
+      rememberBrowseScrollPosition();
+      loadBrowseState({
+        path: state.path,
+        backend: state.backend,
+        activeOnly: nextActiveOnly,
+        filters: state.filters,
+      }, {
+        history: 'push',
+        scroll: false,
+      });
+      return;
+    }
     if (event.target.id === 'browse-filter-kind') {
       applyFilterChange({
         query: state.filters.query,
@@ -1531,6 +1841,18 @@ function initBrowse() {
   });
 
   document.addEventListener('click', function (event) {
+    var statusTrigger = event.target && event.target.closest ? event.target.closest('.browse-status-trigger') : null;
+    if (statusTrigger) {
+      event.preventDefault();
+      event.stopPropagation();
+      var rowId = statusTrigger.getAttribute('data-row-id') || '';
+      var matchedRow = (state.rows || []).find(function (r) { return r && r.id === rowId; });
+      if (matchedRow) openStatusPopover(statusTrigger, matchedRow);
+      return;
+    }
+    if (statusPopoverEl && !statusPopoverEl.hidden && (!event.target || !event.target.closest || !event.target.closest('#browse-status-popover'))) {
+      closeStatusPopover();
+    }
     var toggleButton = event.target && event.target.closest ? event.target.closest('#browse-filter-toggle') : null;
     if (toggleButton) {
       event.preventDefault();
@@ -1573,6 +1895,7 @@ function initBrowse() {
     if (isModifiedClick(event) || !shouldInterceptBrowseLink(link)) return;
     var nextState = readBrowseHref(link.href || link.getAttribute('href') || '');
     if (!nextState) return;
+    if (!nextState.backend) nextState.backend = state.backend;
     event.preventDefault();
     rememberBrowseScrollPosition();
     // A folder visited before in this tab comes back at its last offset
@@ -1584,6 +1907,10 @@ function initBrowse() {
       : {history: 'push', scroll: true});
   });
 
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') closeStatusPopover();
+  });
+
   window.addEventListener('popstate', function (event) {
     // history.state already describes the destination entry, but the DOM
     // (and its scroll offset) still belongs to the entry being left.
@@ -1593,6 +1920,8 @@ function initBrowse() {
       history: 'none',
       scroll: true,
       restoreScrollTop: entry.restoreScrollTop,
+      useDefaultBackendIfEmpty: true,
+      useDefaultActiveOnlyIfEmpty: true,
     });
   });
   window.addEventListener('pagehide', rememberBrowseScrollPosition);

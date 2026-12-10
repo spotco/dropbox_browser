@@ -1,0 +1,65 @@
+{
+  "backends_config": {
+    "DefaultBackend": "dropbox",
+    "Backends": {
+      "local": {
+        "Type": "local",
+        "Label": "Local",
+        "ShortLabel": "L",
+        "Root": "__LOCAL_ROOT__",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "dropbox": {
+        "Type": "rclone",
+        "Label": "Dropbox",
+        "ShortLabel": "D",
+        "Root": "dropbox:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "gdrive": {
+        "Type": "rclone",
+        "Label": "GDrive",
+        "ShortLabel": "G",
+        "Root": "gdrive:",
+        "Capabilities": {"Readable": true, "Writable": true}
+      },
+      "archive": {
+        "Type": "rclone",
+        "Label": "Archive",
+        "ShortLabel": "A",
+        "Root": "archive:",
+        "Capabilities": {"Readable": true, "Writable": false}
+      }
+    }
+  },
+  "local_files": [
+    {"path": "shared.txt", "content": "same-10-by"},
+    {"path": "local-only.txt", "content": "only-local-content"},
+    {"path": "Projects/plan.txt", "content": "local-plan"}
+  ],
+  "remotes": {
+    "dropbox:": {
+      "entries": [
+        {"path": "shared.txt", "type": "file", "content": "same-10-by"},
+        {"path": "dropbox-only.txt", "type": "file", "content": "only-in-dropbox"},
+        {"path": "conflict-item", "type": "file", "content": "dropbox-is-file"},
+        {"path": "Projects", "type": "dir"},
+        {"path": "Projects/plan.txt", "type": "file", "content": "dropbox-plan-longer"}
+      ]
+    },
+    "gdrive:": {
+      "delay_ms": 600,
+      "entries": [
+        {"path": "shared.txt", "type": "file", "content": "different-length-in-gdrive"},
+        {"path": "gdrive-late.txt", "type": "file", "content": "late-gdrive-bytes"},
+        {"path": "conflict-item", "type": "dir"},
+        {"path": "Projects", "type": "dir"},
+        {"path": "Projects/plan.txt", "type": "file", "content": "gdrive-plan-v2"},
+        {"path": "Projects/gdrive-nested.txt", "type": "file", "content": "nested-gdrive-only"}
+      ]
+    },
+    "archive:": {
+      "error": "archive provider offline"
+    }
+  }
+}

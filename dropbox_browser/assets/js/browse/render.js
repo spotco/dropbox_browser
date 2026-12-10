@@ -1,9 +1,19 @@
+import {findBackendById, renderStatusCellHtml} from './status.js';
+
 function esc(value) {
   return String(value == null ? '' : value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function backendLabel(context, backendId) {
+  if (!backendId) return '';
+  var backends = context && Array.isArray(context.backends) ? context.backends : [];
+  var found = findBackendById(backends, backendId);
+  if (found && (found.label || found.display_name)) return String(found.label || found.display_name);
+  return String(backendId);
 }
 
 function renderCopyButton(row) {
@@ -14,16 +24,18 @@ function renderCopyButton(row) {
     '</button>';
 }
 
-function renderSyncCell(row) {
+function renderSyncCell(row, context) {
   var attrs = ' data-sync-path="' + esc(row.path) + '" data-sync-kind="' + esc(row.kind) + '"';
   var html = '';
-  if (row.sync && row.sync.allowed && window.SyncControls && typeof window.SyncControls.renderCell === 'function') {
-    html = window.SyncControls.renderCell(row.path, row.kind, row.status_label);
+  var canRender = (row.sync && row.sync.allowed) || (row.replicas && row.kind === 'file');
+  if (canRender && typeof window !== 'undefined' && window.SyncControls && typeof window.SyncControls.renderCell === 'function') {
+    html = window.SyncControls.renderCell(row.path, row.kind, row.status_label, row, context);
   }
   return '<td class="sync"' + attrs + '>' + html + '</td>';
 }
 
-function renderNameCell(row) {
+function renderNameCell(row, context) {
+  var unreadableFile = row.kind === 'file' && row.readable_in_active_view === false;
   var href = row.kind === 'folder' ? row.folder_href : row.preview_href;
   var iconClasses = 'file-icon';
   var thumbnailAttrs = '';
@@ -31,7 +43,7 @@ function renderNameCell(row) {
     ? row.video_thumbnail_href
     : row.thumbnailable && row.thumbnail_href ? row.thumbnail_href : '';
   var thumbnailKind = row.video_thumbnailable && row.video_thumbnail_href ? 'video' : 'photo';
-  if (thumbnailHref) {
+  if (thumbnailHref && !unreadableFile) {
     iconClasses += ' file-icon-thumbnail';
     if (thumbnailKind === 'video') iconClasses += ' file-icon-video-thumbnail';
     thumbnailAttrs =
@@ -40,29 +52,59 @@ function renderNameCell(row) {
       ' data-thumbnail-source="' + esc(thumbnailKind === 'video' ? (row.video_thumbnail_source || '') : (row.thumbnail_source || '')) + '"' +
       ' data-thumbnail-state="idle"';
   }
-  return '<a class="name" href="' + esc(href) + '" title="' + esc(row.display_name) + '">' +
+  var inner =
     '<span class="file-icon-slot">' +
     '<img class="' + esc(iconClasses) + '" src="' + esc(row.icon_href) + '"' + thumbnailAttrs + ' alt="" aria-hidden="true" loading="lazy">' +
     '</span>' +
-    '<span class="entry-name">' + esc(row.display_name) + '</span>' +
-    '</a>';
+    '<span class="entry-name">' + esc(row.display_name) + '</span>';
+  if (unreadableFile || !href) {
+    var ownerLabel = backendLabel(context, row.metadata_source);
+    var titleText = ownerLabel
+      ? (row.display_name + ' (only on ' + ownerLabel + ' — switch backend to open)')
+      : row.display_name;
+    return '<span class="name name-unreadable" title="' + esc(titleText) + '">' + inner + '</span>';
+  }
+  return '<a class="name" href="' + esc(href) + '" title="' + esc(row.display_name) + '">' + inner + '</a>';
 }
 
-function renderViewCell(row) {
+function renderViewCell(row, context) {
   var copyButton = renderCopyButton(row);
   if (row.kind === 'folder') {
     return '<td class="view-actions">' + copyButton + '</td>';
   }
-  var preview = '<a href="' + esc(row.preview_href) + '">Preview</a>';
-  var download = '<a href="' + esc(row.download_href) + '">Download</a>';
-  return '<td class="view-actions">' + preview + ' ' + download + copyButton + '</td>';
+  if (row.readable_in_active_view === false || !row.preview_href || !row.download_href) {
+    var ownerLabel = backendLabel(context, row.metadata_source);
+    var noteText = ownerLabel
+      ? ('On ' + ownerLabel + ' (switch backend to open)')
+      : 'Inactive backend only';
+    return '<td class="view-actions"><span class="view-inactive-note" data-inactive-read-guard="1">'
+      + esc(noteText) + '</span>' + copyButton + '</td>';
+  }
+  var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
+  var readSource = row.read_source ? String(row.read_source) : '';
+  var readLabel = backendLabel(context, readSource);
+  var readTitle = readLabel ? (' title="Read from ' + esc(readLabel) + '"') : '';
+  var readBadge = '';
+  if (readSource && activeBackend && readSource !== activeBackend) {
+    readBadge = ' <span class="read-source-badge" data-read-source="' + esc(readSource) + '" title="Fallback read from ' + esc(readLabel || readSource) + '">via ' + esc(readLabel || readSource) + '</span>';
+  }
+  var preview = '<a href="' + esc(row.preview_href) + '"' + readTitle + '>Preview</a>';
+  var download = '<a href="' + esc(row.download_href) + '"' + readTitle + '>Download</a>';
+  return '<td class="view-actions">' + preview + ' ' + download + readBadge + copyButton + '</td>';
+}
+
+function metadataSourceAttr(row, context) {
+  if (!row || !row.metadata_source) return '';
+  var label = backendLabel(context, row.metadata_source);
+  if (!label) return '';
+  return ' title="Metadata from ' + esc(label) + '" data-metadata-source="' + esc(row.metadata_source) + '"';
 }
 
 function renderFolderMetadataCell(row, kind) {
   if (row.kind !== 'folder') {
     return kind === 'size' ? esc(row.size_display) : esc(row.date_display || '');
   }
-  if (row.remote && !row.metadata_complete && row.size_display === '—' && !row.date_display) {
+  if ((row.remote || row.replicas) && !row.metadata_complete && row.size_display === '—' && !row.date_display) {
     return '<span class="folder-pending"><span class="spinner"></span> calculating…</span>';
   }
   var prefix = row.metadata_complete ? '' : '<span class="spinner"></span> ';
@@ -84,7 +126,10 @@ function browseRowAttributes(row) {
     ' data-sort-name="' + esc(row.sort_name) + '"',
     ' data-sort-date="' + esc(row.sort_date) + '"',
   ];
-  if (row.kind === 'folder' && row.remote) {
+  if (row.readable_in_active_view === false) {
+    attrs.push(' data-readable-in-active-view="0"');
+  }
+  if (row.kind === 'folder' && (row.remote || row.replicas)) {
     attrs.push(' data-folder-path="' + esc(row.path) + '"');
   }
   if (row.kind === 'file' && row.remote && row.local) {
@@ -93,19 +138,26 @@ function browseRowAttributes(row) {
   return attrs;
 }
 
-function renderBrowseRowCells(row) {
-  return '<td class="col-name">' + renderNameCell(row) + '</td>' +
+function renderBrowseRowCells(row, context) {
+  var backends = context && Array.isArray(context.backends) ? context.backends : [];
+  var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
+  var metaAttr = metadataSourceAttr(row, context);
+  var statusHtml = row.replicas
+    ? renderStatusCellHtml(row, backends, activeBackend)
+    : '<span class="status ' + esc(row.status_class) + '">' + esc(row.status_label) + '</span>';
+  return '<td class="col-name">' + renderNameCell(row, context) + '</td>' +
     '<td>' + esc(row.type_label) + '</td>' +
-    '<td><span class="status ' + esc(row.status_class) + '">' + esc(row.status_label) + '</span></td>' +
-    '<td class="col-size">' + renderFolderMetadataCell(row, 'size') + '</td>' +
-    '<td class="col-date">' + renderFolderMetadataCell(row, 'date') + '</td>' +
-    renderViewCell(row) +
-    renderSyncCell(row);
+    '<td class="col-status">' + statusHtml + '</td>' +
+    '<td class="col-size"' + metaAttr + '>' + renderFolderMetadataCell(row, 'size') + '</td>' +
+    '<td class="col-date"' + metaAttr + '>' + renderFolderMetadataCell(row, 'date') + '</td>' +
+    renderViewCell(row, context) +
+    renderSyncCell(row, context);
 }
 
-function renderBrowseRow(row) {
-  return '<tr' + browseRowAttributes(row).join('') + '>' +
-    renderBrowseRowCells(row) +
+function renderBrowseRow(row, context) {
+  var rowClass = row && row.readable_in_active_view === false ? ' class="browse-row-inactive-only"' : '';
+  return '<tr' + rowClass + browseRowAttributes(row).join('') + '>' +
+    renderBrowseRowCells(row, context) +
     '</tr>';
 }
 
@@ -113,19 +165,21 @@ export function createBrowseRow() {
   return document.createElement('tr');
 }
 
-export function updateBrowseRow(element, row) {
+export function updateBrowseRow(element, row, context) {
   if (!element || !row) return element;
-  element.className = '';
+  element.className = row.readable_in_active_view === false ? 'browse-row-inactive-only' : '';
   element.setAttribute('data-browse-row-id', row.id);
   element.setAttribute('data-row-path', row.path);
   element.setAttribute('data-row-kind', row.kind);
   element.setAttribute('data-sort-name', row.sort_name);
   element.setAttribute('data-sort-date', row.sort_date);
-  if (row.kind === 'folder' && row.remote) element.setAttribute('data-folder-path', row.path);
+  if (row.readable_in_active_view === false) element.setAttribute('data-readable-in-active-view', '0');
+  else element.removeAttribute('data-readable-in-active-view');
+  if (row.kind === 'folder' && (row.remote || row.replicas)) element.setAttribute('data-folder-path', row.path);
   else element.removeAttribute('data-folder-path');
   if (row.kind === 'file' && row.remote && row.local) element.setAttribute('data-file-status-path', row.path);
   else element.removeAttribute('data-file-status-path');
-  element.innerHTML = renderBrowseRowCells(row);
+  element.innerHTML = renderBrowseRowCells(row, context);
   return element;
 }
 
@@ -148,22 +202,24 @@ export function emptyRowHtml(message) {
   return '<tr><td colspan="7" class="empty">' + esc(message || 'This folder is empty.') + '</td></tr>';
 }
 
-export function renderBrowseRowsBody(rows) {
+export function renderBrowseRowsBody(rows, context) {
   if (!rows || rows.length === 0) {
     return emptyRowHtml('This folder is empty.');
   }
-  return rows.map(renderBrowseRow).join('');
+  return rows.map(function (row) {
+    return renderBrowseRow(row, context);
+  }).join('');
 }
 
-export function renderVirtualBrowseRowsBody(rows, windowState) {
+export function renderVirtualBrowseRowsBody(rows, windowState, context) {
   if (!rows || rows.length === 0) {
-    return renderBrowseRowsBody(rows);
+    return renderBrowseRowsBody(rows, context);
   }
   var startIndex = Math.max(0, Number(windowState && windowState.startIndex) || 0);
   var endIndex = Math.min(rows.length, Number(windowState && windowState.endIndex) || rows.length);
   var slice = rows.slice(startIndex, endIndex);
   return renderSpacerRow(windowState && windowState.topSpacerHeight) +
-    slice.map(renderBrowseRow).join('') +
+    slice.map(function (row) { return renderBrowseRow(row, context); }).join('') +
     renderSpacerRow(windowState && windowState.bottomSpacerHeight);
 }
 

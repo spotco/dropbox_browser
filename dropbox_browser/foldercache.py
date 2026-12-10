@@ -234,6 +234,8 @@ class ActiveFolderJob:
     page_epoch: float
     generation: int
     cancel_token: RcloneCancelToken
+    priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE
+    preempted: bool = False
 
 
 class FolderCacheManager:
@@ -304,12 +306,22 @@ class FolderCacheManager:
         self._active_job_count: int = 0
         self._peak_active_job_count: int = 0
         self._in_progress_count: int = 0
-        # Global I/O concurrency budget shared across background workers AND foreground listings.
+        # Global priority-aware I/O concurrency budget shared across background
+        # workers AND foreground listings. Foreground active listings (tier 0)
+        # acquire ahead of queued background tiers and can preempt running
+        # tier-2 comparison jobs so active navigation never starves.
         worker_count = max(1, workers)
-        self._io_semaphore = threading.BoundedSemaphore(worker_count)
+        self._io_limit: int = worker_count
         self._io_counter_lock = threading.Lock()
+        self._io_cond = threading.Condition(self._io_counter_lock)
+        self._io_waiters: dict[int, int] = {
+            PRIORITY_TIER_ACTIVE_DIRECT: 0,
+            PRIORITY_TIER_ACTIVE_RECURSIVE: 0,
+            PRIORITY_TIER_COMPARISON: 0,
+        }
         self._in_flight_io_count: int = 0
         self._peak_in_flight_io_count: int = 0
+        self._running_comparison_jobs: dict[int, ActiveFolderJob] = {}
         # Consumer demand ownership (strictly separate from record validity).
         self._demand = DemandTracker(max_consumers=256, idle_ttl_seconds=_BROWSE_CLIENT_IDLE_TTL_SECONDS)
         # Per-client browse state: client_key -> (page_key, nav_seq, page_epoch, last_seen_monotonic)
@@ -451,20 +463,62 @@ class FolderCacheManager:
         with self._io_counter_lock:
             return self._peak_in_flight_io_count
 
+    def _preempt_one_comparison_job(self) -> bool:
+        """Preempt one running tier-2 comparison job so active HTTP navigation can run."""
+        with self._lock:
+            for job in list(self._running_comparison_jobs.values()):
+                if not job.preempted and not job.cancel_token.cancelled:
+                    job.preempted = True
+                    job.cancel_token.cancel()
+                    self._trace_locked(
+                        "job_preempt_requested",
+                        job.remote_path,
+                        backend_id=job.record_key[0],
+                        priority_tier=job.priority_tier,
+                    )
+                    return True
+        return False
+
     @contextmanager
-    def track_io(self):
-        """Acquire one global I/O slot shared by foreground and background listings."""
-        self._io_semaphore.acquire()
-        with self._io_counter_lock:
-            self._in_flight_io_count += 1
-            if self._in_flight_io_count > self._peak_in_flight_io_count:
-                self._peak_in_flight_io_count = self._in_flight_io_count
+    def track_io(self, *, priority: int = PRIORITY_TIER_ACTIVE_DIRECT):
+        """Acquire one global priority-aware I/O slot shared by foreground and background listings."""
+        tier = max(
+            PRIORITY_TIER_ACTIVE_DIRECT,
+            min(PRIORITY_TIER_COMPARISON, int(priority)),
+        )
+        with self._io_cond:
+            self._io_waiters[tier] = self._io_waiters.get(tier, 0) + 1
+            try:
+                while True:
+                    higher_waiting = any(
+                        self._io_waiters.get(p, 0) > 0 for p in range(tier)
+                    )
+                    if self._in_flight_io_count < self._io_limit and not higher_waiting:
+                        self._in_flight_io_count += 1
+                        if self._in_flight_io_count > self._peak_in_flight_io_count:
+                            self._peak_in_flight_io_count = self._in_flight_io_count
+                        break
+                    if tier == PRIORITY_TIER_ACTIVE_DIRECT and self._in_flight_io_count >= self._io_limit:
+                        # Release _io_cond before acquiring self._lock to keep lock order consistent.
+                        self._io_cond.release()
+                        try:
+                            preempted = self._preempt_one_comparison_job()
+                        finally:
+                            self._io_cond.acquire()
+                        if self._in_flight_io_count < self._io_limit:
+                            continue
+                        self._io_cond.wait(timeout=0.05 if preempted else 0.1)
+                    else:
+                        self._io_cond.wait(timeout=0.1)
+            finally:
+                self._io_waiters[tier] = max(0, self._io_waiters.get(tier, 0) - 1)
+                self._io_cond.notify_all()
         try:
             yield
         finally:
-            with self._io_counter_lock:
+            with self._io_cond:
                 self._in_flight_io_count = max(0, self._in_flight_io_count - 1)
-            self._io_semaphore.release()
+                self._io_cond.notify_all()
 
     def _merged_cloud_sibling_names(self, parent_rel: str) -> list[str] | None:
         """Return cached non-local sibling names for exact-first local reservation (zero network I/O)."""
@@ -513,7 +567,12 @@ class FolderCacheManager:
         record.state = new_state
 
     def _set_active_job_locked(self, record: DirectoryRecord, active_job: ActiveFolderJob | None) -> None:
-        had_active = record.active_job is not None
+        old_job = record.active_job
+        if old_job is not None:
+            self._running_comparison_jobs.pop(id(old_job), None)
+        if active_job is not None and active_job.priority_tier >= PRIORITY_TIER_COMPARISON:
+            self._running_comparison_jobs[id(active_job)] = active_job
+        had_active = old_job is not None
         has_active = active_job is not None
         if had_active != has_active:
             self._active_job_count += 1 if has_active else -1
@@ -2050,6 +2109,7 @@ class FolderCacheManager:
             page_epoch = job.page_epoch
             claimed_active = False
             cancel_token: RcloneCancelToken | None = None
+            active_job: ActiveFolderJob | None = None
             generation = 0
             effective_page_time = page_epoch
             effective_tier = job.priority_tier
@@ -2092,16 +2152,15 @@ class FolderCacheManager:
                         continue
                     generation = record.generation
                     cancel_token = RcloneCancelToken()
-                    self._set_active_job_locked(
-                        record,
-                        ActiveFolderJob(
-                            key,
-                            remote_path,
-                            effective_page_time,
-                            generation,
-                            cancel_token,
-                        ),
+                    active_job = ActiveFolderJob(
+                        key,
+                        remote_path,
+                        effective_page_time,
+                        generation,
+                        cancel_token,
+                        priority_tier=effective_tier,
                     )
+                    self._set_active_job_locked(record, active_job)
                     self._set_record_state_locked(record, STATE_RUNNING)
                     claimed_active = True
 
@@ -2141,11 +2200,54 @@ class FolderCacheManager:
             except RcloneCancelled:
                 with self._lock:
                     record = self._records.get(key)
-                    if record is not None and record.generation == generation:
-                        self._set_record_state_locked(record, STATE_CANCELLED)
-                        self._mark_abandoned_locked(key)
-                    self._record_completed(effective_page_time)
-                    self._trace_locked("job_canceled_running", remote_path, backend_id=key[0], page_epoch=effective_page_time)
+                    was_preempted = bool(active_job is not None and active_job.preempted)
+                    if was_preempted:
+                        if (
+                            not self._shutdown
+                            and record is not None
+                            and record.generation == generation
+                            and self._demand.has_holders(key)
+                        ):
+                            if (
+                                record.reschedule_priority is None
+                                or effective_page_time > record.reschedule_priority
+                            ):
+                                record.reschedule_priority = effective_page_time
+                            record.reschedule_tier = (
+                                min(effective_tier, record.reschedule_tier)
+                                if record.reschedule_tier is not None
+                                else effective_tier
+                            )
+                            self._record_completed(effective_page_time)
+                            self._trace_locked(
+                                "job_preempted",
+                                remote_path,
+                                backend_id=key[0],
+                                priority_tier=effective_tier,
+                                page_epoch=effective_page_time,
+                            )
+                        else:
+                            if (
+                                record is not None
+                                and record.generation == generation
+                                and (self._shutdown or not self._demand.has_holders(key))
+                            ):
+                                self._set_record_state_locked(record, STATE_CANCELLED)
+                                self._mark_abandoned_locked(key)
+                            self._record_completed(effective_page_time)
+                            self._trace_locked(
+                                "job_preempted_superseded",
+                                remote_path,
+                                backend_id=key[0],
+                                priority_tier=effective_tier,
+                                page_epoch=effective_page_time,
+                            )
+                    else:
+                        if record is not None and record.generation == generation:
+                            self._set_record_state_locked(record, STATE_CANCELLED)
+                            self._mark_abandoned_locked(key)
+                        self._record_completed(effective_page_time)
+                        self._trace_locked("job_canceled_running", remote_path, backend_id=key[0], page_epoch=effective_page_time)
             except Exception:
                 with self._lock:
                     record = self._records.get(key)
@@ -2236,9 +2338,13 @@ class FolderCacheManager:
         remote_path: str,
         page_time: float,
         cancel_token: RcloneCancelToken,
+        *,
+        priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
     ):
         context_factory = getattr(rclone_client, "progress_context", None)
-        with self.track_io():
+        with self.track_io(priority=priority_tier):
+            if cancel_token.cancelled or self._shutdown:
+                raise RcloneCancelled()
             if context_factory is None:
                 return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
             with context_factory(lambda: self._progress_text_for_epoch(page_time)):
@@ -2263,6 +2369,8 @@ class FolderCacheManager:
         page_time: float,
         generation: int,
         cancel_token: RcloneCancelToken,
+        *,
+        priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
     ) -> tuple[list[dict] | None, str, str | None]:
         """Run a live lsjson with bounded retries and generation-safe namespaced listing publication."""
         delays = self.listing_retry_delays
@@ -2280,7 +2388,13 @@ class FolderCacheManager:
                 if self.listing_cache is not None and hasattr(self.listing_cache, "generation")
                 else None
             )
-            proc = self._run_lsjson(rclone_client, remote_path, page_time, cancel_token)
+            proc = self._run_lsjson(
+                rclone_client,
+                remote_path,
+                page_time,
+                cancel_token,
+                priority_tier=priority_tier,
+            )
             stderr = (proc.stderr or b"").decode("utf-8", "replace").strip()
             if proc.returncode == 0:
                 raw = (proc.stdout or b"").strip()
@@ -2412,7 +2526,9 @@ class FolderCacheManager:
         if isinstance(adapter, LocalBackendAdapter):
             if cancel_token.cancelled or self._shutdown:
                 raise RcloneCancelled()
-            with self.track_io():
+            with self.track_io(priority=priority_tier):
+                if cancel_token.cancelled or self._shutdown:
+                    raise RcloneCancelled()
                 enum = enumerate_local_directory(
                     adapter.root_path,
                     key[2],
@@ -2475,6 +2591,7 @@ class FolderCacheManager:
                     page_time,
                     generation,
                     cancel_token,
+                    priority_tier=priority_tier,
                 )
                 if items is None:
                     return listing_source
@@ -2529,6 +2646,8 @@ class FolderCacheManager:
         now_mono = time.monotonic()
 
         with self._lock:
+            if cancel_token.cancelled or self._shutdown:
+                raise RcloneCancelled()
             record = self._records.get(key)
             if record is None or record.generation != generation:
                 return "superseded"

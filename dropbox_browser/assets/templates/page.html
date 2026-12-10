@@ -36,7 +36,7 @@
   </script>
   <title>$page_title</title>
 </head>
-<body class="has-log-panel bottom-panel-bootstrapping" data-bottom-panel-ready="0" style="$subtitle_style_attr" data-current-folder-path="$current_folder_attr" data-current-sort-key="$current_sort_key_attr" data-current-sort-direction="$current_sort_direction_attr" data-music-library-poll-delay-ms="$music_library_poll_delay_ms_attr" data-client-render="$client_render_attr" data-client-log-enabled="$client_log_enabled_attr" data-client-log-subsystems="$client_log_subsystems_attr">
+<body class="has-log-panel bottom-panel-bootstrapping" data-bottom-panel-ready="0" style="$subtitle_style_attr" data-current-folder-path="$current_folder_attr" data-current-sort-key="$current_sort_key_attr" data-current-sort-direction="$current_sort_direction_attr" data-active-backend="$active_backend_attr" data-default-backend="$default_backend_attr" data-local-backend="$local_backend_attr" data-backends-json="$backends_json_attr" data-music-library-poll-delay-ms="$music_library_poll_delay_ms_attr" data-client-render="$client_render_attr" data-client-log-enabled="$client_log_enabled_attr" data-client-log-subsystems="$client_log_subsystems_attr">
   <header class="browse-topbar">
     <div class="browse-topbar-title-row">
       <div class="browse-topbar-path">
@@ -47,6 +47,7 @@
         </a>
         <nav class="browse-topbar-breadcrumb" aria-label="Current folder"><span class="meta" dir="ltr">$header_meta_html</span></nav>
       </div>
+      $backend_controls
       $sync_toggles
     </div>
     <div class="browse-topbar-columns">

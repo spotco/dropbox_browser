@@ -1,0 +1,183 @@
+const { test, expect } = require("@playwright/test");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0") * 100;
+process.env.PLAYWRIGHT_PORT = String(8041 + workerPortOffset);
+const baseURL = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT}`;
+test.use({ baseURL });
+test.describe.configure({ timeout: 45000 });
+
+const { startServer, stopServer } = require("./support/server");
+
+const screenshotDir = process.env.PHASE3_SCREENSHOT_DIR || "";
+async function maybeScreenshot(page, name) {
+  if (!screenshotDir) return;
+  fs.mkdirSync(screenshotDir, { recursive: true });
+  await page.screenshot({ path: path.join(screenshotDir, name), fullPage: false });
+}
+
+test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + conflicts)", () => {
+  let server = null;
+
+  test.beforeAll(async () => {
+    server = await startServer({ fixtureName: "phase3-multibackend.json" });
+  });
+
+  test.afterAll(async () => {
+    await stopServer(server);
+    server = null;
+  });
+
+  test("backend selector, progressive late rows, status popover, active-only, history, two clients, and write gates", async ({ browser }) => {
+    const contextA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const contextB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const pageA = await contextA.newPage();
+    const pageB = await contextB.newPage();
+
+    try {
+      await pageA.goto(baseURL + "/");
+      await expect(pageA.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(pageA.locator("#browse-backend-select")).toHaveValue("dropbox");
+
+      // All write gates MUST be off by default.
+      await expect(pageA.locator("#enable-to-local")).not.toBeChecked();
+      await expect(pageA.locator("#enable-write-dropbox")).not.toBeChecked();
+      await expect(pageA.locator("#enable-write-backend-gdrive")).not.toBeChecked();
+
+      // Active Dropbox rows render immediately; late delayed GDrive row reconciles progressively in place!
+      await expect(pageA.locator('tr[data-row-path="shared.txt"]')).toBeVisible();
+      await expect(pageA.locator('tr[data-row-path="dropbox-only.txt"]')).toBeVisible();
+      await expect(pageA.locator('tr[data-row-path="gdrive-late.txt"]')).toBeVisible({ timeout: 10000 });
+      // No duplicate rows after progressive reconciliation.
+      await expect(pageA.locator('tr[data-row-path="shared.txt"]')).toHaveCount(1);
+
+      // Inactive-cloud-only row (gdrive-late.txt while Dropbox is active) has NO Preview/Download links.
+      const inactiveRow = pageA.locator('tr[data-row-path="gdrive-late.txt"]');
+      await expect(inactiveRow.locator("a", { hasText: "Preview" })).toHaveCount(0);
+      await expect(inactiveRow.locator("a", { hasText: "Download" })).toHaveCount(0);
+      await expect(inactiveRow.locator(".view-inactive-note")).toContainText("On GDrive");
+
+      // Status strip shows L/D/G/A chips with equality groups A/B and offline Archive error (!).
+      const sharedStatusTrigger = pageA.locator('tr[data-row-path="shared.txt"] .browse-status-trigger');
+      await expect(sharedStatusTrigger).toContainText("L:A", { timeout: 10000 });
+      await expect(sharedStatusTrigger).toContainText("D:A");
+      await expect(sharedStatusTrigger).toContainText("G:B");
+      await expect(sharedStatusTrigger).toContainText("A:!", { timeout: 12000 });
+
+      // Clicking status trigger opens accessible detail popover with non-content-identity wording.
+      await sharedStatusTrigger.click();
+      const popover = pageA.locator("#browse-status-popover");
+      await expect(popover).toBeVisible();
+      await expect(popover).toContainText("not content");
+      await expect(popover).toContainText("archive provider offline");
+      await maybeScreenshot(pageA, "01-desktop-4backend-popover.png");
+      await pageA.keyboard.press("Escape");
+      await expect(popover).toBeHidden();
+
+      // Row sync menu disables Phase 4 any-to-any actions and never enables writes automatically.
+      const sharedSyncTrigger = pageA.locator('tr[data-row-path="shared.txt"] .row-sync-menu-trigger');
+      await sharedSyncTrigger.click();
+      const disabledPhase4Btn = pageA.locator('tr[data-row-path="shared.txt"] .row-sync-menu-item-disabled').first();
+      await expect(disabledPhase4Btn).toBeVisible();
+      await expect(disabledPhase4Btn).toBeDisabled();
+      await pageA.keyboard.press("Escape");
+
+      // Navigate into Projects folder, then switch backend to GDrive -> keeps canonical folder Projects!
+      await pageA.locator('tr[data-row-path="Projects"] a.name').click();
+      await expect(pageA).toHaveURL(/path=Projects/);
+      await expect(pageA.locator('tr[data-row-path="Projects/plan.txt"]')).toBeVisible();
+
+      await pageA.locator("#browse-backend-select").selectOption("gdrive");
+      await expect(pageA).toHaveURL(/path=Projects/);
+      await expect(pageA).toHaveURL(/backend=gdrive/);
+      await expect(pageA.locator("body")).toHaveAttribute("data-active-backend", "gdrive");
+      await expect(pageA.locator('tr[data-row-path="Projects/gdrive-nested.txt"]')).toBeVisible();
+
+      // Switching read backend MUST NOT enable any write gate!
+      await expect(pageA.locator("#enable-to-local")).not.toBeChecked();
+      await expect(pageA.locator("#enable-write-dropbox")).not.toBeChecked();
+      await expect(pageA.locator("#enable-write-backend-gdrive")).not.toBeChecked();
+
+      // Unsupported Phase 4/5 controls are explicitly disabled on non-default backend GDrive.
+      await expect(pageA.locator('button[data-batch-action="local_to_dropbox_all"]')).toBeDisabled();
+      await expect(pageA.locator('#bottom-pane-mode option[value="file-search"]')).toBeDisabled();
+      await expect(pageA.locator('#bottom-pane-mode option[value="music-player"]')).toBeDisabled();
+
+      // Active-only filter excludes local-only and inactive-cloud-only rows.
+      await pageA.goto(baseURL + "/?backend=gdrive");
+      await expect(pageA.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(pageA.locator('tr[data-row-path="local-only.txt"]')).toBeVisible();
+      await expect(pageA.locator('tr[data-row-path="dropbox-only.txt"]')).toBeVisible({ timeout: 10000 });
+      await pageA.locator("#browse-active-only").check();
+      await expect(pageA).toHaveURL(/active_only=1/);
+      await expect(pageA.locator('tr[data-row-path="gdrive-late.txt"]')).toBeVisible();
+      await expect(pageA.locator('tr[data-row-path="local-only.txt"]')).toHaveCount(0);
+      await expect(pageA.locator('tr[data-row-path="dropbox-only.txt"]')).toHaveCount(0);
+      await maybeScreenshot(pageA, "02-desktop-gdrive-active-only.png");
+
+      // Browser Back restores previous state cleanly.
+      await pageA.goBack();
+      await expect(pageA).not.toHaveURL(/active_only=1/);
+      await expect(pageA.locator("#browse-active-only")).not.toBeChecked();
+
+      // Independent second client (pageB) defaults to Dropbox and is unaffected by pageA's GDrive selection.
+      await pageB.goto(baseURL + "/");
+      await expect(pageB.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(pageB.locator("#browse-backend-select")).toHaveValue("dropbox");
+    } finally {
+      await contextA.close();
+      await contextB.close();
+    }
+  });
+});
+
+test.describe("Phase 3 many-backend compaction and mobile viewport (6 backends)", () => {
+  let server = null;
+
+  test.beforeAll(async () => {
+    server = await startServer({ fixtureName: "phase3-many-backends.json" });
+  });
+
+  test.afterAll(async () => {
+    await stopServer(server);
+    server = null;
+  });
+
+  test("6 backends compact status strip with aggregate chip, overflow sync gates, and clean mobile layout", async ({ browser }) => {
+    const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const desktopPage = await desktopCtx.newPage();
+    const mobilePage = await mobileCtx.newPage();
+
+    try {
+      await desktopPage.goto(baseURL + "/");
+      await expect(desktopPage.locator("body")).toHaveAttribute("data-browse-client", "ready");
+
+      // Wait for all 6 backends to settle and verify compact aggregate chip + overflow write-gate button.
+      const commonRow = desktopPage.locator('tr[data-row-path="common.txt"]');
+      await expect(commonRow).toBeVisible();
+      await expect(commonRow.locator('[data-replica-aggregate="1"]')).toContainText("(+3)", { timeout: 10000 });
+      await expect(desktopPage.locator("#sync-gates-overflow-toggle")).toBeVisible();
+      await desktopPage.locator("#sync-gates-overflow-toggle").click();
+      await expect(desktopPage.locator("#sync-gates-overflow-menu")).toBeVisible();
+      await expect(desktopPage.locator("#enable-write-backend-gdrive")).not.toBeChecked();
+      await expect(desktopPage.locator("#enable-write-backend-onedrive")).not.toBeChecked();
+      await maybeScreenshot(desktopPage, "03-desktop-6backend-overflow.png");
+
+      // Mobile viewport: topbar stays within viewport width with no horizontal overflow.
+      await mobilePage.goto(baseURL + "/");
+      await expect(mobilePage.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(mobilePage.locator("#browse-backend-select")).toBeVisible();
+      const topbarOverflow = await mobilePage.evaluate(() => {
+        const header = document.querySelector("header.browse-topbar");
+        return header ? (header.scrollWidth - header.clientWidth) : 0;
+      });
+      expect(topbarOverflow).toBeLessThanOrEqual(2);
+      await maybeScreenshot(mobilePage, "04-mobile-6backend.png");
+    } finally {
+      await desktopCtx.close();
+      await mobileCtx.close();
+    }
+  });
+});

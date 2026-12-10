@@ -569,8 +569,12 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             cat_data={},
         )
         with TestServer(app) as server:
+            # Phase 3 unlocked GET /?backend=<id> client shell (zero rclone I/O on shell render)
+            st_page, _, page_body = _http_request(f"{server.base_url}/?backend=gdrive")
+            self.assertEqual(st_page, HTTPStatus.OK)
+            self.assertIn('data-active-backend="gdrive"', page_body.decode("utf-8"))
+
             for path in (
-                "/?backend=gdrive",
                 "/browse/endpoints/search?backend=gdrive&q=a",
                 "/thumbnail?backend=gdrive&path=a.jpg",
             ):
@@ -991,10 +995,15 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             )
             self.assertEqual(st_ref, HTTPStatus.ACCEPTED)
 
-            # All remaining Phase 3+ legacy remote-backed GET/HEAD/POST routes return 501 with ZERO rclone calls
+            # Phase 3 unlocked local-default GET / and HEAD / client shell with ZERO rclone calls
+            st_root_get, _, root_body = _http_request(f"{server.base_url}/")
+            self.assertEqual(st_root_get, HTTPStatus.OK)
+            self.assertIn('data-active-backend="local"', root_body.decode("utf-8"))
+            st_root_head, _, _ = _http_request(f"{server.base_url}/", method="HEAD")
+            self.assertEqual(st_root_head, HTTPStatus.OK)
+
+            # All remaining Phase 4+ legacy remote-backed GET/HEAD/POST routes return 501 with ZERO rclone calls
             for method, url, data, hdrs in [
-                ("GET", "/", None, None),
-                ("HEAD", "/", None, None),
                 ("GET", "/browse/endpoints/search?q=local&path=&path_schema=2", None, None),
                 ("GET", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
                 ("HEAD", "/thumbnail?path=pic.jpg&path_schema=2", None, None),

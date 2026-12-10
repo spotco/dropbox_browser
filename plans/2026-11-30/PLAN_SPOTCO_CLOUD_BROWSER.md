@@ -349,23 +349,23 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 ### Phase 3 — Browse UX and selection
 
-- [ ] Add top-bar registry-driven Backend selector, Dropbox default; persist
+- [x] Add top-bar registry-driven Backend selector, Dropbox default; persist
   selection per client, capture it in URL/history, preserve canonical folder.
-- [ ] Render merged rows progressively; add active-only filter; handle paths
+- [x] Render merged rows progressively; add active-only filter; handle paths
   missing on selected backend while showing other-provider sync candidates.
-- [ ] Generalize status column to stable L/D/G-style slots and equality groups,
+- [x] Generalize status column to stable L/D/G-style slots and equality groups,
   unknown/missing/error/conflict markers, recursive status and detail popover.
-- [ ] Implement many-backend compact aggregate/expand behavior, accessible
+- [x] Implement many-backend compact aggregate/expand behavior, accessible
   labels independent of colors, touch and keyboard interactions.
-- [ ] Generalize status sort/filter and metadata attribution; retain row
+- [x] Generalize status sort/filter and metadata attribution; retain row
   virtualization, column resizing, horizontal scroll and in-place refresh.
-- [ ] Add dynamic destination write toggles (To GDrive plus existing gates),
+- [x] Add dynamic destination write toggles (To GDrive plus existing gates),
   overflow menu/responsive layout, all default off.
-- [ ] Add sync-row action menu using permitted source/destination choices,
+- [x] Add sync-row action menu using permitted source/destination choices,
   not hardcoded direction enums; retain quick common actions.
-- [ ] Label actual preview/download/thumbnail source; inactive-cloud-only
+- [x] Label actual preview/download/thumbnail source; inactive-cloud-only
   rows have no ordinary read action. Suppress late results on context change.
-- [ ] Gate: existing browse Playwright suite plus selector/history, filters,
+- [x] Gate: existing browse Playwright suite plus selector/history, filters,
   3/4/many-backend visual, responsive and in-place status tests.
 
 ### Phase 4 — Generalized sync

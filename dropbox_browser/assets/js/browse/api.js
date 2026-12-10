@@ -22,13 +22,19 @@ export function logicalBasename(canonicalPath) {
   return canonicalSegmentToLogical(slash >= 0 ? encoded.slice(slash + 1) : encoded);
 }
 
-function appendStateParams(params, state, includeSort) {
+function appendStateParams(params, state, includeSort, options) {
   if (state.path) params.set('path', state.path);
   if (state.reveal) params.set('reveal', state.reveal);
   if (includeSort) {
     if (state.sort && state.sort !== 'name') params.set('sort', state.sort);
     if (state.dir && state.dir !== 'asc') params.set('dir', state.dir);
   }
+  var defaultBackend = options && typeof options.defaultBackend === 'string' ? options.defaultBackend : '';
+  var includeDefaultBackend = !!(options && options.includeDefaultBackend);
+  if (state.backend && (includeDefaultBackend || !defaultBackend || state.backend !== defaultBackend)) {
+    params.set('backend', state.backend);
+  }
+  if (state.activeOnly) params.set('active_only', '1');
   if (state.refresh) params.set('refresh', '1');
   params.set('path_schema', '2');
   return params;
@@ -161,11 +167,14 @@ export function normalizeSortDirection(direction) {
 
 export function normalizeBrowseState(state) {
   var input = state || {};
+  var rawBackend = typeof input.backend === 'string' ? input.backend.trim() : '';
   return {
     path: normalizeBrowsePath(input.path || ''),
     reveal: normalizeBrowsePath(input.reveal || ''),
     sort: normalizeSortKey(input.sort || 'name'),
     dir: normalizeSortDirection(input.dir || 'asc'),
+    backend: rawBackend,
+    activeOnly: input.activeOnly === true || input.active_only === true || input.active_only === '1',
     refresh: input.refresh === true || input.refresh === '1',
     filters: normalizeBrowseFilters(input.filters || {
       query: input.q || '',
@@ -185,7 +194,13 @@ export function createBrowseClientId() {
 
 export function buildBrowseListingEndpoint(state, options) {
   var normalized = normalizeBrowseState(state);
-  var params = appendStateParams(new URLSearchParams(), normalized, true);
+  var defaultBackend = (state && typeof state.defaultBackend === 'string')
+    ? state.defaultBackend
+    : (options && typeof options.defaultBackend === 'string' ? options.defaultBackend : '');
+  var params = appendStateParams(new URLSearchParams(), normalized, true, {
+    defaultBackend: defaultBackend,
+    includeDefaultBackend: false,
+  });
   if (options && options.clientId) params.set('client_id', String(options.clientId));
   if (options && typeof options.navSeq === 'number' && isFinite(options.navSeq)) {
     params.set('nav_seq', String(Math.max(0, Math.floor(options.navSeq))));
@@ -199,6 +214,8 @@ var BROWSE_OWNED_QUERY_KEYS = {
   reveal: true,
   sort: true,
   dir: true,
+  backend: true,
+  active_only: true,
   refresh: true,
   q: true,
   kind: true,
@@ -218,7 +235,11 @@ function appendUnmanagedQueryParams(params, currentSearch) {
 
 export function buildBrowsePageHref(state, currentSearch) {
   var normalized = normalizeBrowseState(state);
-  var params = appendStateParams(new URLSearchParams(), normalized, false);
+  var defaultBackend = state && typeof state.defaultBackend === 'string' ? state.defaultBackend : '';
+  var params = appendStateParams(new URLSearchParams(), normalized, false, {
+    defaultBackend: defaultBackend,
+    includeDefaultBackend: false,
+  });
   appendFilterParams(params, normalized.filters);
   appendUnmanagedQueryParams(params, currentSearch);
   return '/?' + params.toString();

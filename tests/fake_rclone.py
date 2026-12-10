@@ -45,6 +45,7 @@ class FakeRemoteState:
     def __init__(self, fixture: dict[str, Any]) -> None:
         self.remotes: dict[str, dict[str, dict[str, Any]]] = {}
         self.remote_errors: dict[str, str] = {}
+        self.remote_delays_ms: dict[str, int] = {}
         self.duplicate_siblings: dict[str, dict[str, list[dict[str, Any]]]] = {}
         raw_remotes = fixture.get("remotes")
         if isinstance(raw_remotes, dict) and raw_remotes:
@@ -53,6 +54,8 @@ class FakeRemoteState:
                 spec_dict = spec if isinstance(spec, dict) else {}
                 if spec_dict.get("error"):
                     self.remote_errors[remote_key] = str(spec_dict["error"])
+                if spec_dict.get("delay_ms"):
+                    self.remote_delays_ms[remote_key] = max(0, int(spec_dict["delay_ms"]))
                 self.remotes[remote_key] = {}
                 self.duplicate_siblings[remote_key] = {}
                 self._load_entries_into(remote_key, spec_dict.get("entries", []))
@@ -119,6 +122,8 @@ class FakeRemoteState:
             spec: dict[str, Any] = {"entries": self._serialize_entries(remote_key)}
             if remote_key in self.remote_errors:
                 spec["error"] = self.remote_errors[remote_key]
+            if remote_key in self.remote_delays_ms:
+                spec["delay_ms"] = self.remote_delays_ms[remote_key]
             remotes_payload[remote_key] = spec
         return {"remotes": remotes_payload}
 
@@ -153,6 +158,9 @@ class FakeRemoteState:
 
     def list_dir(self, remote_path: str) -> list[dict[str, Any]]:
         remote_key, rel_dir = self._split_target(remote_path)
+        delay_ms = self.remote_delays_ms.get(remote_key, 0)
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
         if remote_key in self.remote_errors:
             raise RuntimeError(self.remote_errors[remote_key])
         bucket = self.remotes.get(remote_key)

@@ -387,7 +387,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if parsed.path in {"/logs", "/sync-status"} or parsed.path.startswith(ASSET_ROUTE_PREFIX):
                     if query_params:
                         self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
-                elif parsed.path in {"/browse/endpoints/listing", "/folder-info"}:
+                elif parsed.path in {"/", "/browse/endpoints/listing", "/folder-info"}:
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
                 else:
                     self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
@@ -435,6 +435,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if parsed.path.startswith(ASSET_ROUTE_PREFIX):
                     if query_params:
                         self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
+                elif parsed.path == "/":
+                    self._resolve_browse_backend_access(query_params, operation=parsed.path)
                 else:
                     self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
                 if parsed.path == "/":
@@ -561,12 +563,36 @@ class RequestHandler(BaseHTTPRequestHandler):
     def render_index(self, query: str, head_only: bool = False) -> None:
         render_started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = http_path_param(params, remote=self.app.remote)
-        reveal = http_path_param(params, remote=self.app.remote, key="reveal")
+        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/")
+        path_remote = active_adapter.root if not active_adapter.is_local else None
+        rel_path = http_path_param(params, remote=path_remote)
+        reveal = http_path_param(params, remote=path_remote, key="reveal")
         if self._redirect_canonical_page("/", params, path=rel_path, reveal=reveal):
             return
         sort_key = "name"
         direction = "asc"
+        use_shell_only = bool(getattr(self.app, "client_render", False)) and (
+            active_adapter.is_local
+            or (backend_id is not None and backend_id != self.app.backend_registry.default_backend.backend_id)
+        )
+        if use_shell_only:
+            body = page_html(
+                self.app,
+                rel_path,
+                [],
+                sort_key,
+                direction,
+                params.get("msg", [""])[0],
+                None,
+                None,
+                active_backend_id=active_adapter.backend_id,
+            )
+            self.send_html(
+                HTTPStatus.OK,
+                body,
+                head_only=head_only,
+            )
+            return
         force_refresh = params.get("refresh", [""])[0] == "1"
         client_id, nav_seq = self._browse_client_context(params)
         page_time = time.time()
@@ -580,6 +606,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             load_child_folder_metadata=True,
             client_id=client_id,
             nav_seq=nav_seq,
+            backend_id=backend_id,
         )
 
         html_started = time.perf_counter()
@@ -592,6 +619,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             params.get("msg", [""])[0],
             snapshot.folder_cache_map or None,
             snapshot.current_folder_cache,
+            active_backend_id=active_adapter.backend_id,
         )
         html_elapsed_ms = round((time.perf_counter() - html_started) * 1000, 3)
         total_elapsed_ms = round((time.perf_counter() - render_started) * 1000, 3)
@@ -1210,15 +1238,40 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _browse_breadcrumb_items(self, rel_path: str) -> list[dict[str, str]]:
-        items = [{"name": "Dropbox", "path": "", "href": "/"}]
+    def _browse_route_query_extras(
+        self,
+        *,
+        backend_id: str | None = None,
+        active_only: bool = False,
+    ) -> dict[str, object]:
+        extras: dict[str, object] = {}
+        default_id = self.app.backend_registry.default_backend.backend_id
+        if backend_id and backend_id != default_id:
+            extras["backend"] = backend_id
+        if active_only:
+            extras["active_only"] = "1"
+        return extras
+
+    def _browse_breadcrumb_items(
+        self,
+        rel_path: str,
+        *,
+        backend_id: str | None = None,
+        active_only: bool = False,
+        root_name: str = "Dropbox",
+    ) -> list[dict[str, str]]:
+        extras = self._browse_route_query_extras(backend_id=backend_id, active_only=active_only)
+        root_href = ("/?" + urlencode(extras)) if extras else "/"
+        items = [{"name": root_name, "path": "", "href": root_href}]
         segments = logical_segments(rel_path) if rel_path else []
         for index, part in enumerate(segments, start=1):
             current = canonical_path(segments[:index])
+            params: dict[str, object] = {"path": current, "path_schema": PATH_SCHEMA_CANONICAL}
+            params.update(extras)
             items.append({
                 "name": part,
                 "path": current,
-                "href": "/?" + urlencode({"path": current, "path_schema": PATH_SCHEMA_CANONICAL}),
+                "href": "/?" + urlencode(params),
             })
         return items
 
@@ -1229,6 +1282,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         *,
         current_folder_cache: dict[str, object] | None,
         folder_cache_map: dict[str, object] | None,
+        active_only: bool = False,
     ) -> dict[str, object]:
         name = str(row["name"])
         child_path = child_canonical_path(rel_path, name)
@@ -1238,10 +1292,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         icon_name = icon_for_entry(name, is_dir)
         current_file_statuses = ((current_folder_cache or {}).get("file_statuses") or {}) if self.app.local_root else {}
         source = "remote" if row["remote"] else "local"
+        active_backend_id = row.get("active_backend_id")
+        is_multi_row = "replicas" in row
+        readable_in_active_view = bool(row.get("readable_in_active_view", True))
+        route_extras = self._browse_route_query_extras(
+            backend_id=str(active_backend_id) if active_backend_id else None,
+            active_only=active_only,
+        )
         preview_query = urlencode({"path": child_path, "source": source, "path_schema": PATH_SCHEMA_CANONICAL})
         original_file_href = None if is_dir else "/file?" + preview_query
         download_href = None if is_dir else "/download?" + preview_query
-        folder_href = "/?" + urlencode({"path": child_path, "path_schema": PATH_SCHEMA_CANONICAL}) if is_dir else None
+        folder_params: dict[str, object] = {"path": child_path, "path_schema": PATH_SCHEMA_CANONICAL}
+        folder_params.update(route_extras)
+        folder_href = "/?" + urlencode(folder_params) if is_dir else None
         thumbnailable = is_thumbnailable_image(name, is_dir)
         video_thumbnailable = is_video_thumbnailable(name, is_dir)
         preview_href = (
@@ -1257,9 +1320,20 @@ class RequestHandler(BaseHTTPRequestHandler):
                 local_copy_path = str(display_path) if display_path is not None else None
 
         if is_dir:
-            cached_folder = (folder_cache_map or {}).get(name) if row.get("remote") else None
+            cached_folder = (folder_cache_map or {}).get(name) if (row.get("remote") or is_multi_row) else None
             count_display = ""
-            if row.get("remote"):
+            if is_multi_row:
+                size_value = row.get("display_size") if row.get("display_size") is not None else row.get("cached_size")
+                date_value = row.get("display_mtime") if row.get("display_mtime") is not None else row.get("cached_mtime")
+                size_display = human_size(int(size_value)) if size_value is not None else "—"
+                date_display = display_date(float(date_value) if isinstance(date_value, (int, float)) else None)
+                comp = row.get("comparison") if isinstance(row.get("comparison"), dict) else {}
+                metadata_complete = bool(comp.get("complete", False))
+                if isinstance(cached_folder, dict):
+                    file_count = cached_folder.get("file_count")
+                    if file_count is not None:
+                        count_display = f"{int(file_count):,} files"
+            elif row.get("remote"):
                 size_value = row.get("cached_size")
                 date_value = row.get("cached_mtime")
                 size_display = human_size(int(size_value)) if size_value is not None else "—"
@@ -1278,9 +1352,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                 metadata_complete = True
             sync_directions: list[str] = []
         else:
-            size_value = row.get("remote_size") if row.get("remote_size") is not None else row.get("local_size")
-            date_value = max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0) or 0
-            size_display = human_size(int(size_value or 0))
+            if is_multi_row and row.get("display_size") is not None:
+                size_value = row.get("display_size")
+            else:
+                size_value = row.get("remote_size") if row.get("remote_size") is not None else row.get("local_size")
+            if is_multi_row and row.get("display_mtime") is not None:
+                date_value = row.get("display_mtime") or 0
+            else:
+                date_value = max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0) or 0
+            size_display = human_size(int(size_value)) if size_value is not None else "—"
             date_display = display_date(float(date_value) if date_value else None)
             if (
                 not row.get("ambiguous")
@@ -1302,11 +1382,22 @@ class RequestHandler(BaseHTTPRequestHandler):
             count_display = ""
             metadata_complete = True
 
-        thumbnail_source = thumbnail_source_for_row(row, status_label=status) if thumbnailable else None
+        default_backend = self.app.backend_registry.default_backend
+        legacy_thumbnails_allowed = (
+            readable_in_active_view
+            and (
+                not is_multi_row
+                or (
+                    not default_backend.is_local
+                    and (active_backend_id is None or str(active_backend_id) == default_backend.backend_id)
+                )
+            )
+        )
+        thumbnail_source = thumbnail_source_for_row(row, status_label=status) if (thumbnailable and legacy_thumbnails_allowed) else None
         thumbnail_href = None
         if thumbnail_source is not None:
             thumbnail_href = "/thumbnail?" + urlencode({"path": child_path, "source": thumbnail_source, "path_schema": PATH_SCHEMA_CANONICAL})
-        video_thumbnail_source = video_thumbnail_source_for_row(row, status_label=status) if video_thumbnailable else None
+        video_thumbnail_source = video_thumbnail_source_for_row(row, status_label=status) if (video_thumbnailable and legacy_thumbnails_allowed) else None
         video_thumbnail_href = None
         if video_thumbnail_source is not None:
             video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode({
@@ -1316,22 +1407,27 @@ class RequestHandler(BaseHTTPRequestHandler):
             })
 
         sort_date_value = (
-            row.get("cached_mtime")
-            if is_dir and row.get("cached_mtime") is not None
-            else max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0)
+            date_value
+            if is_multi_row
+            else (
+                row.get("cached_mtime")
+                if is_dir and row.get("cached_mtime") is not None
+                else max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0)
+            )
         ) or 0
         sort_size_value = (
-            row.get("cached_size") or 0
-            if is_dir
-            else row.get("remote_size") or row.get("local_size") or 0
+            size_value or 0
+            if is_multi_row
+            else (
+                row.get("cached_size") or 0
+                if is_dir
+                else row.get("remote_size") or row.get("local_size") or 0
+            )
         )
         ambiguous = bool(row.get("ambiguous"))
-        if ambiguous:
+        if ambiguous or bool(row.get("type_conflict", False)):
             sync_directions = []
 
-        active_backend_id = row.get("active_backend_id")
-        is_multi_row = "replicas" in row
-        readable_in_active_view = bool(row.get("readable_in_active_view", True))
         if is_multi_row:
             if not readable_in_active_view:
                 original_file_href = None
@@ -1443,11 +1539,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 local_root_prefix = parent
             else:
                 local_root_prefix = parent + "\\"
-        refresh_href = "/?" + urlencode({
+        active_id = snapshot.active_backend_id or active_adapter.backend_id
+        refresh_params: dict[str, object] = {
             "path": snapshot.rel_path,
             "refresh": "1",
             "path_schema": PATH_SCHEMA_CANONICAL,
-        })
+        }
+        refresh_params.update(
+            self._browse_route_query_extras(backend_id=active_id, active_only=active_only)
+        )
+        refresh_href = "/?" + urlencode(refresh_params)
         next_sort_direction = {
             key: ("desc" if snapshot.sort_key == key and snapshot.direction == "asc" else "asc")
             for key in ("name", "type", "status", "size", "date")
@@ -1498,20 +1599,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "refresh_href": refresh_href,
             },
             "selection": selection_payload,
-            "breadcrumbs": self._browse_breadcrumb_items(snapshot.rel_path),
+            "breadcrumbs": self._browse_breadcrumb_items(
+                snapshot.rel_path,
+                backend_id=active_id,
+                active_only=active_only,
+                root_name=active_adapter.config.label or "Dropbox",
+            ),
             "rows": [
                 self._serialize_browse_row(
                     snapshot.rel_path,
                     row,
                     current_folder_cache=snapshot.current_folder_cache,
                     folder_cache_map=snapshot.folder_cache_map,
+                    active_only=active_only,
                 )
                 for row in snapshot.entries
             ],
             "pending_metadata_paths": pending_metadata_paths,
             "current_folder_info": {
                 "path": snapshot.rel_path,
-                "poll_current_file_statuses": bool(self.app.local_root),
+                "poll_current_file_statuses": bool(self.app.local_root) or bool(snapshot.pending_comparison_backends),
+                "pending_comparison_backends": list(snapshot.pending_comparison_backends),
             },
             "sort": {
                 "available": ["name", "type", "status", "size", "date"],

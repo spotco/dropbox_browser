@@ -23,6 +23,8 @@ test("readBrowseHref parses same-origin browse URLs and ignores legacy sort stat
     reveal: "",
     sort: "name",
     dir: "asc",
+    backend: "",
+    activeOnly: false,
     refresh: false,
     filters: {
       query: "",
@@ -36,6 +38,8 @@ test("readBrowseHref parses same-origin browse URLs and ignores legacy sort stat
     reveal: "music/song.mp3",
     sort: "name",
     dir: "asc",
+    backend: "",
+    activeOnly: false,
     refresh: false,
     filters: {
       query: "",
