@@ -51,7 +51,7 @@ from .foldercache_compute import parse_direct_listing
 from .listingcache import ListingCacheManager
 from .priorityqueue import PriorityQueue
 from .rclone import RcloneCancelled, RcloneCancelToken, is_directory_not_found_message
-from .paths import AmbiguousPathError, ResolutionStatus, canonical_from_remote_path
+from .paths import AmbiguousPathError, CanonicalPathError, ResolutionStatus, canonical_from_remote_path, remote_target
 from .windows_names import resolve_local_source
 from . import workertrace
 
@@ -203,6 +203,9 @@ class FolderCacheManager:
         self._child_contrib = self._state.child_contrib
         self._reschedule_after_cancel: dict[str, float] = {}
         self._tree_invalidations: dict[str, float] = {}
+        # path -> consumer ids. Data validity stays in the cache record.
+        # Cancellation happens only when the last consumer of a path leaves.
+        self._demand: dict[str, set[str]] = {}
         self._shutdown = False
         self._workers: list[threading.Thread] = []
 
@@ -246,6 +249,31 @@ class FolderCacheManager:
             return None
         return canonical_from_remote_path(self.remote, remote_path)
 
+    def _cached_sibling_names(self, parent_rel: str) -> list[str] | None:
+        """Return sibling names already stored for this parent.
+
+        Folder metadata must not start a new ancestor listing to resolve a
+        local folder. A cache miss returns None so the walk can use the
+        independent local match instead of failing the metadata job.
+        """
+        if self.listing_cache is None:
+            return None
+        try:
+            remote = remote_target(self.remote, parent_rel)
+        except CanonicalPathError:
+            return None
+        items = self.listing_cache.get(remote)
+        if items is None:
+            return None
+        names: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("Name") or item.get("Path") or ""
+            if isinstance(name, str) and name and "/" not in name:
+                names.append(name)
+        return names
+
     def _local_folder_for_remote(self, remote_path: str) -> Path | None:
         if self.local_root is None:
             return None
@@ -253,7 +281,12 @@ class FolderCacheManager:
         if rel_path is None:
             return None
         try:
-            source = resolve_local_source(self.local_root, rel_path)
+            source = resolve_local_source(
+                self.local_root,
+                rel_path,
+                sibling_names_for_parent=self._cached_sibling_names,
+                legacy_when_unlisted=True,
+            )
         except AmbiguousPathError:
             return None
         if source.status in {ResolutionStatus.EXACT, ResolutionStatus.COMPATIBILITY, ResolutionStatus.MISSING} and isinstance(source.physical_path, Path):
@@ -555,6 +588,25 @@ class FolderCacheManager:
                         except FileNotFoundError:
                             # Cache state is disposable during teardown.
                             pass
+                        except PermissionError as exc:
+                            winerror = getattr(exc, "winerror", None)
+                            if winerror not in (None, 5):
+                                raise
+                            try:
+                                target_path.write_bytes(temporary_path.read_bytes())
+                            except OSError as write_exc:
+                                self._trace_locked(
+                                    "cache_write_replace_failed",
+                                    remote_path,
+                                    error=str(write_exc)[:500],
+                                    winerror=winerror,
+                                )
+                            else:
+                                self._trace_locked(
+                                    "cache_write_replace_copied",
+                                    remote_path,
+                                    winerror=winerror,
+                                )
                 finally:
                     try:
                         temporary_path.unlink(missing_ok=True)
@@ -672,8 +724,11 @@ class FolderCacheManager:
                     elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
                 )
                 return
+            previous_page_key = self._current_page_key
             self._advance_page_time(page_time)
             self._current_page_key = page_key
+            if previous_page_key is not None and previous_page_key != page_key:
+                self._release_consumer_locked(f"browse:{previous_page_key}", cancel_queued=True)
             self._trace_locked(
                 "page_load",
                 page_epoch=page_time,
@@ -713,6 +768,35 @@ class FolderCacheManager:
             self._in_progress.pop(job.remote_path, None)
         self._mark_abandoned(job.remote_path)
         self._trace_locked("job_canceled", job.remote_path, page_epoch=job.page_epoch, job_type=job.job_type)
+
+    def _retain_locked(self, remote_path: str, consumer: str) -> None:
+        if not consumer:
+            return
+        self._demand.setdefault(remote_path, set()).add(consumer)
+
+    def release_consumer(self, consumer: str) -> None:
+        """Drop one consumer and abandon queued paths whose last consumer left."""
+        with self._lock:
+            self._release_consumer_locked(consumer, cancel_queued=True)
+
+    def _release_consumer_locked(self, consumer: str, *, cancel_queued: bool) -> None:
+        paths = [path for path, holders in self._demand.items() if consumer in holders]
+        for path in paths:
+            holders = self._demand.get(path)
+            if not holders or consumer not in holders:
+                continue
+            holders.discard(consumer)
+            if holders:
+                continue
+            self._demand.pop(path, None)
+            if self._is_disk_complete_locked(path) or path in self._active_jobs:
+                # A running listing has already spent its rclone call. Let it
+                # finish so a revisit reuses the record instead of listing again.
+                continue
+            if cancel_queued and path in self._in_progress:
+                self._in_progress.pop(path, None)
+                self._mark_abandoned(path)
+                self._trace_locked("job_canceled", path, consumer=consumer, reason="last_consumer")
 
     def _mark_abandoned(self, path: str) -> None:
         """Mark this path and incomplete ancestors as partial/abandoned."""
@@ -762,6 +846,7 @@ class FolderCacheManager:
         cached_data: dict | None = None,
         cached_data_provided: bool = False,
         trace_dedup: bool = True,
+        consumer: str | None = None,
     ) -> bool:
         """Ensure one folder is queued, preserving the requested breadth depth."""
         data = cached_data if cached_data_provided else self.get(remote_path)
@@ -773,6 +858,7 @@ class FolderCacheManager:
         with self._lock:
             if self._shutdown:
                 return False
+            self._retain_locked(remote_path, consumer or "scheduler")
             failure_deadline = self._listing_failures.get(remote_path)
             if failure_deadline is not None:
                 if time.monotonic() < failure_deadline:
@@ -853,11 +939,11 @@ class FolderCacheManager:
         )
         return True
 
-    def request(self, remote_path: str, page_time: float | None = None) -> None:
+    def request(self, remote_path: str, page_time: float | None = None, *, consumer: str | None = None) -> None:
         """Enqueue a folder at depth 0 (page-level) for background computation."""
         if page_time is None:
             page_time = time.time()
-        self._request_with_depth(remote_path, page_time, 0)
+        self._request_with_depth(remote_path, page_time, 0, consumer=consumer)
 
     def ensure_known_subtree(
         self,
@@ -866,6 +952,7 @@ class FolderCacheManager:
         *,
         record_lookup=None,
         trace_dedup: bool = True,
+        consumer: str | None = None,
     ) -> dict[str, int | float]:
         """Queue known missing or incomplete subtree records without blocking.
 
@@ -906,6 +993,7 @@ class FolderCacheManager:
                     cached_data=current_data,
                     cached_data_provided=record_lookup is not None,
                     trace_dedup=trace_dedup,
+                    consumer=consumer or f"media:{remote_path}",
                 ):
                     result["queued_folder_count"] += 1
 
@@ -1011,35 +1099,25 @@ class FolderCacheManager:
                     self._trace_locked("job_canceled_running", remote_path, page_epoch=page_epoch)
             except Exception:
                 clear_in_progress = True
-                # On failure treat as empty so the parent tree can still complete.
+                force_clear_in_progress = True
+                # A failed job is not an empty folder and is not complete.
+                # Keep any record already stored; do not publish zero metadata.
                 with self._lock:
                     if claimed_active and self._generation.get(remote_path, 0) != generation:
-                        force_clear_in_progress = True
                         self._record_completed(page_epoch)
                         continue
-                    latest_page_time = max(page_epoch, self._in_progress.get(remote_path, page_epoch))
-                    if remote_path not in self._acc:
-                        self._acc[remote_path] = {
-                            "size": 0,
-                            "count": 0,
-                            "mtime": None,
-                            "diff_status": DIFF_UNAVAILABLE if self.local_root is None else DIFF_HAS_DIFFS,
-                            "diff_complete": True,
-                            "first_diff_path": "Background folder job failed",
-                            "file_statuses": {},
-                        }
-                    self._finalize_loading_file_statuses(
-                        self._acc[remote_path],
-                        DIFF_UNAVAILABLE if self.local_root is None else DIFF_HAS_DIFFS,
-                        "Background folder job failed",
+                    owner = self._in_progress.get(remote_path)
+                    if owner is not None and owner > page_epoch:
+                        force_clear_in_progress = False
+                    self._listing_failures[remote_path] = time.monotonic() + self.listing_failure_cooldown_seconds
+                    self._record_completed(page_epoch)
+                    self._trace_locked(
+                        "job_failed",
+                        remote_path,
+                        page_epoch=page_epoch,
+                        error="Background folder job failed",
+                        retained_record=remote_path in self._acc,
                     )
-                    self._direct_done[remote_path] = latest_page_time
-                    self._pending_children.setdefault(remote_path, set())
-                    self._mark_cache_dirty_locked(remote_path, complete=True)
-                    self._state.propagate(remote_path)
-                    self._state.on_subtree_complete(remote_path)
-                    self._record_completed(latest_page_time)
-                    self._trace_locked("job_failed", remote_path, page_epoch=latest_page_time)
                 self._trace(
                     "job_error",
                     remote_path,
@@ -1065,7 +1143,14 @@ class FolderCacheManager:
                         self._in_progress[remote_path] = reschedule_epoch
                         self._record_dispatched(reschedule_epoch)
                         self._trace_locked("job_rescheduled", remote_path, page_epoch=reschedule_epoch)
-                self._flush_dirty_cache_writes()
+                try:
+                    self._flush_dirty_cache_writes()
+                except Exception:
+                    self._trace(
+                        "cache_write_failed",
+                        remote_path,
+                        traceback=traceback.format_exc(),
+                    )
                 self._queue.task_done()
                 if reschedule_epoch is not None:
                     self._queue_job(FolderJob.create(remote_path, reschedule_epoch, job.breadth_depth), "reschedule_after_cancel")
@@ -1123,10 +1208,12 @@ class FolderCacheManager:
                         last_error = f"invalid lsjson output: {exc}"
                         items = None
                 if isinstance(items, list):
+                    with self._lock:
+                        if self._generation.get(remote_path, 0) != generation:
+                            return None, "superseded"
+                        self._listing_failures.pop(remote_path, None)
                     if self.listing_cache:
                         self.listing_cache.set(remote_path, items)
-                    with self._lock:
-                        self._listing_failures.pop(remote_path, None)
                     return items, "rclone" if attempt == 1 else "rclone_retry"
                 if items is not None:
                     last_error = "invalid lsjson output: expected a JSON list"
@@ -1240,6 +1327,8 @@ class FolderCacheManager:
             # Register and (if needed) queue each subfolder.
             for sf in subfolders:
                 self._parent[sf] = remote_path
+                for holder in list(self._demand.get(remote_path, ())):
+                    self._retain_locked(sf, holder)
                 # Clear stale contribution so re-compute deltas start from zero.
                 self._child_contrib.pop(sf, None)
                 # Prefer a live under-lock completeness check over the pre-lock

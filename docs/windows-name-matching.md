@@ -21,12 +21,20 @@ When a row matched by filename comparison has an existing local path, do not
 reconstruct the local path from the Dropbox display name. Use the actual local
 path captured from the filesystem, usually `row["local_path"]`, or resolve each
 path segment through the local filesystem with the same comparison behavior.
-
 Otherwise copy/open actions can produce impossible Windows paths such as:
 
 ```text
 F:\...\*NSYNC - Bye Bye Bye.mp3
 ```
+
+Local reads resolve one segment at a time. An exact stored child is that
+object. When the caller supplies the parent's authoritative sibling names, a
+compatibility match may use only the local names those siblings did not
+already reserve. A provider result of `None` means the sibling list is
+unavailable, so a compatibility match is refused instead of serving another
+object's bytes. Folder metadata uses a cached sibling list when one is already
+stored, and the independent local walk when it is not, so a metadata job does
+not list ancestors just to compare names.
 
 ## Current Helpers
 

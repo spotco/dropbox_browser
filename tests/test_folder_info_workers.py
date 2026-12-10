@@ -533,19 +533,22 @@ class FolderInfoWorkerTests(AppTestCase):
 
         with TestServer(app) as server:
             listing = self._browse_listing(server, path="music")
+            long_path = f"music/{folder_name}"
+            other_path = "music/Other Album"
             results = self._wait_folder_info(
                 server,
-                paths=[folder_name, "Other Album"],
+                paths=[long_path, other_path],
+                current="music",
                 predicate=lambda data: (
-                    data.get(folder_name, {}).get("complete")
-                    and data.get("Other Album", {}).get("complete")
+                    data.get(long_path, {}).get("complete")
+                    and data.get(other_path, {}).get("complete")
                 ),
             )
 
         self.assertIn(folder_name, {row["display_name"] for row in listing["rows"]})
-        self.assertTrue(results[folder_name]["complete"])
-        self.assertIn(results[folder_name]["diff_status"], {"synced", "has_diffs"})
-        self.assertTrue(results["Other Album"]["complete"])
+        self.assertTrue(results[long_path]["complete"])
+        self.assertIn(results[long_path]["diff_status"], {"synced", "has_diffs"})
+        self.assertTrue(results[other_path]["complete"])
         self.assertNotIn("Paco de Lucia - Entre Dos Aguas 1981 - 320Kbps - Flamenco", results)
         self.assertNotIn(" Latino # DrBn", results)
 
@@ -888,7 +891,7 @@ class FolderInfoWorkerTests(AppTestCase):
         self.assertEqual(page_load_events[-1].get("removed_jobs"), 0)
         self.assertTrue(any(event["event"] == "job_skipped_stale" and event.get("remote_path") == "dropbox:root" for event in events))
 
-    def test_folder_worker_exception_completes_with_failure_state(self) -> None:
+    def test_folder_worker_exception_does_not_publish_complete_zero_metadata(self) -> None:
         local_root = self.create_local_root({})
         rclone = SimulatedRclone({
             "dropbox:broken": [SimulatedLsjsonResponse(exception=RuntimeError("boom"))],
@@ -898,14 +901,23 @@ class FolderInfoWorkerTests(AppTestCase):
         assert cache is not None
 
         cache.request("dropbox:broken", time.time())
-        data = wait_until(
-            lambda: cache.get("dropbox:broken") if (cache.get("dropbox:broken") or {}).get("complete") else None,
-            description="broken folder completion",
+        wait_until(
+            lambda: any(
+                event["event"] == "job_failed" and event.get("remote_path") == "dropbox:broken"
+                for event in self.read_trace_events()
+            ),
+            description="broken folder failure",
         )
 
-        self.assertEqual(data["first_diff_path"], "Background folder job failed")
-        self.assertEqual(data["diff_status"], "has_diffs")
+        data = cache.get("dropbox:broken")
+        self.assertTrue(data is None or not data.get("complete"))
+        self.assertNotEqual(cache.status("dropbox:broken"), "complete")
         self.assertNotEqual(cache.status("dropbox:broken"), "calculating")
+        self.assertTrue(cache._workers[0].is_alive())
+        self.assertFalse(any(
+            event["event"] == "subtree_complete" and event.get("remote_path") == "dropbox:broken"
+            for event in self.read_trace_events()
+        ))
 
     def test_folder_cache_progress_text_uses_job_epoch_after_page_reset(self) -> None:
         rclone = SimulatedRclone({})

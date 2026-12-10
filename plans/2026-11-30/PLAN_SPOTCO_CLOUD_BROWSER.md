@@ -3,8 +3,9 @@
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
 Status: M0a.1 canonical path and source identity is complete on `feature/spotco-cloud-browser`.
-M0a.2 and later phases have not started. Media startup and seek latency were not measured.
-Topbar and search-session baseline defects remain unresolved.
+M0a.2 landed the measured identity, reservation, and worker-failure repairs below.
+The single-record lifecycle rewrite, stuck-parent removal, and search rescan
+remain open. Topbar geometry remains for M0a.5.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -183,6 +184,52 @@ or an independent cleanup campaign. Keep each step small and reviewable.
   music/video library regressions; compare state ownership, rclone call
   count, worker bounds, partial-to-complete behavior and cancellation against
   baseline. No functional or material performance regression.
+
+#### M0a.2 measured repairs — issue #216 (2026-12-09)
+
+The broader 0a.2 lifecycle rewrite stays open. These items are the repairs
+with passing regressions. Metrics are in
+[2026-12-09 media identity](../../docs/benchmarks/2026-12-09-m0a2-media-identity.md).
+
+- [x] Exact-first sibling reservation for local reads, including nested
+  parents. An exact remote sibling keeps its local entry, so a compatibility
+  match cannot serve that object's bytes. A lone compatibility name still
+  serves its own bytes. Folder metadata uses a cached sibling list when one
+  exists and the independent local walk when it does not, so a metadata job
+  does not start a new ancestor listing.
+- [x] Remote identity validation reuses a fresh listing-cache directory
+  listing. A repeated nested byte range adds no ancestor `lsjson` and no
+  `stat` when the sibling row already has `Size`. Duplicate names stay
+  ambiguous. A listing invalidated while its fetch is in flight does not
+  refill the listing cache.
+- [x] A Windows `PermissionError` 5 on folder-cache `.tmp` replace copies the
+  bytes into place and leaves the worker alive. Flush errors are traced and
+  do not end the thread.
+- [x] An unexpected folder job does not publish a complete zero-metadata
+  record or mark the subtree complete. Confirmed directory-not-found remains
+  an empty folder. The stuck-parent re-request stays.
+- [x] Consumer demand is separate from the cache record. Page navigation
+  releases only `browse:{previous page}`. The default `scheduler` consumer,
+  `search:{session}`, and `media:{root}` stay until their own release. A
+  running listing finishes after that release so a revisit does not list it
+  again. Queued work with no remaining consumer is abandoned before it
+  starts. Completed records are kept.
+- [x] A search session's `status.complete` is false when the folder snapshot
+  is still missing listings. The one-shot scan does not rescan for a late
+  child; that rescan stays in M0a.3.
+- [x] Focused Python gate on this machine:
+  `run\win\run_python.bat tests.run background-file-info diff cache streaming names thumbnails file-sync web music video -v`
+  — 494 tests, OK. That run includes
+  `test_direct_diff_does_not_complete_before_recursive_size_finishes` and
+  `test_stale_parent_with_subfolders_does_not_persist_complete_zero_metadata`.
+  It is not a full-suite claim.
+- [x] Playwright on this machine:
+  `client-render.coverage-baseline.spec.js` 2 passed (A→B→A one child scan,
+  second client, search session, batch confirm);
+  `music-library.integration.spec.js` 1 passed.
+  `client-render.sync-in-place-refresh.spec.js` failed on an existing
+  `path_schema=2` URL assertion (`?path=sync-test$`), unchanged client
+  navigation from M0a.1. Topbar geometry was not re-run.
 
 #### 0a.3 — services.py responsibilities (high)
 

@@ -10,11 +10,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .config import TEMP_DIR, THUMBNAIL_CACHE_DIR, ThumbnailConfig
 from .errors import BrowserError
-from .paths import CanonicalPathError, canonical_basename, child_remote_path, clean_rel_path, remote_target
+from .paths import CanonicalPathError, PhysicalSource, canonical_basename, child_remote_path, clean_rel_path, remote_target
 from .rclone import RcloneClient
 from .windows_names import ResolutionStatus, resolve_local_source
 from . import workertrace
@@ -243,11 +243,13 @@ class ThumbnailService:
         remote: str,
         local_root: Path | None,
         thumbnail_config: ThumbnailConfig,
+        local_resolver: Callable[[str], PhysicalSource] | None = None,
     ) -> None:
         self.rclone = rclone
         self.remote = remote
         self.local_root = local_root.resolve() if local_root else None
         self.thumbnail_config = thumbnail_config
+        self.local_resolver = local_resolver
         self._inflight_guard = threading.Lock()
         self._inflight: dict[str, dict[str, Any]] = {}
 
@@ -324,7 +326,10 @@ class ThumbnailService:
     def _local_descriptor(self, rel_path: str) -> ThumbnailDescriptor | None:
         if self.local_root is None:
             return None
-        source = resolve_local_source(self.local_root, rel_path)
+        if self.local_resolver is not None:
+            source = self.local_resolver(rel_path)
+        else:
+            source = resolve_local_source(self.local_root, rel_path)
         local_path = source.physical_path if isinstance(source.physical_path, Path) else None
         if source.status in {ResolutionStatus.MISSING, ResolutionStatus.UNSUPPORTED} or local_path is None:
             return None

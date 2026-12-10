@@ -33,7 +33,6 @@ from .paths import (
     remote_target,
     safe_join_local,
 )
-from .windows_names import resolve_local_source
 from .services import DropboxBrowser, diff_label
 from .streaming import (
     RangeNotSatisfiable,
@@ -420,41 +419,35 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
 
     def _resolve_remote_file(self, rel_path: str) -> tuple[str, int]:
-        # A successful stat does not prove unique identity: some remotes can
-        # resolve a normalized spelling even when lsjson has duplicate names.
+        # Directory listings prove identity. A stat is only a size fallback
+        # when the unique sibling row does not include one, because a stat
+        # can resolve a normalized spelling that lsjson still lists twice.
         resolved_rel_path, siblings = self.app.validate_remote_path(rel_path)
+        name = canonical_basename(resolved_rel_path)
+        chosen = siblings.get(name, [])
+        if len(chosen) > 1:
+            raise AmbiguousPathError("Remote file match is ambiguous.")
+        if not chosen:
+            raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
+        entry = chosen[0]
+        if bool(entry.get("IsDir")):
+            raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
+        size = entry.get("Size")
+        if size is not None:
+            return resolved_rel_path, int(size)
         remote_path = remote_target(self.app.remote, resolved_rel_path)
-        stat_error: BrowserError | None = None
         try:
             item = self.app.rclone.stat(remote_path)
         except BrowserError as exc:
             if exc.status != HTTPStatus.BAD_GATEWAY:
                 raise
-            stat_error = exc
-        else:
-            if not item.get("IsDir"):
-                size = item.get("Size")
-                if size is not None:
-                    return resolved_rel_path, int(size)
-
-        name = canonical_basename(resolved_rel_path)
-        chosen = siblings.get(name, [])
-        if len(chosen) > 1:
-            raise AmbiguousPathError("Remote file match is ambiguous.")
-        if chosen:
-            entry = chosen[0]
-            if bool(entry.get("IsDir")):
-                raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
-            size = entry.get("Size")
-            if size is not None:
-                return resolved_rel_path, int(size)
-            if stat_error is not None:
-                raise stat_error
+            raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing did not include the remote file size.") from exc
+        if item.get("IsDir"):
+            raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
+        stat_size = item.get("Size")
+        if stat_size is None:
             raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing did not include the remote file size.")
-        # A successful live sibling listing establishes that no file with
-        # this spelling is present. Never let a stale stat error turn it into
-        # bytes from an unrelated compatibility match.
-        raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
+        return resolved_rel_path, int(stat_size)
 
     def _send_file_headers(
         self,
@@ -488,7 +481,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         disposition = "inline" if inline else "attachment"
 
         if source == "local" and self.app.local_root:
-            local_source = resolve_local_source(self.app.local_root, rel_path)
+            local_source = self.app.resolve_local_for_read(rel_path)
             local_file = local_source.physical_path if isinstance(local_source.physical_path, Path) else None
             if local_source.status == ResolutionStatus.UNSUPPORTED or local_file is None and local_source.status != ResolutionStatus.MISSING:
                 raise UnsupportedPathError("Path cannot be represented as a local file name.")
@@ -1392,7 +1385,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 }
             else:
                 # calculating or pending — ensure it's queued
-                cache.request(full_remote, request_page_time)
+                cache.request(
+                    full_remote,
+                    request_page_time,
+                    consumer=f"browse:{current_rel}" if current_rel is not None else None,
+                )
                 requested_count += 1
                 results[rel_path] = {"status": "calculating", "complete": False}
         # Safety net: when polled child folders are already complete but the
@@ -1408,7 +1405,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 and not current_result.get("complete")
                 and all((results.get(path) or {}).get("complete") for path in child_paths)
             ):
-                cache.request(remote_target(self.app.remote, current_rel), request_page_time)
+                cache.request(
+                    remote_target(self.app.remote, current_rel),
+                    request_page_time,
+                    consumer=f"browse:{current_rel}",
+                )
                 requested_count += 1
                 stuck_parent_reenqueued = True
         workertrace.append(

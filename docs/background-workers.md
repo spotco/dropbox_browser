@@ -28,7 +28,38 @@ Folder cache jobs:
 - skip stale queued jobs lazily in workers when a newer page epoch supersedes
   old queued work;
 - continue metadata work even after a direct diff is discovered, because size,
-  date, and count still need to finish before `complete: true`.
+  date, and count still need to finish before `complete: true`;
+- store a successful direct listing in the listing cache only when that
+  folder's generation is still current, so an in-flight success after
+  `invalidate` cannot refill the listing cache;
+- compare the local folder with exact-first sibling reservation when the
+  parent listing is already cached, and with the independent local walk when
+  it is not. Metadata resolution does not start a new ancestor listing.
+
+A failed job is not an empty folder. An unexpected exception leaves any
+existing record in place, does not mark the subtree complete, and sets the
+listing-failure cooldown. Only rclone's "directory not found" becomes a real
+empty directory. Replacing a folder-cache `.tmp` file can raise Windows
+`PermissionError` 5; that write copies the temp bytes onto the cache file and
+the worker stays alive. A flush error is traced as `cache_write_failed` and
+does not end the worker thread.
+
+## Demand
+
+Cache records stay the validity record. `_demand` only records who still wants
+a path. `request` retains a consumer; the default consumer is `scheduler`.
+Page navigation does not release `scheduler`, so an explicit refresh and a raw
+cache request survive a page change. A browse page retains `browse:{page key}`
+and releases the previous browse consumer when the page key changes. Search
+retains `search:{session id}` until that session is cancelled or pruned. Media
+library traversal retains `media:{root}`. A child job copies its parent's
+holders when it is enqueued.
+
+Release drops that consumer. If another holder remains, the job continues. A
+running listing is left to finish, because that rclone call has already
+started and a revisit should reuse the record. A queued path with no remaining
+consumer is abandoned before it starts. Completed progress is not discarded
+just because a page changed.
 
 Cache file writes are deferred until after the manager lock is released so
 workers and HTTP threads are not blocked on disk I/O. Each dirty mark advances
@@ -142,7 +173,11 @@ Useful event names:
   `request_deduplicated`, `request_skipped_cached` - public folder-cache
   requests and duplicate coalescing.
 - `job_queued`, `job_started`, `job_finished`, `job_aborted`,
-  `job_canceled_running`, `job_failed` - worker lifecycle.
+  `job_canceled_running`, `job_failed`, `cache_write_failed`,
+  `cache_write_replace_copied` - worker lifecycle and cache-replace recovery.
+  `job_canceled` with `reason=last_consumer` is a queued path abandoned
+  because its last consumer left. A running listing is not cancelled by that
+  release.
 - `folder_listing_loaded` - direct `lsjson` result loaded from rclone or cache.
 - `folder_listing_attempt_failed`, `folder_listing_failed` - a background
   `lsjson` attempt failed / all retries failed. A failed listing is never

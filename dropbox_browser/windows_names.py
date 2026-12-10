@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -440,6 +440,55 @@ def _unresolved_local_source(
     )
 
 
+def _match_with_reservation(
+    current: Path,
+    segment: str,
+    parent_rel: str,
+    sibling_names_for_parent: Callable[[str], Sequence[str] | None],
+    root_resolved: Path,
+    *,
+    legacy_when_unlisted: bool = False,
+) -> tuple[Path, ResolutionStatus] | None:
+    """Match one segment after exact names have reserved their local entries.
+
+    An exact stored child of this segment is that object. Compatibility runs
+    only against names the authoritative sibling list did not already reserve.
+    ``None`` from the provider means the sibling list is unavailable, so a
+    compatibility match is refused instead of serving another object's bytes.
+    """
+    if is_local_native_segment(segment):
+        exact = _exact_stored_child(current, segment)
+        if exact is not None:
+            _reject_escape(exact, root_resolved)
+            return exact, ResolutionStatus.EXACT
+    remote_names = sibling_names_for_parent(parent_rel)
+    if remote_names is None:
+        if legacy_when_unlisted:
+            return _match_existing_child(current, segment, root_resolved)
+        return None
+    names = list(remote_names)
+    if segment not in names:
+        names.append(segment)
+    try:
+        children = list(current.iterdir())
+    except OSError:
+        return None
+    result = match_sibling_names(names, [child.name for child in children])
+    for item in result.ambiguous:
+        if segment in item.remote_names:
+            raise AmbiguousPathError(
+                f"Local match for {segment!r} is ambiguous.",
+                details={"candidates": list(item.local_names)},
+            )
+    local_name = result.matched_names().get(segment)
+    if local_name is None:
+        return None
+    match = next(child for child in children if child.name == local_name)
+    _reject_escape(match, root_resolved)
+    status = ResolutionStatus.EXACT if local_name == segment else ResolutionStatus.COMPATIBILITY
+    return match, status
+
+
 def _match_existing_child(
     current: Path,
     segment: str,
@@ -469,31 +518,54 @@ def _match_existing_child(
     return match, resolution.status
 
 
-def resolve_local_source(local_root: Path, canonical_rel_path: str) -> PhysicalSource:
+def resolve_local_source(
+    local_root: Path,
+    canonical_rel_path: str,
+    sibling_names_for_parent: Callable[[str], Sequence[str] | None] | None = None,
+    *,
+    legacy_when_unlisted: bool = False,
+) -> PhysicalSource:
     """Walk ``canonical_rel_path`` one segment at a time under ``local_root``.
 
-    An exact directory entry is taken before any compatibility rule. A symlink
-    is rejected when its target leaves ``local_root``. A missing native path
-    is ``missing``. A missing path Windows cannot create is ``unsupported``.
-    Ambiguous siblings raise ``AmbiguousPathError``.
+    An exact directory entry is taken before any compatibility rule. When
+    ``sibling_names_for_parent`` is provided, each compatibility step uses that
+    parent's authoritative sibling names so an exact sibling keeps its local
+    entry. ``None`` from the provider refuses a compatibility match unless
+    ``legacy_when_unlisted`` is set, which keeps the independent local walk
+    when that parent has no stored listing. A symlink is rejected when its
+    target leaves ``local_root``. A
+    missing native path is ``missing``. A missing path Windows cannot create
+    is ``unsupported``. Ambiguous siblings raise ``AmbiguousPathError``.
     """
     segments = logical_segments(canonical_rel_path) if canonical_rel_path else []
     canonical = canonical_path(segments) if segments else ""
     root_resolved = local_root.resolve()
     current = local_root
     status = ResolutionStatus.EXACT
+    parent_rel = ""
     _reject_escape(current, root_resolved)
     for index, segment in enumerate(segments):
         _reject_escape(current, root_resolved)
         if not current.exists() or not current.is_dir():
             return _unresolved_local_source(canonical, segments, current, segments[index:])
-        matched = _match_existing_child(current, segment, root_resolved)
+        if sibling_names_for_parent is None:
+            matched = _match_existing_child(current, segment, root_resolved)
+        else:
+            matched = _match_with_reservation(
+                current,
+                segment,
+                parent_rel,
+                sibling_names_for_parent,
+                root_resolved,
+                legacy_when_unlisted=legacy_when_unlisted,
+            )
         if matched is None:
             return _unresolved_local_source(canonical, segments, current, segments[index:])
         child, child_status = matched
         if child_status != ResolutionStatus.EXACT:
             status = ResolutionStatus.COMPATIBILITY
         current = child
+        parent_rel = canonical_path([*logical_segments(parent_rel), segment])
     return PhysicalSource(
         canonical_path=canonical,
         backend="local",

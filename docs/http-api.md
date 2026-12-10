@@ -74,7 +74,16 @@ uses session mode for incremental results:
 - `limit` is bounded to 1–5000.
 
 Search results are cache-backed and can be partial while folder metadata is
-missing. See [Browse UI](browse-ui.md) for client filtering and search behavior.
+missing. `status.complete` is true only when that scan finished and the folder
+snapshot has no missing listings. `search_scan_complete` means the one-shot
+pass finished; it does not by itself mean every descendant listing was present.
+See [Browse UI](browse-ui.md) for client filtering and search behavior.
+
+`GET /file`, `HEAD /file`, and `/download` validate the remote file from a
+fresh direct listing of its parent. A listing-cache hit is reused. The file
+size comes from that unique sibling row. `rclone stat` runs only when the row
+has no `Size`. Duplicate sibling names are 409. A ranged read still uses
+`rclone cat --offset` and `--count`.
 
 ## Background polling
 

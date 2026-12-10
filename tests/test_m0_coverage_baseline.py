@@ -1,8 +1,8 @@
 """Phase 0 coverage for folder-cache lifetime, batch confirmation, and path safety.
 
 These tests characterize the current Dropbox/local runtime. They do not define
-the future canonical-path or multi-backend contracts. One expected failure
-records a confirmed stale listing-cache refill for a later repair.
+the future canonical-path or multi-backend contracts. Stale listing-cache
+refill and denied cache replace are ordinary regressions.
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import os
 import threading
 import time
 import tracemalloc
-import unittest
 import unicodedata
 from http import HTTPStatus
 from pathlib import Path
@@ -475,11 +474,7 @@ class PathSafetyTests(AppTestCase):
 
 
 class ListingCacheRefillTests(AppTestCase):
-    """The expected failure is only the stale ListingCache assertion.
-
-    Setup, the abort trace, and the discarded folder generation fail as normal
-    errors. Repair remains Phase 0a.2.
-    """
+    """An invalidated in-flight listing must not refill ListingCache."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -508,17 +503,12 @@ class ListingCacheRefillTests(AppTestCase):
         self.assertIsNone(cache.get("dropbox:stale-cache"))
         self.listing_after_invalidate = app.listing_cache.get("dropbox:stale-cache")
 
-    @unittest.expectedFailure
     def test_in_flight_listing_does_not_refill_listing_cache_after_invalidate(self) -> None:
         self.assertIsNone(self.listing_after_invalidate)
 
 
 class CacheReplaceFailureTests(AppTestCase):
-    """WinError 5 from the cache rename currently escapes the worker finally.
-
-    The intended contract is that the worker stays alive and can finish another
-    folder. This expected failure is the Phase 0a.2 repair, not current behavior.
-    """
+    """WinError 5 from the cache rename must not kill the worker."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -552,7 +542,6 @@ class CacheReplaceFailureTests(AppTestCase):
             description="first folder to finish before the rename",
         )
 
-    @unittest.expectedFailure
     def test_cache_replace_access_denied_keeps_the_worker_alive(self) -> None:
         self.assertTrue(self.worker.is_alive())
         self.cache.request("dropbox:replace-b", 11.0)

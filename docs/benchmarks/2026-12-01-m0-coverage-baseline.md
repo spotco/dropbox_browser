@@ -90,26 +90,30 @@ status.
 
 ## Defects
 
-`test_in_flight_listing_does_not_refill_listing_cache_after_invalidate` is an
-expected failure. `_fetch_direct_listing` stores the payload before the
-generation check, so an in-flight success can refill `ListingCache` after
-`invalidate`. Folder metadata for that generation is still discarded. The
-setup and the folder-generation assertion run outside the expected-failure
-marker, so a setup error fails the test normally. Repair is Phase 0a.2. The
-expected failure turns into an unexpected success when the refill stops.
+The listing-cache refill and cache-replace expected failures below were the
+2026-12-01 baseline. Both are normal passing tests after the 2026-12-09 M0a.2
+repairs. See [M0a.2 media identity](2026-12-09-m0a2-media-identity.md).
 
-`test_cache_replace_access_denied_keeps_the_worker_alive` is an expected
-failure. A forced `PermissionError` with WinError 5 from `Path.replace` leaves
-`_flush_dirty_cache_writes` and ends the worker thread. The same failure is
-what a concurrent reader can provoke on Windows. The repair is Phase 0a.2,
-and the test becomes an unexpected success when the worker survives and can
-finish a second folder.
+`test_in_flight_listing_does_not_refill_listing_cache_after_invalidate` was an
+expected failure. `_fetch_direct_listing` stored the payload before the
+generation check, so an in-flight success could refill `ListingCache` after
+`invalidate`. Folder metadata for that generation was still discarded. The
+setup and the folder-generation assertion ran outside the expected-failure
+marker, so a setup error failed the test normally. The 2026-12-09 repair
+stores the listing only while the generation is still current.
 
-Page navigation does not cancel a running listing. Queued stale jobs are
-skipped, and `shutdown` is what cancels an active token. That is current
-behavior, already pinned by
+`test_cache_replace_access_denied_keeps_the_worker_alive` was an expected
+failure. A forced `PermissionError` with WinError 5 from `Path.replace` left
+`_flush_dirty_cache_writes` and ended the worker thread. The same failure is
+what a concurrent reader can provoke on Windows. The 2026-12-09 repair copies
+the temp bytes into the cache file and keeps the worker alive.
+
+On this date, page navigation did not cancel a running listing. Queued stale
+jobs were skipped, and `shutdown` cancelled an active token. That behavior
+stays for the default `scheduler` consumer, pinned by
 `test_newer_page_load_keeps_active_old_job_and_allows_new_page_to_finish`.
-Phase 0a is where last-owner cancellation should change.
+A browse page now releases only its own `browse:{page key}` when the page
+key changes.
 
 The scan metric still waits on the trace log, then reads cache-file sizes
 only after the finished-job count is reached. A denied replace during that
@@ -157,11 +161,14 @@ The coverage spec keeps the second browser context open through navigation
 and polls the original search `session_id`. On surfacebook3 that session
 reached a terminal poll without `deep.txt`. The scan had finished from the
 cache it could see before the held child listing was released. A second
-session is not started. That missed late result is a search-session defect
-for a later phase.
+session is not started. M0a.2 kept that one-shot search behavior and requires
+`status.complete` to stay false while listings are missing. The rescan remains
+M0a.3. The coverage spec still does not require `deep.txt`.
 
 ## Left for the next assignment
 
 Phase 0a.1 implements this path contract in production. Phase 0a.2 repairs
-the listing-cache refill and the cache-rename worker failure. Media startup
+the listing-cache refill and the cache-rename worker failure. Ancestor listing
+counts for a nested byte range are recorded in
+[M0a.2 media identity](2026-12-09-m0a2-media-identity.md). Live player startup
 and seek latency are still unmeasured.

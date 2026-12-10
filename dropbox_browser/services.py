@@ -41,6 +41,7 @@ from .paths import (
     parent_canonical_path,
     remote_target,
     safe_join_local,
+    PhysicalSource,
 )
 from .rclone import RcloneClient, is_directory_not_found_message
 from .thumbnails import ThumbnailService
@@ -303,6 +304,7 @@ class CachedSearchSession:
                 on_result=self._publish_result,
                 on_progress=self._publish_progress,
                 cancel_check=self.is_cancelled,
+                demand_consumer=f"search:{self.session_id}",
             )
             with self._condition:
                 self._snapshot = snapshot
@@ -322,6 +324,10 @@ class CachedSearchSession:
         with self._condition:
             self._cancelled = True
             self._condition.notify_all()
+        folder_cache = self.manager.app.folder_cache
+        release = getattr(folder_cache, "release_consumer", None)
+        if release is not None:
+            release(f"search:{self.session_id}")
 
     def _publish_result(self, row: dict[str, Any]) -> None:
         with self._condition:
@@ -530,6 +536,8 @@ class DropboxBrowser:
         self._search_snapshot_cache = SearchSnapshotCache()
         self._batch_plan_lock = threading.Lock()
         self._batch_plans: dict[str, StoredBatchPlan] = {}
+        self.live_identity_listings = 0
+        self.cached_identity_listings = 0
 
     @property
     def thumbnail_service(self) -> ThumbnailService | None:
@@ -541,6 +549,7 @@ class DropboxBrowser:
                 self.remote,
                 self.local_root,
                 self.thumbnail_config,
+                local_resolver=self.resolve_local_for_read,
             )
         return self._thumbnail_service
 
@@ -555,6 +564,7 @@ class DropboxBrowser:
                 self.local_root,
                 self.video_tools_config,
                 cache_dir=self.thumbnail_config.cache_dir if self.thumbnail_config is not None else THUMBNAIL_CACHE_DIR,
+                local_resolver=self.resolve_local_for_read,
             )
         return self._video_thumbnail_service
 
@@ -599,7 +609,7 @@ class DropboxBrowser:
         candidate_remote_names: set[str] | None = None,
         candidate_local_names: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        local_folder = _representable_local_path(self.local_root, rel_path)
+        local_folder = self._local_directory(rel_path)
 
         remote_entries = _remote_siblings(remote_items)
 
@@ -701,7 +711,7 @@ class DropboxBrowser:
         remote_entries = _remote_siblings(remote_items)
 
         local_entries: dict[str, Path] = {}
-        local_folder = _representable_local_path(self.local_root, rel_path)
+        local_folder = self._local_directory(rel_path)
         if local_folder and local_folder.exists() and local_folder.is_dir():
             try:
                 for child in local_folder.iterdir():
@@ -776,12 +786,56 @@ class DropboxBrowser:
                     time.sleep(delay)
         raise error
 
+    def fresh_directory_listing(self, rel_path: str) -> list[dict[str, Any]]:
+        """Return one fresh direct listing, reusing the listing cache when it is valid."""
+        remote = remote_target(self.remote, rel_path)
+        if self.listing_cache is not None:
+            cached = self.listing_cache.get(remote)
+            if cached is not None:
+                self.cached_identity_listings += 1
+                return [dict(item) for item in cached]
+        self.live_identity_listings += 1
+        items = self._live_lsjson_with_retry(remote, rel_path)
+        if self.listing_cache is not None:
+            self.listing_cache.set(remote, items)
+        return items
+
+    def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
+        try:
+            items = self.fresh_directory_listing(parent_rel)
+        except BrowserError as exc:
+            if is_directory_not_found_message(exc.message):
+                return []
+            return None
+        return list(_remote_siblings(items, include_ignored=True))
+
+    def resolve_local_for_read(self, rel_path: str) -> PhysicalSource:
+        """Resolve a local read with exact-first sibling reservations at every parent."""
+        if self.local_root is None:
+            raise MissingPathError("Local path does not exist.")
+        return resolve_local_source(
+            self.local_root,
+            rel_path,
+            sibling_names_for_parent=self._sibling_names_for_reservation,
+        )
+
+    def _local_directory(self, rel_path: str) -> Path | None:
+        if self.local_root is None:
+            return None
+        try:
+            source = self.resolve_local_for_read(rel_path)
+        except AmbiguousPathError:
+            return None
+        if source.status == ResolutionStatus.UNSUPPORTED or not isinstance(source.physical_path, Path):
+            return None
+        return source.physical_path
+
     def validate_remote_path(
         self, rel_path: str, *,
         checked_listings: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
         allow_missing_parents: bool = False,
     ) -> tuple[str, dict[str, list[dict[str, Any]]]]:
-        """Resolve one path through live sibling lists and retain its identity."""
+        """Resolve one path through authoritative sibling lists and retain its identity."""
         remote_target(self.remote, rel_path)
         parent = ""
         siblings: dict[str, list[dict[str, Any]]] = {}
@@ -791,7 +845,7 @@ class DropboxBrowser:
                 siblings = checked_listings[parent]
             else:
                 try:
-                    items = self._live_lsjson_with_retry(remote_target(self.remote, parent), parent)
+                    items = self.fresh_directory_listing(parent)
                 except BrowserError as exc:
                     if not is_directory_not_found_message(exc.message):
                         raise
@@ -848,7 +902,7 @@ class DropboxBrowser:
     ) -> DirectListingResult:
         started = time.perf_counter()
         remote = remote_target(self.remote, rel_path)
-        local_folder = _representable_local_path(self.local_root, rel_path)
+        local_folder = self._local_directory(rel_path)
 
         remote_items = None
         source = "rclone"
@@ -976,7 +1030,7 @@ class DropboxBrowser:
             if queue_current_folder_metadata and (
                 current_folder_cache is None or not current_folder_cache.get("complete")
             ):
-                cache.request(current_remote, page_time_value)
+                cache.request(current_remote, page_time_value, consumer=f"browse:{rel_path}")
         current_cache_elapsed_ms = round((time.perf_counter() - current_cache_started) * 1000, 3)
 
         folder_map_started = time.perf_counter()
@@ -1077,6 +1131,7 @@ class DropboxBrowser:
         on_result=None,
         on_progress=None,
         cancel_check=None,
+        demand_consumer: str | None = None,
     ) -> CachedRecursiveSearchSnapshot:
         root_remote_path = remote_target(self.remote, rel_path)
         normalized_query = (query or "").strip()
@@ -1211,7 +1266,11 @@ class DropboxBrowser:
                 missing_listing_count += 1
                 if incremental_session and self.folder_cache is not None and hasattr(self.folder_cache, "request"):
                     try:
-                        self.folder_cache.request(current_remote_path, search_page_epoch)
+                        self.folder_cache.request(
+                            current_remote_path,
+                            search_page_epoch,
+                            consumer=demand_consumer,
+                        )
                     except Exception:
                         pass
                 continue
@@ -1373,7 +1432,7 @@ class DropboxBrowser:
         """
         if self.local_root is None:
             return None
-        return _representable_local_path(self.local_root, rel_path)
+        return self._local_directory(rel_path)
 
     def invalidate_folder_metadata(self, rel_path: str) -> None:
         """Invalidate cached folder totals for this folder and its ancestors."""
@@ -1739,7 +1798,7 @@ class DropboxBrowser:
         if self._is_confirmed_synced_subtree(rel_path):
             return [], []
         remote = remote_target(self.remote, rel_path)
-        local_folder = _representable_local_path(self.local_root, rel_path)
+        local_folder = self._local_directory(rel_path)
         try:
             remote_items = self._planning_lsjson(remote, progress, status_id=status_id)
         except BrowserError:
@@ -1834,7 +1893,7 @@ class DropboxBrowser:
         except BrowserError:
             pass
         local_children: dict[str, str] = {}
-        local_folder = _representable_local_path(self.local_root, rel_path)
+        local_folder = self._local_directory(rel_path)
         if local_folder is not None and local_folder.exists() and local_folder.is_dir():
             for child in local_folder.iterdir():
                 if child.is_dir() and not is_ignored_name(child.name):

@@ -213,9 +213,10 @@ class StreamingHttpTests(AppTestCase):
         self.assertEqual(body, b"4567")
         self.assertEqual(headers["Content-Range"], "bytes 4-7/10")
         self.assertTrue(any(
-            call["args"] == ("lsjson", "--stat", "--no-modtime", "--no-mimetype", "--", "dropbox:Albums/Live Set/clip.mp4")
+            call["args"] == ("lsjson", "--", "dropbox:Albums/Live Set")
             for call in rclone.calls
         ))
+        self.assertFalse(any("--stat" in call["args"] for call in rclone.calls))
         self.assertTrue(any(
             call["args"] == (
                 "cat",
@@ -291,10 +292,7 @@ class StreamingHttpTests(AppTestCase):
         self.assertEqual(body, b"0123456789")
         self.assertEqual(headers["Content-Length"], "10")
         self.assertEqual(headers["Accept-Ranges"], "bytes")
-        self.assertTrue(any(
-            call["args"] == ("lsjson", "--stat", "--no-modtime", "--no-mimetype", "--", "dropbox:movie.mp4")
-            for call in rclone.calls
-        ))
+        self.assertFalse(any("--stat" in call["args"] for call in rclone.calls))
         self.assertTrue(any(
             call["args"] == ("cat", "--", "dropbox:movie.mp4")
             for call in rclone.calls
@@ -365,10 +363,7 @@ class StreamingHttpTests(AppTestCase):
         self.assertEqual(headers["Content-Range"], "bytes 1-3/10")
         self.assertEqual(headers["Content-Length"], "3")
         self.assertFalse(any(call["args"][0] == "cat" for call in rclone.calls))
-        self.assertTrue(any(
-            call["args"] == ("lsjson", "--stat", "--no-modtime", "--no-mimetype", "--", "dropbox:movie.mp4")
-            for call in rclone.calls
-        ))
+        self.assertFalse(any("--stat" in call["args"] for call in rclone.calls))
 
     def test_remote_file_invalid_range_returns_416_without_rclone_cat(self) -> None:
         rclone = self._remote_media_rclone()
@@ -389,10 +384,7 @@ class StreamingHttpTests(AppTestCase):
         finally:
             raised.exception.close()
         self.assertFalse(any(call["args"][0] == "cat" for call in rclone.calls))
-        self.assertTrue(any(
-            call["args"] == ("lsjson", "--stat", "--no-modtime", "--no-mimetype", "--", "dropbox:movie.mp4")
-            for call in rclone.calls
-        ))
+        self.assertFalse(any("--stat" in call["args"] for call in rclone.calls))
 
     def test_tagged_remote_file_range_uses_session_metadata_without_restat(self) -> None:
         rclone = self._remote_media_rclone()
