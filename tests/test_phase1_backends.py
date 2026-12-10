@@ -379,12 +379,21 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             self.assertEqual(st, HTTPStatus.CONFLICT)
 
     def test_pinned_reads_reject_version_drift_and_preview_and_loopback_urls_carry_pins(self) -> None:
-        app, _, _ = self._build_four_backend_app(
-            local_files={"pic.jpg": b"local-jpg-bytes"},
+        import html as _html
+        import re as _re
+
+        app, rclone, _ = self._build_four_backend_app(
+            local_files={"pic.jpg": b"local-jpg-bytes", "local-fallback.jpg": b"LOCALJPEG!"},
             rclone_responses={
                 "dropbox:": [SimulatedLsjsonResponse(items=[])],
                 "gdrive:": [
+                    # 1st lsjson: /preview warms cache with g1
                     SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
+                    # 2nd lsjson: fetching actual preview download URL (pinned) revalidates live -> g1 matches
+                    SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
+                    # 3rd lsjson: pinned range read revalidates live -> g1 matches
+                    SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
+                    # 4th lsjson: remote mutated externally to g2 while listing cache is STILL warm -> 409 Conflict!
                     SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-02T00:00:00Z", item_id="g2")]),
                 ],
                 "archive:vault": [SimulatedLsjsonResponse(items=[])],
@@ -392,20 +401,47 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             cat_data={"gdrive:pic.jpg": b"0123456789"},
         )
         with TestServer(app) as server:
-            # Preview resolves & pins exact backend + version into its download href
+            # Preview resolves & pins exact backend + version into HTML attributes and actual download/poster URLs
             p_st, _, p_body = _http_request(f"{server.base_url}/preview?backend=gdrive&path=pic.jpg&path_schema=2")
             self.assertEqual(p_st, HTTPStatus.OK)
             html_text = p_body.decode("utf-8")
-            self.assertIn("pinned_backend=gdrive", html_text)
-            self.assertIn("pinned_version=", html_text)
-            self.assertIn("strict=1", html_text)
+            self.assertIn('data-preview-backend="gdrive"', html_text)
+            self.assertIn('data-preview-pinned-backend="gdrive"', html_text)
+            self.assertIn('data-preview-pinned-version="', html_text)
 
-            # Read initial pinned version
+            dl_match = _re.search(r'<a[^>]+class="photo-map-preview-download"[^>]+href="([^"]+)"', html_text)
+            poster_match = _re.search(r'<img[^>]+id="photo-map-preview-poster"[^>]+src="([^"]+)"', html_text)
+            self.assertIsNotNone(dl_match)
+            self.assertIsNotNone(poster_match)
+            assert dl_match is not None and poster_match is not None
+            dl_href = _html.unescape(dl_match.group(1))
+            poster_src = _html.unescape(poster_match.group(1))
+            self.assertIn("backend=gdrive", dl_href)
+            self.assertIn("pinned_backend=gdrive", dl_href)
+            self.assertIn("pinned_version=", dl_href)
+            self.assertIn("strict=1", dl_href)
+
+            # Actually fetch the generated download URL over HTTP -> returns exact gdrive bytes
+            dl_st, dl_hdrs, dl_body = _http_request(f"{server.base_url}{dl_href}")
+            self.assertEqual(dl_st, HTTPStatus.OK)
+            self.assertEqual(dl_body, b"0123456789")
+            self.assertEqual(dl_hdrs.get("x-resolved-backend"), "gdrive")
+
+            # Actually fetch the generated poster URL over HTTP -> fails explicitly with 501 (never hits default dropbox)
+            poster_st, _, _ = _http_request(f"{server.base_url}{poster_src}")
+            self.assertEqual(poster_st, HTTPStatus.NOT_IMPLEMENTED)
+
+            # Read initial pinned version from warm cache (unpinned read does NOT trigger a new lsjson)
+            lsjson_before_unpinned = len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"])
             st1, hdrs1, _ = _http_request(f"{server.base_url}/file?backend=gdrive&path=pic.jpg&path_schema=2")
             self.assertEqual(st1, HTTPStatus.OK)
+            self.assertEqual(
+                len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"]),
+                lsjson_before_unpinned,
+            )
             pinned_ver = hdrs1["x-source-version"]
 
-            # Pinned range read with matching version succeeds
+            # Pinned range read with matching live version succeeds (206)
             st2, _, body2 = _http_request(
                 f"{server.base_url}/file?backend=gdrive&pinned_backend=gdrive&pinned_version={pinned_ver}&path=pic.jpg&path_schema=2",
                 headers={"Range": "bytes=0-3"},
@@ -413,16 +449,31 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             self.assertEqual(st2, HTTPStatus.PARTIAL_CONTENT)
             self.assertEqual(body2, b"0123")
 
-            # Invalidate listing cache so next read sees updated g2 version -> 409 Conflict (no splicing!)
-            assert app.listing_cache is not None
-            from dropbox_browser.read_resolver import listing_cache_key_for_backend
-            gdrive_adapter = app.backend_registry.get("gdrive")
-            app.listing_cache.invalidate(listing_cache_key_for_backend(app.backend_registry, gdrive_adapter, "gdrive:"))
+            # External mutation to g2 while listing cache is STILL warm (NO manual listing_cache.invalidate()!)
+            # Live revalidation detects drift and returns 409 Conflict BEFORE opening rclone cat!
+            cat_count_before_drift = len([c for c in rclone.calls if c["args"][0] == "cat"])
             st3, _, _ = _http_request(
                 f"{server.base_url}/file?backend=gdrive&pinned_backend=gdrive&pinned_version={pinned_ver}&path=pic.jpg&path_schema=2",
                 headers={"Range": "bytes=4-9"},
             )
             self.assertEqual(st3, HTTPStatus.CONFLICT)
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "cat"]), cat_count_before_drift)
+
+            # Preview on local-fallback file pins pinned_backend=local and its actual download URL serves local bytes
+            p_fb_st, _, p_fb_body = _http_request(
+                f"{server.base_url}/preview?backend=gdrive&path=local-fallback.jpg&path_schema=2"
+            )
+            self.assertEqual(p_fb_st, HTTPStatus.OK)
+            fb_html = p_fb_body.decode("utf-8")
+            self.assertIn('data-preview-backend="gdrive"', fb_html)
+            self.assertIn('data-preview-pinned-backend="local"', fb_html)
+            fb_dl_match = _re.search(r'<a[^>]+class="photo-map-preview-download"[^>]+href="([^"]+)"', fb_html)
+            self.assertIsNotNone(fb_dl_match)
+            assert fb_dl_match is not None
+            fb_dl_st, fb_dl_hdrs, fb_dl_body = _http_request(f"{server.base_url}{_html.unescape(fb_dl_match.group(1))}")
+            self.assertEqual(fb_dl_st, HTTPStatus.OK)
+            self.assertEqual(fb_dl_body, b"LOCALJPEG!")
+            self.assertEqual(fb_dl_hdrs.get("x-resolved-backend"), "local")
 
             # Internal FFmpeg loopback URL builder carries pins
             loopback = build_internal_file_url(
@@ -774,3 +825,406 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                     },
                 },
             })
+
+    def test_pinned_live_revalidation_preserves_warm_cache_and_rejects_drift_without_invalidation(self) -> None:
+        app, rclone, _ = self._build_four_backend_app(
+            local_files={},
+            rclone_responses={
+                "dropbox:": [SimulatedLsjsonResponse(items=[])],
+                "gdrive:": [
+                    SimulatedLsjsonResponse(items=[_file("doc.bin", 8, mod_time="2024-01-01T00:00:00Z", item_id="v1")]),
+                    SimulatedLsjsonResponse(items=[_file("doc.bin", 8, mod_time="2024-01-02T00:00:00Z", item_id="v2")]),
+                ],
+                "archive:vault": [SimulatedLsjsonResponse(items=[])],
+            },
+            cat_data={"gdrive:doc.bin": b"12345678"},
+        )
+        with TestServer(app) as server:
+            # 1st unpinned read warms listing cache (1 lsjson)
+            st1, h1, b1 = _http_request(f"{server.base_url}/file?backend=gdrive&path=doc.bin&path_schema=2")
+            self.assertEqual(st1, HTTPStatus.OK)
+            self.assertEqual(b1, b"12345678")
+            v1 = h1["x-source-version"]
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"]), 1)
+
+            # 2nd unpinned read hits warm listing cache (still 1 lsjson)
+            st2, _, _ = _http_request(f"{server.base_url}/file?backend=gdrive&path=doc.bin&path_schema=2")
+            self.assertEqual(st2, HTTPStatus.OK)
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"]), 1)
+
+            # Pinned read bypasses warm cache (publish_cache=False), detects external v2 mutation -> 409 before cat
+            cats_before = len([c for c in rclone.calls if c["args"][0] == "cat"])
+            st3, _, _ = _http_request(
+                f"{server.base_url}/file?backend=gdrive&pinned_backend=gdrive&pinned_version={v1}&path=doc.bin&path_schema=2"
+            )
+            self.assertEqual(st3, HTTPStatus.CONFLICT)
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "cat"]), cats_before)
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"]), 2)
+
+            # Subsequent unpinned read still hits warm cache without a 3rd lsjson
+            st4, _, _ = _http_request(f"{server.base_url}/file?backend=gdrive&path=doc.bin&path_schema=2")
+            self.assertEqual(st4, HTTPStatus.OK)
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"]), 2)
+
+    def test_explicit_backend_source_remote_strictness_nested_fallback_pin_and_missing_local_root(self) -> None:
+        app, _, _ = self._build_four_backend_app(
+            local_files={
+                "local-only.txt": b"LOCAL-ONLY",
+                "nested/Album_ Live/track.txt": b"WRONG-NESTED-ALBUM",
+                "nested/SafeDir/ok.txt": b"SAFE-LOCAL-OK",
+            },
+            rclone_responses={
+                "dropbox:": [SimulatedLsjsonResponse(items=[])],
+                "gdrive:": [SimulatedLsjsonResponse(items=[remote_dir_item("nested")])],
+                "gdrive:nested": [
+                    SimulatedLsjsonResponse(
+                        items=[remote_dir_item("Album: Live"), remote_dir_item("Album_ Live"), remote_dir_item("SafeDir")]
+                    )
+                ],
+                "gdrive:nested/Album: Live": [SimulatedLsjsonResponse(items=[])],
+                "gdrive:nested/SafeDir": [SimulatedLsjsonResponse(items=[])],
+                "archive:vault": [SimulatedLsjsonResponse(items=[])],
+            },
+            cat_data={},
+        )
+        with TestServer(app) as server:
+            # Explicit backend + source=remote must NEVER fall back to local
+            st_strict, _, _ = _http_request(
+                f"{server.base_url}/file?backend=gdrive&source=remote&path=local-only.txt&path_schema=2"
+            )
+            self.assertEqual(st_strict, HTTPStatus.NOT_FOUND)
+
+            # Conflicting source=local or source=remote on fallback pin -> 400
+            st_bad_local, _, _ = _http_request(
+                f"{server.base_url}/file?backend=gdrive&pinned_backend=local&source=local&path=local-only.txt&path_schema=2"
+            )
+            self.assertEqual(st_bad_local, HTTPStatus.BAD_REQUEST)
+            st_bad_remote, _, _ = _http_request(
+                f"{server.base_url}/file?backend=gdrive&pinned_backend=local&source=remote&path=local-only.txt&path_schema=2"
+            )
+            self.assertEqual(st_bad_remote, HTTPStatus.BAD_REQUEST)
+
+            # Fallback pin on nested path enforces exact-first sibling reservation (rejects Album_ Live collision)
+            st_nested_reserved, _, _ = _http_request(
+                f"{server.base_url}/file?backend=gdrive&pinned_backend=local&path=nested/Album:%20Live/track.txt&path_schema=2"
+            )
+            self.assertEqual(st_nested_reserved, HTTPStatus.BAD_REQUEST)
+
+            # Fallback pin on non-reserved nested local file succeeds
+            st_nested_ok, hdrs_ok, body_ok = _http_request(
+                f"{server.base_url}/file?backend=gdrive&pinned_backend=local&path=nested/SafeDir/ok.txt&path_schema=2"
+            )
+            self.assertEqual(st_nested_ok, HTTPStatus.OK)
+            self.assertEqual(body_ok, b"SAFE-LOCAL-OK")
+            self.assertEqual(hdrs_ok.get("x-resolved-backend"), "local")
+
+        # Legacy ?source=local when local_root is None fails closed (400), never silently falls through to remote
+        rc_only = SimulatedRclone(
+            {"dropbox:": [SimulatedLsjsonResponse(items=[_file("a.txt", 3)])]},
+            cat_data={"dropbox:a.txt": b"REM"},
+        )
+        app_no_local = DropboxBrowser(rc_only, "dropbox:", None, listing_cache=ListingCacheManager(60))
+        with TestServer(app_no_local) as server:
+            st_no_local, _, _ = _http_request(f"{server.base_url}/file?path=a.txt&source=local&path_schema=2")
+            self.assertEqual(st_no_local, HTTPStatus.BAD_REQUEST)
+            self.assertEqual(rc_only.calls, [])
+
+    def test_local_default_backend_blocks_legacy_remote_routes_with_zero_rclone_io(self) -> None:
+        local_root = self.create_local_root({"local.txt": b"ONLY-LOCAL", "pic.jpg": b"LOCALJPG"})
+        rclone = SimulatedRclone({})
+        registry = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "local",
+                "Backends": {
+                    "local": {
+                        "Type": "local",
+                        "Root": str(local_root),
+                        "DisplayName": "Local Only",
+                    },
+                },
+            },
+            rclone=rclone,
+        )
+        self.assertTrue(registry.default_backend.is_local)
+        app = DropboxBrowser(
+            rclone,
+            "",
+            local_root,
+            listing_cache=ListingCacheManager(60),
+            backend_registry=registry,
+        )
+        with TestServer(app) as server:
+            # Allowed local/utility routes work
+            st_file, hdrs_file, body_file = _http_request(f"{server.base_url}/file?path=local.txt&path_schema=2")
+            self.assertEqual(st_file, HTTPStatus.OK)
+            self.assertEqual(body_file, b"ONLY-LOCAL")
+            self.assertEqual(hdrs_file.get("x-resolved-backend"), "local")
+
+            st_prev, _, prev_body = _http_request(f"{server.base_url}/preview?path=pic.jpg&path_schema=2")
+            self.assertEqual(st_prev, HTTPStatus.OK)
+            self.assertIn('data-preview-pinned-backend="local"', prev_body.decode("utf-8"))
+
+            st_meta, _, _ = _http_request(f"{server.base_url}/browse/endpoints/backends")
+            self.assertEqual(st_meta, HTTPStatus.OK)
+
+            st_logs, _, _ = _http_request(f"{server.base_url}/logs")
+            self.assertEqual(st_logs, HTTPStatus.OK)
+
+            st_clog, _, _ = _http_request(
+                f"{server.base_url}/client-log",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"subsystem=browse&message=ping",
+            )
+            self.assertEqual(st_clog, HTTPStatus.OK)
+
+            # All legacy remote-backed GET/HEAD/POST routes return 501 with ZERO rclone calls
+            for method, url, data, hdrs in [
+                ("GET", "/", None, None),
+                ("HEAD", "/", None, None),
+                ("GET", "/browse/endpoints/listing?path=&path_schema=2", None, None),
+                ("GET", "/browse/endpoints/search?q=local&path=&path_schema=2", None, None),
+                ("GET", "/folder-info?paths=&path_schema=2", None, None),
+                ("GET", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
+                ("HEAD", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
+                ("GET", "/photo-map/endpoints/cache?path=&path_schema=2", None, None),
+                (
+                    "POST",
+                    "/sync",
+                    b"path=local.txt&path_schema=2&kind=file&direction=local_to_dropbox&enable_write_dropbox=1",
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+                (
+                    "POST",
+                    "/sync-batch-plan",
+                    b"path=&path_schema=2&action=local_to_dropbox_all&enable_write_dropbox=1",
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+                (
+                    "POST",
+                    "/photo-map/endpoints/cache",
+                    json.dumps({"path": "", "entries": []}).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                ),
+                (
+                    "POST",
+                    "/video/endpoints/session",
+                    b"path=clip.mp4&path_schema=2",
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+                (
+                    "POST",
+                    "/refresh-cache",
+                    b"path=&path_schema=2",
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+            ]:
+                st, _, _ = _http_request(f"{server.base_url}{url}", method=method, data=data, headers=hdrs)
+                self.assertEqual(st, HTTPStatus.NOT_IMPLEMENTED, f"{method} {url} should return 501 under local default")
+
+        self.assertEqual(rclone.calls, [])
+
+    def test_locked_default_backend_enforces_readable_and_writable_capabilities_on_legacy_routes(self) -> None:
+        local_root = self.create_local_root({"a.txt": b"LOCAL-A", "pic.jpg": b"LOCALJPG"})
+
+        # Case A: Default dropbox Readable=False -> all legacy GET/HEAD/POST return 403 with zero rclone I/O
+        rclone_a = SimulatedRclone(
+            {"dropbox:": [SimulatedLsjsonResponse(items=[_file("a.txt", 5), _file("pic.jpg", 5)])]},
+            cat_data={"dropbox:a.txt": b"CLOUD"},
+        )
+        reg_a = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root)},
+                    "dropbox": {
+                        "Type": "rclone",
+                        "Root": "dropbox:",
+                        "Capabilities": {"Readable": False, "Writable": True},
+                    },
+                },
+            },
+            rclone=rclone_a,
+        )
+        app_a = DropboxBrowser(rclone_a, "dropbox:", local_root, listing_cache=ListingCacheManager(60), backend_registry=reg_a)
+        with TestServer(app_a) as server:
+            for method, url, data, hdrs in [
+                ("GET", "/", None, None),
+                ("HEAD", "/", None, None),
+                ("GET", "/browse/endpoints/listing?path=&path_schema=2", None, None),
+                ("GET", "/browse/endpoints/search?q=a&path=&path_schema=2", None, None),
+                ("GET", "/folder-info?paths=&path_schema=2", None, None),
+                ("GET", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
+                ("HEAD", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
+                ("GET", "/preview?path=pic.jpg&path_schema=2", None, None),
+                ("GET", "/file?path=a.txt&path_schema=2", None, None),
+                ("HEAD", "/file?path=a.txt&path_schema=2", None, None),
+                ("GET", "/photo-map/endpoints/cache?path=&path_schema=2", None, None),
+                (
+                    "POST",
+                    "/photo-map/endpoints/cache",
+                    json.dumps({"path": "", "entries": []}).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                ),
+                (
+                    "POST",
+                    "/sync",
+                    b"path=a.txt&path_schema=2&kind=file&direction=dropbox_to_local&enable_to_local=1",
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+                (
+                    "POST",
+                    "/sync-batch-plan",
+                    b"path=&path_schema=2&action=dropbox_only_to_local_all&enable_to_local=1",
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+            ]:
+                st, _, _ = _http_request(f"{server.base_url}{url}", method=method, data=data, headers=hdrs)
+                self.assertEqual(st, HTTPStatus.FORBIDDEN, f"{method} {url} should return 403 when default is unreadable")
+        self.assertEqual(rclone_a.calls, [])
+
+        # Case B: Default dropbox Readable=True, Writable=False -> local_to_dropbox sync & batch-plan return 403
+        rclone_b = SimulatedRclone({"dropbox:": [SimulatedLsjsonResponse(items=[_file("a.txt", 5)])]})
+        reg_b = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root)},
+                    "dropbox": {
+                        "Type": "rclone",
+                        "Root": "dropbox:",
+                        "Capabilities": {"Readable": True, "Writable": False},
+                    },
+                },
+            },
+            rclone=rclone_b,
+        )
+        app_b = DropboxBrowser(rclone_b, "dropbox:", local_root, listing_cache=ListingCacheManager(60), backend_registry=reg_b)
+        with TestServer(app_b) as server:
+            st_sync_w, _, _ = _http_request(
+                f"{server.base_url}/sync",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"path=a.txt&path_schema=2&kind=file&direction=local_to_dropbox&enable_write_dropbox=1",
+            )
+            self.assertEqual(st_sync_w, HTTPStatus.FORBIDDEN)
+            st_plan_w, _, _ = _http_request(
+                f"{server.base_url}/sync-batch-plan",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"path=&path_schema=2&action=local_to_dropbox_all&enable_write_dropbox=1",
+            )
+            self.assertEqual(st_plan_w, HTTPStatus.FORBIDDEN)
+
+        # Case C: Local Writable=False -> POST /local-file and dropbox_to_local sync/batch-plan return 403
+        rclone_c = SimulatedRclone({"dropbox:": [SimulatedLsjsonResponse(items=[_file("a.txt", 5)])]})
+        reg_c = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {
+                        "Type": "local",
+                        "Root": str(local_root),
+                        "Capabilities": {"Readable": True, "Writable": False},
+                    },
+                    "dropbox": {
+                        "Type": "rclone",
+                        "Root": "dropbox:",
+                        "Capabilities": {"Readable": True, "Writable": True},
+                    },
+                },
+            },
+            rclone=rclone_c,
+        )
+        app_c = DropboxBrowser(rclone_c, "dropbox:", local_root, listing_cache=ListingCacheManager(60), backend_registry=reg_c)
+        with TestServer(app_c) as server:
+            st_lf, _, _ = _http_request(
+                f"{server.base_url}/local-file?path=blocked.txt&path_schema=2&enable_write_dropbox=1",
+                method="POST",
+                data=b"SHOULD-NOT-WRITE",
+            )
+            self.assertEqual(st_lf, HTTPStatus.FORBIDDEN)
+            self.assertFalse((local_root / "blocked.txt").exists())
+
+            st_dl_sync, _, _ = _http_request(
+                f"{server.base_url}/sync",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"path=a.txt&path_schema=2&kind=file&direction=dropbox_to_local&enable_to_local=1",
+            )
+            self.assertEqual(st_dl_sync, HTTPStatus.FORBIDDEN)
+
+            st_dl_plan, _, _ = _http_request(
+                f"{server.base_url}/sync-batch-plan",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"path=&path_schema=2&action=dropbox_only_to_local_all&enable_to_local=1",
+            )
+            self.assertEqual(st_dl_plan, HTTPStatus.FORBIDDEN)
+
+    def test_preview_poster_and_video_session_enforce_pinned_identity(self) -> None:
+        import html as _html
+        import re as _re
+
+        app, _, _ = self._build_four_backend_app(
+            local_files={"clip.mp4": b"LOCALMP4"},
+            rclone_responses={
+                "dropbox:": [
+                    # 1st lsjson: /preview warms cache with d1
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
+                    # 2nd lsjson: remote mutated to d2 -> pinned video session and poster MUST reject with 409!
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-02T00:00:00Z", item_id="d2")]),
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-02T00:00:00Z", item_id="d2")]),
+                ],
+                "gdrive:": [SimulatedLsjsonResponse(items=[])],
+                "archive:vault": [SimulatedLsjsonResponse(items=[])],
+            },
+            cat_data={"dropbox:clip.mp4": b"0123456789"},
+        )
+        with TestServer(app) as server:
+            # Video preview poster URL carries backend, pinned_backend, pinned_version, and strict=1
+            p_st, _, p_body = _http_request(f"{server.base_url}/preview?backend=dropbox&path=clip.mp4&path_schema=2")
+            self.assertEqual(p_st, HTTPStatus.OK)
+            html_text = p_body.decode("utf-8")
+            poster_match = _re.search(r'<img[^>]+id="photo-map-preview-poster"[^>]+src="([^"]+)"', html_text)
+            self.assertIsNotNone(poster_match)
+            assert poster_match is not None
+            poster_src = _html.unescape(poster_match.group(1))
+            pq = parse_qs(urlparse(poster_src).query)
+            self.assertEqual(pq.get("backend"), ["dropbox"])
+            self.assertEqual(pq.get("pinned_backend"), ["dropbox"])
+            self.assertEqual(pq.get("strict"), ["1"])
+            self.assertTrue(pq.get("pinned_version"))
+            stale_ver = pq["pinned_version"][0]
+
+            # POST /video/endpoints/session with pinned_backend=local -> 501 (never silently serves default remote)
+            st_local_pin, _, _ = _http_request(
+                f"{server.base_url}/video/endpoints/session",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=f"path=clip.mp4&path_schema=2&source=remote&backend=dropbox&pinned_backend=local&pinned_version={stale_ver}".encode("utf-8"),
+            )
+            self.assertEqual(st_local_pin, HTTPStatus.NOT_IMPLEMENTED)
+
+            # POST /video/endpoints/session with drifted pinned_version on default dropbox -> 409 Conflict
+            st_drift_sess, _, _ = _http_request(
+                f"{server.base_url}/video/endpoints/session",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=f"path=clip.mp4&path_schema=2&source=remote&backend=dropbox&pinned_backend=dropbox&pinned_version={stale_ver}".encode("utf-8"),
+            )
+            self.assertEqual(st_drift_sess, HTTPStatus.CONFLICT)
+
+            # Fetching the generated video poster URL after remote drift -> 409 Conflict
+            st_drift_poster, _, _ = _http_request(f"{server.base_url}{poster_src}")
+            self.assertEqual(st_drift_poster, HTTPStatus.CONFLICT)
+
+            # Conflicting backend=dropbox&source=local on thumbnail routes -> 400 Bad Request
+            st_thumb_conflict, _, _ = _http_request(
+                f"{server.base_url}/thumbnail?backend=dropbox&source=local&path=clip.mp4&path_schema=2"
+            )
+            self.assertEqual(st_thumb_conflict, HTTPStatus.BAD_REQUEST)
+            st_vthumb_conflict, _, _ = _http_request(
+                f"{server.base_url}/video/endpoints/thumbnail?backend=dropbox&source=local&path=clip.mp4&path_schema=2"
+            )
+            self.assertEqual(st_vthumb_conflict, HTTPStatus.BAD_REQUEST)

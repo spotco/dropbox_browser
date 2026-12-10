@@ -2,12 +2,11 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: Phase 0a (M0a.1 canonical path and source identity, M0a.2 folder-cache /
-background management consolidation, M0a.3 `services.py` consolidation +
-progressive late-child recursive search, M0a.4 batch sync planning &
-live confirmation consolidation, and M0a.5 full Dropbox/local regression
-checkpoint) is complete on `feature/spotco-cloud-browser`. Live real-Dropbox
-media startup/seek latency and physical iOS audio checks remain NOT-EVALUATED.
+Status: Phase 0a (M0a.1–M0a.5 full Dropbox/local regression checkpoint) and
+Phase 1 (M1 backend registry, multi-backend read transport, pinned live
+revalidation, and registry access/capability governance) are complete on
+`feature/spotco-cloud-browser`. Live real-Dropbox media startup/seek latency
+and physical iOS audio checks remain NOT-EVALUATED.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch

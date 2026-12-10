@@ -8,11 +8,34 @@ function previewUrl(path, source) {
   return '/preview?' + params.toString();
 }
 
-function posterUrl(path, source) {
+function buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion) {
+  var params = new URLSearchParams();
+  params.set('path', path || '');
+  params.set('path_schema', '2');
+  if (backend || pinnedBackend) {
+    if (backend) params.set('backend', backend);
+    if (pinnedBackend) {
+      params.set('pinned_backend', pinnedBackend);
+      params.set('strict', '1');
+    }
+    if (pinnedVersion) params.set('pinned_version', pinnedVersion);
+  } else {
+    params.set('source', source || 'remote');
+  }
+  return params;
+}
+
+function posterUrl(path, source, backend, pinnedBackend, pinnedVersion) {
   var params = new URLSearchParams();
   params.set('path', path || '');
   params.set('source', source || 'remote');
   params.set('path_schema', '2');
+  if (backend) params.set('backend', backend);
+  if (pinnedBackend) {
+    params.set('pinned_backend', pinnedBackend);
+    params.set('strict', '1');
+  }
+  if (pinnedVersion) params.set('pinned_version', pinnedVersion);
   return '/video/endpoints/thumbnail?' + params.toString();
 }
 
@@ -39,7 +62,7 @@ function createPhotoMapPreviewController(options) {
   var overlay = config.overlay || null;
   var standalone = Boolean(config.standalone);
   var els = {};
-  var state = {active: false, path: '', source: 'remote', mediaKind: 'video', sessionId: '', hls: null, pushed: false, generation: 0, previewOpenToken: 0, progressTimer: null, previewContext: null, fallbackAttempted: false};
+  var state = {active: false, path: '', source: 'remote', backend: '', pinnedBackend: '', pinnedVersion: '', mediaKind: 'video', sessionId: '', hls: null, pushed: false, generation: 0, previewOpenToken: 0, progressTimer: null, previewContext: null, fallbackAttempted: false};
   var clientId = createClientId(win);
   var lastFocus = null;
 
@@ -176,10 +199,14 @@ function createPhotoMapPreviewController(options) {
     els.video.muted = true;
     resetMedia();
     try {
+      var sessionFields = {path: state.path, source: state.source || 'remote', client_id: clientId, start_time_seconds: 0};
+      if (state.backend) sessionFields.backend = state.backend;
+      if (state.pinnedBackend) sessionFields.pinned_backend = state.pinnedBackend;
+      if (state.pinnedVersion) sessionFields.pinned_version = state.pinnedVersion;
       var response = await fetchImpl('/video/endpoints/session', {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'},
-        body: encodedForm(Object.assign({path: state.path, source: 'remote', client_id: clientId, start_time_seconds: 0},
+        body: encodedForm(Object.assign(sessionFields,
           startOptions.forceFallback ? {force_video_transcode: 1, force_audio_transcode: 1} : {})),
       });
       if (!response.ok) throw new Error('The compatible video session could not be created.');
@@ -324,7 +351,10 @@ function createPhotoMapPreviewController(options) {
       return false;
     }
     var source = String(item.source || 'remote');
-    if (source !== 'remote') {
+    var backend = String(item.backend || '');
+    var pinnedBackend = String(item.pinnedBackend || '');
+    var pinnedVersion = String(item.pinnedVersion || '');
+    if (source !== 'remote' && !backend && !pinnedBackend) {
       log('preview-open-rejected', {reason: 'unsupported-source', requestedSource: source});
       return false;
     }
@@ -334,7 +364,7 @@ function createPhotoMapPreviewController(options) {
     }
     if (!standalone) ensureOverlay();
     bindElements(overlay || doc.body);
-    state.path = path; state.source = source; state.mediaKind = mediaKind; state.active = true; state.generation += 1; state.previewOpenToken += 1; state.fallbackAttempted = false;
+    state.path = path; state.source = source; state.backend = backend; state.pinnedBackend = pinnedBackend; state.pinnedVersion = pinnedVersion; state.mediaKind = mediaKind; state.active = true; state.generation += 1; state.previewOpenToken += 1; state.fallbackAttempted = false;
     var previewOpenToken = state.previewOpenToken;
     if (!standalone && win.DropboxBrowserPhotoMap &&
         typeof win.DropboxBrowserPhotoMap.capturePreviewContext === 'function') {
@@ -357,10 +387,10 @@ function createPhotoMapPreviewController(options) {
     if (els.close) els.close.setAttribute('aria-label', isVideo ? 'Close video preview' : 'Close photo preview');
     if (els.surface) els.surface.setAttribute('aria-label', isVideo ? 'Video preview' : 'Photo preview');
     if (els.poster) {
-      var mediaQuery = new URLSearchParams({path: path, source: source, path_schema: '2'}).toString();
+      var mediaQuery = buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion).toString();
       var requestedPosterUrl = mediaKind === 'photo'
         ? '/file?' + mediaQuery
-        : String(item.photoMapThumbnailUrl || item.posterUrl || posterUrl(path, source));
+        : String(item.photoMapThumbnailUrl || item.posterUrl || posterUrl(path, source, backend, pinnedBackend, pinnedVersion));
       log('preview-poster-before-assign', Object.assign(posterSnapshot(path, previewOpenToken), {
         posterKind: mediaKind,
         requestedPosterUrl: requestedPosterUrl,
@@ -402,7 +432,7 @@ function createPhotoMapPreviewController(options) {
     if (els.mute) els.mute.hidden = mediaKind !== 'video';
     updateMute();
     if (els.play) { els.play.hidden = mediaKind !== 'video'; if (mediaKind === 'video') els.play.focus(); }
-    if (els.download) els.download.href = '/download?' + new URLSearchParams({path: path, source: source, path_schema: '2'}).toString();
+    if (els.download) els.download.href = '/download?' + buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion).toString();
     setStatus(mediaKind === 'video' ? 'Click Play to prepare compatible playback.' : '');
     if (!standalone && win.history && typeof win.history.pushState === 'function') {
       var canonical = previewUrl(path, source) + '&kind=' + encodeURIComponent(mediaKind);
@@ -424,7 +454,15 @@ function createPhotoMapPreviewController(options) {
       els.mute && els.mute.addEventListener('click', function () { els.video.muted = !els.video.muted; updateMute(); log('preview-video-mute-toggle', {muted: !!els.video.muted}); });
       els.video && els.video.addEventListener('volumechange', updateMute);
       var body = doc.body;
-      if (body && body.dataset.previewPath) open({path: body.dataset.previewPath, source: body.dataset.previewSource || 'remote', mediaKind: body.dataset.previewKind || 'video', display_name: body.dataset.previewPath.split('/').pop()});
+      if (body && body.dataset.previewPath) open({
+        path: body.dataset.previewPath,
+        source: body.dataset.previewSource || 'remote',
+        backend: body.dataset.previewBackend || '',
+        pinnedBackend: body.dataset.previewPinnedBackend || '',
+        pinnedVersion: body.dataset.previewPinnedVersion || '',
+        mediaKind: body.dataset.previewKind || 'video',
+        display_name: body.dataset.previewPath.split('/').pop(),
+      });
     } else {
       ensureOverlay(); bindElements(overlay);
       els.play.addEventListener('click', start);

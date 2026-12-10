@@ -483,21 +483,28 @@ def preview_html(
     query = urlencode({"path": rel_path, "source": source, "path_schema": 2})
     poster_query = urlencode({"path": rel_path, "source": source, "path_schema": 2})
     poster_endpoint = "/thumbnail?" if media_kind == "photo" else "/video/endpoints/thumbnail?"
-    if backend_id:
-        query_params: dict[str, Any] = {"path": rel_path, "backend": backend_id, "path_schema": 2}
+    if backend_id or pinned_backend_id:
+        query_params: dict[str, Any] = {"path": rel_path, "path_schema": 2}
+        if backend_id:
+            query_params["backend"] = backend_id
         if pinned_backend_id:
             query_params["pinned_backend"] = pinned_backend_id
             query_params["strict"] = "1"
         if pinned_version:
             query_params["pinned_version"] = pinned_version
         query = urlencode(query_params)
-        poster_query = urlencode({"path": rel_path, "backend": backend_id, "source": source, "path_schema": 2})
+        poster_params: dict[str, Any] = dict(query_params)
+        poster_params["source"] = source
+        poster_query = urlencode(poster_params)
     return _render_template(
         "preview.html",
         title=html.escape(title),
         path_attr=html.escape(rel_path, quote=True),
         source_attr=html.escape(source, quote=True),
         kind_attr=html.escape(media_kind, quote=True),
+        backend_attr=html.escape(backend_id or "", quote=True),
+        pinned_backend_attr=html.escape(pinned_backend_id or "", quote=True),
+        pinned_version_attr=html.escape(pinned_version or "", quote=True),
         download_href=html.escape("/download?" + query, quote=True),
         poster_href=html.escape(poster_endpoint + poster_query, quote=True),
     )

@@ -373,18 +373,23 @@ def main() -> int:
     effective_remote = (
         backend_registry.default_backend.root
         if not backend_registry.default_backend.is_local
-        else args.remote
+        else ""
     )
     listing_cache = ListingCacheManager(ttl_seconds=float(app_config["ListingCacheTTLSeconds"]))
-    folder_cache = FolderCacheManager(
-        rclone,
-        workers=int(app_config["FolderCacheWorkers"]),
-        ttl_seconds=float(app_config["FolderCacheTTLSeconds"]),
-        listing_cache=listing_cache,
-        local_root=effective_local_root,
-        remote=effective_remote,
+    folder_cache = (
+        FolderCacheManager(
+            rclone,
+            workers=int(app_config["FolderCacheWorkers"]),
+            ttl_seconds=float(app_config["FolderCacheTTLSeconds"]),
+            listing_cache=listing_cache,
+            local_root=effective_local_root,
+            remote=effective_remote,
+        )
+        if effective_remote
+        else None
     )
-    rclone.progress_fn = folder_cache.current_progress
+    if folder_cache is not None:
+        rclone.progress_fn = folder_cache.current_progress
     app = DropboxBrowser(
         rclone,
         effective_remote,

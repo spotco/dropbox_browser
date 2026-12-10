@@ -161,6 +161,8 @@ def _resolve_rclone_file(
     rel_path: str,
     *,
     requested_backend_id: str,
+    bypass_cache: bool = False,
+    publish_cache: bool = True,
 ) -> ResolvedReadSource:
     if not rel_path:
         raise MissingPathError("Remote file not found.")
@@ -171,7 +173,13 @@ def _resolve_rclone_file(
     siblings: dict[str, list[dict[str, Any]]] = {}
     for index, name in enumerate(segments):
         try:
-            items = _fresh_backend_directory_listing(app, adapter, parent)
+            items = _fresh_backend_directory_listing(
+                app,
+                adapter,
+                parent,
+                bypass_cache=bypass_cache,
+                publish_cache=publish_cache,
+            )
         except BrowserError as exc:
             if parent or not is_directory_not_found_message(exc.message):
                 raise
@@ -342,8 +350,11 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
     """Resolve one explicit immutable ``ReadRequestContext`` to a concrete source."""
     registry: BackendRegistry = app.backend_registry
 
+    revalidate_live = ctx.pinned_version is not None
+
     if ctx.pinned_backend_id is not None:
         pinned_adapter = registry.get(ctx.pinned_backend_id)
+        requested_adapter: BaseBackendAdapter | None = None
         if ctx.requested_backend_id is not None:
             requested_adapter = registry.get(ctx.requested_backend_id)
             requested_id = requested_adapter.backend_id
@@ -361,15 +372,21 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                     )
         else:
             requested_id = pinned_adapter.backend_id
-        if ctx.legacy_source == "local" and not pinned_adapter.is_local:
+        if ctx.legacy_source == "local" and (
+            not pinned_adapter.is_local
+            or (requested_adapter is not None and not requested_adapter.is_local)
+        ):
             raise BrowserError(
                 HTTPStatus.BAD_REQUEST,
-                f"Conflicting parameters: source='local' cannot be combined with non-local pinned backend {pinned_adapter.backend_id!r}.",
+                f"Conflicting parameters: source='local' cannot be combined with non-local backend {requested_id!r}.",
             )
-        if ctx.legacy_source == "remote" and pinned_adapter.is_local:
+        if ctx.legacy_source == "remote" and (
+            pinned_adapter.is_local
+            or (requested_adapter is not None and requested_adapter.is_local)
+        ):
             raise BrowserError(
                 HTTPStatus.BAD_REQUEST,
-                f"Conflicting parameters: source='remote' cannot be combined with local pinned backend {pinned_adapter.backend_id!r}.",
+                f"Conflicting parameters: source='remote' cannot be combined with local backend {pinned_adapter.backend_id!r}.",
             )
         if not pinned_adapter.capabilities.readable:
             raise BrowserError(
@@ -377,13 +394,19 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 f"Backend {pinned_adapter.backend_id!r} is not readable.",
             )
         if isinstance(pinned_adapter, LocalBackendAdapter):
+            fallback_primary = (
+                requested_adapter
+                if isinstance(requested_adapter, RcloneBackendAdapter)
+                else None
+            )
             resolved = _resolve_local_file(
                 app,
                 pinned_adapter,
                 ctx.rel_path,
                 requested_backend_id=requested_id,
                 fallback_used=(requested_id != pinned_adapter.backend_id),
-                use_legacy_remote_reservation=(ctx.legacy_source == "local"),
+                use_legacy_remote_reservation=(ctx.legacy_source == "local" and fallback_primary is None),
+                primary_rclone_adapter=fallback_primary,
             )
         elif isinstance(pinned_adapter, RcloneBackendAdapter):
             resolved = _resolve_rclone_file(
@@ -391,6 +414,8 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 pinned_adapter,
                 ctx.rel_path,
                 requested_backend_id=requested_id,
+                bypass_cache=revalidate_live,
+                publish_cache=not revalidate_live,
             )
         else:
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported backend adapter: {pinned_adapter.backend_id!r}.")
@@ -413,7 +438,11 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 HTTPStatus.BAD_REQUEST,
                 f"Conflicting parameters: source='remote' cannot be combined with local backend {primary_adapter.backend_id!r}.",
             )
-        effective_strict = bool(ctx.strict_source) or (ctx.pinned_version is not None)
+        effective_strict = (
+            bool(ctx.strict_source)
+            or (ctx.legacy_source == "remote")
+            or (ctx.pinned_version is not None)
+        )
     elif ctx.legacy_source == "local":
         local_adapter = registry.local_backend
         if local_adapter is None:
@@ -447,6 +476,8 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 primary_adapter,
                 ctx.rel_path,
                 requested_backend_id=primary_adapter.backend_id,
+                bypass_cache=revalidate_live,
+                publish_cache=not revalidate_live,
             )
         except (AmbiguousPathError, UnsupportedPathError):
             raise

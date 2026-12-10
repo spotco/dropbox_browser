@@ -266,6 +266,88 @@ class RequestHandler(BaseHTTPRequestHandler):
                 f"{operation} is not yet supported for backend {backend_id!r}.",
             )
 
+    def _enforce_legacy_route_backend_access(
+        self,
+        params: dict[str, list[str]],
+        *,
+        operation: str,
+        require_writable: bool = False,
+        local_write_only: bool = False,
+    ) -> None:
+        backend_id = self._parse_single_backend_param(params, "backend")
+        if local_write_only:
+            if backend_id is not None:
+                adapter = self.app.backend_registry.get(backend_id)
+                if not adapter.is_local:
+                    raise BrowserError(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        f"{operation} is not yet supported for backend {backend_id!r}.",
+                    )
+            local_adapter = self.app.backend_registry.local_backend
+            if local_adapter is not None and not local_adapter.capabilities.writable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {local_adapter.backend_id!r} does not allow writes.",
+                )
+            return
+
+        default_adapter = self.app.backend_registry.default_backend
+        if backend_id is not None:
+            adapter = self.app.backend_registry.get(backend_id)
+            if backend_id != default_adapter.backend_id or adapter.is_local:
+                raise BrowserError(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    f"{operation} is not yet supported for backend {backend_id!r}.",
+                )
+        else:
+            adapter = default_adapter
+            if adapter.is_local:
+                raise BrowserError(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    f"{operation} requires a remote default backend; active default backend is {adapter.backend_id!r}.",
+                )
+        if not adapter.capabilities.readable:
+            raise BrowserError(
+                HTTPStatus.FORBIDDEN,
+                f"Backend {adapter.backend_id!r} is not readable.",
+            )
+        if require_writable and not adapter.capabilities.writable:
+            raise BrowserError(
+                HTTPStatus.FORBIDDEN,
+                f"Backend {adapter.backend_id!r} does not allow writes.",
+            )
+
+    def _enforce_sync_direction_capabilities(self, *, to_remote: bool) -> None:
+        default_adapter = self.app.backend_registry.default_backend
+        local_adapter = self.app.backend_registry.local_backend
+        if default_adapter.is_local:
+            raise BrowserError(
+                HTTPStatus.NOT_IMPLEMENTED,
+                f"Sync requires a remote default backend; active default backend is {default_adapter.backend_id!r}.",
+            )
+        if to_remote:
+            if not default_adapter.capabilities.writable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {default_adapter.backend_id!r} does not allow writes.",
+                )
+            if local_adapter is not None and not local_adapter.capabilities.readable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {local_adapter.backend_id!r} is not readable.",
+                )
+        else:
+            if not default_adapter.capabilities.readable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {default_adapter.backend_id!r} is not readable.",
+                )
+            if local_adapter is not None and not local_adapter.capabilities.writable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {local_adapter.backend_id!r} does not allow writes.",
+                )
+
     def serve_backends_endpoint(self) -> None:
         self._send_json(HTTPStatus.OK, self.app.public_backend_metadata())
 
@@ -282,11 +364,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/preview":
                 self.render_preview(parsed.query)
             else:
-                if parsed.query:
-                    self._reject_unsupported_nondefault_backend(
-                        parse_qs(parsed.query, keep_blank_values=True),
-                        operation=parsed.path,
-                    )
+                query_params = parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
+                if parsed.path in {"/logs", "/sync-status"} or parsed.path.startswith(ASSET_ROUTE_PREFIX):
+                    if query_params:
+                        self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
+                else:
+                    self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
                 if parsed.path == "/":
                     self.render_index(parsed.query)
                 elif parsed.path == "/browse/endpoints/listing":
@@ -327,11 +410,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/preview":
                 self.render_preview(parsed.query, head_only=True)
             else:
-                if parsed.query:
-                    self._reject_unsupported_nondefault_backend(
-                        parse_qs(parsed.query, keep_blank_values=True),
-                        operation=parsed.path,
-                    )
+                query_params = parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
+                if parsed.path.startswith(ASSET_ROUTE_PREFIX):
+                    if query_params:
+                        self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
+                else:
+                    self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
                 if parsed.path == "/":
                     self.render_index(parsed.query, head_only=True)
                 elif parsed.path == "/thumbnail":
@@ -347,15 +431,52 @@ class RequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), head_only=True)
 
+    def _drain_unread_request_body(self, max_bytes: int = 65536) -> None:
+        if getattr(self, "_request_body_consumed", False):
+            return
+        raw_length = self.headers.get("Content-Length")
+        if not raw_length:
+            return
+        try:
+            length = int(raw_length)
+        except ValueError:
+            return
+        if 0 < length <= max_bytes:
+            prev_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(0.05)
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read1(remaining) if hasattr(self.rfile, "read1") else self.rfile.read(remaining)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    self.connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
+            self._request_body_consumed = True
+
     def do_POST(self) -> None:
+        self._request_body_consumed = False
         try:
             self._enforce_localhost_only_access()
             parsed = urlparse(self.path)
-            if parsed.query:
-                self._reject_unsupported_nondefault_backend(
-                    parse_qs(parsed.query, keep_blank_values=True),
+            query_params = parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
+            if parsed.path == "/client-log":
+                if query_params:
+                    self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
+            elif parsed.path == "/local-file":
+                self._enforce_legacy_route_backend_access(
+                    query_params,
                     operation=parsed.path,
+                    local_write_only=True,
                 )
+            else:
+                self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
             if parsed.path == "/sync":
                 self.handle_sync()
             elif parsed.path == "/local-file":
@@ -377,8 +498,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             else:
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         except BrowserError as exc:
+            self._drain_unread_request_body()
             self.render_error(exc.status, exc.message)
         except Exception as exc:
+            self._drain_unread_request_body()
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
     def _redirect_canonical_page(self, route: str, params: dict[str, list[str]], **paths: str) -> bool:
@@ -504,8 +627,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw_source = self._parse_single_optional_param(params, "source")
         if raw_source is not None and raw_source not in {"remote", "local"}:
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {raw_source!r}.")
-        source = raw_source if raw_source is not None else "remote"
-        if backend_id is None and pinned_backend_id is None and source != "remote":
+        default_backend = self.app.backend_registry.default_backend
+        source = raw_source if raw_source is not None else ("local" if default_backend.is_local else "remote")
+        if backend_id is None and pinned_backend_id is None and not default_backend.is_local and source != "remote":
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video previews are supported.")
         if self._redirect_canonical_page("/preview", params, path=rel_path):
             return
@@ -517,7 +641,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         resolved_pinned_backend: str | None = pinned_backend_id
         resolved_pinned_version: str | None = pinned_version
         effective_source = source
-        if backend_id is not None or pinned_backend_id is not None:
+        if backend_id is not None or pinned_backend_id is not None or default_backend.is_local:
             ctx = ReadRequestContext(
                 rel_path=rel_path,
                 requested_backend_id=backend_id,
@@ -530,6 +654,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             resolved_pinned_backend = resolved.resolved_backend_id
             resolved_pinned_version = resolved.source_version
             effective_source = "local" if resolved.is_local else "remote"
+        elif not default_backend.capabilities.readable:
+            raise BrowserError(
+                HTTPStatus.FORBIDDEN,
+                f"Backend {default_backend.backend_id!r} is not readable.",
+            )
         self.send_html(
             HTTPStatus.OK,
             preview_html(
@@ -669,20 +798,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 else self.app.rclone
             )
         else:
-            # Legacy ?source=local when no local_root is configured historically
-            # fell through to remote only when source != "local" or local_root was None.
-            # Preserve legacy behavior when no backend/pinned_backend was provided.
-            if (
-                backend_id is None
-                and pinned_backend_id is None
-                and legacy_source == "local"
-                and not self.app.local_root
-            ):
-                legacy_source = "remote"
             ctx = ReadRequestContext(
                 rel_path=rel_path,
                 requested_backend_id=backend_id,
-                legacy_source=legacy_source if (backend_id is None and pinned_backend_id is None) else raw_source,
+                legacy_source=raw_source,  # type: ignore[arg-type]
                 strict_source=strict_source,
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
@@ -884,10 +1003,88 @@ class RequestHandler(BaseHTTPRequestHandler):
                 ahead_seconds=stream_stats.last_ahead_seconds,
             )
 
+    def _validate_legacy_pin_params(
+        self,
+        params: dict[str, list[str]],
+        *,
+        rel_path: str,
+        source: str,
+        operation: str,
+        allow_local_pin: bool = False,
+    ) -> tuple[str | None, str | None, str | None]:
+        if source not in {"remote", "local"}:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {source!r}.")
+        backend_id = self._parse_single_backend_param(params, "backend")
+        pinned_backend_id = self._parse_single_backend_param(params, "pinned_backend")
+        raw_pinned_ver = self._parse_single_optional_param(params, "pinned_version")
+        pinned_version = (raw_pinned_ver or "").strip() or None
+        default_id = self.app.backend_registry.default_backend_id
+        if backend_id is not None and pinned_backend_id is None:
+            backend_adapter = self.app.backend_registry.get(backend_id)
+            if source == "local" and not backend_adapter.is_local:
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"Conflicting parameters: source='local' cannot be combined with non-local backend {backend_id!r}.",
+                )
+            if source == "remote" and backend_adapter.is_local:
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"Conflicting parameters: source='remote' cannot be combined with local backend {backend_id!r}.",
+                )
+        if pinned_backend_id is not None:
+            pinned_adapter = self.app.backend_registry.get(pinned_backend_id)
+            if pinned_adapter.is_local:
+                if not allow_local_pin or source != "local":
+                    raise BrowserError(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        f"{operation} is not yet supported for pinned backend {pinned_backend_id!r}.",
+                    )
+            elif pinned_backend_id != default_id:
+                raise BrowserError(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    f"{operation} is not yet supported for pinned backend {pinned_backend_id!r}.",
+                )
+            elif source == "local":
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"Conflicting parameters: source='local' cannot be combined with non-local pinned backend {pinned_backend_id!r}.",
+                )
+        if pinned_version is not None:
+            effective_pinned_backend = pinned_backend_id
+            if effective_pinned_backend is None:
+                if source == "local" and self.app.backend_registry.local_backend is not None:
+                    effective_pinned_backend = self.app.backend_registry.local_backend.backend_id
+                else:
+                    effective_pinned_backend = default_id
+            ctx = ReadRequestContext(
+                rel_path=rel_path,
+                requested_backend_id=backend_id,
+                legacy_source=None if (backend_id is not None or pinned_backend_id is not None) else source,  # type: ignore[arg-type]
+                strict_source=True,
+                pinned_backend_id=effective_pinned_backend,
+                pinned_version=pinned_version,
+            )
+            self.app.resolve_read_source(ctx)
+        return backend_id, pinned_backend_id, pinned_version
+
     def serve_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
         rel_path = http_path_param(params, remote=self.app.remote)
         source = params.get("source", ["remote"])[0]
+        if source == "local":
+            local_adapter = self.app.backend_registry.local_backend
+            if local_adapter is not None and not local_adapter.capabilities.readable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {local_adapter.backend_id!r} is not readable.",
+                )
+        self._validate_legacy_pin_params(
+            params,
+            rel_path=rel_path,
+            source=source,
+            operation="/thumbnail",
+            allow_local_pin=True,
+        )
         service = self.app.thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail service is unavailable.")
@@ -920,6 +1117,20 @@ class RequestHandler(BaseHTTPRequestHandler):
         params = parse_qs(query, keep_blank_values=True)
         rel_path = http_path_param(params, remote=self.app.remote)
         source = params.get("source", ["remote"])[0]
+        if source == "local":
+            local_adapter = self.app.backend_registry.local_backend
+            if local_adapter is not None and not local_adapter.capabilities.readable:
+                raise BrowserError(
+                    HTTPStatus.FORBIDDEN,
+                    f"Backend {local_adapter.backend_id!r} is not readable.",
+                )
+        backend_id, pinned_backend_id, pinned_version = self._validate_legacy_pin_params(
+            params,
+            rel_path=rel_path,
+            source=source,
+            operation="/video/endpoints/thumbnail",
+            allow_local_pin=True,
+        )
         service = self.app.video_thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Video thumbnail service is unavailable.")
@@ -928,11 +1139,21 @@ class RequestHandler(BaseHTTPRequestHandler):
         descriptor = service.descriptor_for_path(rel_path, source)
         input_url = None
         if source == "remote":
-            input_url = self._internal_http_base_url() + "/file?" + urlencode({
+            input_params: dict[str, object] = {
                 "path": rel_path,
-                "source": "remote",
                 "path_schema": PATH_SCHEMA_CANONICAL,
-            })
+            }
+            if backend_id or pinned_backend_id or pinned_version:
+                if backend_id:
+                    input_params["backend"] = backend_id
+                if pinned_backend_id:
+                    input_params["pinned_backend"] = pinned_backend_id
+                    input_params["strict"] = "1"
+                if pinned_version:
+                    input_params["pinned_version"] = pinned_version
+            else:
+                input_params["source"] = "remote"
+            input_url = self._internal_http_base_url() + "/file?" + urlencode(input_params)
         result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         self._send_video_thumbnail_result(result, head_only=head_only)
 
@@ -1847,10 +2068,17 @@ class RequestHandler(BaseHTTPRequestHandler):
             endpoint = path.removeprefix(VIDEO_ENDPOINT_PREFIX)
             params = self._read_form()
             if endpoint == "session":
+                rel_path = http_path_param(params, remote=self.app.remote)
                 source = params.get("source", ["remote"])[0]
+                self._validate_legacy_pin_params(
+                    params,
+                    rel_path=rel_path,
+                    source=source,
+                    operation="/video/endpoints/session",
+                    allow_local_pin=False,
+                )
                 if source != "remote":
                     raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video compatibility playback is supported.")
-                rel_path = http_path_param(params, remote=self.app.remote)
                 client_id = params.get("client_id", [""])[0].strip()[:128]
                 resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
                 audio_stream_index_raw = params.get("audio_stream_index", [""])[0].strip()
@@ -1940,7 +2168,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_client_log(self) -> None:
-        params = self._read_form()
+        params = self._read_form(allow_local_default=True)
         details_raw = params.get("details", ["{}"])[0]
         try:
             details = _json.loads(details_raw) if details_raw else {}
@@ -1987,12 +2215,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raw_backend = payload["backend"]
             if not isinstance(raw_backend, str):
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Backend ID must be a string.")
-            adapter = self.app.backend_registry.get(raw_backend)
-            if adapter.backend_id != self.app.backend_registry.default_backend_id or adapter.is_local:
-                raise BrowserError(
-                    HTTPStatus.NOT_IMPLEMENTED,
-                    f"{path} is not yet supported for backend {adapter.backend_id!r}.",
-                )
+            self._enforce_legacy_route_backend_access({"backend": [raw_backend]}, operation=path)
         entries = payload.get("entries")
         raw_path = payload.get("path", "")
         if not isinstance(raw_path, str):
@@ -2020,6 +2243,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if length < 0 or length > PHOTO_MAP_MAX_JSON_BODY_BYTES:
             raise BrowserError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Photo Map JSON request is too large.")
         raw = self.rfile.read(length)
+        self._request_body_consumed = True
         try:
             return _json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, _json.JSONDecodeError) as exc:
@@ -2092,6 +2316,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if length < 0 or length > LOCAL_FILE_MAX_BODY_BYTES:
             raise BrowserError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Local file request is too large.")
         data = self.rfile.read(length)
+        self._request_body_consumed = True
         if len(data) != length:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Local file request ended before Content-Length.")
         try:
@@ -2114,9 +2339,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         if kind != "file":
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Sync is only supported for files.")
         if direction == "local_to_dropbox":
+            self._enforce_sync_direction_capabilities(to_remote=True)
             if params.get("enable_write_dropbox", [""])[0] != "1":
                 raise BrowserError(HTTPStatus.FORBIDDEN, "Enable write to Dropbox before starting a copy.")
         elif direction == "dropbox_to_local":
+            self._enforce_sync_direction_capabilities(to_remote=False)
             if params.get("enable_to_local", [""])[0] != "1":
                 raise BrowserError(HTTPStatus.FORBIDDEN, "Enable to local before starting a copy.")
         else:
@@ -2136,17 +2363,25 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_form(self) -> dict[str, list[str]]:
+    def _read_form(self, *, allow_local_default: bool = False) -> dict[str, list[str]]:
         length = int(self.headers.get("Content-Length") or "0")
-        params = parse_qs(self.rfile.read(length).decode("utf-8") if length > 0 else "", keep_blank_values=True)
-        self._reject_unsupported_nondefault_backend(params, operation=urlparse(self.path).path)
+        raw = self.rfile.read(length) if length > 0 else b""
+        self._request_body_consumed = True
+        params = parse_qs(raw.decode("utf-8") if raw else "", keep_blank_values=True)
+        op = urlparse(self.path).path
+        if allow_local_default:
+            self._reject_unsupported_nondefault_backend(params, operation=op)
+        else:
+            self._enforce_legacy_route_backend_access(params, operation=op)
         return params
 
     def _validate_batch_gate(self, action: str, params: dict[str, list[str]]) -> None:
         if action == "local_to_dropbox_all":
+            self._enforce_sync_direction_capabilities(to_remote=True)
             if params.get("enable_write_dropbox", [""])[0] != "1":
                 raise BrowserError(HTTPStatus.FORBIDDEN, "Enable sync to Dropbox before starting a batch copy.")
         elif action == "dropbox_only_to_local_all":
+            self._enforce_sync_direction_capabilities(to_remote=False)
             if params.get("enable_to_local", [""])[0] != "1":
                 raise BrowserError(HTTPStatus.FORBIDDEN, "Enable sync to local before starting a batch copy.")
         else:
