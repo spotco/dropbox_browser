@@ -6,7 +6,7 @@ import unittest
 
 
 GROUPS: dict[str, list[str]] = {
-    "web": ["tests.test_web_ui", "tests.test_canonical_path_runtime"],
+    "web": ["tests.test_web_ui", "tests.test_canonical_path_runtime", "tests.test_m0a3_services_search"],
     "ui": ["tests.test_web_ui"],
     "javascript": ["tests.test_web_ui"],
     "music": ["tests.test_music_endpoints", "tests.test_media_library"],
@@ -18,17 +18,17 @@ GROUPS: dict[str, list[str]] = {
     "sync": ["tests.test_sync_routes", "tests.test_syncjobs", "tests.test_m0_coverage_baseline", "tests.test_canonical_paths", "tests.test_canonical_path_runtime"],
     "sync-routes": ["tests.test_sync_routes"],
     "sync-jobs": ["tests.test_syncjobs"],
-    "background": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle"],
-    "background-file-info": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle"],
-    "folder-info": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle"],
-    "foldercache": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle"],
+    "background": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle", "tests.test_m0a3_services_search"],
+    "background-file-info": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle", "tests.test_m0a3_services_search"],
+    "folder-info": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle", "tests.test_m0a3_services_search"],
+    "foldercache": ["tests.test_folder_info_workers", "tests.test_m0_coverage_baseline", "tests.test_m0a2_identity", "tests.test_m0a2_lifecycle", "tests.test_m0a3_services_search"],
     "foldercache-compute": ["tests.test_foldercache_compute"],
     "foldercache-records": ["tests.test_foldercache_records"],
     "foldercache-state": ["tests.test_foldercache_state"],
     "diff": ["tests.test_folderdiff", "tests.test_diff_status", "tests.test_canonical_paths"],
     "folderdiff": ["tests.test_folderdiff"],
     "status": ["tests.test_diff_status"],
-    "cache": ["tests.test_cache_invalidation"],
+    "cache": ["tests.test_cache_invalidation", "tests.test_m0a3_services_search"],
     "photo-map": [
         "tests.test_photo_map_cache",
         "tests.test_photo_map_web",

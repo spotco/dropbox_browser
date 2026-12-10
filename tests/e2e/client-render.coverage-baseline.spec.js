@@ -80,20 +80,27 @@ test("rapid A to B to A navigation keeps one child scan, a second client, and a 
     await expect(row(page, "alpha/nested").locator(".col-size")).toContainText("4 B");
     expect((await callsFor(request, "dropbox:alpha/nested")).length).toBe(1);
 
-    // The original session stays open across navigation. It scans the cache
-    // once. On 2026-12-01 that scan finished before the held child listing
-    // was released, so the same session_id reached a terminal poll without
-    // deep.txt. A second session is not started. Seeing the late file is a
-    // search-session defect, recorded in the baseline report.
+    // The original session stays open across navigation and progressively
+    // consumes the held child listing once released, delivering deep.txt
+    // without starting a second session or duplicating results.
+    const collectedPaths = (searchPayload.results || []).map((item) => item.path);
+    let finalStatus = searchPayload.status;
     await expect.poll(async () => {
       const followUp = await request.get(
         `${baseURL}/browse/endpoints/search?session=1&session_id=${encodeURIComponent(sessionId)}`,
       );
       const body = await followUp.json();
       expect(body.session_id).toBe(sessionId);
+      for (const item of body.results || []) {
+        collectedPaths.push(item.path);
+      }
+      finalStatus = body.status;
       if (body.status && body.status.search_scan_complete && !body.status.has_more_results) return "done";
       return "running";
     }).toBe("done");
+    expect(finalStatus.complete).toBe(true);
+    expect(finalStatus.missing_listing_count).toBe(0);
+    expect(collectedPaths.filter((p) => p.endsWith("deep.txt"))).toEqual(["alpha/nested/deep.txt"]);
   } finally {
     await other.close();
   }

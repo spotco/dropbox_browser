@@ -204,7 +204,11 @@ class DemandCancellationTests(AppTestCase):
             return None
 
         final = wait_until(finished_scan, description="search scan to finish")
-        if final["status"]["complete"]:
-            self.assertTrue(any(str(row.get("path", "")).endswith("deep.txt") for row in rows))
-        else:
-            self.assertFalse(final["status"]["complete"])
+        self.assertTrue(final["status"]["complete"])
+        self.assertEqual(final["status"]["missing_listing_count"], 0)
+        deep_matches = [str(row.get("path", "")) for row in rows if str(row.get("path", "")).endswith("deep.txt")]
+        self.assertEqual(deep_matches, ["alpha/nested/deep.txt"])
+        wait_until(
+            lambda: f"search:{session_id}" not in cache.demand_holders("dropbox:alpha/nested"),
+            description="search demand released after completion",
+        )

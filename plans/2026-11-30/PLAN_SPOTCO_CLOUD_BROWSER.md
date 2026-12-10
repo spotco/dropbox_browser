@@ -2,12 +2,13 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: M0a.1 canonical path and source identity and M0a.2 folder-cache /
-background management consolidation are complete on `feature/spotco-cloud-browser`.
-Late-child search rescan remains deferred to M0a.3; batch planning consolidation
-remains for M0a.4; full regression checkpoint and topbar geometry remain for
-M0a.5. Live real-Dropbox media startup/seek latency is NOT-EVALUATED (no live
-remote configured in this checkout).
+Status: M0a.1 canonical path and source identity, M0a.2 folder-cache /
+background management consolidation, and M0a.3 `services.py` consolidation +
+progressive late-child recursive search are complete on
+`feature/spotco-cloud-browser`. Batch planning consolidation remains for M0a.4;
+full regression checkpoint and topbar geometry remain for M0a.5. Live
+real-Dropbox media startup/seek latency is NOT-EVALUATED (no live remote
+configured in this checkout).
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -189,10 +190,12 @@ or an independent cleanup campaign. Keep each step small and reviewable.
   (Note: live real-Dropbox media startup/seek latency is NOT-EVALUATED on this
   checkout; late-child search rescan is service-only and deferred to M0a.3.)
 
-#### M0a.2 measured repairs — issue #216 (2026-12-09)
+#### M0a.2 measured repairs — issue #216 (2026-12-09, superseded by full M0a.2 `eb15b23` + M0a.3)
 
-The broader 0a.2 lifecycle rewrite stays open. These items are the repairs
-with passing regressions. Metrics are in
+Superseded historical repair checkpoint: the full M0a.2 lifecycle rewrite
+landed at `eb15b23` (`foldercache.py` 1,985 lines, `foldercache_state.py` 276
+lines), and the deferred late-child recursive search defect was resolved in
+M0a.3 (`search_service.py`). Original metrics are archived in
 [2026-12-09 media identity](../../docs/benchmarks/2026-12-09-m0a2-media-identity.md).
 
 - [x] Exact-first sibling reservation for local reads, including nested
@@ -237,19 +240,30 @@ with passing regressions. Metrics are in
 
 #### 0a.3 — services.py responsibilities (high)
 
-- [ ] Narrow DropboxBrowser/services.py to composition and orchestration:
-  extract cohesive browse snapshot construction, recursive search,
-  comparison and sync planning logic where useful. Prefer pure functions
-  for calculations and a common listing/path-resolution boundary.
-- [ ] Preserve public routes, payloads, legacy config, polling and cached
-  search behavior; avoid moving business logic into HTTP handlers or
-  introducing pass-through wrappers. Remove obsolete paths only after
-  checking callers and tests.
-- [ ] Add focused unit tests to exposed pure boundaries and missing
-  end-to-end browse/search/sync flows; run existing web, cache, diff,
-  background, music/video and file-sync regression groups.
-- [ ] Gate: document clear ownership and reduced coupling; verify actual
-  code/state simplification rather than treating smaller files as success.
+- [x] Narrow DropboxBrowser/services.py to composition and orchestration:
+  extract cohesive browse snapshot construction (`browse_service.py`, 684 lines),
+  recursive search and progressive late-child sessions (`search_service.py`,
+  896 lines), and sync planning/execution (`sync_service.py`, 783 lines),
+  narrowing `services.py` from 2,300 lines to 420 lines (-81.7%) with zero
+  circular imports and pure calculation boundaries.
+- [x] Preserve public routes, payloads, legacy config, polling and cached
+  search behavior; keep business logic out of `handlers.py` (unchanged at 2,102
+  lines) and avoid pass-through wrapper proliferation. Fix the deferred
+  late-child recursive search bug so `CachedSearchSession` progressively
+  consumes newly completed child listings in the original `session_id` without
+  user restart, duplicate results, whole-tree rescans, or leaked demand.
+- [x] Add focused unit/HTTP tests to exposed pure boundaries and progressive
+  search lifecycles (`tests/test_m0a3_services_search.py`), tighten
+  `tests/test_m0a2_identity.py` and `tests/e2e/client-render.coverage-baseline.spec.js`
+  to assert the late `deep.txt` match in the original `session_id`; run web,
+  cache, diff, background-file-info, names, streaming, music, video, file-sync,
+  full Python, JS, and affected Playwright E2E suites.
+- [x] Gate: document clear ownership and reduced coupling in `docs/architecture.md`
+  and verify cold/warm search metrics (51-folder synthetic tree: cold progressive
+  session 258.6 ms / 51 scanned folders / 51 rclone calls / 40 matches; warm
+  new-query miss 5.77 ms / 51 record reads / 0 rclone calls; warm repeat
+  snapshot-cache hit 0.02 ms / 0 rclone calls). Live real-Dropbox startup/seek
+  latency remains `NOT-EVALUATED` on this checkout (no live remote configured).
 
 #### 0a.4 — Batch sync planning and confirmation (high)
 

@@ -16,9 +16,16 @@ the supported regression workflow.
   HTTP server.
 - `handlers.py` owns HTTP routing, path validation, request-size/range
   handling, and translation of application errors into responses.
-- `services.py` merges Dropbox and local listings, computes row status, sorts
-  and filters browse data, manages cached recursive search sessions, and
-  performs direct/batch sync decisions.
+- `services.py` is the composition and orchestration facade (`DropboxBrowser`),
+  owning shared listing/path-resolution helpers and delegating domain logic to
+  three focused modules without circular imports:
+  - `browse_service.py` — pure row merge, sorting, status derivation, direct
+    listing retrieval, and browse snapshot construction.
+  - `search_service.py` — pure search tokenization/candidate matching,
+    revision-keyed `SearchSnapshotCache`, progressive late-child recursive
+    search (`build_cached_recursive_search`), and `CachedSearchSessionManager`.
+  - `sync_service.py` — sync path binding, batch plan storage/confirmation,
+    execution, and local-only delete `.bat` generation.
 - `views.py` renders the page shell and serves constrained static assets. In
   the supported browse mode, the shell then loads rows from
   `/browse/endpoints/listing` in the browser; see [Browse UI](browse-ui.md).
@@ -52,9 +59,13 @@ cache-backed parts of this flow in more detail.
   refreshes bypass reusable listing data and invalidate affected cache state.
 - Recursive folder metadata, counts, dates, and diff status are computed by
   background workers and returned through `/folder-info` polling.
-- Recursive search is a bounded, short-lived, cache-backed session. It starts
-  with `/browse/endpoints/search?session=1` and is polled by session id; it is
-  not an unbounded synchronous Dropbox walk.
+- Recursive search is a bounded, short-lived, cache-backed session owned by
+  `search_service.py`. It starts with `/browse/endpoints/search?session=1` and
+  is polled by `session_id`; when cached listings for discovered child folders
+  are still in flight, the session holds `search:{session_id}` demand and
+  progressively consumes those late-child listings into the original session
+  without rescanning already-scanned folders or requiring a user restart,
+  terminating boundedly on completion, worker failure, timeout, or cancel.
 - File previews and downloads stream through `rclone cat`; the app does not
   save ordinary preview/download bodies to disk.
 - Local comparison is optional and configured with `--local-root` or

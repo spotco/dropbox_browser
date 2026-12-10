@@ -67,16 +67,18 @@ filename/path tokens, type groups (`images`, `audio`, `video`, `documents`,
 `last-30-days`, or a custom range).
 
 The server scans known folder-cache listings rather than doing a fresh Dropbox
-recursion. When the scan is incomplete, the client polls a short-lived search
-session and merges result batches. Search sessions are bounded, cancellable,
-and evicted after inactivity. Results may therefore be partial until the folder
-cache is populated. `search_scan_complete` means that one-shot pass finished.
-`status.complete` also requires the folder snapshot to have no missing
-listings. A late child that appears after the pass is not rescanned by the
-same session.
+recursion. When listings for discovered child folders are still in flight, the
+client polls a short-lived search session (`session_id`) and merges incremental
+result batches as those late-child listings complete, without requiring a user
+restart or rescanning already-scanned folders. Search sessions are bounded,
+cancellable, release their `search:{session_id}` demand on completion or
+cancel, and are evicted after inactivity. `search_scan_complete` means the
+session has reached its terminal state; `status.complete` requires the scanned
+subtree to have no missing or failed listings.
 
 The query builder is in `assets/js/file-search-api.js`; the server-side session
-manager is in `services.py`. The wire contract is in [HTTP API](http-api.md).
+manager is in `search_service.py` (composed through `services.py`). The wire
+contract is in [HTTP API](http-api.md).
 
 ## Bottom-pane shell
 
