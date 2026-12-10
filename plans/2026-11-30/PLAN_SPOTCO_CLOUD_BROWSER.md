@@ -2,10 +2,12 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: M0a.1 canonical path and source identity is complete on `feature/spotco-cloud-browser`.
-M0a.2 landed the measured identity, reservation, and worker-failure repairs below.
-The single-record lifecycle rewrite, stuck-parent removal, and search rescan
-remain open. Topbar geometry remains for M0a.5.
+Status: M0a.1 canonical path and source identity and M0a.2 folder-cache /
+background management consolidation are complete on `feature/spotco-cloud-browser`.
+Late-child search rescan remains deferred to M0a.3; batch planning consolidation
+remains for M0a.4; full regression checkpoint and topbar geometry remain for
+M0a.5. Live real-Dropbox media startup/seek latency is NOT-EVALUATED (no live
+remote configured in this checkout).
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -152,38 +154,40 @@ or an independent cleanup campaign. Keep each step small and reviewable.
 
 #### 0a.2 — Folder-cache and background management (very high)
 
-- [ ] Trace actual producer/consumer ownership and state transitions in
+- [x] Trace actual producer/consumer ownership and state transitions in
   FolderCacheManager, FolderAccumulationState, ListingCacheManager, rclone
   single-flight and folder-info polling. Identify redundant state/maps,
   repair paths, duplicate listings and demonstrated races before redesign.
-- [ ] Make a completed direct directory listing the authoritative reusable
+- [x] Make a completed direct directory listing the authoritative reusable
   work record. Separate directory I/O and persistence, recursive tree
   aggregation, pure replica comparison and demand scheduling. Keep cached
   progress and incremental aggregation; do not rescan a subtree solely to
   derive metadata. Consolidate duplicate listing paths where justified.
-- [ ] Simplify folder job lifecycle around one authoritative record per
+- [x] Simplify folder job lifecycle around one authoritative record per
   directory/source, with explicit queued/running/cancelled/failed/completed
   transitions and version/ownership checks. Separate consumer demand from
   data validity. Use bounded workers, priority and existing cancel tokens;
   retain valid completed work when consumers leave. Support independent
   browse/search/media consumers and explicit sync without global-page
   cancellation; introduce the backend dimension in Phase 2.
-- [ ] Derive parent completion and aggregate metadata from authoritative
+- [x] Derive parent completion and aggregate metadata from authoritative
   child records; remove redundant repair/reconciliation and partial-parent
   re-request paths only once replacement invariants and regressions prove
   they are unnecessary. Keep stale deferred writes from overwriting newer
   records; preserve direct-listing reuse, refresh and invalidation behavior.
-- [ ] Investigate broad exception handling that can mark a failed job
+- [x] Investigate broad exception handling that can mark a failed job
   complete with zero metadata; explicitly distinguish confirmed missing,
   incomplete and failed, and retain good cached data. Fix demonstrated
   defects with focused tests; never invent successful completion.
-- [ ] Close newly exposed unit/integration test gaps for state transitions,
+- [x] Close newly exposed unit/integration test gaps for state transitions,
   parent/child interleavings, cancel/revisit, freshness, failure and
   persistence. Re-run Phase 0 E2E coverage through the public interfaces.
-- [ ] Gate: background-file-info, foldercache*, diff, cache, browse, search,
+- [x] Gate: background-file-info, foldercache*, diff, cache, browse, search,
   music/video library regressions; compare state ownership, rclone call
   count, worker bounds, partial-to-complete behavior and cancellation against
   baseline. No functional or material performance regression.
+  (Note: live real-Dropbox media startup/seek latency is NOT-EVALUATED on this
+  checkout; late-child search rescan is service-only and deferred to M0a.3.)
 
 #### M0a.2 measured repairs — issue #216 (2026-12-09)
 

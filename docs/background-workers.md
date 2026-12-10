@@ -20,40 +20,50 @@ the page is visible.
 
 Folder cache jobs:
 
-- use `rclone lsjson` for Dropbox children;
-- use the listing cache when available;
-- write JSON cache files under `Cache/FolderInfo`;
-- keep page-load priority changes cheap by advancing the current epoch without
-  bulk-canceling queued or active work on the HTTP request path;
-- skip stale queued jobs lazily in workers when a newer page epoch supersedes
-  old queued work;
+- consolidate per-folder version/generation fences, explicit lifecycle state
+  (`idle`/`queued`/`running`/`completed`/`failed`/`cancelled`), direct listing
+  data, local diff comparison, and recursive aggregation into one authoritative
+  `DirectoryRecord` per path (`_records`, bounded LRU with monotonic
+  `_generation_seq`/`_generation_floor` and `_write_epoch_seq`);
+- use `rclone lsjson` for Dropbox children and generation-safe
+  `ListingCacheManager` publication (`expected_generation` checked atomically
+  under lock, with failed-unlink timestamp tombstones in both caches);
+- write JSON cache files under `Cache/FolderInfo` via atomic-only rename
+  retries with dual `(generation, write_epoch)` fencing and ref-counted
+  `_flushing_counts` eviction protection;
+- use page-load timestamps solely for queue priority (never global page-epoch
+  cancellation);
 - continue metadata work even after a direct diff is discovered, because size,
   date, and count still need to finish before `complete: true`;
-- store a successful direct listing in the listing cache only when that
-  folder's generation is still current, so an in-flight success after
-  `invalidate` cannot refill the listing cache;
 - compare the local folder with exact-first sibling reservation when the
   parent listing is already cached, and with the independent local walk when
   it is not. Metadata resolution does not start a new ancestor listing.
 
 A failed job is not an empty folder. An unexpected exception leaves any
-existing record in place, does not mark the subtree complete, and sets the
-listing-failure cooldown. Only rclone's "directory not found" becomes a real
-empty directory. Replacing a folder-cache `.tmp` file can raise Windows
-`PermissionError` 5; that write copies the temp bytes onto the cache file and
-the worker stays alive. A flush error is traced as `cache_write_failed` and
+existing record in place, does not mark the subtree complete, releases
+`scheduler` demand only when the failing job's generation is still current, and
+sets the listing-failure cooldown. Only rclone's "directory not found" becomes a
+real empty directory. Replacing a folder-cache `.tmp` file can raise Windows
+`PermissionError` 5; bounded atomic replace retries run outside the manager
+lock, and exhausted retries defer the path to a bounded exponential-backoff
+flush timer (`cache_write_replace_deferred`) instead of truncating the file or
+ending the worker thread. A flush error is traced as `cache_write_failed` and
 does not end the worker thread.
 
 ## Demand
 
-Cache records stay the validity record. `_demand` only records who still wants
-a path. `request` retains a consumer; the default consumer is `scheduler`.
-Page navigation does not release `scheduler`, so an explicit refresh and a raw
-cache request survive a page change. A browse page retains `browse:{page key}`
-and releases the previous browse consumer when the page key changes. Search
-retains `search:{session id}` until that session is cancelled or pruned. Media
-library traversal retains `media:{root}`. A child job copies its parent's
-holders when it is enqueued.
+Cache records stay the validity record. `DemandTracker` (`_demand`) only
+records who still wants a path. `request` retains a consumer; the default
+consumer is `scheduler`. Page navigation does not release `scheduler`, so an
+explicit refresh and a raw cache request survive a page change. Each browser
+tab generates an in-memory `client_id` and monotonic `nav_seq`, retaining
+`browse:{client_id}:{page_key}` (or legacy `browse:{page_key}` without
+`client_id`) and releasing only that client's previous page consumer on
+navigation; stale `nav_seq` requests are rejected atomically under lock.
+Search retains `search:{session id}` until that session is cancelled or pruned.
+Media library traversal retains `media:{root}`. A child job inherits its
+parent's holders when enqueued or resumed, and completed paths clear their
+demand entries immediately so retention stays bounded.
 
 Release drops that consumer. If another holder remains, the job continues. A
 running listing is left to finish, because that rclone call has already
@@ -61,19 +71,15 @@ started and a revisit should reuse the record. A queued path with no remaining
 consumer is abandoned before it starts. Completed progress is not discarded
 just because a page changed.
 
-Cache file writes are deferred until after the manager lock is released so
-workers and HTTP threads are not blocked on disk I/O. Each dirty mark advances
-a per-path write epoch; flush skips or repairs stale snapshots so a late
-**partial** parent write cannot clobber a newer **complete** record produced
-when a child finishes on another worker.
-
-`/folder-info` returns cached `partial`/`complete` snapshots without re-queueing
-in the normal case. As a conservative safety net, when the poll includes a
-`current` folder that is still `partial` and every other requested path is
-already `complete`, the handler re-requests `current`. Legitimate parents still
-waiting on unpolled children dedupe; stuck partial parents can repair pending
-children or flush a complete in-memory record back to disk
-(`stuck_parent_reenqueued` on `folder_info_poll`, `request_flushed_complete`).
+Parent completion is derived from authoritative child records using a two-phase
+child registration barrier and generation-qualified parent links (`parent`,
+`parent_generation`). Resuming an already-`direct_done` parent restores
+invalidated child parent links, inherits demand onto unfinished descendants,
+and reschedules running obsolete-generation children. `get()` checks the
+authoritative in-memory record first (enforcing TTL and invalidation cutoffs)
+before falling back to disk, and `/folder-info` resumes disk-only partial
+records without needing the retired `stuck_parent_reenqueued` safety net or
+`_repair_complete_children_locked`.
 
 Folder cache data can expose diff status before recursive metadata is complete.
 This lets the UI show `Has Diffs` while size/date cells continue loading.

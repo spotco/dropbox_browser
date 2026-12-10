@@ -181,7 +181,7 @@ class DemandCancellationTests(AppTestCase):
         session_id = first["session_id"]
         rows = list(first["results"])
         wait_until(
-            lambda: f"search:{session_id}" in cache._demand.get("dropbox:alpha/nested", set()),
+            lambda: f"search:{session_id}" in cache.demand_holders("dropbox:alpha/nested"),
             description="search demand on the held child",
         )
         cache.notify_page_load(11.0, page_key="beta")

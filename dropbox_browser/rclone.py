@@ -211,7 +211,7 @@ class RcloneClient:
         self.progress_fn: Callable[[], tuple[int, int]] | None = None
         self._progress_context = threading.local()
         self._lsjson_inflight_guard = threading.Lock()
-        self._lsjson_inflight: dict[str, dict[str, Any]] = {}
+        self._lsjson_inflight: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._stream_log_guard = threading.Lock()
         self._stream_logs: dict[int, tuple[list[str], int, int, float, Path | None]] = {}
         self._shutdown_guard = threading.Lock()
@@ -421,14 +421,23 @@ class RcloneClient:
         cancel_token: RcloneCancelToken | None = None,
         retry_policy: RcloneRetryPolicy | None = None,
         size_bytes: int | None = None,
+        flight_key: Any | None = None,
+        bypass_singleflight: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
         lsjson_target = self._lsjson_target(args)
-        if lsjson_target is not None and input_file is None and cancel_token is None:
+        inflight_key: tuple[Any, ...] | None = None
+        if (
+            lsjson_target is not None
+            and not bypass_singleflight
+            and input_file is None
+            and cancel_token is None
+        ):
+            inflight_key = (args[:-2], lsjson_target, flight_key)
             with self._lsjson_inflight_guard:
-                inflight = self._lsjson_inflight.get(lsjson_target)
+                inflight = self._lsjson_inflight.get(inflight_key)
                 if inflight is None:
                     inflight = {"event": threading.Event(), "result": None, "error": None}
-                    self._lsjson_inflight[lsjson_target] = inflight
+                    self._lsjson_inflight[inflight_key] = inflight
                     owner = True
                 else:
                     owner = False
@@ -487,7 +496,8 @@ class RcloneClient:
                     inflight["result"] = result
                 inflight["event"].set()
                 with self._lsjson_inflight_guard:
-                    self._lsjson_inflight.pop(lsjson_target, None)
+                    if inflight_key is not None and self._lsjson_inflight.get(inflight_key) is inflight:
+                        self._lsjson_inflight.pop(inflight_key, None)
         elapsed = time.monotonic() - t0
         context_progress_fn = getattr(self._progress_context, "fn", None)
         if context_progress_fn is not None:
@@ -505,8 +515,20 @@ class RcloneClient:
         self._log_complete(cmd, prefix, elapsed, logstore_id, logoutput_id)
         return result
 
-    def lsjson(self, target: str) -> list[dict[str, Any]]:
-        proc = self.run("lsjson", "--", target)
+    def lsjson(
+        self,
+        target: str,
+        *,
+        flight_key: Any | None = None,
+        bypass_singleflight: bool = False,
+    ) -> list[dict[str, Any]]:
+        proc = self.run(
+            "lsjson",
+            "--",
+            target,
+            flight_key=flight_key,
+            bypass_singleflight=bypass_singleflight,
+        )
         if proc.returncode != 0:
             message = proc.stderr.decode("utf-8", "replace").strip() or "Could not list Dropbox folder."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)

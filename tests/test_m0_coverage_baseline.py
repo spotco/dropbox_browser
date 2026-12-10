@@ -95,8 +95,7 @@ class FolderCacheLifetimeTests(AppTestCase):
 
         def cancel_and_rerequest() -> None:
             cache = holder["cache"]
-            with cache._lock:
-                cache._active_jobs["dropbox:again"].cancel_token.cancel()
+            cache.cancel_active_job("dropbox:again")
             cache.request("dropbox:again", 20.0)
 
         rclone = SimulatedRclone({

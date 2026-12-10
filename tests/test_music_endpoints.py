@@ -751,26 +751,24 @@ class MusicEndpointTests(AppTestCase):
         )
 
         with cache._lock:
-            cache._acc["dropbox:Music/Album"] = {
-                "size": 10,
-                "count": 1,
-                "mtime": 1704067201.0,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [
-                    {
-                        "name": "Track.mp3",
-                        "path": "Track.mp3",
-                        "remote_path": "dropbox:Music/Album/Track.mp3",
-                        "size": 10,
-                        "mtime": 1704067201.0,
-                    },
-                ],
-                "direct_folders": [],
-            }
+            rec = cache._get_or_create_record_locked("dropbox:Music/Album")
+            rec.has_data = True
+            rec.direct_done = True
+            rec.size = 10
+            rec.count = 1
+            rec.mtime = 1704067201.0
+            rec.diff_status = "unavailable"
+            rec.diff_complete = True
+            rec.direct_files = [
+                {
+                    "name": "Track.mp3",
+                    "path": "Track.mp3",
+                    "remote_path": "dropbox:Music/Album/Track.mp3",
+                    "size": 10,
+                    "mtime": 1704067201.0,
+                },
+            ]
+            rec.direct_folders = []
             cache._write_cache("dropbox:Music/Album", complete=True)
 
         with TestServer(app) as server:

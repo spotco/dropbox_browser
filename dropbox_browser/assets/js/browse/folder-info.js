@@ -1,12 +1,16 @@
 import {logicalBasename} from './api.js';
 
-export function buildFolderInfoQuery(paths, currentPath) {
+export function buildFolderInfoQuery(paths, currentPath, options) {
   var params = new URLSearchParams();
   (paths || []).forEach(function (path) {
     if (path) params.append('paths', path);
   });
   params.set('current', currentPath || '');
   params.set('path_schema', '2');
+  if (options && options.clientId) params.set('client_id', String(options.clientId));
+  if (options && typeof options.navSeq === 'number' && isFinite(options.navSeq)) {
+    params.set('nav_seq', String(Math.max(0, Math.floor(options.navSeq))));
+  }
   return '/folder-info?' + params.toString();
 }
 
@@ -147,7 +151,10 @@ export function startFolderInfoPolling(state, options) {
   function poll() {
     if (stopped) return;
     if (pending.length === 0 && !pollCurrent) return;
-    fetch(buildFolderInfoQuery(pending, state.path))
+    fetch(buildFolderInfoQuery(pending, state.path, {
+      clientId: (options && options.clientId) || state.clientId || null,
+      navSeq: (options && typeof options.navSeq === 'number') ? options.navSeq : state.navSeq,
+    }))
       .then(function (response) { return response.json(); })
       .then(function (data) {
         if (stopped) return;

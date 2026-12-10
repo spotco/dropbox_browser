@@ -321,6 +321,21 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
+    @staticmethod
+    def _browse_client_context(params: dict[str, list[str]]) -> tuple[str | None, int | None]:
+        raw_client = (params.get("client_id", [""])[0] or "").strip()
+        client_id = raw_client or None
+        raw_seq = (params.get("nav_seq", [""])[0] or "").strip()
+        nav_seq: int | None = None
+        if raw_seq:
+            try:
+                parsed = int(raw_seq)
+                if parsed >= 0:
+                    nav_seq = parsed
+            except (TypeError, ValueError):
+                nav_seq = None
+        return client_id, nav_seq
+
     def render_index(self, query: str, head_only: bool = False) -> None:
         render_started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
@@ -331,6 +346,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         sort_key = "name"
         direction = "asc"
         force_refresh = params.get("refresh", [""])[0] == "1"
+        client_id, nav_seq = self._browse_client_context(params)
         page_time = time.time()
         snapshot = self.app.build_browse_snapshot(
             rel_path,
@@ -340,6 +356,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             page_time=page_time,
             queue_current_folder_metadata=True,
             load_child_folder_metadata=True,
+            client_id=client_id,
+            nav_seq=nav_seq,
         )
 
         html_started = time.perf_counter()
@@ -936,6 +954,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         sort_key = params.get("sort", ["name"])[0]
         direction = params.get("dir", ["asc"])[0]
         force_refresh = params.get("refresh", [""])[0] == "1"
+        client_id, nav_seq = self._browse_client_context(params)
         snapshot = self.app.build_browse_snapshot(
             rel_path,
             sort_key,
@@ -944,6 +963,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             page_time=time.time(),
             queue_current_folder_metadata=True,
             load_child_folder_metadata=True,
+            client_id=client_id,
+            nav_seq=nav_seq,
         )
         current_local_folder = None
         local_note = "Local comparison disabled"
@@ -1344,16 +1365,31 @@ class RequestHandler(BaseHTTPRequestHandler):
         current_rel = http_path_param(params, remote=self.app.remote, key="current") if "current" in params else None
         if current_rel is not None and current_rel not in seen_paths:
             rel_paths.append(current_rel)
+        client_id, nav_seq = self._browse_client_context(params)
         cache = self.app.folder_cache
         request_page_time: float | None = None
+        stale_nav = False
+        browse_consumer: str | None = None
         if cache:
+            is_stale_fn = getattr(cache, "is_stale_client_nav", None)
+            if callable(is_stale_fn):
+                stale_nav = bool(is_stale_fn(client_id, nav_seq))
+            if not stale_nav:
+                touch_fn = getattr(cache, "touch_browse_client", None)
+                if callable(touch_fn):
+                    touch_fn(client_id, current_rel)
+            if current_rel is not None:
+                consumer_fn = getattr(cache, "browse_consumer", None)
+                browse_consumer = consumer_fn(current_rel, client_id) if callable(consumer_fn) else f"browse:{current_rel}"
             if current_rel is not None and hasattr(cache, "page_epoch_for"):
-                request_page_time = cache.page_epoch_for(current_rel)
+                try:
+                    request_page_time = cache.page_epoch_for(current_rel, client_id=client_id)
+                except TypeError:
+                    request_page_time = cache.page_epoch_for(current_rel)
             else:
                 request_page_time = time.time()
         results: dict = {}
         requested_count = 0
-        stuck_parent_reenqueued = False
         status_counts: dict[str, int] = {}
         for rel_path in rel_paths:
             if not cache:
@@ -1383,35 +1419,36 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "date_display": display_date(data.get("newest_mtime")),
                     "date_sort_value": data.get("newest_mtime") or 0,
                 }
+                if st == "partial" and not stale_nav and hasattr(cache, "record_state"):
+                    # Retain this client's demand on partial folders and resume
+                    # any idle/disk-only/post-cooldown descendants; active work
+                    # dedupes in O(1). Stale nav_seq is rechecked atomically under lock.
+                    cache.request(
+                        full_remote,
+                        request_page_time,
+                        consumer=browse_consumer,
+                        client_id=client_id,
+                        nav_seq=nav_seq,
+                    )
             else:
-                # calculating or pending — ensure it's queued
-                cache.request(
-                    full_remote,
-                    request_page_time,
-                    consumer=f"browse:{current_rel}" if current_rel is not None else None,
-                )
-                requested_count += 1
+                # calculating or pending — ensure it's queued unless stale nav
+                if not stale_nav:
+                    try:
+                        cache.request(
+                            full_remote,
+                            request_page_time,
+                            consumer=browse_consumer,
+                            client_id=client_id,
+                            nav_seq=nav_seq,
+                        )
+                    except TypeError:
+                        cache.request(
+                            full_remote,
+                            request_page_time,
+                            consumer=browse_consumer,
+                        )
+                    requested_count += 1
                 results[rel_path] = {"status": "calculating", "complete": False}
-        # Safety net: when polled child folders are already complete but the
-        # current folder is still partial, re-request current. Legitimate
-        # in-progress parents dedupe; stuck partial parents (stale disk or
-        # missed child attach) can repair/flush or recompute.
-        if cache and current_rel is not None:
-            current_result = results.get(current_rel) or {}
-            child_paths = [path for path in rel_paths if path != current_rel]
-            if (
-                child_paths
-                and current_result.get("status") == "partial"
-                and not current_result.get("complete")
-                and all((results.get(path) or {}).get("complete") for path in child_paths)
-            ):
-                cache.request(
-                    remote_target(self.app.remote, current_rel),
-                    request_page_time,
-                    consumer=f"browse:{current_rel}",
-                )
-                requested_count += 1
-                stuck_parent_reenqueued = True
         workertrace.append(
             "folder_info_poll",
             path_count=len(rel_paths),
@@ -1419,7 +1456,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             status_counts=status_counts,
             current_rel=current_rel,
             request_page_time=request_page_time,
-            stuck_parent_reenqueued=stuck_parent_reenqueued,
+            client_id=client_id,
+            stale_nav=stale_nav,
             elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
         )
         body = _json.dumps({"results": results}).encode("utf-8")
@@ -1987,6 +2025,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         params = self._read_form()
         rel_path = http_path_param(params, remote=self.app.remote)
         recursive = params.get("recursive", [""])[0] == "1"
+        client_id, nav_seq = self._browse_client_context(params)
         full_remote = remote_target(self.app.remote, rel_path)
         invalidated: list[str] = []
         if self.app.listing_cache:
@@ -1998,7 +2037,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         cache = self.app.folder_cache
         page_time = time.time()
         if cache:
-            cache.notify_page_load(page_time, page_key=rel_path, force=True)
+            try:
+                cache.notify_page_load(page_time, page_key=rel_path, force=True, client_id=client_id, nav_seq=nav_seq)
+            except TypeError:
+                cache.notify_page_load(page_time, page_key=rel_path, force=True)
             if recursive and hasattr(cache, "invalidate_tree"):
                 invalidated.extend(cache.invalidate_tree(full_remote))
             else:

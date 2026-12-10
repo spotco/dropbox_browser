@@ -1,4 +1,4 @@
-import {buildBrowseListingEndpoint, buildBrowsePageHref} from './api.js';
+import {buildBrowseListingEndpoint, buildBrowsePageHref, createBrowseClientId} from './api.js';
 import {initBrowseColumnResizing} from './columns.js';
 import {startFolderInfoPolling} from './folder-info.js';
 import {initBrowseHorizontalScrollbar} from './horizontal-scrollbar.js';
@@ -1211,6 +1211,12 @@ function initBrowse() {
       currentUrl: window.location.href,
     });
     requestVersion = version;
+    if (!state.clientId) {
+      state.clientId = createBrowseClientId();
+      window.__dropboxBrowseClientId = state.clientId;
+    }
+    state.navSeq = version;
+    window.__dropboxBrowseNavSeq = version;
     var previousPath = state.path;
     if (normalized.path !== previousPath) hideListingWarning();
     if (inPlace) {
@@ -1227,7 +1233,7 @@ function initBrowse() {
     }
     currentController = typeof AbortController === 'function' ? new AbortController() : null;
     var listingPromise = fetch(
-      buildBrowseListingEndpoint(normalized),
+      buildBrowseListingEndpoint(normalized, {clientId: state.clientId, navSeq: version}),
       currentController ? {signal: currentController.signal} : undefined,
     )
       .then(function (response) {

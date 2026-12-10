@@ -752,7 +752,33 @@ class DropboxBrowser:
         }
         return candidate_remote_names, candidate_local_names
 
-    def _live_lsjson_with_retry(self, remote: str, rel_path: str) -> list[dict[str, Any]]:
+    def _call_rclone_lsjson(
+        self,
+        remote: str,
+        *,
+        flight_key: Any | None = None,
+        bypass_singleflight: bool = False,
+    ) -> list[dict[str, Any]]:
+        lsjson_fn = self.rclone.lsjson
+        try:
+            params = inspect.signature(lsjson_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs: dict[str, Any] = {}
+        if flight_key is not None and ("flight_key" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
+            kwargs["flight_key"] = flight_key
+        if bypass_singleflight and ("bypass_singleflight" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
+            kwargs["bypass_singleflight"] = True
+        return lsjson_fn(remote, **kwargs)
+
+    def _live_lsjson_with_retry(
+        self,
+        remote: str,
+        rel_path: str,
+        *,
+        flight_key: Any | None = None,
+        bypass_singleflight: bool = False,
+    ) -> list[dict[str, Any]]:
         """Foreground lsjson with one retry for transient/throttle failures.
 
         "directory not found" is final and raised immediately.  Unparseable
@@ -762,7 +788,11 @@ class DropboxBrowser:
         attempts = 2
         for attempt in range(1, attempts + 1):
             try:
-                items = self.rclone.lsjson(remote)
+                items = self._call_rclone_lsjson(
+                    remote,
+                    flight_key=flight_key,
+                    bypass_singleflight=bypass_singleflight,
+                )
                 if not isinstance(items, list):
                     raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing returned unexpected data.")
                 return items
@@ -786,18 +816,41 @@ class DropboxBrowser:
                     time.sleep(delay)
         raise error
 
-    def fresh_directory_listing(self, rel_path: str) -> list[dict[str, Any]]:
-        """Return one fresh direct listing, reusing the listing cache when it is valid."""
+    def _publish_listing_cache(
+        self,
+        remote: str,
+        items: list[dict[str, Any]],
+        expected_generation: int | None,
+    ) -> bool:
+        if self.listing_cache is None:
+            return True
+        if expected_generation is not None and hasattr(self.listing_cache, "generation"):
+            return bool(self.listing_cache.set(remote, items, expected_generation=expected_generation))
+        self.listing_cache.set(remote, items)
+        return True
+
+    def fresh_directory_listing(self, rel_path: str, *, bypass_cache: bool = False) -> list[dict[str, Any]]:
+        """Return one direct listing; reuses listing cache unless ``bypass_cache`` is set."""
         remote = remote_target(self.remote, rel_path)
-        if self.listing_cache is not None:
+        if not bypass_cache and self.listing_cache is not None:
             cached = self.listing_cache.get(remote)
             if cached is not None:
                 self.cached_identity_listings += 1
                 return [dict(item) for item in cached]
+        listing_gen = (
+            self.listing_cache.generation(remote)
+            if not bypass_cache and self.listing_cache is not None and hasattr(self.listing_cache, "generation")
+            else None
+        )
         self.live_identity_listings += 1
-        items = self._live_lsjson_with_retry(remote, rel_path)
-        if self.listing_cache is not None:
-            self.listing_cache.set(remote, items)
+        items = self._live_lsjson_with_retry(
+            remote,
+            rel_path,
+            flight_key=listing_gen,
+            bypass_singleflight=bypass_cache,
+        )
+        if not bypass_cache:
+            self._publish_listing_cache(remote, items, listing_gen)
         return items
 
     def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
@@ -834,6 +887,7 @@ class DropboxBrowser:
         self, rel_path: str, *,
         checked_listings: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
         allow_missing_parents: bool = False,
+        bypass_cache: bool = False,
     ) -> tuple[str, dict[str, list[dict[str, Any]]]]:
         """Resolve one path through authoritative sibling lists and retain its identity."""
         remote_target(self.remote, rel_path)
@@ -845,7 +899,7 @@ class DropboxBrowser:
                 siblings = checked_listings[parent]
             else:
                 try:
-                    items = self.fresh_directory_listing(parent)
+                    items = self.fresh_directory_listing(parent, bypass_cache=bypass_cache)
                 except BrowserError as exc:
                     if not is_directory_not_found_message(exc.message):
                         raise
@@ -873,7 +927,8 @@ class DropboxBrowser:
                     actual_name, item = matches[0]
                 elif index < len(segments) - 1:
                     if allow_missing_parents:
-                        return child_canonical_path(parent, name), {}
+                        prefix = logical_segments(parent) if parent else []
+                        return canonical_path([*prefix, *segments[index:]]), {}
                     raise MissingPathError(f"Remote folder {name!r} not found.")
                 else:
                     actual_name = name
@@ -920,8 +975,23 @@ class DropboxBrowser:
                 if remote_items is not None:
                     source = "folder_cache_direct"
         if remote_items is None:
+            listing_gen = (
+                self.listing_cache.generation(remote)
+                if self.listing_cache is not None and hasattr(self.listing_cache, "generation")
+                else None
+            )
+            folder_gen = (
+                self.folder_cache.generation(remote)
+                if self.folder_cache is not None and hasattr(self.folder_cache, "generation")
+                else None
+            )
             try:
-                remote_items = self._live_lsjson_with_retry(remote, rel_path)
+                remote_items = self._live_lsjson_with_retry(
+                    remote,
+                    rel_path,
+                    flight_key=listing_gen,
+                    bypass_singleflight=force_refresh,
+                )
             except BrowserError as exc:
                 local_available = bool(local_folder and local_folder.exists() and local_folder.is_dir())
                 if is_directory_not_found_message(exc.message):
@@ -948,11 +1018,17 @@ class DropboxBrowser:
                     else:
                         raise
             else:
-                if self.listing_cache:
-                    self.listing_cache.set(remote, remote_items)
+                published = self._publish_listing_cache(remote, remote_items, listing_gen)
                 prime_direct_listing = getattr(self.folder_cache, "prime_direct_listing", None)
-                if prime_direct_listing is not None:
-                    prime_direct_listing(remote, remote_items, page_time)
+                if published and prime_direct_listing is not None:
+                    try:
+                        prime_params = inspect.signature(prime_direct_listing).parameters
+                    except (TypeError, ValueError):
+                        prime_params = {}
+                    if "expected_generation" in prime_params:
+                        prime_direct_listing(remote, remote_items, page_time, expected_generation=folder_gen)
+                    else:
+                        prime_direct_listing(remote, remote_items, page_time)
 
         entries = self._entries_from_remote_items(rel_path, remote_items)
         workertrace.append(
@@ -993,6 +1069,8 @@ class DropboxBrowser:
         page_time: float | None = None,
         queue_current_folder_metadata: bool = True,
         load_child_folder_metadata: bool = True,
+        client_id: str | None = None,
+        nav_seq: int | None = None,
     ) -> BrowseSnapshot:
         canonical_sort_key = sort_key if sort_key in {"name", "type", "date", "size", "status"} else "name"
         canonical_direction = direction if direction in {"asc", "desc"} else "asc"
@@ -1001,9 +1079,23 @@ class DropboxBrowser:
         cache = self.folder_cache
 
         notify_started = time.perf_counter()
+        stale_nav = False
         if cache:
-            cache.notify_page_load(page_time_value, page_key=rel_path, force=force_refresh)
-            if force_refresh:
+            is_stale_fn = getattr(cache, "is_stale_client_nav", None)
+            if callable(is_stale_fn):
+                stale_nav = bool(is_stale_fn(client_id, nav_seq))
+            notify_fn = cache.notify_page_load
+            try:
+                notify_params = inspect.signature(notify_fn).parameters
+            except (TypeError, ValueError):
+                notify_params = {}
+            notify_kwargs: dict[str, Any] = {"page_key": rel_path, "force": force_refresh}
+            if "client_id" in notify_params:
+                notify_kwargs["client_id"] = client_id
+            if "nav_seq" in notify_params:
+                notify_kwargs["nav_seq"] = nav_seq
+            notify_fn(page_time_value, **notify_kwargs)
+            if force_refresh and not stale_nav:
                 cache.invalidate(current_remote)
         notify_elapsed_ms = round((time.perf_counter() - notify_started) * 1000, 3)
 
@@ -1027,10 +1119,21 @@ class DropboxBrowser:
             else:
                 current_folder_cache = dict(current_folder_cache)
                 current_folder_cache["file_statuses"] = live_file_statuses
-            if queue_current_folder_metadata and (
+            if queue_current_folder_metadata and not stale_nav and (
                 current_folder_cache is None or not current_folder_cache.get("complete")
             ):
-                cache.request(current_remote, page_time_value, consumer=f"browse:{rel_path}")
+                consumer_fn = getattr(cache, "browse_consumer", None)
+                consumer_id = consumer_fn(rel_path, client_id) if callable(consumer_fn) else f"browse:{rel_path}"
+                try:
+                    req_params = inspect.signature(cache.request).parameters
+                except (TypeError, ValueError):
+                    req_params = {}
+                req_kwargs: dict[str, Any] = {"consumer": consumer_id}
+                if "client_id" in req_params:
+                    req_kwargs["client_id"] = client_id
+                if "nav_seq" in req_params:
+                    req_kwargs["nav_seq"] = nav_seq
+                cache.request(current_remote, page_time_value, **req_kwargs)
         current_cache_elapsed_ms = round((time.perf_counter() - current_cache_started) * 1000, 3)
 
         folder_map_started = time.perf_counter()
@@ -2110,13 +2213,34 @@ class DropboxBrowser:
         operations: list[tuple[str, dict[str, str]]] = []
         for kind in ("local_dir_to_dropbox", "dropbox_dir_to_local", "local_to_dropbox", "dropbox_to_local"):
             operations.extend((kind, item) for item in plan.get("groups", {}).get(kind, []))
-        # The confirmation token still binds the original plan. Check only
-        # remote identities again, once per parent, before queuing any writes.
+        # The confirmation token still binds the original plan. Revalidate live
+        # remote identities (bypassing the read-only listing cache and older
+        # single-flight requests), once per parent, before queuing any writes.
         checked_listings: dict[str, dict[str, list[dict[str, Any]]]] = {}
-        for _, item in operations:
-            self.validate_remote_path(
-                item["path"], checked_listings=checked_listings, allow_missing_parents=True,
+        for kind, item in operations:
+            planned_path = item["path"]
+            resolved_path, siblings = self.validate_remote_path(
+                planned_path,
+                checked_listings=checked_listings,
+                allow_missing_parents=True,
+                bypass_cache=True,
             )
+            if resolved_path != planned_path:
+                raise AmbiguousPathError(
+                    f"Remote identity changed since planning for {planned_path!r} (resolved to {resolved_path!r})."
+                )
+            leaf_name = canonical_basename(planned_path)
+            matches = siblings.get(leaf_name, [])
+            if len(matches) > 1:
+                raise AmbiguousPathError(f"Remote path is ambiguous: more than one sibling is named {leaf_name!r}.")
+            is_dir_op = kind in {"local_dir_to_dropbox", "dropbox_dir_to_local"}
+            from_remote = kind in {"dropbox_to_local", "dropbox_dir_to_local"}
+            if from_remote and not matches:
+                raise MissingPathError(f"Remote {'folder' if is_dir_op else 'file'} {leaf_name!r} not found.")
+            if matches:
+                remote_is_dir = bool(matches[0].get("IsDir"))
+                if remote_is_dir != is_dir_op:
+                    raise AmbiguousPathError(f"Remote item type changed since planning for {planned_path!r}.")
         return operations
 
     def single_sync_operation(self, rel_path: str, direction: str) -> tuple[str, dict[str, str]]:

@@ -176,9 +176,20 @@ export function normalizeBrowseState(state) {
   };
 }
 
-export function buildBrowseListingEndpoint(state) {
+export function createBrowseClientId() {
+  if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+    return 'tab-' + crypto.randomUUID();
+  }
+  return 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+export function buildBrowseListingEndpoint(state, options) {
   var normalized = normalizeBrowseState(state);
   var params = appendStateParams(new URLSearchParams(), normalized, true);
+  if (options && options.clientId) params.set('client_id', String(options.clientId));
+  if (options && typeof options.navSeq === 'number' && isFinite(options.navSeq)) {
+    params.set('nav_seq', String(Math.max(0, Math.floor(options.navSeq))));
+  }
   var query = params.toString();
   return '/browse/endpoints/listing' + (query ? '?' + query : '');
 }

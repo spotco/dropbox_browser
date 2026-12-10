@@ -162,6 +162,9 @@ async function syncRowAndWaitForInPlaceRefresh(page, relPath, direction) {
 test("syncing in both directions refreshes the folder in place without interrupting playback", async ({ page }) => {
   const navigation = trackNavigation(page);
   await openSyncFolder(page);
+  const urlBefore = page.url();
+  expect(new URL(urlBefore).searchParams.get("path")).toBe(FOLDER);
+  expect(new URL(urlBefore).searchParams.get("path_schema")).toBe("2");
   await startMusicAudio(page);
   const navigationBaseline = { ...navigation };
 
@@ -191,7 +194,7 @@ test("syncing in both directions refreshes the folder in place without interrupt
   await expect(row(page, file(44)).locator(".status")).toHaveText("Local Only");
   await expect(page.locator("#enable-to-local")).toBeChecked();
   await expect(page.locator("#enable-write-dropbox")).toBeChecked();
-  await expect(page).toHaveURL(new RegExp(`\\?path=${FOLDER}$`));
+  expect(page.url()).toBe(urlBefore);
   expect(await page.evaluate(() => window.__syncInPlaceMarker)).toBe("same-document");
   expect(navigation).toEqual(navigationBaseline);
   // The success popup hides itself again.

@@ -86,12 +86,19 @@
     refreshing = true;
     var recursive = !!event.shiftKey;
     showBlocker(recursive ? 'Refreshing current folder and known child folders' : 'Refreshing current folder');
+    var refreshFields = {
+      path: pageState.currentFolderPath || '',
+      recursive: recursive ? '1' : '0'
+    };
+    if (window.__dropboxBrowseClientId) {
+      refreshFields.client_id = String(window.__dropboxBrowseClientId);
+      if (typeof window.__dropboxBrowseNavSeq === 'number') {
+        refreshFields.nav_seq = String(window.__dropboxBrowseNavSeq);
+      }
+    }
     fetch('/refresh-cache', {
       method: 'POST',
-      body: formBody({
-        path: pageState.currentFolderPath || '',
-        recursive: recursive ? '1' : '0'
-      })
+      body: formBody(refreshFields)
     })
       .then(function (r) {
         if (!r.ok) throw new Error('Refresh request failed');

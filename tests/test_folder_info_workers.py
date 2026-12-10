@@ -218,16 +218,18 @@ class FolderInfoWorkerTests(AppTestCase):
             # Child completion should have finalized root in memory (and ideally
             # already written a complete root record around the gated partial).
             wait_until(
-                lambda: (
-                    (cache._acc.get("dropbox:") or {}).get("diff_complete")
-                    and not cache._pending_children.get("dropbox:")
-                ),
+                lambda: (cache.get("dropbox:") or {}).get("complete"),
                 description="root in-memory completion via child subtree",
             )
             incomplete_root_write_release.set()
             root_data = wait_until(
-                lambda: cache.get("dropbox:") if (cache.get("dropbox:") or {}).get("complete") else None,
-                description="root remains complete after stale partial flush attempt",
+                lambda: (
+                    json.loads(cache._cache_path("dropbox:").read_text(encoding="utf-8"))
+                    if cache._cache_path("dropbox:").exists()
+                    and json.loads(cache._cache_path("dropbox:").read_text(encoding="utf-8")).get("complete")
+                    else None
+                ),
+                description="root remains complete on disk after stale partial flush attempt",
             )
 
         self.assertTrue(root_data.get("complete"))
@@ -244,12 +246,7 @@ class FolderInfoWorkerTests(AppTestCase):
         )
 
     def test_folder_info_rerequests_partial_current_when_children_complete(self) -> None:
-        """``/folder-info`` re-requests a stuck partial current when children are done.
-
-        Simulates a coherent in-memory root that lost a disk race (partial on
-        disk, complete in memory). Polling with complete children must nudge
-        the current folder so subsequent polls observe complete totals.
-        """
+        """``/folder-info`` resumes a disk-only partial record from a prior run without stuck-parent repair."""
         local_root = self.create_local_root({
             "shared.txt": b"root data",
             "sub/child.txt": b"child data",
@@ -267,63 +264,64 @@ class FolderInfoWorkerTests(AppTestCase):
         cache = app.folder_cache
         assert cache is not None
 
+        now = time.time()
+        foldercache_module.write_json_atomic(cache._cache_path("dropbox:"), {
+            "remote_path": "dropbox:",
+            "schema_version": DIFF_CACHE_SCHEMA_VERSION,
+            "local_root": str(local_root),
+            "size": len(b"root data"),
+            "file_count": 1,
+            "newest_mtime": now,
+            "diff_status": "loading",
+            "diff_complete": False,
+            "first_diff_path": None,
+            "file_statuses": {},
+            "direct_items": [
+                remote_file_item("shared.txt", local_root / "shared.txt"),
+                remote_dir_item("sub"),
+            ],
+            "direct_files": [],
+            "direct_folders": [{"name": "sub", "remote_path": "dropbox:sub"}],
+            "complete": False,
+            "cached_at": now,
+        })
+        foldercache_module.write_json_atomic(cache._cache_path("dropbox:sub"), {
+            "remote_path": "dropbox:sub",
+            "schema_version": DIFF_CACHE_SCHEMA_VERSION,
+            "local_root": str(local_root),
+            "size": len(b"child data"),
+            "file_count": 1,
+            "newest_mtime": now,
+            "diff_status": "synced",
+            "diff_complete": True,
+            "first_diff_path": None,
+            "file_statuses": {},
+            "direct_items": [remote_file_item("child.txt", local_root / "sub" / "child.txt")],
+            "direct_files": [],
+            "direct_folders": [],
+            "complete": True,
+            "cached_at": now,
+        })
+
         with TestServer(app) as server:
-            self._browse_listing(server)
-            self._wait_folder_info(
-                server,
-                paths=["sub"],
-                current="",
-                predicate=lambda data: (
-                    data.get("sub", {}).get("complete")
-                    and data.get("", {}).get("complete")
-                    and data.get("", {}).get("diff_complete")
-                ),
-            )
-
-            complete_root = cache.get("dropbox:") or {}
-            self.assertTrue(complete_root.get("complete"))
-            stuck = dict(complete_root)
-            stuck["complete"] = False
-            stuck["diff_complete"] = False
-            stuck["diff_status"] = "loading"
-            stuck["size"] = len(b"root data")
-            stuck["file_count"] = 1
-            foldercache_module.write_json_atomic(cache._cache_path("dropbox:"), stuck)
-            self.assertFalse((cache.get("dropbox:") or {}).get("complete"))
-            self.assertEqual((cache.get("dropbox:") or {}).get("size"), len(b"root data"))
-
             first = server.get_json("/folder-info?paths=sub&current=")["results"]
             self.assertTrue(first["sub"]["complete"])
-            # Response body was built before the safety-net re-request.
             self.assertEqual(first[""]["status"], "partial")
             self.assertFalse(first[""]["complete"])
 
-            # Re-request should have repaired disk from complete in-memory state.
-            healed_disk = wait_until(
+            healed = wait_until(
                 lambda: cache.get("dropbox:") if (cache.get("dropbox:") or {}).get("complete") else None,
-                description="root disk healed after folder-info re-request",
+                description="disk-only partial root resumed and completed",
             )
             second = server.get_json("/folder-info?paths=sub&current=")["results"]
 
-        self.assertTrue(healed_disk.get("complete"))
-        self.assertEqual(healed_disk.get("size"), len(b"root data") + len(b"child data"))
+        self.assertTrue(healed.get("complete"))
+        self.assertEqual(healed.get("size"), len(b"root data") + len(b"child data"))
         self.assertTrue(second[""]["complete"])
         self.assertTrue(second[""]["diff_complete"])
         self.assertEqual(second[""]["size_sort_value"], len(b"root data") + len(b"child data"))
         self.assertEqual(second[""]["count_display"], "2 files")
-        events = self.read_trace_events()
-        self.assertTrue(
-            any(
-                event["event"] == "folder_info_poll" and event.get("stuck_parent_reenqueued")
-                for event in events
-            ),
-        )
-        self.assertTrue(
-            any(
-                event["event"] == "request_flushed_complete" and event.get("remote_path") == "dropbox:"
-                for event in events
-            ),
-        )
+        self.assertEqual(sum(1 for call in rclone.calls if call["target"] == "dropbox:sub"), 0)
 
     def test_folder_info_does_not_rerequest_partial_current_while_children_incomplete(self) -> None:
         """Safety net must not thrash while a polled child is still incomplete."""
@@ -645,11 +643,13 @@ class FolderInfoWorkerTests(AppTestCase):
         assert cache is not None
 
         page1 = time.time()
-        cache.request("dropbox:root", page1)
+        cache.notify_page_load(page1, page_key="root")
+        cache.request("dropbox:root", page1, consumer="browse:root")
         wait_until(root_started.is_set, description="root folder to start")
 
         page2 = page1 + 1
-        cache.request("dropbox:other", page2)
+        cache.notify_page_load(page2, page_key="other")
+        cache.request("dropbox:other", page2, consumer="browse:other")
         root_release.set()
         wait_until(lambda: cache.status("dropbox:root") != "calculating", description="stale root job to finish")
 
@@ -658,7 +658,8 @@ class FolderInfoWorkerTests(AppTestCase):
         self.assertEqual(stale_data.get("size"), 0)
 
         page3 = page2 + 1
-        cache.request("dropbox:root", page3)
+        cache.notify_page_load(page3, page_key="root")
+        cache.request("dropbox:root", page3, consumer="browse:root")
         root_data = wait_until(
             lambda: cache.get("dropbox:root") if (cache.get("dropbox:root") or {}).get("complete") else None,
             description="root recompletion after stale partial",
@@ -858,26 +859,28 @@ class FolderInfoWorkerTests(AppTestCase):
         assert cache is not None
 
         page0 = time.time()
-        cache.request("dropbox:block", page0)
+        cache.notify_page_load(page0, page_key="root")
+        cache.request("dropbox:block", page0, consumer="scheduler")
         wait_until(block_started.is_set, description="block folder to start")
 
         page1 = page0 + 1
-        cache.request("dropbox:root", page1)
+        cache.request("dropbox:root", page1, consumer="browse:root")
 
         page2 = page1 + 1
-        cache.request("dropbox:root", page2)
+        cache.request("dropbox:root", page2, consumer="browse:root")
 
         page3 = page2 + 1
-        cache.notify_page_load(page3)
+        cache.notify_page_load(page3, page_key="other")
         block_release.set()
         wait_until(lambda: cache.status("dropbox:block") != "calculating", description="block folder completion")
 
         page4 = page3 + 1
-        cache.request("dropbox:root", page4)
+        cache.notify_page_load(page4, page_key="root")
+        cache.request("dropbox:root", page4, consumer="browse:root")
 
         data = wait_until(
             lambda: cache.get("dropbox:root") if (cache.get("dropbox:root") or {}).get("complete") else None,
-            description="root completion after lazy stale skip",
+            description="root completion after last-consumer cancel and revisit",
         )
 
         self.assertEqual(data["diff_status"], "synced")
@@ -889,7 +892,7 @@ class FolderInfoWorkerTests(AppTestCase):
         events = self.read_trace_events()
         page_load_events = [event for event in events if event["event"] == "page_load" and event.get("page_epoch") == page3]
         self.assertEqual(page_load_events[-1].get("removed_jobs"), 0)
-        self.assertTrue(any(event["event"] == "job_skipped_stale" and event.get("remote_path") == "dropbox:root" for event in events))
+        self.assertTrue(any(event["event"] == "job_canceled" and event.get("remote_path") == "dropbox:root" for event in events))
 
     def test_folder_worker_exception_does_not_publish_complete_zero_metadata(self) -> None:
         local_root = self.create_local_root({})
@@ -999,6 +1002,17 @@ class FolderInfoWorkerTests(AppTestCase):
         self.assertTrue(page_load_events)
         self.assertLess(page_load_events[-1].get("lock_wait_ms", 0.0), 100.0)
 
+    @staticmethod
+    def _seed_record(cache, remote_path: str, *, direct_folders: list[dict], complete: bool = True, diff_complete: bool = True) -> None:
+        with cache._lock:
+            rec = cache._get_or_create_record_locked(remote_path)
+            rec.has_data = True
+            rec.direct_done = complete
+            rec.diff_status = "unavailable"
+            rec.diff_complete = diff_complete
+            rec.direct_folders = list(direct_folders)
+            cache._write_cache(remote_path, complete=complete)
+
     def test_ensure_known_subtree_queues_missing_descendant_under_complete_root(self) -> None:
         rclone = SimulatedRclone({
             "dropbox:Music/Album": [SimulatedLsjsonResponse(items=[])],
@@ -1007,22 +1021,11 @@ class FolderInfoWorkerTests(AppTestCase):
         cache = app.folder_cache
         assert cache is not None
 
-        with cache._lock:
-            cache._acc["dropbox:Music"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Album", "remote_path": "dropbox:Music/Album"},
-                ],
-            }
-            cache._write_cache("dropbox:Music", complete=True)
+        self._seed_record(
+            cache,
+            "dropbox:Music",
+            direct_folders=[{"name": "Album", "remote_path": "dropbox:Music/Album"}],
+        )
 
         result = cache.ensure_known_subtree("dropbox:Music", 100.0)
         child_data = wait_until(
@@ -1054,22 +1057,11 @@ class FolderInfoWorkerTests(AppTestCase):
         cache = app.folder_cache
         assert cache is not None
 
-        with cache._lock:
-            cache._acc["dropbox:Music"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Album", "remote_path": "dropbox:Music/Album"},
-                ],
-            }
-            cache._write_cache("dropbox:Music", complete=True)
+        self._seed_record(
+            cache,
+            "dropbox:Music",
+            direct_folders=[{"name": "Album", "remote_path": "dropbox:Music/Album"}],
+        )
 
         first = cache.ensure_known_subtree("dropbox:Music", 100.0)
         wait_until(child_started.is_set, description="ensure_known_subtree child to start")
@@ -1096,38 +1088,19 @@ class FolderInfoWorkerTests(AppTestCase):
         cache.request("dropbox:block", 10.0)
         wait_until(block_started.is_set, description="block folder start for ensure_known_subtree ordering")
 
-        with cache._lock:
-            cache._acc["dropbox:Root"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Album", "remote_path": "dropbox:Root/Album"},
-                    {"name": "Other", "remote_path": "dropbox:Root/Other"},
-                ],
-            }
-            cache._write_cache("dropbox:Root", complete=True)
-            cache._acc["dropbox:Root/Album"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Disc 2", "remote_path": "dropbox:Root/Album/Disc 2"},
-                ],
-            }
-            cache._write_cache("dropbox:Root/Album", complete=True)
+        self._seed_record(
+            cache,
+            "dropbox:Root",
+            direct_folders=[
+                {"name": "Album", "remote_path": "dropbox:Root/Album"},
+                {"name": "Other", "remote_path": "dropbox:Root/Other"},
+            ],
+        )
+        self._seed_record(
+            cache,
+            "dropbox:Root/Album",
+            direct_folders=[{"name": "Disc 2", "remote_path": "dropbox:Root/Album/Disc 2"}],
+        )
 
         first = cache.ensure_known_subtree("dropbox:Root", 100.0)
         block_release.set()
@@ -1166,43 +1139,22 @@ class FolderInfoWorkerTests(AppTestCase):
         cache.request("dropbox:block", 10.0)
         wait_until(block_started.is_set, description="block folder start for ensure_known_subtree newer page priority")
 
-        with cache._lock:
-            cache._acc["dropbox:Root"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Other", "remote_path": "dropbox:Root/Other"},
-                ],
-            }
-            cache._write_cache("dropbox:Root", complete=True)
-            cache._acc["dropbox:NewRoot"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Fresh", "remote_path": "dropbox:NewRoot/Fresh"},
-                ],
-            }
-            cache._write_cache("dropbox:NewRoot", complete=True)
+        self._seed_record(
+            cache,
+            "dropbox:Root",
+            direct_folders=[{"name": "Other", "remote_path": "dropbox:Root/Other"}],
+        )
+        self._seed_record(
+            cache,
+            "dropbox:NewRoot",
+            direct_folders=[{"name": "Fresh", "remote_path": "dropbox:NewRoot/Fresh"}],
+        )
 
         first = cache.ensure_known_subtree("dropbox:Root", 100.0)
         second = cache.ensure_known_subtree("dropbox:NewRoot", 200.0)
         block_release.set()
         wait_until(lambda: (cache.get("dropbox:NewRoot/Fresh") or {}).get("complete"), description="new root fresh completion")
-        wait_until(lambda: cache.status("dropbox:Root/Other") != "calculating", description="stale older page descendant resolution")
+        wait_until(lambda: (cache.get("dropbox:Root/Other") or {}).get("complete"), description="older media consumer descendant completion")
 
         self.assertEqual(first["queued_folder_count"], 1)
         self.assertEqual(second["queued_folder_count"], 1)
@@ -1213,12 +1165,7 @@ class FolderInfoWorkerTests(AppTestCase):
                 "dropbox:NewRoot/Fresh",
             }
         ]
-        self.assertEqual([event.get("remote_path") for event in starts], ["dropbox:NewRoot/Fresh"])
-        events = self.read_trace_events()
-        self.assertTrue(any(
-            event["event"] == "job_skipped_stale" and event.get("remote_path") == "dropbox:Root/Other"
-            for event in events
-        ))
+        self.assertEqual([event.get("remote_path") for event in starts], ["dropbox:NewRoot/Fresh", "dropbox:Root/Other"])
 
     def test_ensure_known_subtree_pending_counts_only_include_non_complete_observable_folders(self) -> None:
         rclone = SimulatedRclone({
@@ -1229,52 +1176,22 @@ class FolderInfoWorkerTests(AppTestCase):
         cache = app.folder_cache
         assert cache is not None
 
+        self._seed_record(
+            cache,
+            "dropbox:Root",
+            direct_folders=[
+                {"name": "Complete", "remote_path": "dropbox:Root/Complete"},
+                {"name": "Partial", "remote_path": "dropbox:Root/Partial"},
+                {"name": "Calculating", "remote_path": "dropbox:Root/Calculating"},
+                {"name": "Missing", "remote_path": "dropbox:Root/Missing"},
+            ],
+        )
+        self._seed_record(cache, "dropbox:Root/Complete", direct_folders=[])
+        self._seed_record(cache, "dropbox:Root/Partial", direct_folders=[], complete=False, diff_complete=False)
         with cache._lock:
-            cache._acc["dropbox:Root"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [
-                    {"name": "Complete", "remote_path": "dropbox:Root/Complete"},
-                    {"name": "Partial", "remote_path": "dropbox:Root/Partial"},
-                    {"name": "Calculating", "remote_path": "dropbox:Root/Calculating"},
-                    {"name": "Missing", "remote_path": "dropbox:Root/Missing"},
-                ],
-            }
-            cache._write_cache("dropbox:Root", complete=True)
-            cache._acc["dropbox:Root/Complete"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [],
-            }
-            cache._write_cache("dropbox:Root/Complete", complete=True)
-            cache._acc["dropbox:Root/Partial"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": False,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [],
-            }
-            cache._write_cache("dropbox:Root/Partial", complete=False)
-            cache._in_progress["dropbox:Root/Calculating"] = 100.0
+            calc_rec = cache._get_or_create_record_locked("dropbox:Root/Calculating")
+            calc_rec.state = "queued"
+            calc_rec.priority_epoch = 100.0
 
         result = cache.ensure_known_subtree("dropbox:Root", 100.0)
         wait_until(lambda: (cache.get("dropbox:Root/Partial") or {}).get("complete"), description="partial child completion from ensure_known_subtree")

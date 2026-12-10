@@ -1345,8 +1345,7 @@ class CacheInvalidationTests(AppTestCase):
             server.post_json("/refresh-cache", {"path": "music", "recursive": "1"})
 
             cache = app.folder_cache
-            with cache._lock:
-                self.assertNotIn("dropbox:music", cache._in_progress)
+            self.assertNotIn(cache.record_state("dropbox:music"), {"queued", "running"})
 
             self.assertFalse(started.wait(0.05))
             self.assertEqual(rclone.calls, [])
@@ -1419,8 +1418,9 @@ class CacheInvalidationTests(AppTestCase):
                 "diff_complete": True,
             }), encoding="utf-8")
         with cache._lock:
-            cache._acc["dropbox:music/live"] = {}
-            cache._direct_done["dropbox:music/live"] = time.time()
+            live_rec = cache._get_or_create_record_locked("dropbox:music/live")
+            live_rec.has_data = True
+            live_rec.direct_done = True
 
         invalidated = cache.invalidate_tree("dropbox:music")
 
@@ -1428,21 +1428,14 @@ class CacheInvalidationTests(AppTestCase):
         self.assertFalse(cache._cache_path("dropbox:music").exists())
         self.assertIsNone(cache.get("dropbox:music/child"))
         self.assertTrue(cache._cache_path("dropbox:other").exists())
-        self.assertNotIn("dropbox:music/live", cache._acc)
+        self.assertIsNone(cache.get("dropbox:music/live"))
 
         with cache._lock:
-            cache._acc["dropbox:music/child"] = {
-                "size": 0,
-                "count": 0,
-                "mtime": None,
-                "diff_status": "unavailable",
-                "diff_complete": True,
-                "first_diff_path": None,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [],
-            }
+            child_rec = cache._get_or_create_record_locked("dropbox:music/child")
+            child_rec.has_data = True
+            child_rec.direct_done = True
+            child_rec.diff_status = "unavailable"
+            child_rec.diff_complete = True
             cache._write_cache("dropbox:music/child", complete=True)
         self.assertIsNotNone(cache.get("dropbox:music/child"))
 
@@ -1508,16 +1501,14 @@ class FolderCacheFlushInvalidationRaceTests(AppTestCase):
 
     def _seed_dirty_record(self, cache, remote_path: str, size: int) -> None:
         with cache._lock:
-            cache._acc[remote_path] = {
-                "size": size,
-                "count": 1,
-                "mtime": 1700000000.0,
-                "file_statuses": {},
-                "direct_items": [],
-                "direct_files": [],
-                "direct_folders": [],
-            }
-            cache._direct_done[remote_path] = 1.0
+            rec = cache._get_or_create_record_locked(remote_path)
+            rec.has_data = True
+            rec.direct_done = True
+            rec.size = size
+            rec.count = 1
+            rec.mtime = 1700000000.0
+            rec.diff_status = "unavailable"
+            rec.diff_complete = True
             cache._mark_cache_dirty_locked(remote_path, True)
 
     def _run_gated_flush(self, cache):
@@ -1572,7 +1563,7 @@ class FolderCacheFlushInvalidationRaceTests(AppTestCase):
         )
         self.assertIsNone(cache.get(remote_path))
         with cache._lock:
-            self.assertNotIn(remote_path, cache._dirty_cache_writes)
+            self.assertNotIn(remote_path, cache._dirty_paths)
 
     def test_staged_flush_does_not_overwrite_fresh_record_after_invalidate(self) -> None:
         app = self._build_app(SimulatedRclone(), local_root=None, workers=1)
@@ -1589,16 +1580,14 @@ class FolderCacheFlushInvalidationRaceTests(AppTestCase):
             # synchronous _write_cache seam itself must supersede the
             # staged flush's epoch, not an incidental dirty mark.
             with cache._lock:
-                cache._acc[remote_path] = {
-                    "size": 222,
-                    "count": 1,
-                    "mtime": 1700000000.0,
-                    "file_statuses": {},
-                    "direct_items": [],
-                    "direct_files": [],
-                    "direct_folders": [],
-                }
-                cache._direct_done[remote_path] = 1.0
+                rec = cache._get_or_create_record_locked(remote_path)
+                rec.has_data = True
+                rec.direct_done = True
+                rec.size = 222
+                rec.count = 1
+                rec.mtime = 1700000000.0
+                rec.diff_status = "unavailable"
+                rec.diff_complete = True
             cache._write_cache(remote_path, True)
         finally:
             release.set()

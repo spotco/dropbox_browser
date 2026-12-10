@@ -26,6 +26,8 @@ from . import workertrace
 
 CACHE_DIR = PROJECT_ROOT / "Cache" / "ListingCache"
 LAST_GOOD_LIMIT = 256
+_MAX_INVALIDATION_ENTRIES = 2048
+_MAX_TREE_INVALIDATION_ENTRIES = 256
 
 
 def _same_or_child_path(path: str, root: str) -> bool:
@@ -41,12 +43,48 @@ class ListingCacheManager:
     def __init__(self, ttl_seconds: float = 1800, last_good_limit: int = LAST_GOOD_LIMIT):
         self.ttl_seconds = ttl_seconds
         self._lock = threading.Lock()
-        self._tree_invalidations: dict[str, float] = {}
+        self._invalidation_seq: int = 0
+        self._evicted_invalidation_seq: int = 0
+        self._evicted_invalidated_at: float | None = None
+        self._path_invalidated_seq: OrderedDict[str, int] = OrderedDict()
+        self._tree_invalidated_seq: OrderedDict[str, int] = OrderedDict()
+        self._path_invalidated_at: OrderedDict[str, float] = OrderedDict()
+        self._tree_invalidations: OrderedDict[str, float] = OrderedDict()
         self._last_good_limit = max(0, int(last_good_limit))
         self._last_good_lock = threading.Lock()
         # remote_path -> (items, cached_at); most recently used last.
         self._last_good: OrderedDict[str, tuple[list[dict], float]] = OrderedDict()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _generation_locked(self, remote_path: str) -> int:
+        gen = max(self._evicted_invalidation_seq, self._path_invalidated_seq.get(remote_path, 0))
+        for root, seq in self._tree_invalidated_seq.items():
+            if _same_or_child_path(remote_path, root) and seq > gen:
+                gen = seq
+        return gen
+
+    def _bound_invalidations_locked(self) -> None:
+        while len(self._path_invalidated_seq) > _MAX_INVALIDATION_ENTRIES:
+            old_path, old_seq = self._path_invalidated_seq.popitem(last=False)
+            self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_seq)
+            old_at = self._path_invalidated_at.pop(old_path, None)
+            if old_at is not None:
+                self._evicted_invalidated_at = (
+                    old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
+                )
+        while len(self._tree_invalidated_seq) > _MAX_TREE_INVALIDATION_ENTRIES:
+            old_root, old_seq = self._tree_invalidated_seq.popitem(last=False)
+            self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_seq)
+            old_at = self._tree_invalidations.pop(old_root, None)
+            if old_at is not None:
+                self._evicted_invalidated_at = (
+                    old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
+                )
+
+    def generation(self, remote_path: str) -> int:
+        """Return the current invalidation generation for one folder path."""
+        with self._lock:
+            return self._generation_locked(remote_path)
 
     def _remember_last_good(self, remote_path: str, items: object, cached_at: float) -> None:
         if self._last_good_limit <= 0 or not isinstance(items, list):
@@ -103,7 +141,7 @@ class ListingCacheManager:
         result: list[dict] | None = None
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-            invalidated_at = self._tree_invalidated_at(remote_path)
+            invalidated_at = self._invalidated_at(remote_path)
             if invalidated_at is not None and data.get("cached_at", 0) <= invalidated_at:
                 return None
             if time.time() - data.get("cached_at", 0) > self.ttl_seconds:
@@ -130,20 +168,47 @@ class ListingCacheManager:
                     file_size=file_size,
                 )
 
-    def set(self, remote_path: str, items: list[dict]) -> None:
-        """Write items to cache."""
+    def set(
+        self,
+        remote_path: str,
+        items: list[dict],
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
+        """Write items to cache atomically if ``expected_generation`` is still current.
+
+        Returns True when stored (or kept usable after a non-fatal disk write
+        failure) and False when rejected because the path or an ancestor was
+        invalidated while the listing was in flight.
+        """
         with self._lock:
+            if expected_generation is not None and self._generation_locked(remote_path) != expected_generation:
+                return False
             cached_at = time.time()
-            invalidated_at = self._tree_invalidated_at_locked(remote_path)
+            invalidated_at = self._invalidated_at_locked(remote_path)
             if invalidated_at is not None and cached_at <= invalidated_at:
                 cached_at = math.nextafter(invalidated_at, math.inf)
             data = {"remote_path": remote_path, "items": items, "cached_at": cached_at}
-            write_json_atomic(self._cache_path(remote_path), data)
+            try:
+                write_json_atomic(self._cache_path(remote_path), data)
+            except OSError as exc:
+                workertrace.append(
+                    "listing_cache_write_failed",
+                    remote_path=remote_path,
+                    error=str(exc)[:500],
+                )
         self._remember_last_good(remote_path, items, cached_at)
+        return True
 
     def invalidate(self, remote_path: str) -> None:
         """Delete the cached listing after an operation changes a folder."""
         with self._lock:
+            self._invalidation_seq += 1
+            self._path_invalidated_seq[remote_path] = self._invalidation_seq
+            self._path_invalidated_seq.move_to_end(remote_path)
+            self._path_invalidated_at[remote_path] = time.time()
+            self._path_invalidated_at.move_to_end(remote_path)
+            self._bound_invalidations_locked()
             self._remember_last_good_from_disk(remote_path)
             try:
                 self._cache_path(remote_path).unlink(missing_ok=True)
@@ -153,8 +218,18 @@ class ListingCacheManager:
     def invalidate_tree(self, remote_path: str) -> list[str]:
         """Invalidate cached listings for a folder and known descendants."""
         invalidated_at = time.time()
+        root_key = remote_path.rstrip("/")
         with self._lock:
-            self._tree_invalidations[remote_path.rstrip("/")] = invalidated_at
+            self._invalidation_seq += 1
+            self._tree_invalidated_seq[root_key] = self._invalidation_seq
+            self._tree_invalidated_seq.move_to_end(root_key)
+            self._tree_invalidations[root_key] = invalidated_at
+            self._tree_invalidations.move_to_end(root_key)
+            self._path_invalidated_seq[remote_path] = self._invalidation_seq
+            self._path_invalidated_seq.move_to_end(remote_path)
+            self._path_invalidated_at[remote_path] = invalidated_at
+            self._path_invalidated_at.move_to_end(remote_path)
+            self._bound_invalidations_locked()
             self._remember_last_good_from_disk(remote_path)
             try:
                 self._cache_path(remote_path).unlink(missing_ok=True)
@@ -162,6 +237,20 @@ class ListingCacheManager:
                 pass
         self._start_tree_cleanup(remote_path, invalidated_at)
         return [remote_path]
+
+    def _invalidated_at(self, remote_path: str) -> float | None:
+        with self._lock:
+            return self._invalidated_at_locked(remote_path)
+
+    def _invalidated_at_locked(self, remote_path: str) -> float | None:
+        invalidated_at = self._evicted_invalidated_at
+        path_cutoff = self._path_invalidated_at.get(remote_path)
+        if path_cutoff is not None:
+            invalidated_at = path_cutoff if invalidated_at is None else max(invalidated_at, path_cutoff)
+        tree_cutoff = self._tree_invalidated_at_locked(remote_path)
+        if tree_cutoff is not None:
+            invalidated_at = tree_cutoff if invalidated_at is None else max(invalidated_at, tree_cutoff)
+        return invalidated_at
 
     def _tree_invalidated_at(self, remote_path: str) -> float | None:
         with self._lock:
