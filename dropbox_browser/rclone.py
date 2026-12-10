@@ -448,19 +448,28 @@ class RcloneClient:
             lsjson_target is not None
             and not bypass_singleflight
             and input_file is None
-            and cancel_token is None
         ):
             inflight_key = (args[:-2], lsjson_target, flight_key)
             with self._lsjson_inflight_guard:
                 inflight = self._lsjson_inflight.get(inflight_key)
                 if inflight is None:
-                    inflight = {"event": threading.Event(), "result": None, "error": None}
-                    self._lsjson_inflight[inflight_key] = inflight
-                    owner = True
+                    if cancel_token is None:
+                        inflight = {"event": threading.Event(), "result": None, "error": None}
+                        self._lsjson_inflight[inflight_key] = inflight
+                        owner = True
+                    else:
+                        owner = False
                 else:
                     owner = False
-            if not owner:
-                inflight["event"].wait()
+            if inflight is not None and not owner:
+                if cancel_token is None:
+                    inflight["event"].wait()
+                else:
+                    while not inflight["event"].wait(0.05):
+                        if cancel_token.cancelled or self._shutdown_event.is_set():
+                            raise RcloneCancelled()
+                    if cancel_token.cancelled or self._shutdown_event.is_set():
+                        raise RcloneCancelled()
                 if inflight["error"] is not None:
                     raise inflight["error"]
                 return inflight["result"]

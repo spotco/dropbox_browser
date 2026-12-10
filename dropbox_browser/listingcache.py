@@ -1,14 +1,13 @@
-"""Disk-backed cache for Dropbox folder listings (rclone lsjson output).
+"""Disk-backed cache for backend folder listings (rclone lsjson / local snapshots).
 
-Cache files live in Cache/ListingCache/<sha256(remote_path)>.json.
+Cache files live in Cache/ListingCache/<sha256(schema, namespace, remote_path)>.json.
 TTL is enforced strictly — an expired entry is treated as a miss.
 The cache is invalidated immediately after operations that can change a folder.
 
 Separately, the manager keeps a small in-memory "last good" copy of each
-recently seen listing.  It survives invalidation and TTL expiry so a page load
-whose live ``rclone lsjson`` fails (for example Dropbox throttling right after
-an upload) can show the previous listing marked as stale instead of nothing.
-It is never returned by ``get()`` and never treated as fresh.
+recently seen listing. It survives invalidation and TTL expiry so a page load
+whose live listing fails can show the previous listing marked as stale instead
+of nothing. It is never returned by ``get()`` and never treated as fresh.
 """
 from __future__ import annotations
 
@@ -25,14 +24,24 @@ from .config import PROJECT_ROOT
 from . import workertrace
 
 CACHE_DIR = PROJECT_ROOT / "Cache" / "ListingCache"
+LISTING_CACHE_SCHEMA_VERSION = 2
+LEGACY_NAMESPACE = "legacy"
 LAST_GOOD_LIMIT = 256
 _MAX_INVALIDATION_ENTRIES = 2048
 _MAX_TREE_INVALIDATION_ENTRIES = 256
+
+ScopedListingKey = tuple[str, str]
+
+
+def _normalize_namespace(namespace: str | None) -> str:
+    return namespace if namespace else LEGACY_NAMESPACE
 
 
 def _same_or_child_path(path: str, root: str) -> bool:
     root = root.rstrip("/")
     if path == root:
+        return True
+    if root == "":
         return True
     if root.endswith(":"):
         return path.startswith(root)
@@ -46,108 +55,161 @@ class ListingCacheManager:
         self._invalidation_seq: int = 0
         self._evicted_invalidation_seq: int = 0
         self._evicted_invalidated_at: float | None = None
-        self._path_invalidated_seq: OrderedDict[str, int] = OrderedDict()
-        self._tree_invalidated_seq: OrderedDict[str, int] = OrderedDict()
-        self._path_invalidated_at: OrderedDict[str, float] = OrderedDict()
-        self._tree_invalidations: OrderedDict[str, float] = OrderedDict()
+        self._path_invalidated_seq: OrderedDict[ScopedListingKey, int] = OrderedDict()
+        self._tree_invalidated_seq: OrderedDict[ScopedListingKey, int] = OrderedDict()
+        self._path_invalidated_at: OrderedDict[ScopedListingKey, float] = OrderedDict()
+        self._tree_invalidations: OrderedDict[ScopedListingKey, float] = OrderedDict()
+        self._unscoped_path_invalidated_at: OrderedDict[str, float] = OrderedDict()
+        self._unscoped_path_invalidated_seq: OrderedDict[str, int] = OrderedDict()
         self._last_good_limit = max(0, int(last_good_limit))
         self._last_good_lock = threading.Lock()
-        # remote_path -> (items, cached_at); most recently used last.
-        self._last_good: OrderedDict[str, tuple[list[dict], float]] = OrderedDict()
+        # (namespace, remote_path) -> (items, cached_at); most recently used last.
+        self._last_good: OrderedDict[ScopedListingKey, tuple[list[dict], float]] = OrderedDict()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-    def _generation_locked(self, remote_path: str) -> int:
-        gen = max(self._evicted_invalidation_seq, self._path_invalidated_seq.get(remote_path, 0))
-        for root, seq in self._tree_invalidated_seq.items():
-            if _same_or_child_path(remote_path, root) and seq > gen:
+    @staticmethod
+    def _scoped_key(remote_path: str, namespace: str | None = None) -> ScopedListingKey:
+        return (_normalize_namespace(namespace), remote_path)
+
+    def _generation_locked(self, remote_path: str, namespace: str | None = None) -> int:
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        gen = max(
+            self._evicted_invalidation_seq,
+            self._path_invalidated_seq.get(key, 0),
+            self._unscoped_path_invalidated_seq.get(remote_path, 0),
+        )
+        for (tree_ns, root), seq in self._tree_invalidated_seq.items():
+            if tree_ns == ns and _same_or_child_path(remote_path, root) and seq > gen:
                 gen = seq
         return gen
 
     def _bound_invalidations_locked(self) -> None:
         while len(self._path_invalidated_seq) > _MAX_INVALIDATION_ENTRIES:
-            old_path, old_seq = self._path_invalidated_seq.popitem(last=False)
+            old_key, old_seq = self._path_invalidated_seq.popitem(last=False)
             self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_seq)
-            old_at = self._path_invalidated_at.pop(old_path, None)
+            old_at = self._path_invalidated_at.pop(old_key, None)
             if old_at is not None:
                 self._evicted_invalidated_at = (
                     old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
                 )
         while len(self._tree_invalidated_seq) > _MAX_TREE_INVALIDATION_ENTRIES:
-            old_root, old_seq = self._tree_invalidated_seq.popitem(last=False)
+            old_key, old_seq = self._tree_invalidated_seq.popitem(last=False)
             self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_seq)
-            old_at = self._tree_invalidations.pop(old_root, None)
+            old_at = self._tree_invalidations.pop(old_key, None)
             if old_at is not None:
                 self._evicted_invalidated_at = (
                     old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
                 )
 
-    def generation(self, remote_path: str) -> int:
+    def generation(self, remote_path: str, *, namespace: str | None = None) -> int:
         """Return the current invalidation generation for one folder path."""
         with self._lock:
-            return self._generation_locked(remote_path)
+            return self._generation_locked(remote_path, namespace)
 
-    def _remember_last_good(self, remote_path: str, items: object, cached_at: float) -> None:
+    def _remember_last_good(
+        self,
+        remote_path: str,
+        items: object,
+        cached_at: float,
+        *,
+        namespace: str | None = None,
+    ) -> None:
         if self._last_good_limit <= 0 or not isinstance(items, list):
             return
+        key = self._scoped_key(remote_path, namespace)
         with self._last_good_lock:
-            previous = self._last_good.get(remote_path)
+            previous = self._last_good.get(key)
             if previous is not None and previous[1] > cached_at:
-                self._last_good.move_to_end(remote_path)
+                self._last_good.move_to_end(key)
                 return
-            self._last_good[remote_path] = (items, cached_at)
-            self._last_good.move_to_end(remote_path)
+            self._last_good[key] = (items, cached_at)
+            self._last_good.move_to_end(key)
             while len(self._last_good) > self._last_good_limit:
                 self._last_good.popitem(last=False)
 
-    def _remember_last_good_from_disk(self, remote_path: str) -> None:
+    def _matches_envelope(self, data: object, remote_path: str, ns: str) -> bool:
+        if not isinstance(data, dict):
+            return False
+        if data.get("schema_version") != LISTING_CACHE_SCHEMA_VERSION:
+            return False
+        if data.get("namespace") != ns:
+            return False
+        if data.get("remote_path") != remote_path:
+            return False
+        return isinstance(data.get("items"), list)
+
+    def _remember_last_good_from_disk(self, remote_path: str, *, namespace: str | None = None) -> None:
+        ns = _normalize_namespace(namespace)
         try:
-            data = json.loads(self._cache_path(remote_path).read_text(encoding="utf-8"))
+            data = json.loads(self._cache_path(remote_path, namespace=ns).read_text(encoding="utf-8"))
         except Exception:
             return
-        if isinstance(data, dict) and data.get("remote_path", remote_path) == remote_path:
-            self._remember_last_good(remote_path, data.get("items"), float(data.get("cached_at", 0) or 0))
+        if self._matches_envelope(data, remote_path, ns):
+            self._remember_last_good(
+                remote_path,
+                data.get("items"),
+                float(data.get("cached_at", 0) or 0),
+                namespace=ns,
+            )
 
-    def get_last_good(self, remote_path: str) -> tuple[list[dict], float] | None:
+    def get_last_good(
+        self,
+        remote_path: str,
+        *,
+        namespace: str | None = None,
+    ) -> tuple[list[dict], float] | None:
         """Return ``(items, cached_at)`` of the last successful listing, if known.
 
         This ignores TTL and invalidation on purpose: it is only for showing a
         clearly-labelled stale fallback when a live listing fails.
         """
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
         with self._last_good_lock:
-            entry = self._last_good.get(remote_path)
+            entry = self._last_good.get(key)
         if entry is None:
-            p = self._cache_path(remote_path)
+            p = self._cache_path(remote_path, namespace=ns)
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
             except Exception:
                 return None
-            items = data.get("items") if isinstance(data, dict) else None
-            if not isinstance(items, list) or data.get("remote_path", remote_path) != remote_path:
+            if not self._matches_envelope(data, remote_path, ns):
                 return None
-            entry = (items, float(data.get("cached_at", 0) or 0))
+            entry = (data["items"], float(data.get("cached_at", 0) or 0))
         items, cached_at = entry
         return [dict(item) if isinstance(item, dict) else item for item in items], cached_at
 
-    def _cache_path(self, remote_path: str) -> Path:
-        key = hashlib.sha256(remote_path.encode()).hexdigest()
+    def _cache_path(self, remote_path: str, *, namespace: str | None = None) -> Path:
+        ns = _normalize_namespace(namespace)
+        payload = f"v{LISTING_CACHE_SCHEMA_VERSION}\x00{ns}\x00{remote_path}".encode("utf-8")
+        key = hashlib.sha256(payload).hexdigest()
         return CACHE_DIR / f"{key}.json"
 
-    def get(self, remote_path: str) -> list[dict] | None:
+    def get(self, remote_path: str, *, namespace: str | None = None) -> list[dict] | None:
         """Return cached lsjson items, or None if missing or expired."""
         started = time.perf_counter()
-        p = self._cache_path(remote_path)
+        ns = _normalize_namespace(namespace)
+        p = self._cache_path(remote_path, namespace=ns)
         if not p.exists():
             return None
         result: list[dict] | None = None
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-            invalidated_at = self._invalidated_at(remote_path)
+            if not self._matches_envelope(data, remote_path, ns):
+                return None
+            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
             if invalidated_at is not None and data.get("cached_at", 0) <= invalidated_at:
                 return None
             if time.time() - data.get("cached_at", 0) > self.ttl_seconds:
                 return None
             result = data["items"]
-            self._remember_last_good(remote_path, result, float(data.get("cached_at", 0) or 0))
+            self._remember_last_good(
+                remote_path,
+                result,
+                float(data.get("cached_at", 0) or 0),
+                namespace=ns,
+            )
             return result
         except Exception:
             return None
@@ -162,6 +224,7 @@ class ListingCacheManager:
                 workertrace.record_diagnostic(
                     "slow_listing_cache_read",
                     remote_path=remote_path,
+                    namespace=ns,
                     cache_path=str(p),
                     elapsed_ms=elapsed_ms,
                     hit=result is not None,
@@ -174,6 +237,7 @@ class ListingCacheManager:
         items: list[dict],
         *,
         expected_generation: int | None = None,
+        namespace: str | None = None,
     ) -> bool:
         """Write items to cache atomically if ``expected_generation`` is still current.
 
@@ -181,98 +245,127 @@ class ListingCacheManager:
         failure) and False when rejected because the path or an ancestor was
         invalidated while the listing was in flight.
         """
+        ns = _normalize_namespace(namespace)
         with self._lock:
-            if expected_generation is not None and self._generation_locked(remote_path) != expected_generation:
+            if expected_generation is not None and self._generation_locked(remote_path, ns) != expected_generation:
                 return False
             cached_at = time.time()
-            invalidated_at = self._invalidated_at_locked(remote_path)
+            invalidated_at = self._invalidated_at_locked(remote_path, ns)
             if invalidated_at is not None and cached_at <= invalidated_at:
                 cached_at = math.nextafter(invalidated_at, math.inf)
-            data = {"remote_path": remote_path, "items": items, "cached_at": cached_at}
+            data = {
+                "schema_version": LISTING_CACHE_SCHEMA_VERSION,
+                "namespace": ns,
+                "remote_path": remote_path,
+                "items": items,
+                "cached_at": cached_at,
+            }
             try:
-                write_json_atomic(self._cache_path(remote_path), data)
+                write_json_atomic(self._cache_path(remote_path, namespace=ns), data)
             except OSError as exc:
                 workertrace.append(
                     "listing_cache_write_failed",
                     remote_path=remote_path,
+                    namespace=ns,
                     error=str(exc)[:500],
                 )
-        self._remember_last_good(remote_path, items, cached_at)
+        self._remember_last_good(remote_path, items, cached_at, namespace=ns)
         return True
 
-    def invalidate(self, remote_path: str) -> None:
+    def invalidate(self, remote_path: str, *, namespace: str | None = None) -> None:
         """Delete the cached listing after an operation changes a folder."""
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        now = time.time()
         with self._lock:
             self._invalidation_seq += 1
-            self._path_invalidated_seq[remote_path] = self._invalidation_seq
-            self._path_invalidated_seq.move_to_end(remote_path)
-            self._path_invalidated_at[remote_path] = time.time()
-            self._path_invalidated_at.move_to_end(remote_path)
+            self._path_invalidated_seq[key] = self._invalidation_seq
+            self._path_invalidated_seq.move_to_end(key)
+            self._path_invalidated_at[key] = now
+            self._path_invalidated_at.move_to_end(key)
+            if namespace is None:
+                self._unscoped_path_invalidated_seq[remote_path] = self._invalidation_seq
+                self._unscoped_path_invalidated_seq.move_to_end(remote_path)
+                self._unscoped_path_invalidated_at[remote_path] = now
+                self._unscoped_path_invalidated_at.move_to_end(remote_path)
+                while len(self._unscoped_path_invalidated_seq) > _MAX_INVALIDATION_ENTRIES:
+                    old_p, old_s = self._unscoped_path_invalidated_seq.popitem(last=False)
+                    self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_s)
+                    old_t = self._unscoped_path_invalidated_at.pop(old_p, None)
+                    if old_t is not None:
+                        self._evicted_invalidated_at = (
+                            old_t if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_t)
+                        )
             self._bound_invalidations_locked()
-            self._remember_last_good_from_disk(remote_path)
+            self._remember_last_good_from_disk(remote_path, namespace=ns)
             try:
-                self._cache_path(remote_path).unlink(missing_ok=True)
+                self._cache_path(remote_path, namespace=ns).unlink(missing_ok=True)
             except Exception:
                 pass
 
-    def invalidate_tree(self, remote_path: str) -> list[str]:
-        """Invalidate cached listings for a folder and known descendants."""
+    def invalidate_tree(self, remote_path: str, *, namespace: str | None = None) -> list[str]:
+        """Invalidate cached listings for a folder and known descendants in ``namespace``."""
+        ns = _normalize_namespace(namespace)
         invalidated_at = time.time()
-        root_key = remote_path.rstrip("/")
+        root_key = (ns, remote_path.rstrip("/"))
+        path_key = (ns, remote_path)
         with self._lock:
             self._invalidation_seq += 1
             self._tree_invalidated_seq[root_key] = self._invalidation_seq
             self._tree_invalidated_seq.move_to_end(root_key)
             self._tree_invalidations[root_key] = invalidated_at
             self._tree_invalidations.move_to_end(root_key)
-            self._path_invalidated_seq[remote_path] = self._invalidation_seq
-            self._path_invalidated_seq.move_to_end(remote_path)
-            self._path_invalidated_at[remote_path] = invalidated_at
-            self._path_invalidated_at.move_to_end(remote_path)
+            self._path_invalidated_seq[path_key] = self._invalidation_seq
+            self._path_invalidated_seq.move_to_end(path_key)
+            self._path_invalidated_at[path_key] = invalidated_at
+            self._path_invalidated_at.move_to_end(path_key)
             self._bound_invalidations_locked()
-            self._remember_last_good_from_disk(remote_path)
+            self._remember_last_good_from_disk(remote_path, namespace=ns)
             try:
-                self._cache_path(remote_path).unlink(missing_ok=True)
+                self._cache_path(remote_path, namespace=ns).unlink(missing_ok=True)
             except Exception:
                 pass
-        self._start_tree_cleanup(remote_path, invalidated_at)
+        self._start_tree_cleanup(remote_path, invalidated_at, ns)
         return [remote_path]
 
-    def _invalidated_at(self, remote_path: str) -> float | None:
+    def _invalidated_at(self, remote_path: str, *, namespace: str | None = None) -> float | None:
         with self._lock:
-            return self._invalidated_at_locked(remote_path)
+            return self._invalidated_at_locked(remote_path, _normalize_namespace(namespace))
 
-    def _invalidated_at_locked(self, remote_path: str) -> float | None:
+    def _invalidated_at_locked(self, remote_path: str, ns: str) -> float | None:
         invalidated_at = self._evicted_invalidated_at
-        path_cutoff = self._path_invalidated_at.get(remote_path)
+        path_cutoff = self._path_invalidated_at.get((ns, remote_path))
         if path_cutoff is not None:
             invalidated_at = path_cutoff if invalidated_at is None else max(invalidated_at, path_cutoff)
-        tree_cutoff = self._tree_invalidated_at_locked(remote_path)
+        unscoped_cutoff = self._unscoped_path_invalidated_at.get(remote_path)
+        if unscoped_cutoff is not None:
+            invalidated_at = unscoped_cutoff if invalidated_at is None else max(invalidated_at, unscoped_cutoff)
+        tree_cutoff = self._tree_invalidated_at_locked(remote_path, ns)
         if tree_cutoff is not None:
             invalidated_at = tree_cutoff if invalidated_at is None else max(invalidated_at, tree_cutoff)
         return invalidated_at
 
-    def _tree_invalidated_at(self, remote_path: str) -> float | None:
+    def _tree_invalidated_at(self, remote_path: str, *, namespace: str | None = None) -> float | None:
         with self._lock:
-            return self._tree_invalidated_at_locked(remote_path)
+            return self._tree_invalidated_at_locked(remote_path, _normalize_namespace(namespace))
 
-    def _tree_invalidated_at_locked(self, remote_path: str) -> float | None:
+    def _tree_invalidated_at_locked(self, remote_path: str, ns: str) -> float | None:
         invalidated_at: float | None = None
-        for root, cutoff in self._tree_invalidations.items():
-            if _same_or_child_path(remote_path, root):
+        for (tree_ns, root), cutoff in self._tree_invalidations.items():
+            if tree_ns == ns and _same_or_child_path(remote_path, root):
                 invalidated_at = cutoff if invalidated_at is None else max(invalidated_at, cutoff)
         return invalidated_at
 
-    def _start_tree_cleanup(self, remote_path: str, invalidated_at: float) -> None:
+    def _start_tree_cleanup(self, remote_path: str, invalidated_at: float, ns: str) -> None:
         thread = threading.Thread(
             target=self._cleanup_tree,
-            args=(remote_path, invalidated_at),
+            args=(remote_path, invalidated_at, ns),
             daemon=True,
             name="listing-cache-cleanup",
         )
         thread.start()
 
-    def _cleanup_tree(self, remote_path: str, invalidated_at: float) -> None:
+    def _cleanup_tree(self, remote_path: str, invalidated_at: float, ns: str) -> None:
         # Hold the same lock as set() while inspecting and deleting entries.
         # Otherwise cleanup can read an old record, set() can atomically write a
         # fresh record, and cleanup can then unlink that fresh record by path.
@@ -281,6 +374,8 @@ class ListingCacheManager:
                 try:
                     data = json.loads(cache_file.read_text(encoding="utf-8"))
                 except Exception:
+                    continue
+                if data.get("namespace") != ns:
                     continue
                 cached_path = data.get("remote_path")
                 cached_at = data.get("cached_at", 0)

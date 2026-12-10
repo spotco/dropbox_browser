@@ -118,18 +118,32 @@ Responses include `X-Requested-Backend`, `X-Resolved-Backend`,
 `/preview` embeds the resolved backend/pin identity into its rendered HTML
 attributes and generated download/media/poster URLs.
 
-The backend registry governs all routes. Passing a non-default `backend=<id>`
-to Phase 2+ routes (browse listing, search, folder-info, sync, batch sync,
-thumbnails, media library, Photo Map cache) fails explicitly with `501` rather
+The backend registry governs all routes. In Phase 2, `GET /browse/endpoints/listing`,
+`GET /folder-info`, and `POST /refresh-cache` accept optional `backend=<id>` for any
+registered readable backend (including `local`, `dropbox`, `gdrive`, and additional
+configured instances). `GET /browse/endpoints/listing` also supports `active_only=1`
+(filtering to confirmed presence on the selected backend, never local fallback) and
+returns `selection` metadata (`active_backend`, `default_backend`, `local_backend`,
+`active_only`, `comparison_policy: "name_type_size"`, `content_identity: false`,
+`backends`, `backend_states`) alongside per-row `replicas`, `comparison`,
+`metadata_source`, `readable_in_active_view`, `read_source`, and `type_conflict`.
+Inactive-cloud-only rows have no ordinary read/download/preview links. `GET /folder-info`
+returns per-backend `replicas` and recursive `comparison` progress/equality groups
+(requiring complete evidence before assigning recursive equality groups). Unknown,
+malformed, or repeated `backend` parameters fail with `400` before any I/O. Passing a
+non-default `backend=<id>` to Phase 3+ routes (`/`, `/browse/endpoints/search`,
+`/thumbnail`, `/sync`, `/sync-batch-plan`, `/photo-map/endpoints/cache`,
+`/video/endpoints/*`, `/music/endpoints/*`) still fails explicitly with `501` rather
 than silently targeting the default backend. When `DefaultBackend` is `local`,
-legacy remote-backed routes and explicit legacy `source=remote` file reads fail
-explicitly with `501` and zero rclone I/O (while `/file`, `/download`,
-`/preview`, `/browse/endpoints/backends`, and utility routes such as `/logs`,
-`/sync-status`, `/client-log`, and `/assets/*` remain available). Legacy
-`source=local` reads use local-only resolution with zero rclone I/O whenever
-the default backend is local or unreadable. Backend capabilities (`Readable`
-and `Writable`) are enforced with `403` across both explicit-backend and legacy
-default GET/HEAD/POST routes before any rclone or local I/O.
+`/browse/endpoints/listing`, `/folder-info`, `/refresh-cache`, `/file`, `/download`,
+`/preview`, `/browse/endpoints/backends`, and utility routes remain available with zero
+rclone I/O, while Phase 3+ remote-backed routes and explicit legacy `source=remote` file
+reads fail explicitly with `501` and zero rclone I/O. Legacy `source=local` reads use
+local-only resolution with zero rclone I/O whenever the default backend is local or
+unreadable. Backend capabilities (`Readable` and `Writable`) are enforced with `403`
+across both explicit-backend and legacy default GET/HEAD/POST routes before any rclone
+or local I/O; unreadable non-active backends in merged comparisons are reported as
+`unsupported` with zero I/O.
 
 `GET /file`, `HEAD /file`, and `/download` validate the remote file from a
 fresh direct listing of its parent. A listing-cache hit is reused. The file

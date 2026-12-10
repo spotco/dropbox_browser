@@ -238,8 +238,19 @@ def _merge_capabilities(base: BackendCapabilities, raw: Any) -> BackendCapabilit
     )
 
 
-def _backend_fingerprint(backend_id: str, backend_type: BackendType, root: str, encoding: str) -> str:
-    payload = f"{backend_id}\x00{backend_type}\x00{root}\x00{encoding}".encode("utf-8")
+def _backend_fingerprint(
+    backend_id: str,
+    backend_type: BackendType,
+    root: str,
+    encoding: str,
+    *,
+    skip_native_docs: bool = False,
+    skip_shortcuts: bool = False,
+) -> str:
+    payload = (
+        f"{backend_id}\x00{backend_type}\x00{root}\x00{encoding}\x00"
+        f"{int(bool(skip_native_docs))}\x00{int(bool(skip_shortcuts))}"
+    ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
@@ -269,6 +280,10 @@ class BackendConfig:
     @property
     def is_local(self) -> bool:
         return self.backend_type == "local"
+
+    @property
+    def cache_namespace(self) -> str:
+        return f"{self.backend_id}:{self.fingerprint}"
 
     def to_public_dict(self, *, is_default: bool = False) -> dict[str, Any]:
         return {
@@ -315,6 +330,10 @@ class BaseBackendAdapter:
     @property
     def fingerprint(self) -> str:
         return self.config.fingerprint
+
+    @property
+    def cache_namespace(self) -> str:
+        return self.config.cache_namespace
 
     @property
     def is_local(self) -> bool:
@@ -447,7 +466,14 @@ def build_legacy_backend_registry(
             short_label="L",
             root=str(resolved_local),
             capabilities=local_caps,
-            fingerprint=_backend_fingerprint("local", "local", str(resolved_local), local_caps.encoding),
+            fingerprint=_backend_fingerprint(
+                "local",
+                "local",
+                str(resolved_local),
+                local_caps.encoding,
+                skip_native_docs=local_caps.skip_native_docs,
+                skip_shortcuts=local_caps.skip_shortcuts,
+            ),
         )
         adapters.append(LocalBackendAdapter(local_cfg, resolved_local))
         local_id = "local"
@@ -460,7 +486,14 @@ def build_legacy_backend_registry(
         short_label="D",
         root=normalized_remote,
         capabilities=dropbox_caps,
-        fingerprint=_backend_fingerprint("dropbox", "rclone", normalized_remote, dropbox_caps.encoding),
+        fingerprint=_backend_fingerprint(
+            "dropbox",
+            "rclone",
+            normalized_remote,
+            dropbox_caps.encoding,
+            skip_native_docs=dropbox_caps.skip_native_docs,
+            skip_shortcuts=dropbox_caps.skip_shortcuts,
+        ),
     )
     adapters.append(RcloneBackendAdapter(dropbox_cfg, rclone=rclone))
     return BackendRegistry(
@@ -535,7 +568,14 @@ def build_backend_registry_from_config(
                 short_label=short_label,
                 root=str(resolved_local),
                 capabilities=caps,
-                fingerprint=_backend_fingerprint(backend_id, "local", str(resolved_local), caps.encoding),
+                fingerprint=_backend_fingerprint(
+                    backend_id,
+                    "local",
+                    str(resolved_local),
+                    caps.encoding,
+                    skip_native_docs=caps.skip_native_docs,
+                    skip_shortcuts=caps.skip_shortcuts,
+                ),
             )
             adapters.append(LocalBackendAdapter(cfg, resolved_local))
             local_backend_id = backend_id
@@ -553,7 +593,14 @@ def build_backend_registry_from_config(
                 short_label=short_label,
                 root=normalized_root,
                 capabilities=caps,
-                fingerprint=_backend_fingerprint(backend_id, "rclone", normalized_root, caps.encoding),
+                fingerprint=_backend_fingerprint(
+                    backend_id,
+                    "rclone",
+                    normalized_root,
+                    caps.encoding,
+                    skip_native_docs=caps.skip_native_docs,
+                    skip_shortcuts=caps.skip_shortcuts,
+                ),
             )
             adapters.append(RcloneBackendAdapter(cfg, rclone=rclone))
 
@@ -571,7 +618,14 @@ def build_backend_registry_from_config(
             short_label="L",
             root=str(resolved_local),
             capabilities=local_caps,
-            fingerprint=_backend_fingerprint(local_id, "local", str(resolved_local), local_caps.encoding),
+            fingerprint=_backend_fingerprint(
+                local_id,
+                "local",
+                str(resolved_local),
+                local_caps.encoding,
+                skip_native_docs=local_caps.skip_native_docs,
+                skip_shortcuts=local_caps.skip_shortcuts,
+            ),
         )
         adapters.insert(0, LocalBackendAdapter(local_cfg, resolved_local))
         local_backend_id = local_id

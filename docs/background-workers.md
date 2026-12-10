@@ -21,18 +21,27 @@ the page is visible.
 Folder cache jobs:
 
 - consolidate per-folder version/generation fences, explicit lifecycle state
-  (`idle`/`queued`/`running`/`completed`/`failed`/`cancelled`), direct listing
-  data, local diff comparison, and recursive aggregation into one authoritative
-  `DirectoryRecord` per path (`_records`, bounded LRU with monotonic
-  `_generation_seq`/`_generation_floor` and `_write_epoch_seq`);
-- use `rclone lsjson` for Dropbox children and generation-safe
-  `ListingCacheManager` publication (`expected_generation` checked atomically
-  under lock, with failed-unlink timestamp tombstones in both caches);
-- write JSON cache files under `Cache/FolderInfo` via atomic-only rename
-  retries with dual `(generation, write_epoch)` fencing and ref-counted
-  `_flushing_counts` eviction protection;
-- use page-load timestamps solely for queue priority (never global page-epoch
-  cancellation);
+  (`idle`/`queued`/`running`/`completed`/`failed`/`cancelled`), explicit
+  directory `presence` (`unknown`/`present`/`missing`/`stale`/`error`/`unsupported`/`ambiguous`),
+  direct listing data, normalized entries, recursive `subtree_digest`, and
+  legacy local diff comparison into one authoritative `DirectoryRecord` per
+  collision-safe `RecordKey` `(backend_id, backend_fingerprint, rel_path)` in
+  `_records` (bounded LRU with monotonic `_generation_seq`/`_generation_floor`
+  and `_write_epoch_seq`);
+- share ONE globally bounded worker pool (`workers` threads total) across all
+  registered backends (`local`, `dropbox`, `gdrive`, and additional instances)
+  with priority tiers (`active direct` > `active recursive` > `comparison`);
+- use `rclone lsjson` for rclone backends and direct safe filesystem enumeration
+  (with `lstat` symlink-escape checks and explicit `OSError` -> `error`) for
+  local backends, publishing to schema-v2 namespace-isolated `ListingCacheManager`;
+- write schema-v10 namespace-verified JSON cache files under `Cache/FolderInfo`
+  via atomic-only rename retries with dual `(generation, write_epoch)` fencing
+  and ref-counted `_flushing_counts` eviction protection;
+- use page-load timestamps and priority tiers solely for queue ordering (never
+  global page-epoch cancellation);
+- support atomic generation-fenced cancellation of running unowned jobs on
+  explicit `release_consumer(..., cancel_running=True)` and idle lease expiry,
+  while preserving completed records and resuming missing work on revisit;
 - continue metadata work even after a direct diff is discovered, because size,
   date, and count still need to finish before `complete: true`;
 - compare the local folder with exact-first sibling reservation when the

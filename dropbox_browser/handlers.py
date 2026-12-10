@@ -266,6 +266,25 @@ class RequestHandler(BaseHTTPRequestHandler):
                 f"{operation} is not yet supported for backend {backend_id!r}.",
             )
 
+    def _resolve_browse_backend_access(
+        self,
+        params: dict[str, list[str]],
+        *,
+        operation: str,
+    ):
+        backend_id = self._parse_single_backend_param(params, "backend")
+        adapter = (
+            self.app.backend_registry.get(backend_id)
+            if backend_id is not None
+            else self.app.backend_registry.default_backend
+        )
+        if not adapter.capabilities.readable:
+            raise BrowserError(
+                HTTPStatus.FORBIDDEN,
+                f"Backend {adapter.backend_id!r} is not readable.",
+            )
+        return backend_id, adapter
+
     def _enforce_legacy_route_backend_access(
         self,
         params: dict[str, list[str]],
@@ -368,6 +387,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if parsed.path in {"/logs", "/sync-status"} or parsed.path.startswith(ASSET_ROUTE_PREFIX):
                     if query_params:
                         self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
+                elif parsed.path in {"/browse/endpoints/listing", "/folder-info"}:
+                    self._resolve_browse_backend_access(query_params, operation=parsed.path)
                 else:
                     self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
                 if parsed.path == "/":
@@ -475,6 +496,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                     operation=parsed.path,
                     local_write_only=True,
                 )
+            elif parsed.path == "/refresh-cache":
+                if query_params:
+                    self._resolve_browse_backend_access(query_params, operation=parsed.path)
             else:
                 self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
             if parsed.path == "/sync":
@@ -1305,6 +1329,26 @@ class RequestHandler(BaseHTTPRequestHandler):
         if ambiguous:
             sync_directions = []
 
+        active_backend_id = row.get("active_backend_id")
+        is_multi_row = "replicas" in row
+        readable_in_active_view = bool(row.get("readable_in_active_view", True))
+        if is_multi_row:
+            if not readable_in_active_view:
+                original_file_href = None
+                download_href = None
+                preview_href = None
+                source = None
+            elif not is_dir and active_backend_id:
+                multi_query = urlencode({
+                    "backend": active_backend_id,
+                    "path": child_path,
+                    "path_schema": PATH_SCHEMA_CANONICAL,
+                })
+                original_file_href = "/file?" + multi_query
+                download_href = "/download?" + multi_query
+                preview_href = "/preview?" + multi_query if video_thumbnailable else original_file_href
+                source = str(row.get("read_source") or active_backend_id)
+
         payload = {
             "id": f'{"folder" if is_dir else "file"}:{child_path}',
             "display_name": name,
@@ -1347,12 +1391,25 @@ class RequestHandler(BaseHTTPRequestHandler):
         }
         if ambiguous:
             payload["ambiguous"] = True
+        if is_multi_row:
+            payload["replicas"] = row["replicas"]
+            payload["comparison"] = row["comparison"]
+            payload["metadata_source"] = row.get("metadata_source")
+            payload["readable_in_active_view"] = readable_in_active_view
+            payload["read_source"] = row.get("read_source")
+            payload["type_conflict"] = bool(row.get("type_conflict", False))
         return payload
 
     def serve_browse_listing_endpoint(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = http_path_param(params, remote=self.app.remote)
+        backend_id, active_adapter = self._resolve_browse_backend_access(
+            params,
+            operation="/browse/endpoints/listing",
+        )
+        active_only = params.get("active_only", [""])[0] == "1"
+        path_remote = active_adapter.root if not active_adapter.is_local else None
+        rel_path = http_path_param(params, remote=path_remote)
         sort_key = params.get("sort", ["name"])[0]
         direction = params.get("dir", ["asc"])[0]
         force_refresh = params.get("refresh", [""])[0] == "1"
@@ -1367,6 +1424,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             load_child_folder_metadata=True,
             client_id=client_id,
             nav_seq=nav_seq,
+            backend_id=backend_id,
+            active_only=active_only,
         )
         current_local_folder = None
         local_note = "Local comparison disabled"
@@ -1398,17 +1457,36 @@ class RequestHandler(BaseHTTPRequestHandler):
             for entry in snapshot.entries
             if (
                 bool(entry["is_dir"])
-                and bool(entry["remote"])
                 and (
-                    snapshot.folder_cache_map.get(str(entry["name"])) is None
-                    or not bool((snapshot.folder_cache_map.get(str(entry["name"])) or {}).get("complete"))
+                    (snapshot.multi_backend and not bool((entry.get("comparison") or {}).get("complete")))
+                    or (
+                        not snapshot.multi_backend
+                        and bool(entry["remote"])
+                        and (
+                            snapshot.folder_cache_map.get(str(entry["name"])) is None
+                            or not bool((snapshot.folder_cache_map.get(str(entry["name"])) or {}).get("complete"))
+                        )
+                    )
                 )
             )
         ]
+        public_backends = self.app.public_backend_metadata()
+        selection_payload = {
+            "active_backend": snapshot.active_backend_id or active_adapter.backend_id,
+            "default_backend": public_backends["default_backend"],
+            "local_backend": public_backends["local_backend"],
+            "active_only": bool(snapshot.active_only),
+            "comparison_policy": "name_type_size",
+            "content_identity": False,
+            "backends": public_backends["backends"],
+        }
+        if snapshot.backend_states is not None:
+            selection_payload["backend_states"] = snapshot.backend_states
         payload = {
             "page": {
                 "title": folder_page_title(self.app.remote, snapshot.rel_path),
                 "remote": self.app.remote,
+                "backend": snapshot.active_backend_id or active_adapter.backend_id,
                 "path": snapshot.rel_path,
                 "local_note": local_note,
                 "current_local_folder": current_local_folder,
@@ -1417,6 +1495,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "dropbox_home_url": dropbox_home_url(snapshot.rel_path),
                 "refresh_href": refresh_href,
             },
+            "selection": selection_payload,
             "breadcrumbs": self._browse_breadcrumb_items(snapshot.rel_path),
             "rows": [
                 self._serialize_browse_row(
@@ -1755,19 +1834,59 @@ class RequestHandler(BaseHTTPRequestHandler):
     def serve_folder_info(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
+        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/folder-info")
 
         schema = http_path_schema(params)
+        path_remote = active_adapter.root if not active_adapter.is_local else None
         rel_paths: list[str] = []
         seen_paths: set[str] = set()
         for rel_path_raw in params.get("paths", []):
-            rel_path = parse_http_path(rel_path_raw, schema, remote=self.app.remote)
+            rel_path = parse_http_path(rel_path_raw, schema, remote=path_remote)
             if rel_path not in seen_paths:
                 rel_paths.append(rel_path)
                 seen_paths.add(rel_path)
-        current_rel = http_path_param(params, remote=self.app.remote, key="current") if "current" in params else None
+        current_rel = http_path_param(params, remote=path_remote, key="current") if "current" in params else None
         if current_rel is not None and current_rel not in seen_paths:
             rel_paths.append(current_rel)
         client_id, nav_seq = self._browse_client_context(params)
+        use_multi = (
+            backend_id is not None
+            or len(self.app.backend_registry.backends) > 2
+            or self.app.backend_registry.default_backend.is_local
+        )
+        if use_multi:
+            poll = self.app.poll_folder_info(
+                rel_paths,
+                current_rel=current_rel,
+                backend_id=active_adapter.backend_id,
+                client_id=client_id,
+                nav_seq=nav_seq,
+            )
+            workertrace.append(
+                "folder_info_poll",
+                path_count=len(rel_paths),
+                requested_count=poll["requested_count"],
+                backend_id=active_adapter.backend_id,
+                current_rel=current_rel,
+                client_id=client_id,
+                stale_nav=poll["stale_nav"],
+                elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
+            )
+            body = _json.dumps({
+                "results": poll["results"],
+                "selection": {
+                    "active_backend": active_adapter.backend_id,
+                    "comparison_policy": "name_type_size",
+                    "content_identity": False,
+                },
+            }).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self._send_no_store_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         cache = self.app.folder_cache
         request_page_time: float | None = None
         stale_nav = False
@@ -2403,13 +2522,20 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_form(self, *, allow_local_default: bool = False) -> dict[str, list[str]]:
+    def _read_form(
+        self,
+        *,
+        allow_local_default: bool = False,
+        allow_any_readable_backend: bool = False,
+    ) -> dict[str, list[str]]:
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length) if length > 0 else b""
         self._request_body_consumed = True
         params = parse_qs(raw.decode("utf-8") if raw else "", keep_blank_values=True)
         op = urlparse(self.path).path
-        if allow_local_default:
+        if allow_any_readable_backend:
+            self._resolve_browse_backend_access(params, operation=op)
+        elif allow_local_default:
             self._reject_unsupported_nondefault_backend(params, operation=op)
         else:
             self._enforce_legacy_route_backend_access(params, operation=op)
@@ -2489,33 +2615,77 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_refresh_cache(self) -> None:
-        params = self._read_form()
-        rel_path = http_path_param(params, remote=self.app.remote)
+        parsed_query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        params = self._read_form(allow_any_readable_backend=True)
+        merged_backend_params: dict[str, list[str]] = {}
+        if "backend" in parsed_query and "backend" in params:
+            merged_backend_params["backend"] = [*parsed_query["backend"], *params["backend"]]
+        elif "backend" in params:
+            merged_backend_params["backend"] = params["backend"]
+        elif "backend" in parsed_query:
+            merged_backend_params["backend"] = parsed_query["backend"]
+        backend_id, active_adapter = self._resolve_browse_backend_access(
+            merged_backend_params,
+            operation="/refresh-cache",
+        )
+        path_remote = active_adapter.root if not active_adapter.is_local else None
+        rel_path = http_path_param(params, remote=path_remote)
         recursive = params.get("recursive", [""])[0] == "1"
         client_id, nav_seq = self._browse_client_context(params)
-        full_remote = remote_target(self.app.remote, rel_path)
+        full_target = (
+            remote_target(active_adapter.root, rel_path)
+            if not active_adapter.is_local
+            else f"{active_adapter.backend_id}:{rel_path}"
+        )
         invalidated: list[str] = []
-        if self.app.listing_cache:
+        if self.app.listing_cache and not active_adapter.is_local:
+            cache_ns = active_adapter.cache_namespace
             if recursive and hasattr(self.app.listing_cache, "invalidate_tree"):
-                invalidated.extend(self.app.listing_cache.invalidate_tree(full_remote))
+                try:
+                    invalidated.extend(self.app.listing_cache.invalidate_tree(full_target, namespace=cache_ns))
+                except TypeError:
+                    invalidated.extend(self.app.listing_cache.invalidate_tree(full_target))
+                if backend_id is None:
+                    self.app.listing_cache.invalidate_tree(full_target)
             else:
-                self.app.listing_cache.invalidate(full_remote)
-                invalidated.append(full_remote)
+                try:
+                    self.app.listing_cache.invalidate(full_target, namespace=cache_ns)
+                except TypeError:
+                    self.app.listing_cache.invalidate(full_target)
+                if backend_id is None:
+                    self.app.listing_cache.invalidate(full_target)
+                invalidated.append(full_target)
         cache = self.app.folder_cache
         page_time = time.time()
         if cache:
             try:
-                cache.notify_page_load(page_time, page_key=rel_path, force=True, client_id=client_id, nav_seq=nav_seq)
+                cache.notify_page_load(
+                    page_time,
+                    page_key=rel_path,
+                    force=True,
+                    client_id=client_id,
+                    nav_seq=nav_seq,
+                    backend_id=active_adapter.backend_id if backend_id is not None else None,
+                )
             except TypeError:
                 cache.notify_page_load(page_time, page_key=rel_path, force=True)
-            if recursive and hasattr(cache, "invalidate_tree"):
-                invalidated.extend(cache.invalidate_tree(full_remote))
+            if backend_id is not None or active_adapter.is_local:
+                if recursive and hasattr(cache, "invalidate_tree_for_backend"):
+                    invalidated.extend(cache.invalidate_tree_for_backend(active_adapter.backend_id, rel_path))
+                elif hasattr(cache, "invalidate_for_backend"):
+                    cache.invalidate_for_backend(active_adapter.backend_id, rel_path)
+                    invalidated.append(full_target)
+                    cache.request_for_backend(active_adapter.backend_id, rel_path, page_time, priority_tier=0)
             else:
-                cache.invalidate(full_remote)
-                invalidated.append(full_remote)
-                cache.request(full_remote, page_time)
+                if recursive and hasattr(cache, "invalidate_tree"):
+                    invalidated.extend(cache.invalidate_tree(full_target))
+                else:
+                    cache.invalidate(full_target)
+                    invalidated.append(full_target)
+                    cache.request(full_target, page_time)
         body = _json.dumps({
             "status": "refreshing",
+            "backend": active_adapter.backend_id,
             "path": rel_path,
             "recursive": recursive,
             "invalidated": sorted(set(invalidated), key=str.casefold),

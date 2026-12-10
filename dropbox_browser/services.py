@@ -11,11 +11,13 @@ from .browse_service import (
     REMOTE_UNKNOWN_LISTING_SOURCES,
     UNKNOWN_STATUS_LABEL,
     build_browse_snapshot as _build_browse_snapshot,
+    build_multi_backend_browse_snapshot as _build_multi_backend_browse_snapshot,
     diff_label,
     file_statuses_for_entries as _file_statuses_for_entries,
     list_entries_with_state as _list_entries_with_state,
     live_lsjson_with_retry as _live_lsjson_with_retry,
     local_directory as _local_directory,
+    poll_folder_info_for_backend as _poll_folder_info_for_backend,
     publish_listing_cache as _publish_listing_cache,
     remote_siblings as _remote_siblings,
     representable_local_path as _representable_local_path,
@@ -326,7 +328,30 @@ class DropboxBrowser:
         load_child_folder_metadata: bool = True,
         client_id: str | None = None,
         nav_seq: int | None = None,
+        backend_id: str | None = None,
+        active_only: bool = False,
     ) -> BrowseSnapshot:
+        use_multi = (
+            backend_id is not None
+            or active_only
+            or len(self.backend_registry.backends) > 2
+            or self.backend_registry.default_backend.is_local
+        )
+        if use_multi:
+            return _build_multi_backend_browse_snapshot(
+                self,
+                rel_path,
+                sort_key,
+                direction,
+                backend_id=backend_id,
+                active_only=active_only,
+                force_refresh=force_refresh,
+                page_time=page_time,
+                queue_current_folder_metadata=queue_current_folder_metadata,
+                load_child_folder_metadata=load_child_folder_metadata,
+                client_id=client_id,
+                nav_seq=nav_seq,
+            )
         return _build_browse_snapshot(
             self,
             rel_path,
@@ -336,6 +361,24 @@ class DropboxBrowser:
             page_time=page_time,
             queue_current_folder_metadata=queue_current_folder_metadata,
             load_child_folder_metadata=load_child_folder_metadata,
+            client_id=client_id,
+            nav_seq=nav_seq,
+        )
+
+    def poll_folder_info(
+        self,
+        rel_paths: list[str],
+        *,
+        current_rel: str | None = None,
+        backend_id: str | None = None,
+        client_id: str | None = None,
+        nav_seq: int | None = None,
+    ) -> dict[str, Any]:
+        return _poll_folder_info_for_backend(
+            self,
+            rel_paths,
+            current_rel=current_rel,
+            backend_id=backend_id,
             client_id=client_id,
             nav_seq=nav_seq,
         )

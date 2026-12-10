@@ -571,9 +571,7 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
         with TestServer(app) as server:
             for path in (
                 "/?backend=gdrive",
-                "/browse/endpoints/listing?backend=gdrive",
                 "/browse/endpoints/search?backend=gdrive&q=a",
-                "/folder-info?backend=gdrive&path=",
                 "/thumbnail?backend=gdrive&path=a.jpg",
             ):
                 st, _, _ = _http_request(f"{server.base_url}{path}")
@@ -978,13 +976,26 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             )
             self.assertEqual(st_clog, HTTPStatus.OK)
 
-            # All legacy remote-backed GET/HEAD/POST routes return 501 with ZERO rclone calls
+            # Phase 2 unlocked local-default browse listing, folder-info, and refresh-cache with zero rclone I/O
+            st_list, _, list_body = _http_request(f"{server.base_url}/browse/endpoints/listing?path=&path_schema=2")
+            self.assertEqual(st_list, HTTPStatus.OK)
+            list_payload = json.loads(list_body.decode("utf-8"))
+            self.assertEqual(list_payload["selection"]["active_backend"], "local")
+            st_fi, _, _ = _http_request(f"{server.base_url}/folder-info?paths=&path_schema=2")
+            self.assertEqual(st_fi, HTTPStatus.OK)
+            st_ref, _, _ = _http_request(
+                f"{server.base_url}/refresh-cache",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=b"path=&path_schema=2",
+            )
+            self.assertEqual(st_ref, HTTPStatus.ACCEPTED)
+
+            # All remaining Phase 3+ legacy remote-backed GET/HEAD/POST routes return 501 with ZERO rclone calls
             for method, url, data, hdrs in [
                 ("GET", "/", None, None),
                 ("HEAD", "/", None, None),
-                ("GET", "/browse/endpoints/listing?path=&path_schema=2", None, None),
                 ("GET", "/browse/endpoints/search?q=local&path=&path_schema=2", None, None),
-                ("GET", "/folder-info?paths=&path_schema=2", None, None),
                 ("GET", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
                 ("HEAD", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
                 ("GET", "/photo-map/endpoints/cache?path=&path_schema=2", None, None),
@@ -1010,12 +1021,6 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                     "POST",
                     "/video/endpoints/session",
                     b"path=clip.mp4&path_schema=2",
-                    {"Content-Type": "application/x-www-form-urlencoded"},
-                ),
-                (
-                    "POST",
-                    "/refresh-cache",
-                    b"path=&path_schema=2",
                     {"Content-Type": "application/x-www-form-urlencoded"},
                 ),
             ]:

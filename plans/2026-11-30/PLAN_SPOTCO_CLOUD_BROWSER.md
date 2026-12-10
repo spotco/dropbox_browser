@@ -2,11 +2,13 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: Phase 0a (M0a.1–M0a.5 full Dropbox/local regression checkpoint) and
+Status: Phase 0a (M0a.1–M0a.5 full Dropbox/local regression checkpoint),
 Phase 1 (M1 backend registry, multi-backend read transport, pinned live
-revalidation, and registry access/capability governance) are complete on
-`feature/spotco-cloud-browser`. Live real-Dropbox media startup/seek latency
-and physical iOS audio checks remain NOT-EVALUATED.
+revalidation, and registry access/capability governance), and Phase 2 (M2
+multi-backend hierarchy cache, pure comparison engine, globally bounded
+demand scheduling, and backend-aware browse snapshot/poll HTTP contract) are
+complete on `feature/spotco-cloud-browser`. Live real-Dropbox media
+startup/seek latency and physical iOS audio checks remain NOT-EVALUATED.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -30,7 +32,7 @@ refactor commits separable from intentional product behavior changes.
 - [x] M0a — Simplify Dropbox/local backend (folder workers, services, path
   identity and batch planning); full existing-functionality regression gate.
 - [x] M1 — Backend registry, source resolution and request identity.
-- [ ] M2 — Independent hierarchy caches, comparison and demand scheduling.
+- [x] M2 — Independent hierarchy caches, comparison and demand scheduling.
 - [ ] M3 — Scalable merged browse/status/backend/sync UI.
 - [ ] M4 — Generalized copy-only sync and batch operations.
 - [ ] M5 — All media/search/Photo Map/playlist functionality on all initial backends.
@@ -327,22 +329,22 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 ### Phase 2 — Hierarchy cache and comparison
 
-- [ ] Generalize the separated Phase 0a discovery, aggregation, comparison and
+- [x] Generalize the separated Phase 0a discovery, aggregation, comparison and
   scheduling boundaries to arbitrary backend instances. Do not replicate the
   old pair-specific manager or add a provider axis to obsolete state maps.
-- [ ] Normalize same-schema per-backend listings; namespace by instance,
+- [x] Normalize same-schema per-backend listings; namespace by instance,
   root/config/encoding and cache schema. Version or rebuild disposable caches.
-- [ ] Model present/missing/unknown/stale/error/unsupported/ambiguous separately;
+- [x] Model present/missing/unknown/stale/error/unsupported/ambiguous separately;
   never convert failed listings to empty directories.
-- [ ] Build deterministic merged union with exact names/type/size grouping,
+- [x] Build deterministic merged union with exact names/type/size grouping,
   recursive folder equality, partial completeness and source metadata.
-- [ ] Avoid all-pairs network scans; reuse snapshots/revisions and invalidation.
-- [ ] Extend the simplified worker lifecycle, queues/cancel tokens/atomic writes; globally bounded
+- [x] Avoid all-pairs network scans; reuse snapshots/revisions and invalidation.
+- [x] Extend the simplified worker lifecycle, queues/cancel tokens/atomic writes; globally bounded
   concurrency, active reads/navigation before comparison and recursion.
-- [ ] Track consumer demand by client and operation/root; cancel queued/running
+- [x] Track consumer demand by client and operation/root; cancel queued/running
   unowned scans, keep completed progress and resume when revisiting; bounded
   lease cleanup for disconnected clients.
-- [ ] Gate: cache/diff/background tests, partial/offline fixtures, rapid
+- [x] Gate: cache/diff/background tests, partial/offline fixtures, rapid
   navigation with cancel/resume, multiple clients and active independent jobs.
 
 ### Phase 3 — Browse UX and selection
