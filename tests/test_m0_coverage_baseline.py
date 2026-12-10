@@ -397,18 +397,15 @@ class BatchConfirmationTests(AppTestCase):
             (local_root / "gone.txt").unlink()
             run_fields = dict(fields)
             run_fields["plan_token"] = plan_status["plan_token"]
-            payload = server.post_json("/sync-batch", run_fields)
-            result = wait_until(
-                lambda: server.get_json("/sync-status?id=" + payload["id"])
-                if server.get_json("/sync-status?id=" + payload["id"]).get("status") != "running"
-                else None,
-                description="mutated source confirmation",
-            )
+            with self.assertRaises(HTTPError) as caught:
+                server.post_json("/sync-batch", run_fields)
+            with caught.exception as err:
+                self.assertIn(err.code, {HTTPStatus.NOT_FOUND, HTTPStatus.CONFLICT})
+                body = err.read().decode("utf-8", errors="replace")
+            self.assertIn("gone.txt", body)
+            self.assertIn("replan", body.casefold())
 
-        self.assertEqual(result["status"], "complete")
-        self.assertIn("1 error", result["message"])
-        self.assertTrue(any("gone.txt" in error for error in result["errors"]))
-        self.assertEqual(rclone.cat_data["dropbox:kept.txt"], b"kept")
+        self.assertNotIn("dropbox:kept.txt", rclone.cat_data)
         self.assertNotIn("dropbox:gone.txt", rclone.cat_data)
         self.assertFalse(any(call["args"][0] in {"delete", "purge", "deletefile"} for call in rclone.calls))
 

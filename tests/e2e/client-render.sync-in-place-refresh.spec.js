@@ -298,3 +298,54 @@ test("a batch sync refreshes the folder in place", async ({ page }) => {
   expect(await page.evaluate(() => window.__syncInPlaceMarker)).toBe("same-document");
   expect(navigation).toEqual(navigationBaseline);
 });
+
+test("batch confirmation rejects externally mutated local file with explicit replan and succeeds after replanning", async ({ page, request }) => {
+  await page.goto(`/?path=${FOLDER}`);
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+  await page.locator("#enable-write-dropbox").check();
+  const mutatedFile = file(2);
+  const untouchedFile = file(4);
+  await expect(row(page, mutatedFile).locator(".status")).toHaveText("Local Only");
+  await expect(row(page, untouchedFile).locator(".status")).toHaveText("Local Only");
+
+  // 1. Build a batch plan for local_to_dropbox_all.
+  await page.locator(".batch-sync[data-batch-action='local_to_dropbox_all']").click();
+  await expect(page.locator("#batch-confirm")).toBeVisible({ timeout: 20000 });
+  await expect(page.locator("#batch-confirm-list")).toContainText(mutatedFile);
+
+  // 2. Mutate a planned local file on disk before confirming.
+  const mutateResp = await request.post(
+    `/local-file?path=${encodeURIComponent(mutatedFile)}&path_schema=2&enable_write_dropbox=1`,
+    { data: Buffer.from("externally-changed-local-bytes-longer") },
+  );
+  expect(mutateResp.status()).toBe(200);
+
+  // 3. Confirming the stale plan must fail with 409 and surface the replan message without copying.
+  const staleBatchResponsePromise = page.waitForResponse(
+    (resp) => resp.url().includes("/sync-batch") && resp.request().method() === "POST",
+  );
+  await page.locator("#batch-confirm-run").click();
+  const staleBatchResponse = await staleBatchResponsePromise;
+  expect(staleBatchResponse.status()).toBe(409);
+  await expect(page.locator("#sync-popup")).toBeVisible();
+  await expect(page.locator("#sync-popup-message")).toContainText(/replan/i);
+  await expect(page.locator("#sync-popup-message")).not.toContainText(/<html|<!doctype/i);
+  // No unapproved writes were queued.
+  await expect(row(page, untouchedFile).locator(".status")).toHaveText("Local Only");
+
+  // 4. Replanning and confirming succeeds and copies both files.
+  const before = await inPlaceRefreshCount(page);
+  await page.locator(".batch-sync[data-batch-action='local_to_dropbox_all']").click();
+  await expect(page.locator("#batch-confirm")).toBeVisible({ timeout: 20000 });
+  const freshBatchResponsePromise = page.waitForResponse(
+    (resp) => resp.url().includes("/sync-batch") && resp.request().method() === "POST",
+  );
+  await page.locator("#batch-confirm-run").click();
+  const freshBatchResponse = await freshBatchResponsePromise;
+  expect(freshBatchResponse.status()).toBe(202);
+  await expect
+    .poll(() => inPlaceRefreshCount(page), { timeout: 30000, message: "in-place refresh after replanned batch sync" })
+    .toBeGreaterThan(before);
+  await expect(row(page, mutatedFile).locator(".status")).toHaveText("Synced");
+  await expect(row(page, untouchedFile).locator(".status")).toHaveText("Synced");
+});

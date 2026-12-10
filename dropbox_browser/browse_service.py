@@ -377,6 +377,7 @@ def validate_remote_path(
     checked_listings: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
     allow_missing_parents: bool = False,
     bypass_cache: bool = False,
+    publish_cache: bool = True,
 ) -> tuple[str, dict[str, list[dict[str, Any]]]]:
     """Resolve one path through authoritative sibling lists and retain its identity."""
     remote_target(app.remote, rel_path)
@@ -388,9 +389,13 @@ def validate_remote_path(
             siblings = checked_listings[parent]
         else:
             try:
-                items = app.fresh_directory_listing(parent, bypass_cache=bypass_cache)
+                items = app.fresh_directory_listing(
+                    parent,
+                    bypass_cache=bypass_cache,
+                    publish_cache=publish_cache,
+                )
             except BrowserError as exc:
-                if not is_directory_not_found_message(exc.message):
+                if parent or not is_directory_not_found_message(exc.message):
                     raise
                 items = []
             siblings = remote_siblings(items, include_ignored=True)

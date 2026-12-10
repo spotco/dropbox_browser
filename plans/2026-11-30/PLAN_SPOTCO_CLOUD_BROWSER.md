@@ -3,12 +3,12 @@
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
 Status: M0a.1 canonical path and source identity, M0a.2 folder-cache /
-background management consolidation, and M0a.3 `services.py` consolidation +
-progressive late-child recursive search are complete on
-`feature/spotco-cloud-browser`. Batch planning consolidation remains for M0a.4;
-full regression checkpoint and topbar geometry remain for M0a.5. Live
-real-Dropbox media startup/seek latency is NOT-EVALUATED (no live remote
-configured in this checkout).
+background management consolidation, M0a.3 `services.py` consolidation +
+progressive late-child recursive search, and M0a.4 batch sync planning &
+live confirmation consolidation are complete on `feature/spotco-cloud-browser`.
+Full regression checkpoint, large-scale progressive search polling benchmark,
+and topbar geometry remain for M0a.5. Live real-Dropbox media startup/seek
+latency is NOT-EVALUATED (no live remote configured in this checkout).
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -267,29 +267,29 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 #### 0a.4 — Batch sync planning and confirmation (high)
 
-- [ ] Inspect the two recursive scans in /sync-batch-plan and /sync-batch,
+- [x] Inspect the two recursive scans in /sync-batch-plan and /sync-batch,
   plan-token lifetime, source/destination identity, freshness and mutation
   handling; measure cold/warm preparation and confirmation latency.
-- [ ] Isolate planning from execution. Reuse an immutable confirmed plan
+- [x] Isolate planning from execution. Reuse an immutable confirmed plan
   and valid listing/snapshot records where safe; revalidate affected records
   or relist when freshness/identity cannot establish validity. Do not assume
   an in-process revision proves that externally modified cloud data is
   unchanged. Require renewed confirmation for a materially changed plan;
   preserve existing write gates and no-delete safety. If safe reuse cannot
   be established, retain necessary traversal and document the cost.
-- [ ] Investigate documented vs implemented direction asymmetry (currently
+- [x] Investigate documented vs implemented direction asymmetry (currently
   local→Dropbox includes differing files, Dropbox-only→local batch selects
   remote-only files). Characterize existing behavior and document the
   discrepancy; do not silently broaden the legacy overwrite action in this
   refactor. Apply the approved generalized explicit-source overwrite
   contract in Phase 4 with clear confirmation and tests.
-- [ ] Add missing unit/integration tests for plan reuse and invalidation,
+- [x] Add missing unit/integration tests for plan reuse and invalidation,
   stale/consumed tokens, external changes, revalidation/renewed confirmation,
   missing/unknown/conflicting rows, and unchanged exact source/destination
   selection. E2E assert confirmation, first copy, final status, and no
   unapproved writes/deletes; use trace/listing counters to detect repeated
   unnecessary traversal.
-- [ ] Gate: sync routes/jobs, cache invalidation and batch E2E; demonstrate
+- [x] Gate: sync routes/jobs, cache invalidation and batch E2E; demonstrate
   measured improvement where safe or explain why repeated work is necessary.
 
 #### 0a.5 — Dropbox/local-only regression checkpoint

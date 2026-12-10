@@ -128,8 +128,10 @@ for stat, stream, thumbnail, and sync requests before bytes are read or written.
 `GET /file` reports 404 only when the remote file's absence is established.
 A failed rclone stat that falls back to a local-only or stale listing stays
 a remote error instead of becoming 404.
-Batch planning is a confirmation step and execution recomputes/validates the
-plan before enqueueing operations.
+Batch planning builds an immutable, evidence-bound snapshot under a one-use
+expiring `plan_token`, and `/sync-batch` live-revalidates affected remote and
+local state (without polluting read caches) before enqueueing operations,
+rejecting stale, ambiguous, or materially changed plans for replanning.
 
 ## Photo Map cache
 

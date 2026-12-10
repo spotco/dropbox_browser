@@ -1985,15 +1985,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._validate_batch_gate(action, params)
         if not plan_token:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Batch plan token is required.")
-        plan = self.app.consume_batch_plan(plan_token, rel_path, action, recursive)
+        snapshot = self.app.consume_batch_plan_snapshot(plan_token, rel_path, action, recursive)
+        operations = self.app.batch_sync_operations(snapshot)
         label = f"{action.replace('_', ' ')}: {rel_path or '/'}"
         op_id = self.sync_jobs.submit(
             label,
-            self.app.batch_sync_operations(plan),
+            operations,
             batch=True,
             success_message="Batch sync complete",
         )
-        body = _json.dumps({"id": op_id, "total": plan["total"]}).encode("utf-8")
+        body = _json.dumps({"id": op_id, "total": snapshot.total}).encode("utf-8")
         self.send_response(HTTPStatus.ACCEPTED)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()

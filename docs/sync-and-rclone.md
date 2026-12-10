@@ -20,8 +20,11 @@ silently start a copy.
 Folder rows do not have single-item sync forms. Batch actions are available for
 the current folder and can be recursive:
 
-- `local_to_dropbox_all` copies local-only and differing files to Dropbox;
-- `dropbox_only_to_local_all` copies Dropbox-only and differing files locally;
+- `local_to_dropbox_all` copies local-only folders/files and differing
+  (`has_diffs`) files to Dropbox;
+- `dropbox_only_to_local_all` copies Dropbox-only folders and Dropbox-only
+  files locally. Differing local files are intentionally left untouched in this
+  legacy action (generalized explicit-source overwrite is deferred to Phase 4);
 - `download_local_only_delete_bat` downloads reviewable commands for local-only
   files. The server never runs those commands.
 
@@ -29,17 +32,28 @@ the current folder and can be recursive:
 
 Batch execution has two asynchronous phases:
 
-1. `/sync-batch-plan` scans the selected tree and returns an operation id. The
-   UI polls `/sync-status` while it prepares a confirmation summary and stores a
-   short-lived plan token.
-2. `/sync-batch` consumes the token, revalidates the selection, recomputes the
-   plan, and queues the copy operations in `SyncJobManager`.
+1. `/sync-batch-plan` scans the selected tree (skipping confirmed-synced
+   subtrees when `folder_cache` marks them complete and synced), builds an
+   immutable `BatchPlanSnapshot` bound to the exact action, root, recursive
+   option, remote, local root, and per-operation source/destination evidence,
+   and stores it under a one-use expiring `plan_token`.
+2. `/sync-batch` atomically consumes the one-use `plan_token`, verifies the
+   request matches the stored envelope, and runs live pre-write revalidation on
+   affected operations before queuing any jobs in `SyncJobManager`.
 
-The recomputation is deliberate protection against a changed remote/local tree,
-but it means a large recursive batch can spend time planning again after the
-user confirms and before the first copy starts. Single-file jobs have priority
-over queued batch work. Batch jobs continue after individual failures and expose
-errors in the operation status.
+Live revalidation never trusts a `listing_cache` TTL, `folder_cache` status, or
+in-process revision as proof against external mutation. It lists each affected
+remote parent live at most once with `bypass_cache=True, publish_cache=False`
+(explicitly keeping live confirmation reads separate from read-cache
+publication so warm read caches and generation fences remain intact) and
+revalidates remote identity, type, presence, size, and sibling collisions
+alongside local confinement, symlink safety, parent sibling reservations,
+presence, type, and size. Unaffected subtrees are not rescanned during
+confirmation. Any stale, ambiguous, unreachable, or materially changed plan is
+rejected with an explicit replan/reconfirmation error before any write is
+queued. Single-file jobs have priority over queued batch work. Batch jobs
+continue after individual execution failures and expose errors in the operation
+status.
 
 After a successful copy, affected listing and folder-cache parents are
 invalidated. The UI can then refresh metadata and status without relying on a

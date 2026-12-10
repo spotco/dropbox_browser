@@ -55,6 +55,8 @@ from .search_service import (
 from .sync_service import (
     BATCH_PLAN_TTL_SECONDS,
     BatchPlanProgress,
+    BatchPlanSnapshot,
+    PlannedSyncOperation,
     StoredBatchPlan,
     SyncEntry,
     SyncPath,
@@ -67,12 +69,14 @@ from .windows_names import resolve_local_source
 __all__ = [
     "BATCH_PLAN_TTL_SECONDS",
     "BatchPlanProgress",
+    "BatchPlanSnapshot",
     "BrowseSnapshot",
     "CachedRecursiveSearchSnapshot",
     "CachedSearchSession",
     "CachedSearchSessionManager",
     "DirectListingResult",
     "DropboxBrowser",
+    "PlannedSyncOperation",
     "REMOTE_UNKNOWN_LISTING_SOURCES",
     "SearchSnapshotCache",
     "StoredBatchPlan",
@@ -190,8 +194,14 @@ class DropboxBrowser:
         rel_path: str,
         *,
         bypass_cache: bool = False,
+        publish_cache: bool = True,
     ) -> list[dict[str, Any]]:
-        """Return directory entries from fresh listing cache or live rclone lsjson."""
+        """Return directory entries from fresh listing cache or live rclone lsjson.
+
+        ``publish_cache=False`` keeps live pre-write confirmation reads separate
+        from read-cache publication while preserving generation-fenced cache
+        population for ordinary reads.
+        """
         remote = remote_target(self.remote, rel_path)
         if not bypass_cache and self.listing_cache is not None:
             cached = self.listing_cache.get(remote)
@@ -200,7 +210,7 @@ class DropboxBrowser:
                 return cached
         listing_gen = (
             self.listing_cache.generation(remote)
-            if self.listing_cache is not None and hasattr(self.listing_cache, "generation")
+            if publish_cache and self.listing_cache is not None and hasattr(self.listing_cache, "generation")
             else None
         )
         items = _live_lsjson_with_retry(
@@ -212,7 +222,8 @@ class DropboxBrowser:
             bypass_singleflight=bypass_cache,
         )
         self.live_identity_listings += 1
-        _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
+        if publish_cache:
+            _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
         return items
 
     def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
@@ -241,6 +252,7 @@ class DropboxBrowser:
         checked_listings: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
         allow_missing_parents: bool = False,
         bypass_cache: bool = False,
+        publish_cache: bool = True,
     ) -> tuple[str, dict[str, list[dict[str, Any]]]]:
         return _validate_remote_path(
             self,
@@ -248,6 +260,7 @@ class DropboxBrowser:
             checked_listings=checked_listings,
             allow_missing_parents=allow_missing_parents,
             bypass_cache=bypass_cache,
+            publish_cache=publish_cache,
         )
 
     def local_display_path(self, rel_path: str) -> Path | None:
@@ -380,8 +393,17 @@ class DropboxBrowser:
         )
 
     # ------------------------------------------------------------------
-    # Sync facade (delegated to SyncService; batch redesign deferred to M0a.4)
+    # Sync facade (delegated to SyncService)
     # ------------------------------------------------------------------
+
+    def build_batch_plan_snapshot(
+        self,
+        rel_path: str,
+        action: str,
+        recursive: bool = False,
+        status_id: str | None = None,
+    ) -> BatchPlanSnapshot:
+        return self._sync.build_batch_plan_snapshot(rel_path, action, recursive=recursive, status_id=status_id)
 
     def plan_batch_sync(
         self,
@@ -392,29 +414,47 @@ class DropboxBrowser:
     ) -> dict[str, Any]:
         return self._sync.plan_batch_sync(rel_path, action, recursive=recursive, status_id=status_id)
 
-    def local_only_delete_batch(self, rel_path: str, recursive: bool = False) -> tuple[str, str]:
+    def local_only_delete_batch(self, rel_path: str, recursive: bool = False) -> tuple[str, int]:
         return self._sync.local_only_delete_batch(rel_path, recursive=recursive)
 
-    def store_batch_plan(self, rel_path: str, action: str, recursive: bool, plan: dict[str, Any]) -> str:
+    def store_batch_plan(
+        self,
+        rel_path: str,
+        action: str,
+        recursive: bool,
+        plan: BatchPlanSnapshot | dict[str, Any],
+    ) -> str:
         return self._sync.store_batch_plan(rel_path, action, recursive, plan)
+
+    def consume_batch_plan_snapshot(
+        self,
+        token: str,
+        rel_path: str,
+        action: str,
+        recursive: bool,
+    ) -> BatchPlanSnapshot:
+        return self._sync.consume_batch_plan_snapshot(token, rel_path, action, recursive)
 
     def consume_batch_plan(self, token: str, rel_path: str, action: str, recursive: bool) -> dict[str, Any]:
         return self._sync.consume_batch_plan(token, rel_path, action, recursive)
 
-    def start_batch_plan(self, rel_path: str, action: str, recursive: bool) -> dict[str, Any]:
+    def start_batch_plan(self, rel_path: str, action: str, recursive: bool) -> str:
         return self._sync.start_batch_plan(rel_path, action, recursive)
 
-    def batch_sync_operations(self, plan: dict[str, Any]) -> list[dict[str, Any]]:
+    def batch_sync_operations(
+        self,
+        plan: BatchPlanSnapshot | dict[str, Any],
+    ) -> list[tuple[str, dict[str, Any]]]:
         return self._sync.batch_sync_operations(plan)
 
-    def single_sync_operation(self, rel_path: str, direction: str) -> dict[str, Any]:
+    def single_sync_operation(self, rel_path: str, direction: str) -> tuple[str, dict[str, str]]:
         return self._sync.single_sync_operation(rel_path, direction)
 
-    def execute_sync_operation(self, kind: str, item: dict[str, Any]) -> dict[str, Any]:
-        return self._sync.execute_sync_operation(kind, item)
+    def execute_sync_operation(self, kind: str, item: dict[str, Any]) -> None:
+        self._sync.execute_sync_operation(kind, item)
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         self._sync.invalidate_sync_parents(parents)
 
-    def sync_item(self, rel_path: str, direction: str) -> str:
-        return self._sync.sync_item(rel_path, direction)
+    def sync_item(self, rel_path: str, direction: str) -> None:
+        self._sync.sync_item(rel_path, direction)

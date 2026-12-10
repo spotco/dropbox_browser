@@ -412,13 +412,33 @@
     batchRun.addEventListener('click', function () {
       if (syncBusyCount > 0) return;
       if (!pendingBatch) return;
+      var submittedBatch = pendingBatch;
+      pendingBatch = null;
       setSyncBusy(true);
       batchConfirm.classList.add('hidden');
       showPopup('Batch sync starting', '');
-      var batchContext = {folderPath: pendingBatch.path || '', path: ''};
-      fetch('/sync-batch', { method: 'POST', body: formBody(pendingBatch) })
+      var batchContext = {folderPath: submittedBatch.path || '', path: ''};
+      fetch('/sync-batch', { method: 'POST', body: formBody(submittedBatch) })
         .then(function (r) {
-          if (!r.ok) throw new Error('Batch sync request failed');
+          if (!r.ok) {
+            return r.text().then(function (text) {
+              var msg = '';
+              try {
+                var parsed = JSON.parse(text);
+                msg = parsed && (parsed.error || parsed.message) ? String(parsed.error || parsed.message) : '';
+              } catch (_e) {
+                var trimmed = (text || '').trim();
+                if (trimmed && /^<(!doctype|html)/i.test(trimmed) && typeof DOMParser === 'function') {
+                  var doc = new DOMParser().parseFromString(trimmed, 'text/html');
+                  var para = doc && doc.querySelector('p');
+                  msg = (para && para.textContent ? para.textContent : (doc && doc.body ? doc.body.textContent : '')).trim();
+                } else {
+                  msg = trimmed;
+                }
+              }
+              throw new Error(msg || 'Batch sync request failed');
+            });
+          }
           return r.json();
         })
         .then(function (payload) { pollStatus(payload.id, batchContext); })
