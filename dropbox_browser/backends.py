@@ -1,0 +1,601 @@
+"""Validated backend registry, capabilities, and generic local/rclone adapters.
+
+Phase 1 contract:
+- Stable configured backend IDs identify backend instances, never untrusted raw
+  rclone targets or arbitrary filesystem paths.
+- Legacy ``--remote``, ``--local-root``, ``DropboxFolder``, and ``RCloneConfig``
+  adapt seamlessly into a default ``dropbox`` + optional ``local`` registry.
+- Public metadata exposed to the frontend/API contains only safe descriptors
+  and capabilities — never local paths, rclone config paths, or secrets.
+- Path mapping delegates exclusively to the Phase 0a canonical path boundary
+  (``safe_join_local``, ``remote_target``, ``resolve_local_source``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+from http import HTTPStatus
+from pathlib import Path
+import re
+from typing import Any, Literal, Mapping
+
+from .errors import BrowserError
+from .paths import (
+    CanonicalPathError,
+    logical_segments,
+    remote_target,
+    safe_join_local,
+)
+
+BackendType = Literal["local", "rclone"]
+
+_BACKEND_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RCLONE_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$")
+
+
+class BackendConfigError(BrowserError, ValueError):
+    """Invalid backend registry configuration or malformed backend identifier."""
+
+    def __init__(self, message: str, *, code: str = "invalid_backend") -> None:
+        super().__init__(HTTPStatus.BAD_REQUEST, message, {"code": code})
+        self.code = code
+
+
+class UnknownBackendError(BackendConfigError):
+    """Requested backend ID is not registered."""
+
+    def __init__(self, backend_id: str) -> None:
+        super().__init__(f"Unknown backend: {backend_id!r}.", code="unknown_backend")
+
+
+def validate_backend_id(raw: Any) -> str:
+    """Validate one stable configured backend instance ID."""
+    if not isinstance(raw, str):
+        raise BackendConfigError("Backend ID must be a string.")
+    backend_id = raw.strip()
+    if not backend_id or not _BACKEND_ID_RE.match(backend_id):
+        raise BackendConfigError(
+            f"Invalid backend ID {raw!r}: must match ^[a-z0-9][a-z0-9_-]{{0,31}}$."
+        )
+    return backend_id
+
+
+def validate_rclone_root(raw: Any) -> str:
+    """Validate and normalize an rclone backend root (e.g. ``dropbox:`` or ``gdrive:Sub``)."""
+    if not isinstance(raw, str):
+        raise BackendConfigError("Rclone backend Root must be a string.")
+    text = raw.strip()
+    if not text or ":" not in text:
+        raise BackendConfigError(f"Rclone backend Root must include a remote name and ':': {raw!r}.")
+    if "\\" in text or "\x00" in text:
+        raise BackendConfigError(f"Rclone backend Root contains forbidden characters: {raw!r}.")
+    remote_name, subpath = text.split(":", 1)
+    if not _RCLONE_REMOTE_NAME_RE.match(remote_name):
+        raise BackendConfigError(f"Invalid rclone remote name in Root: {raw!r}.")
+    subpath_clean = subpath.strip("/")
+    if not subpath_clean:
+        return f"{remote_name}:"
+    parts = subpath_clean.split("/")
+    for part in parts:
+        if part in {"", ".", ".."}:
+            raise BackendConfigError(f"Rclone backend Root contains traversal or empty segment: {raw!r}.")
+    return f"{remote_name}:{'/'.join(parts)}"
+
+
+def validate_local_root(raw: str | Path, *, base_dir: Path | None = None) -> Path:
+    """Validate and resolve a configured local backend root path."""
+    if isinstance(raw, Path):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        raise BackendConfigError("Local backend Root must be a path string.")
+    if not text or "\x00" in text:
+        raise BackendConfigError("Local backend Root must be a non-empty path.")
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute() and base_dir is not None:
+        candidate = base_dir / candidate
+    return candidate.resolve()
+
+
+@dataclass(frozen=True)
+class BackendCapabilities:
+    """Explicit backend capability model used by transport, caches, and UI."""
+
+    readable: bool = True
+    writable: bool = True
+    supports_ranges: bool = True
+    supports_empty_dirs: bool = True
+    supports_server_side_copy: bool = False
+    hash_algorithms: tuple[str, ...] = ()
+    case_sensitive: bool | None = None
+    allows_duplicate_names: bool = False
+    encoding: str = "default"
+    skip_native_docs: bool = False
+    skip_shortcuts: bool = False
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "readable": self.readable,
+            "writable": self.writable,
+            "supports_ranges": self.supports_ranges,
+            "supports_empty_dirs": self.supports_empty_dirs,
+            "supports_server_side_copy": self.supports_server_side_copy,
+            "hash_algorithms": list(self.hash_algorithms),
+            "case_sensitive": self.case_sensitive,
+            "allows_duplicate_names": self.allows_duplicate_names,
+            "encoding": self.encoding,
+            "skip_native_docs": self.skip_native_docs,
+            "skip_shortcuts": self.skip_shortcuts,
+        }
+
+
+def _default_capabilities_for(backend_id: str, backend_type: BackendType, root: str) -> BackendCapabilities:
+    if backend_type == "local":
+        return BackendCapabilities(
+            readable=True,
+            writable=True,
+            supports_ranges=True,
+            supports_empty_dirs=True,
+            supports_server_side_copy=False,
+            hash_algorithms=("md5", "sha1", "sha256"),
+            case_sensitive=None,
+            allows_duplicate_names=False,
+            encoding="native",
+        )
+    remote_prefix = root.split(":", 1)[0].casefold()
+    if backend_id == "dropbox" or remote_prefix == "dropbox":
+        return BackendCapabilities(
+            readable=True,
+            writable=True,
+            supports_ranges=True,
+            supports_empty_dirs=True,
+            supports_server_side_copy=True,
+            hash_algorithms=("dropbox",),
+            case_sensitive=False,
+            allows_duplicate_names=False,
+            encoding="dropbox",
+        )
+    if backend_id in {"gdrive", "drive"} or remote_prefix in {"gdrive", "drive"}:
+        return BackendCapabilities(
+            readable=True,
+            writable=True,
+            supports_ranges=True,
+            supports_empty_dirs=True,
+            supports_server_side_copy=True,
+            hash_algorithms=("md5", "sha1", "sha256"),
+            case_sensitive=True,
+            allows_duplicate_names=True,
+            encoding="drive",
+            skip_native_docs=True,
+            skip_shortcuts=True,
+        )
+    return BackendCapabilities(
+        readable=True,
+        writable=True,
+        supports_ranges=True,
+        supports_empty_dirs=True,
+        supports_server_side_copy=False,
+        hash_algorithms=(),
+        case_sensitive=None,
+        allows_duplicate_names=False,
+        encoding="default",
+    )
+
+
+def _merge_capabilities(base: BackendCapabilities, raw: Any) -> BackendCapabilities:
+    if raw is None:
+        return base
+    if not isinstance(raw, dict):
+        raise BackendConfigError("Backend Capabilities must be an object.")
+    hashes = base.hash_algorithms
+    if "HashAlgorithms" in raw or "hash_algorithms" in raw:
+        raw_hashes = raw.get("HashAlgorithms", raw.get("hash_algorithms"))
+        if not isinstance(raw_hashes, list) or not all(isinstance(h, str) and h.strip() for h in raw_hashes):
+            raise BackendConfigError("Capabilities.HashAlgorithms must be a list of non-empty strings.")
+        hashes = tuple(h.strip().lower() for h in raw_hashes)
+
+    def _bool_opt(pascal: str, snake: str, default: bool) -> bool:
+        if pascal in raw:
+            value = raw[pascal]
+        elif snake in raw:
+            value = raw[snake]
+        else:
+            return default
+        if not isinstance(value, bool):
+            raise BackendConfigError(f"Capability {pascal!r} must be a boolean.")
+        return value
+
+    case_sensitive = base.case_sensitive
+    if "CaseSensitive" in raw:
+        val = raw["CaseSensitive"]
+        if val is not None and not isinstance(val, bool):
+            raise BackendConfigError("Capability 'CaseSensitive' must be a boolean or null.")
+        case_sensitive = val
+    elif "case_sensitive" in raw:
+        val = raw["case_sensitive"]
+        if val is not None and not isinstance(val, bool):
+            raise BackendConfigError("Capability 'case_sensitive' must be a boolean or null.")
+        case_sensitive = val
+
+    encoding = str(raw.get("Encoding", raw.get("encoding", base.encoding)) or base.encoding).strip() or base.encoding
+    return BackendCapabilities(
+        readable=_bool_opt("Readable", "readable", base.readable),
+        writable=_bool_opt("Writable", "writable", base.writable),
+        supports_ranges=_bool_opt("SupportsRanges", "supports_ranges", base.supports_ranges),
+        supports_empty_dirs=_bool_opt("SupportsEmptyDirs", "supports_empty_dirs", base.supports_empty_dirs),
+        supports_server_side_copy=_bool_opt(
+            "SupportsServerSideCopy", "supports_server_side_copy", base.supports_server_side_copy
+        ),
+        hash_algorithms=hashes,
+        case_sensitive=case_sensitive,
+        allows_duplicate_names=_bool_opt(
+            "AllowsDuplicateNames", "allows_duplicate_names", base.allows_duplicate_names
+        ),
+        encoding=encoding,
+        skip_native_docs=_bool_opt("SkipNativeDocs", "skip_native_docs", base.skip_native_docs),
+        skip_shortcuts=_bool_opt("SkipShortcuts", "skip_shortcuts", base.skip_shortcuts),
+    )
+
+
+def _backend_fingerprint(backend_id: str, backend_type: BackendType, root: str, encoding: str) -> str:
+    payload = f"{backend_id}\x00{backend_type}\x00{root}\x00{encoding}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _default_short_label(backend_id: str, label: str) -> str:
+    if backend_id == "local":
+        return "L"
+    if backend_id == "dropbox":
+        return "D"
+    if backend_id in {"gdrive", "drive"}:
+        return "G"
+    source = (label or backend_id).strip()
+    return (source[:1] or "?").upper()
+
+
+@dataclass(frozen=True)
+class BackendConfig:
+    """Validated immutable configuration of one registered backend instance."""
+
+    backend_id: str
+    backend_type: BackendType
+    label: str
+    short_label: str
+    root: str
+    capabilities: BackendCapabilities
+    fingerprint: str
+
+    @property
+    def is_local(self) -> bool:
+        return self.backend_type == "local"
+
+    def to_public_dict(self, *, is_default: bool = False) -> dict[str, Any]:
+        return {
+            "id": self.backend_id,
+            "type": self.backend_type,
+            "label": self.label,
+            "short_label": self.short_label,
+            "is_local": self.is_local,
+            "is_default": is_default,
+            "capabilities": self.capabilities.to_public_dict(),
+        }
+
+
+class BaseBackendAdapter:
+    """Common interface for registered storage backend adapters."""
+
+    def __init__(self, config: BackendConfig) -> None:
+        self.config = config
+
+    @property
+    def backend_id(self) -> str:
+        return self.config.backend_id
+
+    @property
+    def backend_type(self) -> BackendType:
+        return self.config.backend_type
+
+    @property
+    def label(self) -> str:
+        return self.config.label
+
+    @property
+    def short_label(self) -> str:
+        return self.config.short_label
+
+    @property
+    def root(self) -> str:
+        return self.config.root
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return self.config.capabilities
+
+    @property
+    def fingerprint(self) -> str:
+        return self.config.fingerprint
+
+    @property
+    def is_local(self) -> bool:
+        return self.config.is_local
+
+
+class LocalBackendAdapter(BaseBackendAdapter):
+    """Generic local filesystem adapter bound to one validated root directory."""
+
+    def __init__(self, config: BackendConfig, root_path: Path) -> None:
+        super().__init__(config)
+        self.root_path = root_path.resolve()
+
+    def join_canonical(self, rel_path: str) -> Path:
+        """Map one canonical path safely under ``root_path`` using ``safe_join_local``."""
+        return safe_join_local(self.root_path, rel_path)
+
+
+class RcloneBackendAdapter(BaseBackendAdapter):
+    """Generic rclone backend adapter bound to one validated remote root."""
+
+    def __init__(self, config: BackendConfig, rclone: Any = None) -> None:
+        super().__init__(config)
+        self.rclone = rclone
+
+    def target(self, rel_path: str) -> str:
+        """Map one canonical path to an exact rclone target via ``remote_target``."""
+        if rel_path:
+            # Validate canonical path grammar before mapping.
+            logical_segments(rel_path)
+        return remote_target(self.config.root, rel_path)
+
+
+class BackendRegistry:
+    """Immutable registry of validated backend instances."""
+
+    def __init__(
+        self,
+        adapters: tuple[BaseBackendAdapter, ...],
+        *,
+        default_backend_id: str,
+        local_backend_id: str | None = None,
+        playlist_sync_backend_id: str | None = None,
+    ) -> None:
+        if not adapters:
+            raise BackendConfigError("At least one backend must be configured.")
+        by_id: dict[str, BaseBackendAdapter] = {}
+        for adapter in adapters:
+            if adapter.backend_id in by_id:
+                raise BackendConfigError(f"Duplicate backend ID: {adapter.backend_id!r}.")
+            by_id[adapter.backend_id] = adapter
+        if default_backend_id not in by_id:
+            raise BackendConfigError(f"DefaultBackend {default_backend_id!r} is not in Backends.")
+        if local_backend_id is not None:
+            local_adapter = by_id.get(local_backend_id)
+            if local_adapter is None or not isinstance(local_adapter, LocalBackendAdapter):
+                raise BackendConfigError(f"Local backend {local_backend_id!r} is not a valid local adapter.")
+        if playlist_sync_backend_id is not None and playlist_sync_backend_id not in by_id:
+            raise BackendConfigError(
+                f"PlaylistSyncBackend {playlist_sync_backend_id!r} is not in Backends."
+            )
+        self._adapters = adapters
+        self._by_id: Mapping[str, BaseBackendAdapter] = by_id
+        self.default_backend_id = default_backend_id
+        self.local_backend_id = local_backend_id
+        self.playlist_sync_backend_id = playlist_sync_backend_id or default_backend_id
+
+    @property
+    def backends(self) -> tuple[BaseBackendAdapter, ...]:
+        return self._adapters
+
+    @property
+    def backend_ids(self) -> tuple[str, ...]:
+        return tuple(adapter.backend_id for adapter in self._adapters)
+
+    @property
+    def default_backend(self) -> BaseBackendAdapter:
+        return self._by_id[self.default_backend_id]
+
+    @property
+    def local_backend(self) -> LocalBackendAdapter | None:
+        if self.local_backend_id is None:
+            return None
+        adapter = self._by_id.get(self.local_backend_id)
+        return adapter if isinstance(adapter, LocalBackendAdapter) else None
+
+    def has(self, backend_id: str) -> bool:
+        return backend_id in self._by_id
+
+    def get(self, backend_id: str) -> BaseBackendAdapter:
+        validated = validate_backend_id(backend_id)
+        adapter = self._by_id.get(validated)
+        if adapter is None:
+            raise UnknownBackendError(validated)
+        return adapter
+
+    def public_metadata(self) -> dict[str, Any]:
+        """Return safe public registry metadata for frontend/API responses (no secrets or paths)."""
+        return {
+            "default_backend": self.default_backend_id,
+            "local_backend": self.local_backend_id,
+            "playlist_sync_backend": self.playlist_sync_backend_id,
+            "backends": [
+                adapter.config.to_public_dict(is_default=(adapter.backend_id == self.default_backend_id))
+                for adapter in self._adapters
+            ],
+        }
+
+
+def build_legacy_backend_registry(
+    *,
+    remote: str = "dropbox:",
+    local_root: Path | None = None,
+    rclone: Any = None,
+) -> BackendRegistry:
+    """Build the backward-compatible default Dropbox + optional local registry."""
+    raw_remote = (remote or "dropbox:").strip()
+    if ":" not in raw_remote and _RCLONE_REMOTE_NAME_RE.match(raw_remote):
+        raw_remote = f"{raw_remote}:"
+    normalized_remote = validate_rclone_root(raw_remote)
+    adapters: list[BaseBackendAdapter] = []
+    local_id: str | None = None
+    if local_root is not None:
+        resolved_local = local_root.resolve()
+        local_caps = _default_capabilities_for("local", "local", str(resolved_local))
+        local_cfg = BackendConfig(
+            backend_id="local",
+            backend_type="local",
+            label="Local",
+            short_label="L",
+            root=str(resolved_local),
+            capabilities=local_caps,
+            fingerprint=_backend_fingerprint("local", "local", str(resolved_local), local_caps.encoding),
+        )
+        adapters.append(LocalBackendAdapter(local_cfg, resolved_local))
+        local_id = "local"
+
+    dropbox_caps = _default_capabilities_for("dropbox", "rclone", normalized_remote)
+    dropbox_cfg = BackendConfig(
+        backend_id="dropbox",
+        backend_type="rclone",
+        label="Dropbox",
+        short_label="D",
+        root=normalized_remote,
+        capabilities=dropbox_caps,
+        fingerprint=_backend_fingerprint("dropbox", "rclone", normalized_remote, dropbox_caps.encoding),
+    )
+    adapters.append(RcloneBackendAdapter(dropbox_cfg, rclone=rclone))
+    return BackendRegistry(
+        tuple(adapters),
+        default_backend_id="dropbox",
+        local_backend_id=local_id,
+        playlist_sync_backend_id="dropbox",
+    )
+
+
+def build_backend_registry_from_config(
+    app_config: Mapping[str, Any],
+    *,
+    cli_remote: str | None = None,
+    cli_remote_explicit: bool = False,
+    cli_local_root: Path | None = None,
+    cli_local_root_explicit: bool = False,
+    base_dir: Path | None = None,
+    rclone: Any = None,
+) -> BackendRegistry:
+    """Validate and construct ``BackendRegistry`` from layered app config + CLI overrides."""
+    raw_backends = app_config.get("Backends")
+    if not raw_backends:
+        remote_value = cli_remote or "dropbox:"
+        return build_legacy_backend_registry(
+            remote=remote_value,
+            local_root=cli_local_root,
+            rclone=rclone,
+        )
+    if not isinstance(raw_backends, dict):
+        raise BackendConfigError("Config key 'Backends' must be an object mapping backend IDs to definitions.")
+
+    adapters: list[BaseBackendAdapter] = []
+    seen_casefold: set[str] = set()
+    local_backend_id: str | None = None
+
+    for raw_id, raw_def in raw_backends.items():
+        backend_id = validate_backend_id(raw_id)
+        folded = backend_id.casefold()
+        if folded in seen_casefold:
+            raise BackendConfigError(f"Duplicate backend ID: {backend_id!r}.")
+        seen_casefold.add(folded)
+        if not isinstance(raw_def, dict):
+            raise BackendConfigError(f"Backend {backend_id!r} definition must be an object.")
+        raw_type = str(raw_def.get("Type", raw_def.get("type", "")) or "").strip().lower()
+        if raw_type not in {"local", "rclone"}:
+            raise BackendConfigError(
+                f"Backend {backend_id!r} has unsupported Type {raw_type!r} (expected 'local' or 'rclone')."
+            )
+        backend_type: BackendType = "local" if raw_type == "local" else "rclone"
+        raw_root = raw_def.get("Root", raw_def.get("root"))
+        label = str(raw_def.get("Label", raw_def.get("label", "")) or "").strip() or backend_id.capitalize()
+        raw_short = str(raw_def.get("ShortLabel", raw_def.get("short_label", "")) or "").strip()
+        short_label = raw_short[:4] if raw_short else _default_short_label(backend_id, label)
+
+        if backend_type == "local":
+            if local_backend_id is not None:
+                raise BackendConfigError(
+                    f"Only one local backend is supported (found {local_backend_id!r} and {backend_id!r})."
+                )
+            resolved_local = (
+                cli_local_root.resolve()
+                if (cli_local_root_explicit and cli_local_root is not None)
+                else validate_local_root(raw_root, base_dir=base_dir)
+            )
+            base_caps = _default_capabilities_for(backend_id, "local", str(resolved_local))
+            caps = _merge_capabilities(base_caps, raw_def.get("Capabilities", raw_def.get("capabilities")))
+            cfg = BackendConfig(
+                backend_id=backend_id,
+                backend_type="local",
+                label=label,
+                short_label=short_label,
+                root=str(resolved_local),
+                capabilities=caps,
+                fingerprint=_backend_fingerprint(backend_id, "local", str(resolved_local), caps.encoding),
+            )
+            adapters.append(LocalBackendAdapter(cfg, resolved_local))
+            local_backend_id = backend_id
+        else:
+            root_value = raw_root
+            if cli_remote_explicit and cli_remote and backend_id == "dropbox":
+                root_value = cli_remote
+            normalized_root = validate_rclone_root(root_value)
+            base_caps = _default_capabilities_for(backend_id, "rclone", normalized_root)
+            caps = _merge_capabilities(base_caps, raw_def.get("Capabilities", raw_def.get("capabilities")))
+            cfg = BackendConfig(
+                backend_id=backend_id,
+                backend_type="rclone",
+                label=label,
+                short_label=short_label,
+                root=normalized_root,
+                capabilities=caps,
+                fingerprint=_backend_fingerprint(backend_id, "rclone", normalized_root, caps.encoding),
+            )
+            adapters.append(RcloneBackendAdapter(cfg, rclone=rclone))
+
+    # If CLI passed --local-root explicitly and config had no local backend, attach one.
+    if cli_local_root_explicit and cli_local_root is not None and local_backend_id is None:
+        resolved_local = cli_local_root.resolve()
+        local_id = "local"
+        if local_id in seen_casefold:
+            raise BackendConfigError("Cannot attach CLI --local-root: backend ID 'local' is already used by a non-local backend.")
+        local_caps = _default_capabilities_for(local_id, "local", str(resolved_local))
+        local_cfg = BackendConfig(
+            backend_id=local_id,
+            backend_type="local",
+            label="Local",
+            short_label="L",
+            root=str(resolved_local),
+            capabilities=local_caps,
+            fingerprint=_backend_fingerprint(local_id, "local", str(resolved_local), local_caps.encoding),
+        )
+        adapters.insert(0, LocalBackendAdapter(local_cfg, resolved_local))
+        local_backend_id = local_id
+
+    raw_default = str(app_config.get("DefaultBackend", "") or "").strip()
+    if raw_default:
+        default_backend_id = validate_backend_id(raw_default)
+    elif any(a.backend_id == "dropbox" for a in adapters):
+        default_backend_id = "dropbox"
+    else:
+        non_local = [a.backend_id for a in adapters if not a.is_local]
+        default_backend_id = non_local[0] if non_local else adapters[0].backend_id
+
+    raw_playlist_sync = str(app_config.get("PlaylistSyncBackend", "") or "").strip()
+    if raw_playlist_sync:
+        playlist_sync_backend_id = validate_backend_id(raw_playlist_sync)
+    elif any(a.backend_id == "dropbox" for a in adapters):
+        playlist_sync_backend_id = "dropbox"
+    else:
+        playlist_sync_backend_id = default_backend_id
+
+    return BackendRegistry(
+        tuple(adapters),
+        default_backend_id=default_backend_id,
+        local_backend_id=local_backend_id,
+        playlist_sync_backend_id=playlist_sync_backend_id,
+    )

@@ -12,7 +12,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from socket import gethostname
 
+from .backends import BackendConfigError, build_backend_registry_from_config
 from .config import (
+    PROJECT_ROOT,
     find_default_config,
     find_default_rclone,
     find_dropbox_folder,
@@ -345,25 +347,54 @@ def main() -> int:
 
     rclone = RcloneClient(args.rclone, args.rclone_config, log_commands=bool(app_config["LogRcloneCommands"]))
     rclone.write_retry_policy = write_retry_policy_from_config(app_config)
+    try:
+        backend_registry = build_backend_registry_from_config(
+            app_config,
+            cli_remote=args.remote,
+            cli_remote_explicit=(args.remote != "dropbox:"),
+            cli_local_root=local_root,
+            cli_local_root_explicit=(args.local_root is not None),
+            base_dir=PROJECT_ROOT,
+            rclone=rclone,
+        )
+    except BackendConfigError as error:
+        print(f"Invalid backend configuration: {error.message}", file=sys.stderr)
+        return 2
+    effective_local_root = (
+        backend_registry.local_backend.root_path
+        if backend_registry.local_backend is not None
+        else None
+    )
+    if effective_local_root is not None:
+        if effective_local_root.exists() and not effective_local_root.is_dir():
+            print(f"Configured local backend root is not a directory: {effective_local_root}", file=sys.stderr)
+            return 2
+        effective_local_root.mkdir(parents=True, exist_ok=True)
+    effective_remote = (
+        backend_registry.default_backend.root
+        if not backend_registry.default_backend.is_local
+        else args.remote
+    )
     listing_cache = ListingCacheManager(ttl_seconds=float(app_config["ListingCacheTTLSeconds"]))
     folder_cache = FolderCacheManager(
         rclone,
         workers=int(app_config["FolderCacheWorkers"]),
         ttl_seconds=float(app_config["FolderCacheTTLSeconds"]),
         listing_cache=listing_cache,
-        local_root=local_root,
-        remote=args.remote,
+        local_root=effective_local_root,
+        remote=effective_remote,
     )
     rclone.progress_fn = folder_cache.current_progress
     app = DropboxBrowser(
         rclone,
-        args.remote,
-        local_root,
+        effective_remote,
+        effective_local_root,
         folder_cache=folder_cache,
         listing_cache=listing_cache,
         client_render=bool(getattr(args, "client_render", False)),
         thumbnail_config=thumbnail_config,
         video_tools_config=video_tools_config,
+        backend_registry=backend_registry,
     )
     app.video_debug_logs = bool(app_config.get("LogVideoDebug", False))
     app.client_log_enabled, app.client_log_subsystems = client_log_config(app_config)

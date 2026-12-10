@@ -470,11 +470,28 @@ def page_html(app: Any, rel_path: str, entries: list[dict[str, Any]], sort_key: 
     )
 
 
-def preview_html(*, rel_path: str, source: str, media_kind: str = "video") -> str:
+def preview_html(
+    *,
+    rel_path: str,
+    source: str,
+    media_kind: str = "video",
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+) -> str:
     title = canonical_basename(rel_path) or "Media Preview"
     query = urlencode({"path": rel_path, "source": source, "path_schema": 2})
     poster_query = urlencode({"path": rel_path, "source": source, "path_schema": 2})
     poster_endpoint = "/thumbnail?" if media_kind == "photo" else "/video/endpoints/thumbnail?"
+    if backend_id:
+        query_params: dict[str, Any] = {"path": rel_path, "backend": backend_id, "path_schema": 2}
+        if pinned_backend_id:
+            query_params["pinned_backend"] = pinned_backend_id
+            query_params["strict"] = "1"
+        if pinned_version:
+            query_params["pinned_version"] = pinned_version
+        query = urlencode(query_params)
+        poster_query = urlencode({"path": rel_path, "backend": backend_id, "source": source, "path_schema": 2})
     return _render_template(
         "preview.html",
         title=html.escape(title),

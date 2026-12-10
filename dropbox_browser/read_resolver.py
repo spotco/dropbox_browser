@@ -1,0 +1,493 @@
+"""Explicit immutable read request context and single multi-backend read resolver.
+
+Phase 1 invariants:
+- No process-global mutable active backend; every read resolves from an explicit
+  immutable ``ReadRequestContext``.
+- Unknown or malformed backend IDs fail closed (HTTP 400); never silently target
+  the default backend.
+- Ordinary non-strict cloud reads prefer the requested backend, then fall back
+  ONLY to the configured local backend if unambiguous. Never fall back to
+  another cloud backend.
+- Strict mode (``strict=1``, pinned reads, legacy ``source=remote``/``source=local``)
+  never falls back.
+- Ambiguous and unsupported paths fail closed without fallback.
+- Pinned reads verify ``pinned_backend`` and optional ``pinned_version`` so
+  ranged streams, previews, and internal FFmpeg loopback reads never switch
+  backends or splice different file versions mid-stream.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any, Literal
+
+from .backends import (
+    BackendRegistry,
+    BaseBackendAdapter,
+    LocalBackendAdapter,
+    RcloneBackendAdapter,
+)
+from .browse_service import (
+    live_lsjson_with_retry,
+    publish_listing_cache,
+    remote_siblings,
+)
+from .errors import BrowserError
+from .namekeys import filename_compare_key
+from .paths import (
+    AmbiguousPathError,
+    MissingPathError,
+    ResolutionStatus,
+    UnsupportedPathError,
+    canonical_basename,
+    canonical_path,
+    child_canonical_path,
+    logical_segments,
+    safe_join_local,
+)
+from .rclone import is_directory_not_found_message
+from .windows_names import resolve_local_source
+
+PrimaryStatus = Literal["ok", "missing", "error"]
+
+
+@dataclass(frozen=True)
+class ReadRequestContext:
+    """Explicit immutable read context parsed at the HTTP or service boundary."""
+
+    rel_path: str
+    requested_backend_id: str | None = None
+    legacy_source: Literal["remote", "local"] | None = None
+    strict_source: bool = False
+    pinned_backend_id: str | None = None
+    pinned_version: str | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedReadSource:
+    """Exact resolved file identity pinned for one read/stream/probe operation."""
+
+    requested_backend_id: str
+    resolved_backend_id: str
+    backend_type: Literal["local", "rclone"]
+    backend_fingerprint: str
+    canonical_path: str
+    logical_segments: tuple[str, ...]
+    physical_path: Path | str
+    size: int
+    source_version: str
+    fallback_used: bool = False
+    primary_status: PrimaryStatus = "ok"
+
+    @property
+    def is_local(self) -> bool:
+        return self.backend_type == "local"
+
+    @property
+    def cache_namespace(self) -> str:
+        return f"{self.resolved_backend_id}:{self.backend_fingerprint}"
+
+
+def _compute_source_version(
+    backend_id: str,
+    fingerprint: str,
+    physical_path: Path | str,
+    size: int,
+    stamp: str,
+) -> str:
+    raw = f"{backend_id}\x00{fingerprint}\x00{physical_path}\x00{size}\x00{stamp}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def listing_cache_key_for_backend(
+    registry: BackendRegistry,
+    adapter: RcloneBackendAdapter,
+    remote_path: str,
+) -> str:
+    """Return a backend-isolated listing-cache key (preserving default key shape)."""
+    if adapter.backend_id == registry.default_backend_id:
+        return remote_path
+    return f"backend:{adapter.backend_id}:{adapter.fingerprint}|{remote_path}"
+
+
+def _fresh_backend_directory_listing(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    rel_dir: str,
+    *,
+    bypass_cache: bool = False,
+    publish_cache: bool = True,
+) -> list[dict[str, Any]]:
+    registry: BackendRegistry = app.backend_registry
+    if adapter.backend_id == registry.default_backend_id and adapter.root == app.remote:
+        return app.fresh_directory_listing(
+            rel_dir,
+            bypass_cache=bypass_cache,
+            publish_cache=publish_cache,
+        )
+    target = adapter.target(rel_dir)
+    cache_key = listing_cache_key_for_backend(registry, adapter, target)
+    listing_cache = getattr(app, "listing_cache", None)
+    if not bypass_cache and listing_cache is not None:
+        cached = listing_cache.get(cache_key)
+        if cached is not None:
+            app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
+            return cached
+    listing_gen = (
+        listing_cache.generation(cache_key)
+        if publish_cache and listing_cache is not None and hasattr(listing_cache, "generation")
+        else None
+    )
+    rclone = adapter.rclone or app.rclone
+    items = live_lsjson_with_retry(
+        rclone,
+        target,
+        rel_dir,
+        retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
+        flight_key=(adapter.backend_id, adapter.fingerprint, listing_gen),
+        bypass_singleflight=bypass_cache,
+    )
+    app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
+    if publish_cache and listing_cache is not None:
+        publish_listing_cache(listing_cache, cache_key, items, listing_gen)
+    return items
+
+
+def _resolve_rclone_file(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    rel_path: str,
+    *,
+    requested_backend_id: str,
+) -> ResolvedReadSource:
+    if not rel_path:
+        raise MissingPathError("Remote file not found.")
+    # Validate canonical path and rclone-addressability up front.
+    adapter.target(rel_path)
+    segments = logical_segments(rel_path)
+    parent = ""
+    siblings: dict[str, list[dict[str, Any]]] = {}
+    for index, name in enumerate(segments):
+        try:
+            items = _fresh_backend_directory_listing(app, adapter, parent)
+        except BrowserError as exc:
+            if parent or not is_directory_not_found_message(exc.message):
+                raise
+            items = []
+        siblings = remote_siblings(items, include_ignored=True)
+        exact = siblings.get(name)
+        if exact is not None:
+            if len(exact) > 1:
+                raise AmbiguousPathError(f"Remote path is ambiguous: more than one sibling is named {name!r}.")
+            actual_name = name
+            item = exact[0]
+        else:
+            key = filename_compare_key(name)
+            matches = [
+                (sibling, row)
+                for sibling, rows in siblings.items()
+                if filename_compare_key(sibling) == key
+                for row in rows
+            ]
+            if len(matches) > 1:
+                raise AmbiguousPathError(f"Remote name match for {name!r} is ambiguous.")
+            if matches:
+                actual_name, item = matches[0]
+            elif index < len(segments) - 1:
+                raise MissingPathError(f"Remote folder {name!r} not found.")
+            else:
+                raise MissingPathError("Remote file not found.")
+        if index < len(segments) - 1:
+            if not bool(item.get("IsDir")):
+                raise MissingPathError(f"Remote folder {name!r} not found.")
+            parent = child_canonical_path(parent, actual_name)
+        else:
+            if bool(item.get("IsDir")):
+                raise MissingPathError("Remote file not found.")
+            resolved_rel = child_canonical_path(parent, actual_name)
+            remote_path = adapter.target(resolved_rel)
+            size_val = item.get("Size")
+            mod_time = str(item.get("ModTime") or "")
+            item_id = str(item.get("ID") or "")
+            if size_val is None:
+                rclone = adapter.rclone or app.rclone
+                try:
+                    stat_item = rclone.stat(remote_path)
+                except BrowserError as exc:
+                    if exc.status != HTTPStatus.BAD_GATEWAY:
+                        raise
+                    raise BrowserError(
+                        HTTPStatus.BAD_GATEWAY,
+                        f"Backend {adapter.backend_id!r} listing did not include the file size.",
+                    ) from exc
+                if stat_item.get("IsDir"):
+                    raise MissingPathError("Remote file not found.")
+                size_val = stat_item.get("Size")
+                if size_val is None:
+                    raise BrowserError(
+                        HTTPStatus.BAD_GATEWAY,
+                        f"Backend {adapter.backend_id!r} listing did not include the file size.",
+                    )
+                mod_time = str(stat_item.get("ModTime") or mod_time)
+                item_id = str(stat_item.get("ID") or item_id)
+            size_int = int(size_val)
+            stamp = f"{item_id}|{mod_time}"
+            version = _compute_source_version(
+                adapter.backend_id,
+                adapter.fingerprint,
+                remote_path,
+                size_int,
+                stamp,
+            )
+            return ResolvedReadSource(
+                requested_backend_id=requested_backend_id,
+                resolved_backend_id=adapter.backend_id,
+                backend_type="rclone",
+                backend_fingerprint=adapter.fingerprint,
+                canonical_path=resolved_rel,
+                logical_segments=tuple(logical_segments(resolved_rel)),
+                physical_path=remote_path,
+                size=size_int,
+                source_version=version,
+                fallback_used=False,
+                primary_status="ok",
+            )
+    raise MissingPathError("Remote file not found.")
+
+
+def _backend_sibling_names_for_parent(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    parent_rel: str,
+) -> list[str] | None:
+    """Return remote sibling names for exact-first local reservation during fallback."""
+    try:
+        items = _fresh_backend_directory_listing(app, adapter, parent_rel)
+    except BrowserError as exc:
+        if not parent_rel and is_directory_not_found_message(exc.message):
+            return []
+        return None
+    siblings = remote_siblings(items, include_ignored=True)
+    return [name for name, rows in siblings.items() for _ in rows]
+
+
+def _resolve_local_file(
+    app: Any,
+    adapter: LocalBackendAdapter,
+    rel_path: str,
+    *,
+    requested_backend_id: str,
+    fallback_used: bool = False,
+    primary_status: PrimaryStatus = "ok",
+    use_legacy_remote_reservation: bool = False,
+    primary_rclone_adapter: RcloneBackendAdapter | None = None,
+) -> ResolvedReadSource:
+    if not rel_path:
+        raise MissingPathError("Local file not found.")
+    if use_legacy_remote_reservation and adapter.root_path == app.local_root:
+        source = app.resolve_local_for_read(rel_path)
+    elif primary_rclone_adapter is not None:
+        source = resolve_local_source(
+            adapter.root_path,
+            rel_path,
+            sibling_names_for_parent=lambda parent_rel: _backend_sibling_names_for_parent(
+                app, primary_rclone_adapter, parent_rel
+            ),
+        )
+    else:
+        source = resolve_local_source(adapter.root_path, rel_path)
+    if source.status == ResolutionStatus.AMBIGUOUS:
+        raise AmbiguousPathError("Local file match is ambiguous.")
+    if source.status == ResolutionStatus.UNSUPPORTED:
+        raise UnsupportedPathError("Path cannot be resolved safely inside the configured local folder.")
+    if source.status == ResolutionStatus.MISSING or not isinstance(source.physical_path, Path):
+        raise MissingPathError("Local file not found.")
+    resolved_path = source.physical_path
+    # Double-check confinement against the configured local root.
+    try:
+        rel_parts = resolved_path.relative_to(adapter.root_path).parts
+    except ValueError as exc:
+        raise UnsupportedPathError("Local path escapes the configured local folder.") from exc
+    if rel_parts:
+        safe_join_local(adapter.root_path, canonical_path(rel_parts))
+    if not resolved_path.exists() or not resolved_path.is_file():
+        raise MissingPathError("Local file not found.")
+    st = resolved_path.stat()
+    size_int = int(st.st_size)
+    version = _compute_source_version(
+        adapter.backend_id,
+        adapter.fingerprint,
+        resolved_path,
+        size_int,
+        str(st.st_mtime_ns),
+    )
+    return ResolvedReadSource(
+        requested_backend_id=requested_backend_id,
+        resolved_backend_id=adapter.backend_id,
+        backend_type="local",
+        backend_fingerprint=adapter.fingerprint,
+        canonical_path=rel_path,
+        logical_segments=tuple(logical_segments(rel_path)),
+        physical_path=resolved_path,
+        size=size_int,
+        source_version=version,
+        fallback_used=fallback_used,
+        primary_status=primary_status,
+    )
+
+
+def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource:
+    """Resolve one explicit immutable ``ReadRequestContext`` to a concrete source."""
+    registry: BackendRegistry = app.backend_registry
+
+    if ctx.pinned_backend_id is not None:
+        pinned_adapter = registry.get(ctx.pinned_backend_id)
+        if ctx.requested_backend_id is not None:
+            requested_adapter = registry.get(ctx.requested_backend_id)
+            requested_id = requested_adapter.backend_id
+            if pinned_adapter.backend_id != requested_id:
+                # Only allow requested_cloud -> pinned_local fallback pins; never cross-cloud or local->cloud.
+                if not pinned_adapter.is_local or requested_adapter.is_local:
+                    raise BrowserError(
+                        HTTPStatus.BAD_REQUEST,
+                        f"Pinned backend {pinned_adapter.backend_id!r} cannot serve requested backend {requested_id!r}.",
+                    )
+                if not requested_adapter.capabilities.readable:
+                    raise BrowserError(
+                        HTTPStatus.FORBIDDEN,
+                        f"Backend {requested_id!r} is not readable.",
+                    )
+        else:
+            requested_id = pinned_adapter.backend_id
+        if ctx.legacy_source == "local" and not pinned_adapter.is_local:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                f"Conflicting parameters: source='local' cannot be combined with non-local pinned backend {pinned_adapter.backend_id!r}.",
+            )
+        if ctx.legacy_source == "remote" and pinned_adapter.is_local:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                f"Conflicting parameters: source='remote' cannot be combined with local pinned backend {pinned_adapter.backend_id!r}.",
+            )
+        if not pinned_adapter.capabilities.readable:
+            raise BrowserError(
+                HTTPStatus.FORBIDDEN,
+                f"Backend {pinned_adapter.backend_id!r} is not readable.",
+            )
+        if isinstance(pinned_adapter, LocalBackendAdapter):
+            resolved = _resolve_local_file(
+                app,
+                pinned_adapter,
+                ctx.rel_path,
+                requested_backend_id=requested_id,
+                fallback_used=(requested_id != pinned_adapter.backend_id),
+                use_legacy_remote_reservation=(ctx.legacy_source == "local"),
+            )
+        elif isinstance(pinned_adapter, RcloneBackendAdapter):
+            resolved = _resolve_rclone_file(
+                app,
+                pinned_adapter,
+                ctx.rel_path,
+                requested_backend_id=requested_id,
+            )
+        else:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported backend adapter: {pinned_adapter.backend_id!r}.")
+        if ctx.pinned_version is not None and resolved.source_version != ctx.pinned_version:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                "Pinned source version no longer matches; refusing to splice stream.",
+            )
+        return resolved
+
+    if ctx.requested_backend_id is not None:
+        primary_adapter = registry.get(ctx.requested_backend_id)
+        if ctx.legacy_source == "local" and not primary_adapter.is_local:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                f"Conflicting parameters: source='local' cannot be combined with non-local backend {primary_adapter.backend_id!r}.",
+            )
+        if ctx.legacy_source == "remote" and primary_adapter.is_local:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                f"Conflicting parameters: source='remote' cannot be combined with local backend {primary_adapter.backend_id!r}.",
+            )
+        effective_strict = bool(ctx.strict_source) or (ctx.pinned_version is not None)
+    elif ctx.legacy_source == "local":
+        local_adapter = registry.local_backend
+        if local_adapter is None:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Local comparison is not configured.")
+        primary_adapter = local_adapter
+        effective_strict = True
+    else:
+        primary_adapter = registry.default_backend
+        effective_strict = bool(ctx.strict_source) or (ctx.legacy_source == "remote") or (ctx.pinned_version is not None)
+
+    if not primary_adapter.capabilities.readable:
+        raise BrowserError(
+            HTTPStatus.FORBIDDEN,
+            f"Backend {primary_adapter.backend_id!r} is not readable.",
+        )
+
+    if isinstance(primary_adapter, LocalBackendAdapter):
+        resolved = _resolve_local_file(
+            app,
+            primary_adapter,
+            ctx.rel_path,
+            requested_backend_id=primary_adapter.backend_id,
+            use_legacy_remote_reservation=(ctx.requested_backend_id is None and ctx.legacy_source == "local"),
+        )
+    elif isinstance(primary_adapter, RcloneBackendAdapter):
+        primary_error: BrowserError | None = None
+        primary_status: PrimaryStatus = "ok"
+        try:
+            resolved = _resolve_rclone_file(
+                app,
+                primary_adapter,
+                ctx.rel_path,
+                requested_backend_id=primary_adapter.backend_id,
+            )
+        except (AmbiguousPathError, UnsupportedPathError):
+            raise
+        except MissingPathError as exc:
+            primary_error = exc
+            primary_status = "missing"
+            resolved = None  # type: ignore[assignment]
+        except BrowserError as exc:
+            if exc.status == HTTPStatus.NOT_FOUND:
+                primary_error = exc
+                primary_status = "missing"
+            else:
+                primary_error = exc
+                primary_status = "error"
+            resolved = None  # type: ignore[assignment]
+
+        if primary_error is not None:
+            local_fallback = None if effective_strict else registry.local_backend
+            if local_fallback is None or not local_fallback.capabilities.readable:
+                raise primary_error
+            try:
+                resolved = _resolve_local_file(
+                    app,
+                    local_fallback,
+                    ctx.rel_path,
+                    requested_backend_id=primary_adapter.backend_id,
+                    fallback_used=True,
+                    primary_status=primary_status,
+                    primary_rclone_adapter=primary_adapter,
+                )
+            except AmbiguousPathError:
+                raise
+            except (MissingPathError, UnsupportedPathError, BrowserError):
+                # Preserve the original primary error (e.g. 502 stays 502, 404 stays 404).
+                raise primary_error
+    else:
+        raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported backend adapter: {primary_adapter.backend_id!r}.")
+
+    if ctx.pinned_version is not None and resolved.source_version != ctx.pinned_version:
+        raise BrowserError(
+            HTTPStatus.CONFLICT,
+            "Pinned source version no longer matches; refusing to splice stream.",
+        )
+    return resolved

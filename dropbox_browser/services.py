@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .backends import BackendRegistry, build_legacy_backend_registry
 from .browse_service import (
     BrowseSnapshot,
     DirectListingResult,
@@ -43,6 +44,11 @@ from .paths import (
 )
 from .photo_map_cache import PhotoMapCache
 from .rclone import RcloneClient, is_directory_not_found_message
+from .read_resolver import (
+    ReadRequestContext,
+    ResolvedReadSource,
+    resolve_read_source as _resolve_read_source,
+)
 from .search_service import (
     CachedRecursiveSearchSnapshot,
     CachedSearchSession,
@@ -106,10 +112,16 @@ class DropboxBrowser:
         thumbnail_config: ThumbnailConfig | None = None,
         video_tools_config: VideoToolsConfig | None = None,
         photo_map_cache: PhotoMapCache | None = None,
+        backend_registry: BackendRegistry | None = None,
     ):
         self.rclone = rclone
         self.remote = remote
         self.local_root = local_root.resolve() if local_root else None
+        self.backend_registry = backend_registry or build_legacy_backend_registry(
+            remote=self.remote,
+            local_root=self.local_root,
+            rclone=self.rclone,
+        )
         self.folder_cache = folder_cache
         self.listing_cache = listing_cache
         self.client_render = bool(client_render)
@@ -143,6 +155,14 @@ class DropboxBrowser:
         self._batch_plans = self._sync._batch_plans
         self.live_identity_listings = 0
         self.cached_identity_listings = 0
+
+    def public_backend_metadata(self) -> dict[str, Any]:
+        """Return safe public backend registry metadata without secrets or paths."""
+        return self.backend_registry.public_metadata()
+
+    def resolve_read_source(self, ctx: ReadRequestContext) -> ResolvedReadSource:
+        """Resolve one explicit immutable read context to a pinned backend source."""
+        return _resolve_read_source(self, ctx)
 
     @property
     def thumbnail_service(self) -> ThumbnailService | None:

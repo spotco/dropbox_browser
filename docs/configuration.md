@@ -83,6 +83,17 @@ Image thumbnails require a discoverable `magick` executable. The
 `ThumbnailEnabled` setting controls whether the feature is requested, but the
 service is considered enabled only when that executable is present.
 
+## Backends registry (Phase 1)
+
+Optional layered config keys configure multiple storage backends without
+changing legacy single-Dropbox installs:
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `Backends` | `{}` | Map of stable backend ID (`^[a-z0-9][a-z0-9_-]{0,31}$`) to `{Type, Root, Label, ShortLabel, Capabilities}`. Supported `Type`: `local` or `rclone`. When empty, synthesized from `--remote` (`dropbox`) and `--local-root`/`DropboxFolder` (`local`). |
+| `DefaultBackend` | `""` | Registered backend ID used when requests omit `backend`. Defaults to `dropbox` when configured. |
+| `PlaylistSyncBackend` | `""` | Registered backend ID for playlist sync. Defaults to `dropbox` when configured. |
+
 ## Image thumbnails
 
 | Key | Default | Notes |

@@ -35,58 +35,133 @@ def _decode_content(entry: dict[str, Any]) -> bytes:
 
 
 def _is_remote_target(value: str) -> bool:
-    return value.startswith("dropbox:")
+    if ":" not in value:
+        return False
+    prefix = value.split(":", 1)[0]
+    return len(prefix) >= 2 and all(ch.isalnum() or ch in "_.-" for ch in prefix)
 
 
 class FakeRemoteState:
     def __init__(self, fixture: dict[str, Any]) -> None:
-        self.entries: dict[str, dict[str, Any]] = {}
-        for raw_entry in fixture.get("entries", []):
+        self.remotes: dict[str, dict[str, dict[str, Any]]] = {}
+        self.remote_errors: dict[str, str] = {}
+        self.duplicate_siblings: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        raw_remotes = fixture.get("remotes")
+        if isinstance(raw_remotes, dict) and raw_remotes:
+            for raw_name, spec in raw_remotes.items():
+                remote_key = self._remote_prefix(str(raw_name))
+                spec_dict = spec if isinstance(spec, dict) else {}
+                if spec_dict.get("error"):
+                    self.remote_errors[remote_key] = str(spec_dict["error"])
+                self.remotes[remote_key] = {}
+                self.duplicate_siblings[remote_key] = {}
+                self._load_entries_into(remote_key, spec_dict.get("entries", []))
+        else:
+            self.remotes["dropbox:"] = {}
+            self.duplicate_siblings["dropbox:"] = {}
+            self._load_entries_into("dropbox:", fixture.get("entries", []))
+
+    @property
+    def entries(self) -> dict[str, dict[str, Any]]:
+        return self.remotes.setdefault("dropbox:", {})
+
+    @staticmethod
+    def _remote_prefix(target: str) -> str:
+        if ":" in target:
+            return target.split(":", 1)[0] + ":"
+        return "dropbox:"
+
+    def _split_target(self, target: str) -> tuple[str, str]:
+        if ":" in target:
+            prefix, rest = target.split(":", 1)
+            return prefix + ":", self._clean_rel_path(rest)
+        return "dropbox:", self._clean_rel_path(target)
+
+    def _load_entries_into(self, remote_key: str, raw_entries: list[dict[str, Any]]) -> None:
+        bucket = self.remotes.setdefault(remote_key, {})
+        dups = self.duplicate_siblings.setdefault(remote_key, {})
+        for raw_entry in raw_entries:
             entry = dict(raw_entry)
             rel_path = self._clean_rel_path(entry["path"])
             kind = entry["type"]
             if kind == "dir":
-                self.entries[rel_path] = {
+                record = {
                     "type": "dir",
                     "mod_time": entry.get("mod_time", DEFAULT_MOD_TIME),
                 }
+                if entry.get("id"):
+                    record["id"] = str(entry["id"])
+                if rel_path in bucket:
+                    dups.setdefault(rel_path, [bucket[rel_path]]).append(record)
+                else:
+                    bucket[rel_path] = record
             elif kind == "file":
-                self.entries[rel_path] = {
+                record = {
                     "type": "file",
                     "mod_time": entry.get("mod_time", DEFAULT_MOD_TIME),
                     "content": _decode_content(entry),
                 }
-                self._ensure_parent_dirs(rel_path)
+                if entry.get("id"):
+                    record["id"] = str(entry["id"])
+                if rel_path in bucket:
+                    dups.setdefault(rel_path, [bucket[rel_path]]).append(record)
+                else:
+                    bucket[rel_path] = record
+                self._ensure_parent_dirs(rel_path, remote_key=remote_key)
             else:
                 raise SystemExit(f"Unsupported fake entry type: {kind!r}")
 
     def to_json(self) -> dict[str, Any]:
+        if set(self.remotes.keys()) == {"dropbox:"} and not self.remote_errors and not self.duplicate_siblings.get("dropbox:"):
+            return {"entries": self._serialize_entries("dropbox:")}
+        remotes_payload: dict[str, Any] = {}
+        for remote_key in sorted(self.remotes.keys()):
+            spec: dict[str, Any] = {"entries": self._serialize_entries(remote_key)}
+            if remote_key in self.remote_errors:
+                spec["error"] = self.remote_errors[remote_key]
+            remotes_payload[remote_key] = spec
+        return {"remotes": remotes_payload}
+
+    def _serialize_entries(self, remote_key: str) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
-        for rel_path, entry in sorted(self.entries.items()):
-            record = {
-                "path": rel_path,
-                "type": entry["type"],
-                "mod_time": entry.get("mod_time", DEFAULT_MOD_TIME),
-            }
-            if entry["type"] == "file":
-                record["base64"] = base64.b64encode(entry["content"]).decode("ascii")
-            entries.append(record)
-        return {"entries": entries}
+        bucket = self.remotes.get(remote_key, {})
+        dups = self.duplicate_siblings.get(remote_key, {})
+        for rel_path, entry in sorted(bucket.items()):
+            records = dups.get(rel_path, [entry])
+            for rec in records:
+                record: dict[str, Any] = {
+                    "path": rel_path,
+                    "type": rec["type"],
+                    "mod_time": rec.get("mod_time", DEFAULT_MOD_TIME),
+                }
+                if rec.get("id"):
+                    record["id"] = rec["id"]
+                if rec["type"] == "file":
+                    record["base64"] = base64.b64encode(rec["content"]).decode("ascii")
+                entries.append(record)
+        return entries
 
     def _clean_rel_path(self, value: str) -> str:
         return "/".join(part for part in str(value).replace("\\", "/").split("/") if part)
 
-    def _ensure_parent_dirs(self, rel_path: str) -> None:
+    def _ensure_parent_dirs(self, rel_path: str, *, remote_key: str = "dropbox:") -> None:
+        bucket = self.remotes.setdefault(remote_key, {})
         parts = self._clean_rel_path(rel_path).split("/")
         for count in range(1, len(parts)):
             parent = "/".join(parts[:count])
-            self.entries.setdefault(parent, {"type": "dir", "mod_time": DEFAULT_MOD_TIME})
+            bucket.setdefault(parent, {"type": "dir", "mod_time": DEFAULT_MOD_TIME})
 
     def list_dir(self, remote_path: str) -> list[dict[str, Any]]:
-        rel_dir = self._clean_rel_path(remote_path.split(":", 1)[1] if ":" in remote_path else remote_path)
+        remote_key, rel_dir = self._split_target(remote_path)
+        if remote_key in self.remote_errors:
+            raise RuntimeError(self.remote_errors[remote_key])
+        bucket = self.remotes.get(remote_key)
+        if bucket is None:
+            raise RuntimeError(f"didn't find section in config file for {remote_key}")
+        dups = self.duplicate_siblings.get(remote_key, {})
         prefix = rel_dir + "/" if rel_dir else ""
-        children: dict[str, dict[str, Any]] = {}
-        for rel_path, entry in self.entries.items():
+        children: dict[str, list[dict[str, Any]]] = {}
+        for rel_path in bucket:
             if rel_dir:
                 if rel_path == rel_dir or not rel_path.startswith(prefix):
                     continue
@@ -97,30 +172,64 @@ class FakeRemoteState:
                 continue
             child_name = remainder.split("/", 1)[0]
             child_rel = child_name if not rel_dir else prefix + child_name
-            child_entry = self.entries.get(child_rel)
-            if child_entry is None:
-                child_entry = {"type": "dir", "mod_time": DEFAULT_MOD_TIME}
-            children[child_name] = {
-                "Name": child_name,
-                "Path": child_name,
-                "IsDir": child_entry["type"] == "dir",
-                "Size": 0 if child_entry["type"] == "dir" else len(child_entry["content"]),
-                "ModTime": child_entry.get("mod_time", DEFAULT_MOD_TIME),
-            }
-        return sorted(children.values(), key=lambda item: item["Name"].casefold())
+            if child_name in children:
+                continue
+            if child_rel in dups:
+                records = dups[child_rel]
+            else:
+                records = [bucket.get(child_rel) or {"type": "dir", "mod_time": DEFAULT_MOD_TIME}]
+            rows: list[dict[str, Any]] = []
+            for rec in records:
+                row: dict[str, Any] = {
+                    "Name": child_name,
+                    "Path": child_name,
+                    "IsDir": rec["type"] == "dir",
+                    "Size": 0 if rec["type"] == "dir" else len(rec["content"]),
+                    "ModTime": rec.get("mod_time", DEFAULT_MOD_TIME),
+                }
+                if rec.get("id"):
+                    row["ID"] = rec["id"]
+                rows.append(row)
+            children[child_name] = rows
+        flattened: list[dict[str, Any]] = []
+        for child_name in sorted(children.keys(), key=str.casefold):
+            flattened.extend(children[child_name])
+        return flattened
+
+    def stat_entry(self, remote_path: str) -> dict[str, Any]:
+        remote_key, rel_path = self._split_target(remote_path)
+        if remote_key in self.remote_errors:
+            raise RuntimeError(self.remote_errors[remote_key])
+        bucket = self.remotes.get(remote_key, {})
+        entry = bucket.get(rel_path)
+        if entry is None:
+            raise FileNotFoundError(remote_path)
+        row: dict[str, Any] = {
+            "Name": rel_path.rsplit("/", 1)[-1],
+            "Path": rel_path,
+            "IsDir": entry["type"] == "dir",
+            "Size": 0 if entry["type"] == "dir" else len(entry["content"]),
+            "ModTime": entry.get("mod_time", DEFAULT_MOD_TIME),
+        }
+        if entry.get("id"):
+            row["ID"] = entry["id"]
+        return row
 
     def cat(self, remote_path: str) -> bytes:
-        rel_path = self._clean_rel_path(remote_path.split(":", 1)[1] if ":" in remote_path else remote_path)
-        entry = self.entries.get(rel_path)
+        remote_key, rel_path = self._split_target(remote_path)
+        if remote_key in self.remote_errors:
+            raise RuntimeError(self.remote_errors[remote_key])
+        bucket = self.remotes.get(remote_key, {})
+        entry = bucket.get(rel_path)
         if entry is None or entry["type"] != "file":
             raise FileNotFoundError(remote_path)
         return entry["content"]
 
     def mkdir(self, remote_path: str) -> None:
-        rel_path = self._clean_rel_path(remote_path.split(":", 1)[1] if ":" in remote_path else remote_path)
+        remote_key, rel_path = self._split_target(remote_path)
         if rel_path:
-            self._ensure_parent_dirs(rel_path)
-            self.entries[rel_path] = {"type": "dir", "mod_time": DEFAULT_MOD_TIME}
+            self._ensure_parent_dirs(rel_path, remote_key=remote_key)
+            self.remotes.setdefault(remote_key, {})[rel_path] = {"type": "dir", "mod_time": DEFAULT_MOD_TIME}
 
     def copyto(self, source: str, destination: str) -> None:
         dest_is_remote = _is_remote_target(destination)
@@ -133,9 +242,9 @@ class FakeRemoteState:
         if dest_is_remote and not source_is_remote:
             source_path = Path(source)
             data = source_path.read_bytes()
-            rel_path = self._clean_rel_path(destination.split(":", 1)[1])
-            self._ensure_parent_dirs(rel_path)
-            self.entries[rel_path] = {
+            remote_key, rel_path = self._split_target(destination)
+            self._ensure_parent_dirs(rel_path, remote_key=remote_key)
+            self.remotes.setdefault(remote_key, {})[rel_path] = {
                 "type": "file",
                 "content": data,
                 "mod_time": DEFAULT_MOD_TIME,
@@ -146,9 +255,9 @@ class FakeRemoteState:
     def rcat(self, destination: str, data: bytes) -> None:
         if not _is_remote_target(destination):
             raise SystemExit(f"Unsupported fake rcat destination: {destination!r}")
-        rel_path = self._clean_rel_path(destination.split(":", 1)[1])
-        self._ensure_parent_dirs(rel_path)
-        self.entries[rel_path] = {
+        remote_key, rel_path = self._split_target(destination)
+        self._ensure_parent_dirs(rel_path, remote_key=remote_key)
+        self.remotes.setdefault(remote_key, {})[rel_path] = {
             "type": "file",
             "content": data,
             "mod_time": DEFAULT_MOD_TIME,
@@ -262,23 +371,21 @@ def main(argv: list[str] | None = None) -> int:
     if command == "lsjson":
         target = rest[-1]
         if "--stat" in rest:
-            rel_path = state._clean_rel_path(target.split(":", 1)[1] if ":" in target else target)
-            entry = state.entries.get(rel_path)
-            if entry is None:
-                raise FileNotFoundError(target)
-            sys.stdout.write(json.dumps({
-                "Name": rel_path.rsplit("/", 1)[-1],
-                "Path": rel_path,
-                "IsDir": entry["type"] == "dir",
-                "Size": 0 if entry["type"] == "dir" else len(entry["content"]),
-                "ModTime": entry.get("mod_time", DEFAULT_MOD_TIME),
-            }))
+            try:
+                sys.stdout.write(json.dumps(state.stat_entry(target)))
+            except RuntimeError as exc:
+                sys.stderr.write(str(exc) + "\n")
+                return 1
             return 0
         fault = _consume_lsjson_fault(target)
         if fault is not None:
             sys.stderr.write(fault + "\n")
             return 1
-        sys.stdout.write(json.dumps(state.list_dir(target)))
+        try:
+            sys.stdout.write(json.dumps(state.list_dir(target)))
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
         return 0
 
     if command == "cat":

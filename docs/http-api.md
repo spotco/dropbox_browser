@@ -79,6 +79,23 @@ snapshot has no missing listings. `search_scan_complete` means the one-shot
 pass finished; it does not by itself mean every descendant listing was present.
 See [Browse UI](browse-ui.md) for client filtering and search behavior.
 
+`GET /browse/endpoints/backends` returns safe public backend registry metadata
+(`default_backend`, `local_backend`, `playlist_sync_backend`, and per-backend
+`id`, `type`, `label`, `short_label`, `is_local`, `is_default`, `capabilities`)
+without exposing filesystem paths, `RCloneConfig`, or raw rclone targets.
+
+`GET /file`, `HEAD /file`, `/download`, and `/preview` accept optional
+`backend=<id>`, `strict=1`, `pinned_backend=<id>`, and `pinned_version=<ver>`
+alongside legacy `source=remote|local`. Unknown or malformed backend IDs return
+`400`. Non-strict cloud reads prefer the requested backend and fall back only to
+the configured local backend (never another cloud); strict and pinned reads
+never fall back; version drift on a pinned read returns `409`. Responses include
+`X-Requested-Backend`, `X-Resolved-Backend`, `X-Source-Version`, and
+`X-Source-Fallback: 1` when local fallback was used. Passing a non-default
+`backend=<id>` to Phase 2+ routes (browse listing, search, folder-info, sync,
+batch sync, thumbnails, media library) fails explicitly with `501` rather than
+silently targeting the default backend.
+
 `GET /file`, `HEAD /file`, and `/download` validate the remote file from a
 fresh direct listing of its parent. A listing-cache hit is reused. The file
 size comes from that unique sibling row. `rclone stat` runs only when the row

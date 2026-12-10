@@ -35,6 +35,9 @@ MINIMUM_PYTHON_VERSION = (3, 9)
 _APP_CONFIG_DEFAULTS: dict = {
     "DropboxFolder": "./DropboxLocal",
     "RCloneConfig": "",
+    "DefaultBackend": "",
+    "Backends": {},
+    "PlaylistSyncBackend": "",
     # Empty = auto-discover (prefer .tools/<platform>/python, then repo python/, then PATH).
     "PythonPath": "",
     "MagickPath": "",
@@ -197,6 +200,13 @@ def _merge_app_config_layers(*layers: dict) -> dict:
             merged["ClientLogSubsystems"] = {
                 **default_subsystems,
                 **layer_subsystems,
+            }
+        default_backends = result.get("Backends")
+        layer_backends = layer.get("Backends")
+        if isinstance(default_backends, dict) and isinstance(layer_backends, dict):
+            merged["Backends"] = {
+                **default_backends,
+                **layer_backends,
             }
         result = merged
     return result

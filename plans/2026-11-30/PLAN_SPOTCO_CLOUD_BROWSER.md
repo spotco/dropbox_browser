@@ -30,7 +30,7 @@ refactor commits separable from intentional product behavior changes.
 - [ ] M0 — Baseline, coverage audit, characterization tests and path contract.
 - [x] M0a — Simplify Dropbox/local backend (folder workers, services, path
   identity and batch planning); full existing-functionality regression gate.
-- [ ] M1 — Backend registry, source resolution and request identity.
+- [x] M1 — Backend registry, source resolution and request identity.
 - [ ] M2 — Independent hierarchy caches, comparison and demand scheduling.
 - [ ] M3 — Scalable merged browse/status/backend/sync UI.
 - [ ] M4 — Generalized copy-only sync and batch operations.
@@ -309,21 +309,21 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 ### Phase 1 — Registry and backend-aware read transport
 
-- [ ] Add backend registry, stable instance IDs, roots, capability model and
+- [x] Add backend registry, stable instance IDs, roots, capability model and
   config validation; generic rclone and local adapters.
-- [ ] Adapt legacy --remote, --local-root, DropboxFolder and RCloneConfig;
+- [x] Adapt legacy --remote, --local-root, DropboxFolder and RCloneConfig;
   expose configured registry/default to frontend, not secrets.
-- [ ] Extend the Phase 0a canonical path/source identity boundary to registered
+- [x] Extend the Phase 0a canonical path/source identity boundary to registered
   backend instances; validate IDs, roots and request paths. Do not create a
   second path-resolution implementation.
-- [ ] Define explicit request context and single read resolver (primary,
+- [x] Define explicit request context and single read resolver (primary,
   local, unavailable); strict explicit-source mode for sync and pinned reads.
-- [ ] Generalize /file, /download, HEAD, range, preview, internal loopback
+- [x] Generalize /file, /download, HEAD, range, preview, internal loopback
   transport without changing HTTP semantics; pin resolved source for a stream.
-- [ ] Keep legacy requests compatible; no global mutable active remote.
-- [ ] Extend fake_rclone and integration harness for multiple roots/remotes,
+- [x] Keep legacy requests compatible; no global mutable active remote.
+- [x] Extend fake_rclone and integration harness for multiple roots/remotes,
   distinct content, errors and provider-like restrictions.
-- [ ] Gate: config/rclone/streaming/access-control tests and concurrent
+- [x] Gate: config/rclone/streaming/access-control tests and concurrent
   clients using identical logical paths on different sources.
 
 ### Phase 2 — Hierarchy cache and comparison

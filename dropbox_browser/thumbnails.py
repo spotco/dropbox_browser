@@ -112,9 +112,10 @@ def build_thumbnail_cache_key(
     thumbnail_size: int,
     output_format: str = THUMBNAIL_OUTPUT_FORMAT,
     thumbnailer_version: str = THUMBNAILER_VERSION,
+    backend_scope: str | None = None,
 ) -> str:
     normalized_rel_path = clean_rel_path(rel_path)
-    payload = {
+    payload: dict[str, Any] = {
         "modified_time": None if modified_time is None else round(float(modified_time), 6),
         "output_format": str(output_format).lower(),
         "rel_path": normalized_rel_path,
@@ -123,6 +124,8 @@ def build_thumbnail_cache_key(
         "thumbnail_size": int(thumbnail_size),
         "thumbnailer_version": str(thumbnailer_version),
     }
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

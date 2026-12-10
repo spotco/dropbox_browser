@@ -95,8 +95,9 @@ def build_video_thumbnail_cache_key(
     thumbnail_size: int,
     output_format: str = VIDEO_THUMBNAIL_OUTPUT_FORMAT,
     thumbnailer_version: str = VIDEO_THUMBNAILER_VERSION,
+    backend_scope: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "frame_seconds": VIDEO_THUMBNAIL_FRAME_SECONDS,
         "modified_time": None if modified_time is None else round(float(modified_time), 6),
         "output_format": str(output_format).casefold(),
@@ -106,6 +107,8 @@ def build_video_thumbnail_cache_key(
         "thumbnail_size": int(thumbnail_size),
         "thumbnailer_version": str(thumbnailer_version),
     }
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

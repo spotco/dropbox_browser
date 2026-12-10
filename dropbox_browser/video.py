@@ -1215,8 +1215,9 @@ def build_subtitle_cache_key(
     window_start_seconds: float | None = None,
     window_duration_seconds: float | None = None,
     cache_version: str = SUBTITLE_CACHE_VERSION,
+    backend_scope: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "cache_version": str(cache_version),
         "file_size": None if file_size is None else int(file_size),
         "rel_path": clean_rel_path(rel_path),
@@ -1232,6 +1233,8 @@ def build_subtitle_cache_key(
             else _require_finite_non_negative_seconds(window_start_seconds, "window_start_seconds")
         ),
     }
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -1242,12 +1245,14 @@ def build_subtitle_window_manifest_key(
     subtitle_stream_index: int,
     file_size: int | None = None,
     cache_version: str = SUBTITLE_WINDOW_MANIFEST_VERSION,
+    backend_scope: str | None = None,
 ) -> str:
     return build_subtitle_cache_key(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
         cache_version=cache_version,
+        backend_scope=backend_scope,
     )
 
 
@@ -3161,14 +3166,17 @@ def build_probe_cache_key(
     file_size: int | None = None,
     probe_size_bytes: int = DEFAULT_PROBE_PROBE_SIZE_BYTES,
     analyze_duration_us: int = DEFAULT_PROBE_ANALYZE_DURATION_US,
+    backend_scope: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "version": PROBE_CACHE_VERSION,
         "path": clean_rel_path(rel_path),
         "file_size": None if file_size is None else int(file_size),
         "probe_size_bytes": int(probe_size_bytes),
         "analyze_duration_us": int(analyze_duration_us),
     }
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -3177,13 +3185,16 @@ def build_header_cache_key(
     file_size: int,
     *,
     header_bytes: int = DEFAULT_HEADER_CACHE_BYTES,
+    backend_scope: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "version": HEADER_CACHE_VERSION,
         "path": clean_rel_path(rel_path),
         "file_size": int(file_size),
         "header_bytes": int(header_bytes),
     }
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -3424,8 +3435,50 @@ def ensure_remote_header_cache(
     return store.write_bytes(cache_key, data, suffix=".bin")
 
 
-def build_remote_file_probe_url(base_url: str, rel_path: str) -> str:
-    return base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
+def build_internal_file_url(
+    base_url: str,
+    rel_path: str,
+    *,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    video_session_id: str | None = None,
+) -> str:
+    """Build an internal loopback ``/file`` URL pinned to one exact backend/version."""
+    params: dict[str, Any] = {
+        "path": rel_path,
+        "path_schema": PATH_SCHEMA_CANONICAL,
+    }
+    if backend_id or pinned_backend_id:
+        if backend_id:
+            params["backend"] = backend_id
+        if pinned_backend_id:
+            params["pinned_backend"] = pinned_backend_id
+            params["strict"] = "1"
+        if pinned_version:
+            params["pinned_version"] = pinned_version
+    else:
+        params["source"] = "remote"
+    if video_session_id:
+        params["video_session_id"] = video_session_id
+    return base_url + "/file?" + urlencode(params)
+
+
+def build_remote_file_probe_url(
+    base_url: str,
+    rel_path: str,
+    *,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+) -> str:
+    return build_internal_file_url(
+        base_url,
+        rel_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+    )
 
 
 def resolve_probe_input_url(
