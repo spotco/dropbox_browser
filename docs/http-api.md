@@ -99,13 +99,19 @@ Pinned remote reads (`pinned_version=<ver>`) revalidate the remote parent
 directory live (`bypass_cache=True`, `publish_cache=False`) so external remote
 metadata/ID/size/mtime changes reject version drift with `409` before opening
 `rclone cat`, even while `ListingCache` is warm, without clobbering warm cache
-entries used by ordinary unpinned reads. With local `fake_rclone` subprocesses
-on Windows, live pinned revalidation adds ~100 ms median per root-level pinned
-read (1 extra live `lsjson` per path segment; warm unpinned median ~130 ms vs
-live pinned median ~229 ms). Honest limitations: this reduces but cannot
-eliminate provider TOCTOU between the live `lsjson` check and `rclone cat`, and
-cannot detect silent in-place overwrites where a provider keeps the exact same
-size, `ModTime`, and `ID` without exposing a content hash in `lsjson`.
+entries used by ordinary unpinned reads. Pinned HLS sessions carry their
+resolved `backend`, `pinned_backend`, and `pinned_version` into session state,
+probe cache scope, burn-in extraction URLs, and FFmpeg's internal `/file` input
+URL, and do not bypass live revalidation through the unvalidated tagged fast
+path. With local `fake_rclone` subprocesses on Windows, live pinned
+revalidation adds ~100 ms median per root-level pinned read (1 extra live
+`lsjson` per path segment; warm unpinned median ~130 ms vs live pinned median
+~229 ms); real-provider live-media pinned read performance remains a future
+live-media evaluation item rather than a claimed production guarantee. Honest
+limitations: this reduces but cannot eliminate provider TOCTOU between the live
+`lsjson` check and `rclone cat`, and cannot detect silent in-place overwrites
+where a provider keeps the exact same size, `ModTime`, and `ID` without
+exposing a content hash in `lsjson`.
 
 Responses include `X-Requested-Backend`, `X-Resolved-Backend`,
 `X-Source-Version`, and `X-Source-Fallback: 1` when local fallback was used.
@@ -116,12 +122,14 @@ The backend registry governs all routes. Passing a non-default `backend=<id>`
 to Phase 2+ routes (browse listing, search, folder-info, sync, batch sync,
 thumbnails, media library, Photo Map cache) fails explicitly with `501` rather
 than silently targeting the default backend. When `DefaultBackend` is `local`,
-legacy remote-backed routes also fail explicitly with `501` and zero rclone I/O
-(while `/file`, `/download`, `/preview`, `/browse/endpoints/backends`, and
-utility routes such as `/logs`, `/sync-status`, `/client-log`, and `/assets/*`
-remain available). Backend capabilities (`Readable` and `Writable`) are
-enforced with `403` across both explicit-backend and legacy default GET/HEAD/POST
-routes before any rclone or local I/O.
+legacy remote-backed routes and explicit legacy `source=remote` file reads fail
+explicitly with `501` and zero rclone I/O (while `/file`, `/download`,
+`/preview`, `/browse/endpoints/backends`, and utility routes such as `/logs`,
+`/sync-status`, `/client-log`, and `/assets/*` remain available). Legacy
+`source=local` reads use local-only resolution with zero rclone I/O whenever
+the default backend is local or unreadable. Backend capabilities (`Readable`
+and `Writable`) are enforced with `403` across both explicit-backend and legacy
+default GET/HEAD/POST routes before any rclone or local I/O.
 
 `GET /file`, `HEAD /file`, and `/download` validate the remote file from a
 fresh direct listing of its parent. A listing-cache hit is reused. The file

@@ -1964,6 +1964,10 @@ class VideoHlsSession:
     reported_playback_state: str = "unknown"
     reported_playback_updated_at: float | None = None
     reported_playback_sync_token: int | None = None
+    backend_id: str | None = None
+    pinned_backend_id: str | None = None
+    pinned_version: str | None = None
+    backend_fingerprint: str | None = None
 
     def touch(self) -> None:
         self.last_accessed_at = time.time()
@@ -2028,6 +2032,10 @@ class VideoSessionManager:
         force_video_transcode: bool = False,
         force_audio_transcode: bool = False,
         transition_token: int | None = None,
+        backend_id: str | None = None,
+        pinned_backend_id: str | None = None,
+        pinned_version: str | None = None,
+        backend_fingerprint: str | None = None,
     ) -> dict[str, object]:
         video_config = getattr(self.app, "video_tools_config", None)
         ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
@@ -2086,6 +2094,10 @@ class VideoSessionManager:
                     rel_path=rel_path,
                     base_url=base_url,
                     file_size=file_size,
+                    backend_id=backend_id,
+                    pinned_backend_id=pinned_backend_id,
+                    pinned_version=pinned_version,
+                    backend_fingerprint=backend_fingerprint,
                 )
             except Exception:
                 probe_payload = None
@@ -2101,12 +2113,22 @@ class VideoSessionManager:
                 force_audio_transcode=force_audio_transcode,
             )
             session_id = uuid.uuid4().hex
-            input_url = base_url + "/file?" + urlencode({
-                "path": rel_path,
-                "source": "remote",
-                "path_schema": PATH_SCHEMA_CANONICAL,
-                "video_session_id": session_id,
-            })
+            if backend_id or pinned_backend_id or pinned_version:
+                input_url = build_internal_file_url(
+                    base_url,
+                    rel_path,
+                    backend_id=backend_id,
+                    pinned_backend_id=pinned_backend_id,
+                    pinned_version=pinned_version,
+                    video_session_id=session_id,
+                )
+            else:
+                input_url = base_url + "/file?" + urlencode({
+                    "path": rel_path,
+                    "source": "remote",
+                    "path_schema": PATH_SCHEMA_CANONICAL,
+                    "video_session_id": session_id,
+                })
             create_started_at = time.monotonic()
             session_dir = self.root_dir / session_id
             session_dir.mkdir(parents=True, exist_ok=True)
@@ -2137,11 +2159,20 @@ class VideoSessionManager:
                     # The extraction runs before this session is registered, so
                     # it must NOT use the tagged input URL: tagged requests are
                     # cancelled while their session is unknown to the manager.
-                    extraction_url = base_url + "/file?" + urlencode({
-                        "path": rel_path,
-                        "source": "remote",
-                        "path_schema": PATH_SCHEMA_CANONICAL,
-                    })
+                    if backend_id or pinned_backend_id or pinned_version:
+                        extraction_url = build_internal_file_url(
+                            base_url,
+                            rel_path,
+                            backend_id=backend_id,
+                            pinned_backend_id=pinned_backend_id,
+                            pinned_version=pinned_version,
+                        )
+                    else:
+                        extraction_url = base_url + "/file?" + urlencode({
+                            "path": rel_path,
+                            "source": "remote",
+                            "path_schema": PATH_SCHEMA_CANONICAL,
+                        })
                     scaled_font_size = scale_burnin_font_size(
                         subtitle_font_size_px,
                         subtitle_display_height_px,
@@ -2285,6 +2316,10 @@ class VideoSessionManager:
                 video_mode_reason=video_mode_reason,
                 audio_mode=audio_mode,
                 audio_mode_reason=audio_mode_reason,
+                backend_id=backend_id,
+                pinned_backend_id=pinned_backend_id,
+                pinned_version=pinned_version,
+                backend_fingerprint=backend_fingerprint,
             )
             with self._lock:
                 self._cleanup_expired_locked()
@@ -2558,6 +2593,16 @@ class VideoSessionManager:
                 )
                 metadata = None
                 reason = "path_mismatch"
+            elif session.pinned_version is not None:
+                log_video_debug(
+                    self.app,
+                    "tagged_input_session_miss",
+                    session_id=normalized_session_id,
+                    rel_path=normalized_rel_path,
+                    reason="pinned_session_requires_live_revalidation",
+                )
+                metadata = None
+                reason = "pinned_session_requires_live_revalidation"
             elif session.file_size is None:
                 log_video_debug(
                     self.app,
@@ -2766,7 +2811,7 @@ class VideoSessionManager:
     ) -> dict[str, object]:
         if ready_elapsed_ms is None:
             ready_elapsed_ms = round((time.monotonic() - session.create_started_at) * 1000, 3)
-        return {
+        payload: dict[str, object] = {
             "status": "ok",
             "session_id": session.session_id,
             "path": session.rel_path,
@@ -2788,6 +2833,13 @@ class VideoSessionManager:
             "ffmpeg_pid": getattr(session.process, "pid", None),
             "client_playback": self._session_playback_payload(session),
         }
+        if session.backend_id:
+            payload["backend"] = session.backend_id
+        if session.pinned_backend_id:
+            payload["pinned_backend"] = session.pinned_backend_id
+        if session.pinned_version:
+            payload["pinned_version"] = session.pinned_version
+        return payload
 
     def _session_summary_payload(self, session: VideoHlsSession) -> dict[str, object]:
         payload = self._session_payload(session)
@@ -3487,7 +3539,18 @@ def resolve_probe_input_url(
     rel_path: str,
     base_url: str,
     file_size: int | None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
 ) -> str:
+    if backend_id or pinned_backend_id or pinned_version:
+        return build_remote_file_probe_url(
+            base_url,
+            rel_path,
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+        )
     if file_size is not None and file_size > 0:
         header_path = ensure_remote_header_cache(app, rel_path=rel_path, file_size=file_size)
         if header_path is not None and header_path.is_file():
@@ -3578,17 +3641,27 @@ def probe_remote_media(
     rel_path: str,
     base_url: str,
     file_size: int | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    backend_fingerprint: str | None = None,
 ) -> dict[str, object]:
     video_config = getattr(app, "video_tools_config", None)
     ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
     if ffprobe_exe is None:
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
     probe_size_bytes, analyze_duration_us = _probe_limits(app)
+    backend_scope = (
+        f"{pinned_backend_id or backend_id or ''}:{backend_fingerprint or ''}:{pinned_version or ''}"
+        if (backend_id or pinned_backend_id or pinned_version)
+        else None
+    )
     cache_key = build_probe_cache_key(
         rel_path,
         file_size=file_size,
         probe_size_bytes=probe_size_bytes,
         analyze_duration_us=analyze_duration_us,
+        backend_scope=backend_scope,
     )
     cached_payload = _read_probe_cache(app, cache_key)
     if cached_payload is not None:
@@ -3598,8 +3671,17 @@ def probe_remote_media(
         rel_path=rel_path,
         base_url=base_url,
         file_size=file_size,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
     )
-    file_input_url = build_remote_file_probe_url(base_url, rel_path)
+    file_input_url = build_remote_file_probe_url(
+        base_url,
+        rel_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+    )
     header_bytes = _header_cache_bytes(app)
     used_header_input = header_input_url != file_input_url
     try:

@@ -1228,3 +1228,216 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                 f"{server.base_url}/video/endpoints/thumbnail?backend=dropbox&source=local&path=clip.mp4&path_schema=2"
             )
             self.assertEqual(st_vthumb_conflict, HTTPStatus.BAD_REQUEST)
+
+    def test_pinned_hls_session_propagates_pin_into_ffmpeg_input_and_rejects_drift_with_warm_cache(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from dropbox_browser.video import HLS_INIT_SEGMENT_NAME, HLS_PLAYLIST_NAME, video_session_manager
+
+        app, rclone, _ = self._build_four_backend_app(
+            local_files={},
+            rclone_responses={
+                "dropbox:": [
+                    # 1st lsjson: initial unpinned read warms ListingCache with d1
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
+                    # 2nd lsjson: POST /video/endpoints/session live-revalidates d1
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
+                    # 3rd lsjson: FFmpeg range read #1 on captured input URL live-revalidates d1 -> 206
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
+                    # 4th lsjson: external mutation d1 -> d2 while ListingCache is STILL warm -> 409 before cat!
+                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-02T00:00:00Z", item_id="d2")]),
+                ],
+                "gdrive:": [SimulatedLsjsonResponse(items=[])],
+                "archive:vault": [SimulatedLsjsonResponse(items=[])],
+            },
+            cat_data={"dropbox:clip.mp4": b"0123456789"},
+        )
+        fake_ffmpeg = Path(self.temp_dir.name) / "fake_ffmpeg.exe"
+        fake_ffmpeg.write_bytes(b"")
+        app.video_tools_config = SimpleNamespace(
+            ffmpeg_exe=fake_ffmpeg,
+            ffprobe_exe=None,
+            max_concurrent_sessions=4,
+            ffmpeg_read_rate=0.0,
+            ffmpeg_initial_burst_seconds=0.0,
+            ffmpeg_catchup_read_rate=0.0,
+            ffmpeg_threads=0,
+            ffmpeg_filter_threads=0,
+            ffmpeg_process_priority="below_normal",
+        )
+        captured_commands: list[list[str]] = []
+
+        class _FakeProc:
+            pid = 42424
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                return None
+
+            def kill(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            stderr = None
+
+        def _fake_popen(command, *args, **kwargs):
+            captured_commands.append(list(command))
+            cwd = Path(kwargs["cwd"])
+            (cwd / HLS_INIT_SEGMENT_NAME).write_bytes(b"INITMP4")
+            for idx in range(3):
+                (cwd / f"seg{idx}.m4s").write_bytes(f"SEG{idx}".encode("ascii"))
+            (cwd / HLS_PLAYLIST_NAME).write_text(
+                f'#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI="{HLS_INIT_SEGMENT_NAME}"\n'
+                "#EXTINF:2.0,\nseg0.m4s\n#EXTINF:2.0,\nseg1.m4s\n#EXTINF:2.0,\nseg2.m4s\n",
+                encoding="utf-8",
+            )
+            return _FakeProc()
+
+        with TestServer(app) as server:
+            # Warm cache with unpinned read and obtain pinned version d1
+            st0, h0, _ = _http_request(f"{server.base_url}/file?backend=dropbox&path=clip.mp4&path_schema=2")
+            self.assertEqual(st0, HTTPStatus.OK)
+            v1 = h0["x-source-version"]
+
+            with patch("dropbox_browser.video.subprocess.Popen", side_effect=_fake_popen):
+                st_s, _, body_s = _http_request(
+                    f"{server.base_url}/video/endpoints/session",
+                    method="POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    data=f"path=clip.mp4&path_schema=2&source=remote&backend=dropbox&pinned_backend=dropbox&pinned_version={v1}".encode("utf-8"),
+                )
+            self.assertEqual(st_s, HTTPStatus.OK, body_s)
+            sess_payload = json.loads(body_s.decode("utf-8"))
+            session_id = sess_payload["session_id"]
+            self.assertEqual(sess_payload.get("backend"), "dropbox")
+            self.assertEqual(sess_payload.get("pinned_backend"), "dropbox")
+            self.assertEqual(sess_payload.get("pinned_version"), v1)
+
+            # Captured FFmpeg command carries the exact pinned internal /file input URL
+            self.assertEqual(len(captured_commands), 1)
+            cmd = captured_commands[0]
+            self.assertIn("-i", cmd)
+            ffmpeg_input_url = cmd[cmd.index("-i") + 1]
+            fq = parse_qs(urlparse(ffmpeg_input_url).query)
+            self.assertEqual(fq.get("backend"), ["dropbox"])
+            self.assertEqual(fq.get("pinned_backend"), ["dropbox"])
+            self.assertEqual(fq.get("pinned_version"), [v1])
+            self.assertEqual(fq.get("strict"), ["1"])
+            self.assertEqual(fq.get("video_session_id"), [session_id])
+
+            # Pinned session must never hit the unvalidated tagged fast path
+            mgr = video_session_manager(app)
+            meta, reason = mgr.tagged_input_file_metadata(session_id, "clip.mp4")
+            self.assertIsNone(meta)
+            self.assertEqual(reason, "pinned_session_requires_live_revalidation")
+
+            # Range read on the exact captured FFmpeg input URL BEFORE mutation succeeds (206)
+            st_r1, _, body_r1 = _http_request(ffmpeg_input_url, headers={"Range": "bytes=0-3"})
+            self.assertEqual(st_r1, HTTPStatus.PARTIAL_CONTENT)
+            self.assertEqual(body_r1, b"0123")
+
+            # Range read on the exact captured FFmpeg input URL AFTER external mutation (warm cache, NO manual invalidation)
+            # rejects with 409 Conflict BEFORE opening rclone cat!
+            cats_before = len([c for c in rclone.calls if c["args"][0] == "cat"])
+            st_r2, _, _ = _http_request(ffmpeg_input_url, headers={"Range": "bytes=4-9"})
+            self.assertEqual(st_r2, HTTPStatus.CONFLICT)
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "cat"]), cats_before)
+            mgr.shutdown()
+
+    def test_legacy_local_and_remote_reads_under_local_default_and_locked_cloud_avoid_forbidden_rclone_io(self) -> None:
+        local_root = self.create_local_root({"local.txt": b"ONLY-LOCAL", "a.txt": b"LOCAL-A"})
+
+        # 1. Local-default config (matching cli.py effective_remote="" when default_backend.is_local)
+        rc_local_def = SimulatedRclone({})
+        reg_local_def = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "local",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root), "DisplayName": "Local Only"},
+                },
+            },
+            rclone=rc_local_def,
+        )
+        effective_remote = "" if reg_local_def.default_backend.is_local else "dropbox:"
+        app_local_def = DropboxBrowser(
+            rc_local_def,
+            effective_remote,
+            local_root,
+            listing_cache=ListingCacheManager(60),
+            backend_registry=reg_local_def,
+        )
+        with TestServer(app_local_def) as server:
+            # Legacy source=local GET & HEAD succeed with local bytes and ZERO rclone calls
+            st_g, h_g, b_g = _http_request(f"{server.base_url}/file?path=local.txt&source=local&path_schema=2")
+            self.assertEqual(st_g, HTTPStatus.OK)
+            self.assertEqual(b_g, b"ONLY-LOCAL")
+            self.assertEqual(h_g.get("x-resolved-backend"), "local")
+
+            st_h, h_h, b_h = _http_request(
+                f"{server.base_url}/file?path=local.txt&source=local&path_schema=2",
+                method="HEAD",
+            )
+            self.assertEqual(st_h, HTTPStatus.OK)
+            self.assertEqual(b_h, b"")
+            self.assertEqual(h_h.get("x-resolved-backend"), "local")
+
+            # Legacy source=remote GET & HEAD MUST reject (501), never return local bytes!
+            st_rg, _, b_rg = _http_request(f"{server.base_url}/file?path=local.txt&source=remote&path_schema=2")
+            self.assertEqual(st_rg, HTTPStatus.NOT_IMPLEMENTED)
+            self.assertNotIn(b"ONLY-LOCAL", b_rg)
+
+            st_rh, _, _ = _http_request(
+                f"{server.base_url}/file?path=local.txt&source=remote&path_schema=2",
+                method="HEAD",
+            )
+            self.assertEqual(st_rh, HTTPStatus.NOT_IMPLEMENTED)
+        self.assertEqual(rc_local_def.calls, [])
+
+        # 2. Locked cloud default (dropbox Readable=False) with readable local backend
+        rc_locked = SimulatedRclone(
+            {"dropbox:": [SimulatedLsjsonResponse(items=[_file("a.txt", 5)])]},
+            cat_data={"dropbox:a.txt": b"CLOUD"},
+        )
+        reg_locked = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root), "Capabilities": {"Readable": True}},
+                    "dropbox": {"Type": "rclone", "Root": "dropbox:", "Capabilities": {"Readable": False}},
+                },
+            },
+            rclone=rc_locked,
+        )
+        app_locked = DropboxBrowser(
+            rc_locked,
+            "dropbox:",
+            local_root,
+            listing_cache=ListingCacheManager(60),
+            backend_registry=reg_locked,
+        )
+        with TestServer(app_locked) as server:
+            # Legacy source=local GET & HEAD succeed with local bytes and ZERO forbidden rclone calls!
+            st_lg, h_lg, b_lg = _http_request(f"{server.base_url}/file?path=a.txt&source=local&path_schema=2")
+            self.assertEqual(st_lg, HTTPStatus.OK)
+            self.assertEqual(b_lg, b"LOCAL-A")
+            self.assertEqual(h_lg.get("x-resolved-backend"), "local")
+
+            st_lh, _, _ = _http_request(
+                f"{server.base_url}/file?path=a.txt&source=local&path_schema=2",
+                method="HEAD",
+            )
+            self.assertEqual(st_lh, HTTPStatus.OK)
+
+            # Legacy source=remote GET & HEAD reject with 403 Forbidden and ZERO rclone calls!
+            st_rrg, _, _ = _http_request(f"{server.base_url}/file?path=a.txt&source=remote&path_schema=2")
+            self.assertEqual(st_rrg, HTTPStatus.FORBIDDEN)
+            st_rrh, _, _ = _http_request(
+                f"{server.base_url}/file?path=a.txt&source=remote&path_schema=2",
+                method="HEAD",
+            )
+            self.assertEqual(st_rrh, HTTPStatus.FORBIDDEN)
+        self.assertEqual(rc_locked.calls, [])

@@ -1011,7 +1011,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         source: str,
         operation: str,
         allow_local_pin: bool = False,
-    ) -> tuple[str | None, str | None, str | None]:
+    ) -> tuple[str | None, str | None, str | None, ResolvedReadSource | None]:
         if source not in {"remote", "local"}:
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {source!r}.")
         backend_id = self._parse_single_backend_param(params, "backend")
@@ -1049,6 +1049,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST,
                     f"Conflicting parameters: source='local' cannot be combined with non-local pinned backend {pinned_backend_id!r}.",
                 )
+        resolved: ResolvedReadSource | None = None
         if pinned_version is not None:
             effective_pinned_backend = pinned_backend_id
             if effective_pinned_backend is None:
@@ -1064,8 +1065,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 pinned_backend_id=effective_pinned_backend,
                 pinned_version=pinned_version,
             )
-            self.app.resolve_read_source(ctx)
-        return backend_id, pinned_backend_id, pinned_version
+            resolved = self.app.resolve_read_source(ctx)
+        return backend_id, pinned_backend_id, pinned_version, resolved
 
     def serve_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
@@ -1124,7 +1125,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.FORBIDDEN,
                     f"Backend {local_adapter.backend_id!r} is not readable.",
                 )
-        backend_id, pinned_backend_id, pinned_version = self._validate_legacy_pin_params(
+        backend_id, pinned_backend_id, pinned_version, _resolved = self._validate_legacy_pin_params(
             params,
             rel_path=rel_path,
             source=source,
@@ -1917,17 +1918,40 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if endpoint == "probe":
             params = parse_qs(query, keep_blank_values=True)
+            rel_path = http_path_param(params, remote=self.app.remote)
             source = params.get("source", ["remote"])[0]
+            backend_id, pinned_backend_id, pinned_version, resolved = self._validate_legacy_pin_params(
+                params,
+                rel_path=rel_path,
+                source=source,
+                operation="/video/endpoints/probe",
+                allow_local_pin=False,
+            )
             if source != "remote":
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video probe is supported.")
-            rel_path = http_path_param(params, remote=self.app.remote)
-            resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+            if resolved is not None:
+                resolved_rel_path = resolved.canonical_path
+                file_size = resolved.size
+                effective_backend_id = resolved.requested_backend_id
+                effective_pinned_backend_id = resolved.resolved_backend_id
+                effective_pinned_version = resolved.source_version
+                backend_fingerprint = resolved.backend_fingerprint
+            else:
+                resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+                effective_backend_id = backend_id
+                effective_pinned_backend_id = pinned_backend_id
+                effective_pinned_version = pinned_version
+                backend_fingerprint = None
             base_url = self._internal_http_base_url()
             payload = probe_remote_media(
                 self.app,
                 rel_path=resolved_rel_path,
                 base_url=base_url,
                 file_size=file_size,
+                backend_id=effective_backend_id,
+                pinned_backend_id=effective_pinned_backend_id,
+                pinned_version=effective_pinned_version,
+                backend_fingerprint=backend_fingerprint,
             )
             status = HTTPStatus.OK
         elif endpoint == "subtitles/all":
@@ -2070,7 +2094,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             if endpoint == "session":
                 rel_path = http_path_param(params, remote=self.app.remote)
                 source = params.get("source", ["remote"])[0]
-                self._validate_legacy_pin_params(
+                backend_id, pinned_backend_id, pinned_version, resolved = self._validate_legacy_pin_params(
                     params,
                     rel_path=rel_path,
                     source=source,
@@ -2080,7 +2104,19 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if source != "remote":
                     raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video compatibility playback is supported.")
                 client_id = params.get("client_id", [""])[0].strip()[:128]
-                resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+                if resolved is not None:
+                    resolved_rel_path = resolved.canonical_path
+                    file_size = resolved.size
+                    effective_backend_id = resolved.requested_backend_id
+                    effective_pinned_backend_id = resolved.resolved_backend_id
+                    effective_pinned_version = resolved.source_version
+                    backend_fingerprint = resolved.backend_fingerprint
+                else:
+                    resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+                    effective_backend_id = backend_id
+                    effective_pinned_backend_id = pinned_backend_id
+                    effective_pinned_version = pinned_version
+                    backend_fingerprint = None
                 audio_stream_index_raw = params.get("audio_stream_index", [""])[0].strip()
                 audio_stream_index = int(audio_stream_index_raw) if audio_stream_index_raw else None
                 subtitle_stream_index_raw = params.get("subtitle_stream_index", [""])[0].strip()
@@ -2118,6 +2154,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     force_video_transcode=force_video_transcode,
                     force_audio_transcode=force_audio_transcode,
                     transition_token=transition_token,
+                    backend_id=effective_backend_id,
+                    pinned_backend_id=effective_pinned_backend_id,
+                    pinned_version=effective_pinned_version,
+                    backend_fingerprint=backend_fingerprint,
                 )
                 status = HTTPStatus.OK
             elif endpoint == "session/stop":
