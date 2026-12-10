@@ -2276,7 +2276,7 @@ test("empty successful subtitle batch preload falls back to per-track extraction
   test.setTimeout(60000);
 
   await installHlsStub(page);
-  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Falpha.mkv&source=remote", async (route) => {
+  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Falpha.mkv&source=remote*", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -2286,8 +2286,12 @@ test("empty successful subtitle batch preload falls back to per-track extraction
   await openVideoPane(page);
 
   const subtitleTrackFetch = page.waitForRequest((request) => {
-    return request.method() === "GET"
-      && request.url().includes("/video/endpoints/subtitles?path=Videos%2Falpha.mkv&source=remote&track=3");
+    if (request.method() !== "GET") return false;
+    const url = new URL(request.url());
+    return url.pathname === "/video/endpoints/subtitles"
+      && url.searchParams.get("path") === "Videos/alpha.mkv"
+      && url.searchParams.get("source") === "remote"
+      && url.searchParams.get("track") === "3";
   });
 
   const initialSession = waitForSessionPost(page, (body) => body.includes("path=Videos%2Falpha.mkv"));
@@ -2873,14 +2877,14 @@ test("seek-triggered subtitle extraction expands scrubber coverage without a ses
     }
   });
   const subtitleWindowRequests = [];
-  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote", async (route) => {
+  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "application/json",
       body: JSON.stringify({ status: "error" }),
     });
   });
-  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote&track=*", async (route) => {
+  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote*track=*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "text/plain",
@@ -2984,14 +2988,14 @@ test("windowed subtitles remount when playback crosses mounted coverage", async 
   });
 
   const subtitleWindowRequests = [];
-  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote", async (route) => {
+  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "application/json",
       body: JSON.stringify({ status: "error" }),
     });
   });
-  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote&track=*", async (route) => {
+  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote*track=*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "text/plain",
@@ -3046,7 +3050,7 @@ test("full cached subtitles stay mounted across timeupdate without remount flick
   test.setTimeout(90000);
 
   const subtitleWindowRequests = [];
-  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote&track=*", async (route) => {
+  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote*track=*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "text/plain",
@@ -3145,14 +3149,14 @@ test("seek subtitle extraction failure keeps playback running and shows subtitle
     }
   });
 
-  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote", async (route) => {
+  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "application/json",
       body: JSON.stringify({ status: "error" }),
     });
   });
-  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote&track=*", async (route) => {
+  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote*track=*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "text/plain",
@@ -3236,14 +3240,14 @@ test("subtitle track switch and audio restart keep windowed subtitles correct at
   });
 
   const subtitleWindowRequests = [];
-  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote", async (route) => {
+  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "application/json",
       body: JSON.stringify({ status: "error" }),
     });
   });
-  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote&track=*", async (route) => {
+  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote*track=*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "text/plain",
@@ -3333,14 +3337,14 @@ test("turning subtitles off clears only the mounted track and remounts cached wi
   });
 
   const subtitleWindowRequests = [];
-  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote", async (route) => {
+  await page.route("**/video/endpoints/subtitles/all?path=Videos%2Fseek-window.mkv&source=remote*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "application/json",
       body: JSON.stringify({ status: "error" }),
     });
   });
-  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote&track=*", async (route) => {
+  await page.route("**/video/endpoints/subtitles?path=Videos%2Fseek-window.mkv&source=remote*track=*", async (route) => {
     await route.fulfill({
       status: 500,
       contentType: "text/plain",

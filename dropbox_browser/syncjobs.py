@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from http import HTTPStatus
+import inspect
 from pathlib import Path
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
@@ -355,15 +356,34 @@ class SyncJobManager:
             group.pending_retries = max(0, group.pending_retries - 1)
         self._queue.put(job)
 
+    @staticmethod
+    def _accepts_attempt_kwarg(func: Any) -> bool:
+        try:
+            sig = inspect.signature(func)
+        except (TypeError, ValueError):
+            return False
+        return any(
+            param.name == "attempt" or param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+
     def _execute_job_operation(self, job: SyncJob) -> None:
         if job.kind != "local_dir_to_dropbox":
-            self.app.execute_sync_operation(job.kind, job.item)
+            executor = self.app.execute_sync_operation
+            if self._accepts_attempt_kwarg(executor):
+                executor(job.kind, job.item, attempt=job.attempt)
+            else:
+                executor(job.kind, job.item)
             return
 
+        rel_path = str(job.item.get("path") or "")
         local_path = Path(job.item["local_path"])
-        if not local_path.is_dir():
+        verifier = getattr(self.app, "verify_execution_local_path", None)
+        if callable(verifier):
+            local_path = verifier(local_path, rel_path)
+        if local_path.is_symlink() or not local_path.is_dir():
             raise BrowserError(HTTPStatus.NOT_FOUND, "Local folder not found.")
-        segments = logical_segments(job.item["path"]) if job.item.get("path") else []
+        segments = logical_segments(rel_path) if rel_path else []
         for index in range(1, len(segments) + 1):
             prefix = canonical_path(segments[:index])
             self._ensure_remote_mkdir_once(job.op_id, remote_target(self.app.remote, prefix))

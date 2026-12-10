@@ -121,6 +121,7 @@ function syncTopbarFit() {
   var crumb = document.querySelector('.browse-topbar-breadcrumb');
   var meta = crumb && crumb.querySelector('.meta');
   if (!header || !row || !crumb || !meta) return;
+  if (row.clientWidth <= 0) return false;
   var rowStyle = window.getComputedStyle(row);
   var pad = (parseFloat(rowStyle.paddingLeft) || 0) + (parseFloat(rowStyle.paddingRight) || 0);
   var rowGap = parseFloat(rowStyle.columnGap || rowStyle.gap) || 0;

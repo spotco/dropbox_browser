@@ -123,7 +123,7 @@ test("top bar shows only the breadcrumb title and keeps its original height", as
   await expect(breadcrumb).toBeVisible();
   await expect(breadcrumb).toContainText("Camera Uploads");
   await expect(breadcrumb.locator("a[href='/']")).toBeVisible();
-  await expect(breadcrumb.locator("a[href='/?path=Camera+Uploads']")).toHaveText("Camera Uploads");
+  await expect(breadcrumb.locator("a[href^='/?path=Camera+Uploads']")).toHaveText("Camera Uploads");
   // The breadcrumb stays on one row next to the compact sync toggles.
   await expect(header.locator("#enable-to-local")).toBeVisible();
   await expect(header.locator("#enable-write-dropbox")).toBeVisible();

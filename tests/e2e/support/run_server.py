@@ -9,7 +9,7 @@ from pathlib import Path
 def _create_repo_temp_root(repo_root: Path, prefix: str) -> Path:
     base = repo_root / ".dropbox-browser-temp" / "e2e"
     base.mkdir(parents=True, exist_ok=True)
-    run_id = f"{prefix}-{__import__('time').time_ns()}-{os.getpid()}"
+    run_id = f"{prefix[:1]}-{__import__('uuid').uuid4().hex[:8]}"
     temp_root = base / run_id
     temp_root.mkdir(parents=True, exist_ok=False)
     return temp_root

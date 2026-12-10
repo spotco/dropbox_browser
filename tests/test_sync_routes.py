@@ -760,7 +760,8 @@ class SyncRouteTests(AppTestCase):
 
         self.assertEqual([item["path"] for item in plan["groups"]["local_to_dropbox"]], ["local.txt"])
         self.assertEqual(result["status"], "complete")
-        self.assertEqual(sum(1 for call in rclone.calls if call["args"][0] == "lsjson" and call["target"] == "dropbox:"), 2)
+        # 1 plan + 1 confirm + 1 per-attempt remote absence guard for non-overwrite upload.
+        self.assertEqual(sum(1 for call in rclone.calls if call["args"][0] == "lsjson" and call["target"] == "dropbox:"), 3)
         self.assertEqual(rclone.cat_data["dropbox:local.txt"], b"local")
 
     def test_sync_batch_rejects_mismatched_plan_token(self) -> None:

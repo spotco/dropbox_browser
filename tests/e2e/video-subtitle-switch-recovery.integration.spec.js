@@ -7,5 +7,5 @@ registerVideoSubtitleSwitchSuite({
   test,
   expect,
   shard: "recovery",
-  port: 8213 + workerPortOffset,
+  port: 8042 + workerPortOffset,
 });

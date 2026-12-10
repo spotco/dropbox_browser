@@ -2,13 +2,12 @@
 
 Date: 2026-11-30
 Revision: 2026-11-30 — sequence coverage and backend simplification before multi-backend rollout.
-Status: M0a.1 canonical path and source identity, M0a.2 folder-cache /
+Status: Phase 0a (M0a.1 canonical path and source identity, M0a.2 folder-cache /
 background management consolidation, M0a.3 `services.py` consolidation +
-progressive late-child recursive search, and M0a.4 batch sync planning &
-live confirmation consolidation are complete on `feature/spotco-cloud-browser`.
-Full regression checkpoint, large-scale progressive search polling benchmark,
-and topbar geometry remain for M0a.5. Live real-Dropbox media startup/seek
-latency is NOT-EVALUATED (no live remote configured in this checkout).
+progressive late-child recursive search, M0a.4 batch sync planning &
+live confirmation consolidation, and M0a.5 full Dropbox/local regression
+checkpoint) is complete on `feature/spotco-cloud-browser`. Live real-Dropbox
+media startup/seek latency and physical iOS audio checks remain NOT-EVALUATED.
 Design: [DESIGN_SPOTCO_CLOUD_BROWSER.md](DESIGN_SPOTCO_CLOUD_BROWSER.md).
 Branch: choose a dedicated feature branch from current master when dispatched;
 preserve unrelated work and follow source AGENTS.md. No implementation dispatch
@@ -29,7 +28,7 @@ refactor commits separable from intentional product behavior changes.
 ## High-level milestones
 
 - [ ] M0 — Baseline, coverage audit, characterization tests and path contract.
-- [ ] M0a — Simplify Dropbox/local backend (folder workers, services, path
+- [x] M0a — Simplify Dropbox/local backend (folder workers, services, path
   identity and batch planning); full existing-functionality regression gate.
 - [ ] M1 — Backend registry, source resolution and request identity.
 - [ ] M2 — Independent hierarchy caches, comparison and demand scheduling.
@@ -294,15 +293,15 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 #### 0a.5 — Dropbox/local-only regression checkpoint
 
-- [ ] Run full Python unittest, npm run test:js and full supported Playwright
+- [x] Run full Python unittest, npm run test:js and full supported Playwright
   E2E on the exact cleanup commit before introducing the registry/second
   cloud. Include newly added tests; retain existing assertions and record
   actual commands, source SHA, results and any baseline/intentional changes.
-- [ ] Compare the Phase 0 repeatable benchmarks; report before/after source
+- [x] Compare the Phase 0 repeatable benchmarks; report before/after source
   size, number of independently mutable state representations, duplicate
   listing calls, cancellation/resume, batch planning and latency. Prioritize
   correctness and user-visible performance over arbitrary LOC targets.
-- [ ] Update affected runtime docs and testing references to the actual
+- [x] Update affected runtime docs and testing references to the actual
   simplified behavior. Review ownership and remaining complexity, including
   any unresolved defect or missing test coverage. Do not proceed to Phase 1
   until material regressions are resolved; report unavailable live/hardware

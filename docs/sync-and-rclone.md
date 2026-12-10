@@ -86,6 +86,27 @@ workers and retried with bounded backoff.
 The retry policy applies to the write operations, not to arbitrary user file
 uploads: browser upload routes are intentionally absent.
 
+## Queued execution, retry safety, and remaining limits
+
+After confirmation, every actual write attempt (including queued first attempts,
+throttled queue retries, and `RcloneClient` timeout retries via `before_attempt`)
+re-verifies local confinement (`safe_join_local`) and rejects symlinks or paths
+escaping `local_root` before reading or writing. Batch `dropbox_only_to_local_all`
+jobs (`local_exists=False`) refuse to overwrite if a local destination appears
+before any write attempt. Non-overwrite local uploads (`remote_exists=False`)
+verify local file size and perform a live remote absence check
+(`bypass_cache=True, publish_cache=False`) before every write attempt.
+
+Remaining inherent limits (characterized honestly, not silently masked):
+
+- **Same-size/version content changes**: status and confirmation match by name,
+  type, and byte size rather than cryptographic hashes, so an external edit that
+  preserves exact byte size is not detected before transfer.
+- **Provider TOCTOU window**: `rclone rcat` / `rclone copyto` do not expose an
+  atomic create-only remote precondition, so a remote file created during the
+  brief window between live confirmation (or retry pre-check) and the actual
+  `rclone` write cannot be prevented atomically at the provider layer.
+
 ## Status semantics
 
 File status is based on normalized names, item type, and size. Modification time

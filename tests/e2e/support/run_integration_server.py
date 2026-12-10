@@ -515,6 +515,88 @@ def _patch_isolated_paths(temp_root: Path) -> None:
     workertrace_module.TRACE_LOG_PATH = temp_dir / "foldercache_threads.jsonl"
 
 
+class IntegrationSimulatedRclone(SimulatedRclone):
+    """SimulatedRclone that keeps FixtureRemoteTree listings in sync with remote writes."""
+
+    def __init__(
+        self,
+        responses: dict[str, list[SimulatedLsjsonResponse]],
+        *,
+        cat_data: dict[str, bytes],
+        tree: FixtureRemoteTree,
+        overridden_targets: set[str],
+    ) -> None:
+        super().__init__(responses, cat_data=cat_data)
+        self._tree = tree
+        self._overridden_targets = overridden_targets
+
+    def _refresh_tree_target(self, rel_dir: str) -> None:
+        remote_dir = "dropbox:" + rel_dir if rel_dir else "dropbox:"
+        if remote_dir in self._overridden_targets:
+            return
+        self._responses[remote_dir] = [SimulatedLsjsonResponse(items=self._tree.list_dir(remote_dir))]
+
+    def _record_remote_file(self, destination: str, data: bytes) -> None:
+        if ":" not in destination:
+            return
+        rel_path = self._tree._rel_path(destination)
+        if not rel_path:
+            return
+        with self._lock:
+            self._tree._ensure_parent_dirs(rel_path)
+            self._tree.entries[rel_path] = {
+                "type": "file",
+                "mod_time": DEFAULT_MOD_TIME,
+                "content": data,
+            }
+            parts = rel_path.split("/")
+            for count in range(len(parts)):
+                self._refresh_tree_target("/".join(parts[:count]))
+            name = parts[-1]
+            self._responses[destination] = [
+                SimulatedLsjsonResponse(items=[{
+                    "Name": name,
+                    "Path": name,
+                    "IsDir": False,
+                    "Size": len(data),
+                    "ModTime": DEFAULT_MOD_TIME,
+                }])
+            ]
+
+    def _record_remote_dir(self, target: str) -> None:
+        if ":" not in target:
+            return
+        rel_path = self._tree._rel_path(target)
+        if not rel_path:
+            return
+        with self._lock:
+            self._tree._ensure_parent_dirs(rel_path)
+            self._tree.entries.setdefault(rel_path, {"type": "dir", "mod_time": DEFAULT_MOD_TIME})
+            parts = rel_path.split("/")
+            for count in range(len(parts) + 1):
+                self._refresh_tree_target("/".join(parts[:count]))
+
+    def run(
+        self,
+        *args: str,
+        input_file: Any | None = None,
+        cancel_token: Any | None = None,
+    ):
+        result = super().run(*args, input_file=input_file, cancel_token=cancel_token)
+        if result.returncode == 0 and args:
+            if args[0] == "copyto":
+                destination = args[-1]
+                if ":" in destination and destination in self.cat_data:
+                    self._record_remote_file(destination, self.cat_data[destination])
+            elif args[0] == "rcat":
+                destination = args[-1]
+                if ":" in destination and destination in self.cat_data:
+                    self._record_remote_file(destination, self.cat_data[destination])
+            elif args[0] == "mkdir":
+                self._record_remote_dir(args[-1])
+        return result
+
+
 def _build_app(fixture_path: Path, port: int) -> tuple[DropboxBrowser, IntegrationState]:
     temp_root = _create_repo_temp_root("run")
     fixture = _load_fixture(fixture_path, temp_root)
@@ -524,9 +606,15 @@ def _build_app(fixture_path: Path, port: int) -> tuple[DropboxBrowser, Integrati
 
     tree = FixtureRemoteTree(fixture)
     gate_events: dict[str, threading.Event] = {}
-    rclone = SimulatedRclone(
+    raw_overrides = fixture.get("lsjson_responses", {})
+    overridden_targets = {
+        str(key) for key in raw_overrides.keys()
+    } if isinstance(raw_overrides, dict) else set()
+    rclone = IntegrationSimulatedRclone(
         _parse_fixture_responses(fixture, tree, gate_events),
         cat_data=tree.cat_data("dropbox:"),
+        tree=tree,
+        overridden_targets=overridden_targets,
     )
     run_dir = workertrace_module.configure_server_run(
         started_at=time.time(),

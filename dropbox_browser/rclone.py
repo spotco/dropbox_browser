@@ -352,6 +352,8 @@ class RcloneClient:
         policy: RcloneRetryPolicy,
         size_bytes: int | None,
         started_at: float,
+        before_attempt: Callable[[], None] | None = None,
+        open_input: Callable[[], Any] | None = None,
     ) -> tuple[subprocess.CompletedProcess[bytes], int]:
         attempts = max(1, policy.max_attempts)
         command_text = shlex.join(cmd)
@@ -368,50 +370,64 @@ class RcloneClient:
                 self._log_retry_event(
                     f"[retry attempt={attempt}/{attempts} timeout={timeout:.2f}s size={size_bytes or 0}B] {command_text}"
                 )
-            if input_file is not None:
-                seek = getattr(input_file, "seek", None)
+            if before_attempt is not None:
+                before_attempt()
+            opened_handle: Any | None = None
+            attempt_input = input_file
+            if open_input is not None:
+                opened_handle = open_input()
+                attempt_input = opened_handle
+            elif attempt_input is not None:
+                seek = getattr(attempt_input, "seek", None)
                 if callable(seek):
                     seek(0)
-            process = subprocess.Popen(
-                cmd,
-                stdin=input_file,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self._track_process(process)
             try:
-                stdout, stderr = process.communicate(timeout=timeout)
-                if self._shutdown_event.is_set():
-                    raise RcloneCancelled()
-            except subprocess.TimeoutExpired:
-                last_timeout = timeout
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    stdout, stderr = process.communicate()
-                except Exception:
-                    stderr = b""
-                last_stderr = stderr or b""
-                next_timeout = policy.timeout_for_attempt(attempt + 1, size_bytes) if attempt < attempts else 0.0
-                if attempt < attempts:
-                    self._log_retry_event(
-                        f"[{timeout:.2f}s timeout attempt={attempt}/{attempts} next={next_timeout:.2f}s "
-                        f"size={size_bytes or 0}B killed] {command_text}"
-                    )
-                    continue
-                stderr_text = last_stderr.decode("utf-8", "replace").strip()
-                detail = f": {stderr_text}" if stderr_text else ""
-                total_elapsed = time.monotonic() - started_at
-                raise RcloneTimeoutError(
-                    f"rclone timed out after {attempts} attempt(s), last timeout {last_timeout:.2f}s, "
-                    f"elapsed {total_elapsed:.2f}s{detail}",
-                    attempts,
+                process = subprocess.Popen(
+                    cmd,
+                    stdin=attempt_input,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                 )
+                self._track_process(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout)
+                    if self._shutdown_event.is_set():
+                        raise RcloneCancelled()
+                except subprocess.TimeoutExpired:
+                    last_timeout = timeout
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    try:
+                        stdout, stderr = process.communicate()
+                    except Exception:
+                        stderr = b""
+                    last_stderr = stderr or b""
+                    next_timeout = policy.timeout_for_attempt(attempt + 1, size_bytes) if attempt < attempts else 0.0
+                    if attempt < attempts:
+                        self._log_retry_event(
+                            f"[{timeout:.2f}s timeout attempt={attempt}/{attempts} next={next_timeout:.2f}s "
+                            f"size={size_bytes or 0}B killed] {command_text}"
+                        )
+                        continue
+                    stderr_text = last_stderr.decode("utf-8", "replace").strip()
+                    detail = f": {stderr_text}" if stderr_text else ""
+                    total_elapsed = time.monotonic() - started_at
+                    raise RcloneTimeoutError(
+                        f"rclone timed out after {attempts} attempt(s), last timeout {last_timeout:.2f}s, "
+                        f"elapsed {total_elapsed:.2f}s{detail}",
+                        attempts,
+                    )
+                finally:
+                    self._untrack_process(process)
+                return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr), attempt
             finally:
-                self._untrack_process(process)
-            return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr), attempt
+                if opened_handle is not None:
+                    try:
+                        opened_handle.close()
+                    except OSError:
+                        pass
         raise BrowserError(HTTPStatus.GATEWAY_TIMEOUT, "rclone timed out before starting.")
 
     def run(
@@ -423,6 +439,8 @@ class RcloneClient:
         size_bytes: int | None = None,
         flight_key: Any | None = None,
         bypass_singleflight: bool = False,
+        before_attempt: Callable[[], None] | None = None,
+        open_input: Callable[[], Any] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         lsjson_target = self._lsjson_target(args)
         inflight_key: tuple[Any, ...] | None = None
@@ -458,7 +476,15 @@ class RcloneClient:
             if cancel_token is not None:
                 result = self._run_cancelable(cmd, input_file, cancel_token)
             elif retry_policy is not None:
-                result, attempt_count = self._run_with_retry(cmd, input_file, retry_policy, size_bytes, t0)
+                result, attempt_count = self._run_with_retry(
+                    cmd,
+                    input_file,
+                    retry_policy,
+                    size_bytes,
+                    t0,
+                    before_attempt=before_attempt,
+                    open_input=open_input,
+                )
             else:
                 result = subprocess.run(
                     cmd,
@@ -552,27 +578,53 @@ class RcloneClient:
         proc = self.run("lsjson", "--", target)
         return proc.returncode == 0
 
-    def copy_file_overwrite(self, source: str | Path, destination: str | Path, size_bytes: int | None = None) -> None:
+    def copy_file_overwrite(
+        self,
+        source: str | Path,
+        destination: str | Path,
+        size_bytes: int | None = None,
+        *,
+        before_attempt: Callable[[], None] | None = None,
+    ) -> None:
         if _is_local_upload(source, destination):
             source_path = Path(str(source))
-            upload_size = size_bytes if size_bytes is not None else source_path.stat().st_size
-            with source_path.open("rb") as input_file:
-                proc = self.run(
-                    "rcat",
-                    "--size",
-                    str(upload_size),
-                    "--",
-                    str(destination),
-                    input_file=input_file,
-                    retry_policy=self.write_retry_policy,
-                    size_bytes=upload_size,
-                )
+            if size_bytes is not None:
+                upload_size = size_bytes
+            else:
+                if source_path.is_symlink() or not source_path.is_file():
+                    raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.")
+                upload_size = source_path.stat().st_size
+
+            def _open_upload_handle() -> Any:
+                if source_path.is_symlink() or not source_path.is_file():
+                    raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.")
+                try:
+                    return source_path.open("rb")
+                except FileNotFoundError as exc:
+                    raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.") from exc
+
+            proc = self.run(
+                "rcat",
+                "--size",
+                str(upload_size),
+                "--",
+                str(destination),
+                retry_policy=self.write_retry_policy,
+                size_bytes=upload_size,
+                before_attempt=before_attempt,
+                open_input=_open_upload_handle,
+            )
             if proc.returncode != 0:
                 message = proc.stderr.decode("utf-8", "replace").strip() or "File sync failed."
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
             return
         args = ["copyto", "--", str(source), str(destination)]
-        proc = self.run(*args, retry_policy=self.write_retry_policy, size_bytes=size_bytes)
+        proc = self.run(
+            *args,
+            retry_policy=self.write_retry_policy,
+            size_bytes=size_bytes,
+            before_attempt=before_attempt,
+        )
         if proc.returncode != 0:
             message = proc.stderr.decode("utf-8", "replace").strip() or "File sync failed."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)

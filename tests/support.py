@@ -234,7 +234,16 @@ class SimulatedRclone:
     def exists(self, target: str) -> bool:
         return target in self.cat_data
 
-    def copy_file_overwrite(self, source: str | Path, destination: str | Path, size_bytes: int | None = None) -> None:
+    def copy_file_overwrite(
+        self,
+        source: str | Path,
+        destination: str | Path,
+        size_bytes: int | None = None,
+        *,
+        before_attempt: Any = None,
+    ) -> None:
+        if callable(before_attempt):
+            before_attempt()
         self.run("copyto", "--", str(source), str(destination))
 
     def mkdir(self, target: str) -> None:

@@ -415,12 +415,16 @@ class AtomicWindowsReplaceRecoveryTests(AppTestCase):
         finally:
             kernel32.CloseHandle(ctypes.c_void_p(handle))
 
+        def _read_complete_record() -> dict[str, Any] | None:
+            try:
+                raw = target_path.read_text(encoding="utf-8")
+            except PermissionError:
+                return None
+            payload = json.loads(raw)
+            return payload if payload.get("complete") else None
+
         on_disk = wait_until(
-            lambda: (
-                json.loads(target_path.read_text(encoding="utf-8"))
-                if json.loads(target_path.read_text(encoding="utf-8")).get("complete")
-                else None
-            ),
+            _read_complete_record,
             description="native Windows deferred flush completes after handle closed",
         )
         self.assertEqual(on_disk["size"], 17)

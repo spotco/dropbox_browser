@@ -342,7 +342,7 @@ test("client-render persists sort per folder without sort or direction URL param
   await expect.poll(() => listingUrls.length).toBe(2);
 
   await page.locator("header .meta a[href='/']").click();
-  await expect(page).toHaveURL(/\/\?$/);
+  await expect(page).toHaveURL(/\/(?:\?(?:path_schema=2)?)?$/);
   await expect(page).not.toHaveURL(/(?:\?|&)(?:sort|dir)=/);
   await expect(page.locator("body")).toHaveAttribute("data-current-sort-key", "date");
   await expect(page.locator("body")).toHaveAttribute("data-current-sort-direction", "asc");
@@ -399,7 +399,7 @@ test("client-render folder navigation uses history without a full page reload", 
   await expect(page).toHaveTitle(/SDB: Dropbox/);
   await expect(page.locator("body")).toHaveAttribute("data-client-render", "1");
   await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
-  await expect(page.locator("body")).toHaveAttribute("data-browse-endpoint", "/browse/endpoints/listing");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-endpoint", /^\/browse\/endpoints\/listing(?:\?path_schema=2)?$/);
   await expect(page.locator("#browse-rows .empty")).toHaveCount(0);
   await expect.poll(async () => await page.locator("#browse-rows tr").count()).toBeGreaterThan(0);
   await expect(page.locator("#browse-rows .entry-name").first()).toBeVisible();
@@ -531,7 +531,7 @@ test("client-render restores each folder's persisted filter state on navigation 
   await expect.poll(async () => (await page.url()).includes("path=folder") && (await page.url()).includes("q=nested")).toBe(true);
 
   await page.goBack();
-  await expect.poll(async () => await page.url()).toMatch(/\?path=folder$/);
+  await expect.poll(async () => await page.url()).toMatch(/\?path=folder(?:&path_schema=2)?$/);
   await expect.poll(async () => await page.locator("#browse-filter-query").inputValue()).toBe("nested");
   await expect(page.locator("#browse-filter-kind")).toHaveValue("all");
   await expect(page.locator("#browse-rows .entry-name")).toHaveCount(1);
@@ -546,7 +546,7 @@ test("client-render restores each folder's persisted filter state on navigation 
   await expect(page.locator("#browse-rows .entry-name").first()).toHaveText("folder");
 
   await page.goForward();
-  await expect.poll(async () => await page.url()).toMatch(/\?path=folder$/);
+  await expect.poll(async () => await page.url()).toMatch(/\?path=folder(?:&path_schema=2)?$/);
   await expect.poll(async () => await page.locator("#browse-filter-query").inputValue()).toBe("nested");
   await expect(page.locator("#browse-filter-kind")).toHaveValue("all");
   await expect(page.locator("#browse-rows .entry-name")).toHaveCount(1);

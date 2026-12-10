@@ -372,9 +372,18 @@ def is_local_native_segment(segment: str) -> bool:
     return True
 
 
+def _strip_win_extended_prefix(path: Path) -> Path:
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    if text.startswith("\\\\?\\") and len(text) >= 6 and text[5] == ":":
+        return Path(text[4:])
+    return path
+
+
 def _reject_resolved_escape(candidate: Path, root: Path) -> Path:
-    resolved = candidate.resolve()
-    root_resolved = root.resolve()
+    resolved = _strip_win_extended_prefix(candidate.resolve())
+    root_resolved = _strip_win_extended_prefix(root.resolve())
     if resolved != root_resolved and root_resolved not in resolved.parents:
         raise CanonicalPathError("Path escapes the configured local folder.")
     return resolved

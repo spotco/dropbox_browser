@@ -450,8 +450,11 @@ class DropboxBrowser:
     def single_sync_operation(self, rel_path: str, direction: str) -> tuple[str, dict[str, str]]:
         return self._sync.single_sync_operation(rel_path, direction)
 
-    def execute_sync_operation(self, kind: str, item: dict[str, Any]) -> None:
-        self._sync.execute_sync_operation(kind, item)
+    def verify_execution_local_path(self, local_path: Path, rel_path: str) -> Path:
+        return self._sync.verify_execution_local_path(local_path, rel_path)
+
+    def execute_sync_operation(self, kind: str, item: dict[str, Any], *, attempt: int = 1) -> None:
+        self._sync.execute_sync_operation(kind, item, attempt=attempt)
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         self._sync.invalidate_sync_parents(parents)

@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from http import HTTPStatus
+import inspect
 from pathlib import Path
 import threading
 import time
@@ -1368,26 +1369,157 @@ class SyncService:
         binding = self._bind_sync_entry(folder, entry, is_dir=False)
         return direction, self._sync_item(binding)
 
-    def execute_sync_operation(self, kind: str, item: dict[str, str]) -> None:
-        local_path = Path(item["local_path"])
-        remote_path = item["remote_path"]
+    def verify_execution_local_path(self, local_path: Path, rel_path: str) -> Path:
+        local_root = self.app.local_root
+        if local_root is None or not local_root.is_dir():
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Local comparison is not configured.")
+        try:
+            local_rel_parts = local_path.relative_to(local_root).parts
+        except ValueError as exc:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Local path is outside the configured local root for {rel_path!r}.",
+            ) from exc
+        if not local_rel_parts:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Local path cannot target the local root directly for {rel_path!r}.",
+            )
+        confined = safe_join_local(local_root, canonical_path(local_rel_parts))
+        if confined.parts != local_path.parts:
+            raise AmbiguousPathError(
+                f"Local sync path {rel_path!r} resolves outside its bound location."
+            )
+        return confined
+
+    def _verify_remote_absent(self, rel_path: str, *, retry: bool = False) -> None:
+        resolved_rel, siblings = self.app.validate_remote_path(
+            rel_path,
+            allow_missing_parents=True,
+            bypass_cache=True,
+            publish_cache=False,
+        )
+        name = canonical_basename(resolved_rel)
+        existing = siblings.get(name) or []
+        if existing:
+            stage = "retry" if retry else "execution"
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Remote destination appeared before {stage} for {rel_path!r}. Refusing unapproved overwrite.",
+            )
+
+    @staticmethod
+    def _accepts_kwarg(func: Any, name: str) -> bool:
+        try:
+            sig = inspect.signature(func)
+        except (TypeError, ValueError):
+            return False
+        return any(
+            param.name == name or param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+
+    def _call_copy_file_overwrite(
+        self,
+        source: str | Path,
+        destination: str | Path,
+        *,
+        size_bytes: int | None,
+        before_attempt: Any,
+    ) -> None:
+        copy_fn = self.app.rclone.copy_file_overwrite
+        if self._accepts_kwarg(copy_fn, "before_attempt"):
+            copy_fn(source, destination, size_bytes=size_bytes, before_attempt=before_attempt)
+            return
+        before_attempt()
+        copy_fn(source, destination, size_bytes=size_bytes)
+
+    def execute_sync_operation(self, kind: str, item: dict[str, Any], *, attempt: int = 1) -> None:
+        rel_path = str(item.get("path") or "")
+        local_path = self.verify_execution_local_path(Path(item["local_path"]), rel_path)
+        remote_path = str(item["remote_path"])
         if kind == "local_to_dropbox":
-            if not local_path.is_file():
-                raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.")
-            size_bytes = int(item.get("size") or local_path.stat().st_size)
-            self.app.rclone.copy_file_overwrite(local_path, remote_path, size_bytes=size_bytes)
+            expected_local_size = item.get("local_size")
+            remote_must_be_absent = item.get("remote_exists") is False
+            upload_attempt = attempt
+
+            def _guard_upload() -> None:
+                nonlocal upload_attempt
+                checked_local = self.verify_execution_local_path(local_path, rel_path)
+                if checked_local.is_symlink() or not checked_local.is_file():
+                    raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.")
+                live_size = checked_local.stat().st_size
+                if expected_local_size is not None and live_size != int(expected_local_size):
+                    raise BrowserError(
+                        HTTPStatus.CONFLICT,
+                        f"Local file changed before execution for {rel_path!r}. Please replan and confirm again.",
+                    )
+                if remote_must_be_absent:
+                    self._verify_remote_absent(rel_path, retry=upload_attempt > 1)
+                upload_attempt += 1
+
+            size_bytes = int(item["size"]) if item.get("size") is not None else None
+            self._call_copy_file_overwrite(
+                local_path,
+                remote_path,
+                size_bytes=size_bytes,
+                before_attempt=_guard_upload,
+            )
         elif kind == "local_dir_to_dropbox":
-            if not local_path.is_dir():
+            if local_path.is_symlink() or not local_path.is_dir():
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Local folder not found.")
-            segments = logical_segments(item["path"]) if item.get("path") else []
+            segments = logical_segments(rel_path) if rel_path else []
             for index in range(1, len(segments) + 1):
                 self.app.rclone.mkdir(remote_target(self.app.remote, canonical_path(segments[:index])))
         elif kind == "dropbox_to_local":
-            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_must_be_absent = item.get("local_exists") is False
+
+            def _guard_download() -> None:
+                checked_local = self.verify_execution_local_path(local_path, rel_path)
+                if checked_local.is_symlink():
+                    raise BrowserError(
+                        HTTPStatus.CONFLICT,
+                        f"Local destination {rel_path!r} is a symlink. Refusing write.",
+                    )
+                if local_must_be_absent:
+                    try:
+                        checked_local.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise BrowserError(
+                            HTTPStatus.CONFLICT,
+                            f"Local destination appeared before execution for {rel_path!r}. Refusing unapproved overwrite.",
+                        )
+                checked_local.parent.mkdir(parents=True, exist_ok=True)
+                self.verify_execution_local_path(checked_local, rel_path)
+
             size_bytes = int(item["size"]) if item.get("size") is not None else None
-            self.app.rclone.copy_file_overwrite(remote_path, local_path, size_bytes=size_bytes)
+            self._call_copy_file_overwrite(
+                remote_path,
+                local_path,
+                size_bytes=size_bytes,
+                before_attempt=_guard_download,
+            )
         elif kind == "dropbox_dir_to_local":
+            if local_path.is_symlink():
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    f"Local destination {rel_path!r} is a symlink. Refusing write.",
+                )
+            if item.get("local_exists") is False:
+                try:
+                    local_path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not local_path.is_dir():
+                        raise BrowserError(
+                            HTTPStatus.CONFLICT,
+                            f"Local destination appeared before execution for {rel_path!r}. Refusing unapproved overwrite.",
+                        )
             local_path.mkdir(parents=True, exist_ok=True)
+            self.verify_execution_local_path(local_path, rel_path)
         else:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported sync direction.")
 
