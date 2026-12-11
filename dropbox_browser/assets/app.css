@@ -1624,6 +1624,9 @@ body.has-log-panel .browse-horizontal-scrollbar {
   font-size: 12px;
   line-height: 1.35;
 }
+body.sync-any-write-enabled .recursive-toggle {
+  display: flex;
+}
 .gen-batch-actions {
   display: flex;
   justify-content: flex-end;

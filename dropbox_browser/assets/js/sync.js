@@ -357,8 +357,15 @@
   function applyToggle() {
     var toLocal = !!(enableToLocal && enableToLocal.checked);
     var writeDropbox = !!(enableWriteDropbox && enableWriteDropbox.checked);
+    var anyWriteEnabled = toLocal || writeDropbox;
+    if (!anyWriteEnabled) {
+      document.querySelectorAll('input[type="checkbox"][data-write-gate-backend]').forEach(function (cb) {
+        if (cb.checked) anyWriteEnabled = true;
+      });
+    }
     document.body.classList.toggle('sync-to-local-enabled', toLocal);
     document.body.classList.toggle('sync-to-dropbox-enabled', writeDropbox);
+    document.body.classList.toggle('sync-any-write-enabled', anyWriteEnabled);
     document.querySelectorAll('input[name="enable_to_local"]').forEach(function (input) {
       input.value = toLocal ? '1' : '0';
     });

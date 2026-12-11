@@ -81,7 +81,9 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     expect((await readBackendFileText(page.request, "gdrive", "shared-diff.txt")).text).toBe("dropbox-new-content-longer");
 
     // 4. Multi-target recursive folder sync (Dropbox -> Local + GDrive):
-    // First verify Sync Folder hides self & unchecked write-gate destinations and shows empty-state hint:
+    // First verify #batch-recursive is visible when ONLY a non-legacy write gate (To GDrive) is checked,
+    // and Sync Folder hides self & unchecked write-gate destinations and shows empty-state hint:
+    await expect(page.locator("#batch-recursive")).toBeVisible();
     await page.locator("#gen-batch-sync-toggle").click();
     await page.locator("#gen-batch-source").selectOption("gdrive");
     await expect(page.locator('[data-gen-dest-row="gdrive"]')).toBeHidden();
