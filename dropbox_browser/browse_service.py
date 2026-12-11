@@ -1032,6 +1032,69 @@ def list_backend_directory(
             cache_only=cache_only,
         )
         if anc_status == "unknown":
+            # In cache_only progressive mode, an uncached ancestor does not mean
+            # the target folder itself is unknown: a background worker may have
+            # already listed the target directly and cached missing/present/error.
+            if not force_refresh and fc is not None:
+                get_for_backend = getattr(fc, "get_for_backend", None)
+                cached_rec = get_for_backend(adapter.backend_id, rel_path) if callable(get_for_backend) else None
+                if cached_rec is not None:
+                    rec_presence = str(cached_rec.get("presence") or PRESENCE_PRESENT)
+                    if rec_presence == PRESENCE_MISSING:
+                        return BackendDirectorySnapshot(
+                            backend_id=adapter.backend_id,
+                            presence=PRESENCE_MISSING,
+                            entries=(),
+                            cached_at=cached_rec.get("cached_at"),
+                            listing_source="folder_cache_missing",
+                        )
+                    if rec_presence in {PRESENCE_AMBIGUOUS, PRESENCE_UNSUPPORTED}:
+                        return BackendDirectorySnapshot(
+                            backend_id=adapter.backend_id,
+                            presence=rec_presence,
+                            entries=(),
+                            error=cached_rec.get("last_error"),
+                            cached_at=cached_rec.get("cached_at"),
+                            listing_source="folder_cache_direct",
+                        )
+                    direct_items = cached_rec.get("direct_items")
+                    if isinstance(direct_items, list):
+                        parsed_cached = parse_direct_listing(
+                            [dict(i) for i in direct_items if isinstance(i, dict)],
+                            adapter.target(rel_path),
+                            rel_path=rel_path,
+                        )
+                        return BackendDirectorySnapshot(
+                            backend_id=adapter.backend_id,
+                            presence=PRESENCE_PRESENT,
+                            entries=tuple(parsed_cached.normalized_entries),
+                            cached_at=cached_rec.get("cached_at"),
+                            listing_source="folder_cache_direct",
+                        )
+                if hasattr(fc, "record_presence_for_backend"):
+                    rec_pres, rec_err, in_cooldown = fc.record_presence_for_backend(adapter.backend_id, rel_path)
+                    if rec_pres == PRESENCE_ERROR and in_cooldown:
+                        target_fallback = adapter.target(rel_path)
+                        last_good = _get_namespaced_last_good(app.listing_cache, target_fallback, namespace=cache_ns)
+                        if last_good is not None:
+                            stale_items, stale_cached_at = last_good
+                            parsed_stale = parse_direct_listing(stale_items, target_fallback, rel_path=rel_path)
+                            return BackendDirectorySnapshot(
+                                backend_id=adapter.backend_id,
+                                presence=PRESENCE_STALE,
+                                entries=tuple(parsed_stale.normalized_entries),
+                                error=rec_err,
+                                stale=True,
+                                cached_at=stale_cached_at,
+                                listing_source="stale_after_remote_error",
+                            )
+                        return BackendDirectorySnapshot(
+                            backend_id=adapter.backend_id,
+                            presence=PRESENCE_ERROR,
+                            entries=(),
+                            error=rec_err,
+                            listing_source="remote_error",
+                        )
             return BackendDirectorySnapshot(
                 backend_id=adapter.backend_id,
                 presence=PRESENCE_UNKNOWN,

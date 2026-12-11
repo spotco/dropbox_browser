@@ -1449,6 +1449,7 @@ class SyncService:
         attempt: int = 1,
         cancel_token: RcloneCancelToken | None = None,
         ensure_remote_mkdir: Any = None,
+        ancestor_cache: Any = None,
     ) -> None:
         if kind in {"dir_copy", "file_copy"}:
             self.generalized.execute_operation(
@@ -1457,6 +1458,7 @@ class SyncService:
                 attempt=attempt,
                 cancel_token=cancel_token,
                 ensure_remote_mkdir=ensure_remote_mkdir,
+                ancestor_cache=ancestor_cache,
             )
             return
         rel_path = str(item.get("path") or "")

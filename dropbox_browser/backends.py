@@ -17,12 +17,15 @@ import hashlib
 from http import HTTPStatus
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
+from urllib.parse import quote
 
 from .errors import BrowserError
+from .namekeys import filename_compare_key
 from .paths import (
     CanonicalPathError,
     logical_segments,
+    parent_canonical_path,
     remote_target,
     safe_join_local,
 )
@@ -339,6 +342,25 @@ class BaseBackendAdapter:
     def is_local(self) -> bool:
         return self.config.is_local
 
+    @property
+    def provider_kind(self) -> str | None:
+        """Canonical provider kind for provider-specific hooks (e.g. ``'dropbox'``, ``'gdrive'``)."""
+        return None
+
+    def web_link_label(self) -> str:
+        """Display label for opening the current folder in this backend's web UI."""
+        return f"Go to {self.label}"
+
+    def web_folder_url(
+        self,
+        rel_path: str,
+        *,
+        listing_cache: Any = None,
+        folder_cache: Any = None,
+    ) -> str | None:
+        """Return the provider web UI URL for ``rel_path``, or ``None`` if unsupported."""
+        return None
+
 
 class LocalBackendAdapter(BaseBackendAdapter):
     """Generic local filesystem adapter bound to one validated root directory."""
@@ -359,12 +381,136 @@ class RcloneBackendAdapter(BaseBackendAdapter):
         super().__init__(config)
         self.rclone = rclone
 
+    @property
+    def provider_kind(self) -> str | None:
+        encoding = (self.capabilities.encoding or "").strip().casefold()
+        if encoding == "dropbox":
+            return "dropbox"
+        if encoding == "drive":
+            return "gdrive"
+        bid = self.backend_id.casefold()
+        prefix = self.root.split(":", 1)[0].casefold() if ":" in self.root else ""
+        if bid == "dropbox" or prefix == "dropbox":
+            return "dropbox"
+        if bid in {"gdrive", "drive"} or prefix in {"gdrive", "drive"}:
+            return "gdrive"
+        return None
+
+    def web_folder_url(
+        self,
+        rel_path: str,
+        *,
+        listing_cache: Any = None,
+        folder_cache: Any = None,
+    ) -> str | None:
+        resolver = _RCLONE_WEB_URL_RESOLVERS.get(self.provider_kind or "")
+        if resolver is None:
+            return None
+        return resolver(self, rel_path, listing_cache, folder_cache)
+
     def target(self, rel_path: str) -> str:
         """Map one canonical path to an exact rclone target via ``remote_target``."""
         if rel_path:
             # Validate canonical path grammar before mapping.
             logical_segments(rel_path)
         return remote_target(self.config.root, rel_path)
+
+
+def _dropbox_web_folder_url(
+    adapter: RcloneBackendAdapter,
+    rel_path: str,
+    listing_cache: Any,
+    folder_cache: Any,
+) -> str:
+    del adapter, listing_cache, folder_cache
+    segments = logical_segments(rel_path) if rel_path else []
+    encoded = "/".join(quote(segment, safe="") for segment in segments)
+    return "https://www.dropbox.com/home" + (f"/{encoded}" if encoded else "")
+
+
+def _lookup_cached_rclone_dir_id(
+    adapter: RcloneBackendAdapter,
+    rel_path: str,
+    *,
+    listing_cache: Any = None,
+    folder_cache: Any = None,
+) -> str | None:
+    """Resolve a provider directory ID (e.g. Google Drive folder ID) from cached parent lsjson items."""
+    segments = logical_segments(rel_path) if rel_path else []
+    if not segments:
+        return None
+    parent_rel = parent_canonical_path(rel_path)
+    leaf = segments[-1]
+    raw_items: list[dict[str, Any]] | None = None
+
+    if listing_cache is not None:
+        try:
+            cached = listing_cache.get(adapter.target(parent_rel), namespace=adapter.cache_namespace)
+            if isinstance(cached, list):
+                raw_items = [item for item in cached if isinstance(item, dict)]
+        except Exception:
+            raw_items = None
+
+    if raw_items is None and folder_cache is not None:
+        get_for_backend = getattr(folder_cache, "get_for_backend", None)
+        if callable(get_for_backend):
+            try:
+                rec = get_for_backend(adapter.backend_id, parent_rel)
+                direct_items = rec.get("direct_items") if isinstance(rec, dict) else None
+                if isinstance(direct_items, list):
+                    raw_items = [item for item in direct_items if isinstance(item, dict)]
+            except Exception:
+                raw_items = None
+
+    if not raw_items:
+        return None
+
+    exact_matches = [
+        item for item in raw_items
+        if bool(item.get("IsDir")) and str(item.get("Name") or "") == leaf and str(item.get("ID") or "").strip()
+    ]
+    if len(exact_matches) == 1:
+        return str(exact_matches[0]["ID"]).strip()
+    if len(exact_matches) > 1:
+        return None
+
+    leaf_key = filename_compare_key(leaf)
+    norm_matches = [
+        item for item in raw_items
+        if bool(item.get("IsDir"))
+        and filename_compare_key(str(item.get("Name") or "")) == leaf_key
+        and str(item.get("ID") or "").strip()
+    ]
+    if len(norm_matches) == 1:
+        return str(norm_matches[0]["ID"]).strip()
+    return None
+
+
+def _gdrive_web_folder_url(
+    adapter: RcloneBackendAdapter,
+    rel_path: str,
+    listing_cache: Any,
+    folder_cache: Any,
+) -> str:
+    folder_id = (
+        _lookup_cached_rclone_dir_id(
+            adapter,
+            rel_path,
+            listing_cache=listing_cache,
+            folder_cache=folder_cache,
+        )
+        if rel_path
+        else None
+    )
+    if folder_id:
+        return f"https://drive.google.com/drive/folders/{quote(folder_id, safe='')}"
+    return "https://drive.google.com/drive/my-drive"
+
+
+_RCLONE_WEB_URL_RESOLVERS: dict[str, Callable[[RcloneBackendAdapter, str, Any, Any], str]] = {
+    "dropbox": _dropbox_web_folder_url,
+    "gdrive": _gdrive_web_folder_url,
+}
 
 
 class BackendRegistry:

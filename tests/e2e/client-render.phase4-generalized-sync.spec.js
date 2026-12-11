@@ -81,10 +81,23 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     expect((await readBackendFileText(page.request, "gdrive", "shared-diff.txt")).text).toBe("dropbox-new-content-longer");
 
     // 4. Multi-target recursive folder sync (Dropbox -> Local + GDrive):
+    // First verify Sync Folder hides self & unchecked write-gate destinations and shows empty-state hint:
+    await page.locator("#gen-batch-sync-toggle").click();
+    await page.locator("#gen-batch-source").selectOption("gdrive");
+    await expect(page.locator('[data-gen-dest-row="gdrive"]')).toBeHidden();
+    await expect(page.locator('[data-gen-dest-row="local"]')).toBeHidden();
+    await expect(page.locator('[data-gen-dest-row="dropbox"]')).toBeHidden();
+    await expect(page.locator("[data-gen-dests-empty]")).toBeVisible();
+    await expect(page.locator("[data-gen-dests-empty]")).toContainText(/Enable sync to a destination/i);
+
     await page.locator("#enable-to-local").check();
     await page.locator("#batch-recursive").check();
     await page.locator("#gen-batch-sync-toggle").click();
     await page.locator("#gen-batch-source").selectOption("dropbox");
+    await expect(page.locator("[data-gen-dests-empty]")).toBeHidden();
+    await expect(page.locator('[data-gen-dest-row="dropbox"]')).toBeHidden();
+    await expect(page.locator('[data-gen-dest-row="local"]')).toBeVisible();
+    await expect(page.locator('[data-gen-dest-row="gdrive"]')).toBeVisible();
     await page.locator('.gen-batch-dest-checkbox[value="local"]').check();
     await page.locator('.gen-batch-dest-checkbox[value="gdrive"]').check();
     await page.locator("#gen-batch-sync-plan-btn").click();

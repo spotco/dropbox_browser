@@ -35,7 +35,9 @@
   "local_files": [
     {"path": "shared.txt", "content": "same-10-by"},
     {"path": "local-only.txt", "content": "only-local-content"},
-    {"path": "Projects/plan.txt", "content": "local-plan"}
+    {"path": "Projects/plan.txt", "content": "local-plan"},
+    {"path": "Music/Misc_2026/track.mp3", "content": "track-bytes-1234"},
+    {"path": "Music/Misc_2026/Bonus/note.txt", "content": "bonus-note-98765"}
   ],
   "remotes": {
     "dropbox:": {
@@ -44,7 +46,12 @@
         {"path": "dropbox-only.txt", "type": "file", "content": "only-in-dropbox"},
         {"path": "conflict-item", "type": "file", "content": "dropbox-is-file"},
         {"path": "Projects", "type": "dir"},
-        {"path": "Projects/plan.txt", "type": "file", "content": "dropbox-plan-longer"}
+        {"path": "Projects/plan.txt", "type": "file", "content": "dropbox-plan-longer"},
+        {"path": "Music", "type": "dir"},
+        {"path": "Music/Misc_2026", "type": "dir"},
+        {"path": "Music/Misc_2026/track.mp3", "type": "file", "content": "track-bytes-1234"},
+        {"path": "Music/Misc_2026/Bonus", "type": "dir"},
+        {"path": "Music/Misc_2026/Bonus/note.txt", "type": "file", "content": "bonus-note-98765"}
       ]
     },
     "gdrive:": {

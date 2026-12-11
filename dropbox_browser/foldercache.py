@@ -310,7 +310,8 @@ class FolderCacheManager:
         # Global priority-aware I/O concurrency budget shared across background
         # workers AND foreground listings. Foreground active listings (tier 0)
         # acquire ahead of queued background tiers and can preempt running
-        # tier-2 comparison jobs so active navigation never starves.
+        # background jobs (tier-2 comparison first, then tier-1 recursive) so
+        # active navigation never starves behind slow or rate-limited crawls.
         worker_count = max(1, workers)
         self._io_limit: int = worker_count
         self._io_counter_lock = threading.Lock()
@@ -322,7 +323,7 @@ class FolderCacheManager:
         }
         self._in_flight_io_count: int = 0
         self._peak_in_flight_io_count: int = 0
-        self._running_comparison_jobs: dict[int, ActiveFolderJob] = {}
+        self._running_background_jobs: dict[int, ActiveFolderJob] = {}
         # Consumer demand ownership (strictly separate from record validity).
         self._demand = DemandTracker(max_consumers=256, idle_ttl_seconds=_BROWSE_CLIENT_IDLE_TTL_SECONDS)
         # Per-client browse state: client_key -> (page_key, nav_seq, page_epoch, last_seen_monotonic)
@@ -464,21 +465,30 @@ class FolderCacheManager:
         with self._io_counter_lock:
             return self._peak_in_flight_io_count
 
-    def _preempt_one_comparison_job(self) -> bool:
-        """Preempt one running tier-2 comparison job so active HTTP navigation can run."""
+    def _preempt_one_background_job(self) -> bool:
+        """Preempt one running background job (tier-2 comparison first, then oldest tier-1 recursive)
+        so foreground HTTP navigation (tier 0) never starves."""
         with self._lock:
-            for job in list(self._running_comparison_jobs.values()):
-                if not job.preempted and not job.cancel_token.cancelled:
-                    job.preempted = True
-                    job.cancel_token.cancel()
-                    self._trace_locked(
-                        "job_preempt_requested",
-                        job.remote_path,
-                        backend_id=job.record_key[0],
-                        priority_tier=job.priority_tier,
-                    )
-                    return True
-        return False
+            candidates = [
+                job
+                for job in self._running_background_jobs.values()
+                if not job.preempted and not job.cancel_token.cancelled
+            ]
+            if not candidates:
+                return False
+            # Prefer preempting lower-priority tiers (higher priority_tier number),
+            # then older page_epoch jobs first.
+            candidates.sort(key=lambda j: (-j.priority_tier, j.page_epoch))
+            victim = candidates[0]
+            victim.preempted = True
+            victim.cancel_token.cancel()
+            self._trace_locked(
+                "job_preempt_requested",
+                victim.remote_path,
+                backend_id=victim.record_key[0],
+                priority_tier=victim.priority_tier,
+            )
+            return True
 
     @contextmanager
     def track_io(self, *, priority: int = PRIORITY_TIER_ACTIVE_DIRECT):
@@ -503,7 +513,7 @@ class FolderCacheManager:
                         # Release _io_cond before acquiring self._lock to keep lock order consistent.
                         self._io_cond.release()
                         try:
-                            preempted = self._preempt_one_comparison_job()
+                            preempted = self._preempt_one_background_job()
                         finally:
                             self._io_cond.acquire()
                         if self._in_flight_io_count < self._io_limit:
@@ -570,9 +580,9 @@ class FolderCacheManager:
     def _set_active_job_locked(self, record: DirectoryRecord, active_job: ActiveFolderJob | None) -> None:
         old_job = record.active_job
         if old_job is not None:
-            self._running_comparison_jobs.pop(id(old_job), None)
-        if active_job is not None and active_job.priority_tier >= PRIORITY_TIER_COMPARISON:
-            self._running_comparison_jobs[id(active_job)] = active_job
+            self._running_background_jobs.pop(id(old_job), None)
+        if active_job is not None and active_job.priority_tier > PRIORITY_TIER_ACTIVE_DIRECT:
+            self._running_background_jobs[id(active_job)] = active_job
         had_active = old_job is not None
         has_active = active_job is not None
         if had_active != has_active:

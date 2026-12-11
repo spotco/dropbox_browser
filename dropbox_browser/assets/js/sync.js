@@ -323,23 +323,32 @@
     if (!genBatchMenu) return;
     var srcId = genBatchSource ? String(genBatchSource.value || '') : '';
     var anyCheckedEnabled = false;
+    var visibleCount = 0;
     genBatchMenu.querySelectorAll('.gen-batch-dest-checkbox').forEach(function (cb) {
       var bid = String(cb.value || '');
       var rowEl = cb.closest('[data-gen-dest-row]');
       var isSelf = bid === srcId;
       var gateOk = isDestinationGateEnabled(bid);
+      var hideRow = isSelf || !gateOk;
       if (rowEl) {
-        rowEl.hidden = isSelf;
-        rowEl.classList.toggle('hidden', isSelf);
+        rowEl.hidden = hideRow;
+        rowEl.classList.toggle('hidden', hideRow);
+        rowEl.removeAttribute('title');
       }
-      if (isSelf || !gateOk) {
+      if (hideRow) {
         cb.checked = false;
         cb.disabled = true;
       } else {
+        visibleCount += 1;
         cb.disabled = false;
         if (cb.checked) anyCheckedEnabled = true;
       }
     });
+    var emptyEl = genBatchMenu.querySelector('[data-gen-dests-empty]');
+    if (emptyEl) {
+      emptyEl.hidden = visibleCount > 0;
+      emptyEl.classList.toggle('hidden', visibleCount > 0);
+    }
     if (genBatchPlanBtn) {
       setBaseDisabled(genBatchPlanBtn, !srcId || !anyCheckedEnabled);
     }

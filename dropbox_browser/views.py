@@ -544,7 +544,9 @@ def _render_generalized_batch_sync_html(public_backends: dict[str, Any], active_
         '<label class="gen-batch-field">Source '
         f'<select id="gen-batch-source">{source_options}</select></label>'
         '<fieldset class="gen-batch-dests"><legend>Destinations</legend>'
-        f'{dest_checks}</fieldset>'
+        f'{dest_checks}'
+        '<div class="gen-batch-dests-empty hidden" data-gen-dests-empty hidden>'
+        'Enable sync to a destination in the top bar.</div></fieldset>'
         '<div class="gen-batch-actions">'
         '<button type="button" id="gen-batch-sync-plan-btn" class="batch-sync-gen">Plan Folder Sync</button>'
         '</div></div></div>'
@@ -601,6 +603,13 @@ def page_html(
     )
     sync_toggles = _render_sync_toggles_html(app, public_backends)
     gen_batch_html = _render_generalized_batch_sync_html(public_backends, effective_backend_id)
+    active_adapter = app.backend_registry.get(effective_backend_id)
+    remote_web_url, remote_web_label = remote_web_link_for_backend(app, active_adapter, rel_path)
+    remote_link_html = (
+        f'<a class="dropbox-link" href="{html.escape(remote_web_url, quote=True)}" target="_blank" rel="noopener noreferrer">{html.escape(remote_web_label or "Go to Dropbox")}</a>'
+        if remote_web_url
+        else '<a class="dropbox-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Go to Dropbox</a>'
+    )
     has_legacy_pair = bool(app.local_root) and default_backend_id == "dropbox"
     if has_legacy_pair:
         topbar_actions = (
@@ -608,7 +617,7 @@ def page_html(
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
             '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
             f'<button type="button" class="copy-path" data-copy-path="{html.escape(current_local_folder)}">Copy Folder Path</button>'
-            f'<a class="dropbox-link" href="{html.escape(dropbox_home_url(rel_path))}" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>'
+            f'{remote_link_html}'
             '<label class="recursive-toggle"><input type="checkbox" id="batch-recursive"> Recursive</label>'
             '<button type="button" class="batch-sync batch-to-dropbox" data-batch-action="local_to_dropbox_all">Sync All Local to Dropbox</button>'
             '<button type="button" class="batch-sync batch-to-local batch-delete-command" data-batch-action="download_local_only_delete_bat">DL .bat file to delete all local-only files</button>'
@@ -628,6 +637,7 @@ def page_html(
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
             '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
             f'{copy_html}'
+            f'{remote_link_html}'
             f'{recursive_html}'
             f'{gen_batch_html}'
             '</div>'
@@ -752,6 +762,33 @@ def dropbox_home_url(rel_path: str) -> str:
     segments = logical_segments(rel_path) if rel_path else []
     encoded = "/".join(quote(segment, safe="") for segment in segments)
     return "https://www.dropbox.com/home" + (f"/{encoded}" if encoded else "")
+
+
+def remote_web_link_for_backend(app: Any, adapter: Any, rel_path: str) -> tuple[str | None, str | None]:
+    """Delegate provider web-UI URL resolution to the active backend adapter."""
+    listing_cache = getattr(app, "listing_cache", None)
+    folder_cache = getattr(app, "folder_cache", None)
+    if adapter is not None and callable(getattr(adapter, "web_folder_url", None)):
+        url = adapter.web_folder_url(rel_path, listing_cache=listing_cache, folder_cache=folder_cache)
+        if url:
+            label_fn = getattr(adapter, "web_link_label", None)
+            label = label_fn() if callable(label_fn) else f"Go to {getattr(adapter, 'label', None) or 'Remote'}"
+            return url, label
+    if adapter is not None and getattr(adapter, "is_local", False):
+        registry = getattr(app, "backend_registry", None)
+        if registry is not None:
+            default_id = getattr(registry, "default_backend_id", None)
+            ordered = list(getattr(registry, "backends", ()))
+            if default_id:
+                ordered.sort(key=lambda b: 0 if b.backend_id == default_id else 1)
+            for candidate in ordered:
+                if getattr(candidate, "is_local", False):
+                    continue
+                if callable(getattr(candidate, "web_folder_url", None)):
+                    url = candidate.web_folder_url(rel_path, listing_cache=listing_cache, folder_cache=folder_cache)
+                    if url:
+                        return url, candidate.web_link_label()
+    return None, None
 
 
 def _sync_buttons(rel_path: str, kind: str, status: str) -> str:

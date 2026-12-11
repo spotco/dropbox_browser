@@ -195,11 +195,19 @@ function updatePageShell(payload) {
   if (topbarCopyButton && page.current_local_folder) {
     topbarCopyButton.setAttribute('data-copy-path', page.current_local_folder);
   }
-  if (dropboxLink && page.dropbox_home_url) {
-    dropboxLink.setAttribute('href', page.dropbox_home_url);
-    dropboxLink.setAttribute('target', '_blank');
-    dropboxLink.setAttribute('rel', 'noopener noreferrer');
-    dropboxLink.textContent = 'Go to Dropbox';
+  if (dropboxLink) {
+    var hasExplicitWebUrl = Object.prototype.hasOwnProperty.call(page, 'remote_web_url');
+    var webUrl = hasExplicitWebUrl ? page.remote_web_url : page.dropbox_home_url;
+    var webLabel = page.remote_web_label || 'Go to Dropbox';
+    if (webUrl) {
+      dropboxLink.setAttribute('href', webUrl);
+      dropboxLink.setAttribute('target', '_blank');
+      dropboxLink.setAttribute('rel', 'noopener noreferrer');
+      dropboxLink.textContent = webLabel;
+      dropboxLink.hidden = false;
+    } else {
+      dropboxLink.hidden = true;
+    }
   }
   updateListingWarning(payload);
 }
@@ -411,10 +419,6 @@ function updateBackendControlsAndGuards(state) {
   (Array.isArray(state && state.backends) ? state.backends : []).forEach(function (b) {
     if (b && b.id === activeBackend && (b.label || b.display_name)) activeLabel = b.label || b.display_name;
   });
-  var dropboxLink = document.querySelector('.topbar-actions .dropbox-link');
-  if (dropboxLink) {
-    dropboxLink.hidden = activeBackend !== 'dropbox';
-  }
   document.querySelectorAll('.topbar-actions .batch-sync').forEach(function (btn) {
     if (unsupportedForNonDefault) {
       btn.disabled = true;

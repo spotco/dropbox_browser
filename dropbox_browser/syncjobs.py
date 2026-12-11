@@ -110,6 +110,8 @@ class SyncGroup:
     dir_pending: set[tuple[str, str]] = field(default_factory=set)
     dir_waiters: dict[tuple[str, str], list[SyncJob]] = field(default_factory=dict)
     dir_errors: dict[tuple[str, str], str] = field(default_factory=dict)
+    ancestor_cache: dict[tuple[str, str], tuple[dict[str, Any], bool]] = field(default_factory=dict)
+    ancestor_cache_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def targets_snapshot(self) -> dict[str, dict[str, Any]]:
         return {bid: tp.to_dict() for bid, tp in self.targets.items()}
@@ -643,6 +645,11 @@ class SyncJobManager:
                         extra_args=extra_args,
                     )
                 )
+            if "ancestor_cache" in names or has_var_kw:
+                with self._lock:
+                    group = self._groups.get(job.op_id)
+                    if group is not None and group.batch:
+                        kwargs["ancestor_cache"] = (group.ancestor_cache, group.ancestor_cache_lock)
             executor(job.kind, job.item, **kwargs)
             return
 

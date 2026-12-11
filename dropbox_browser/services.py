@@ -699,6 +699,7 @@ class DropboxBrowser:
         attempt: int = 1,
         cancel_token: Any | None = None,
         ensure_remote_mkdir: Any = None,
+        ancestor_cache: Any = None,
     ) -> None:
         self._sync.execute_sync_operation(
             kind,
@@ -706,6 +707,7 @@ class DropboxBrowser:
             attempt=attempt,
             cancel_token=cancel_token,
             ensure_remote_mkdir=ensure_remote_mkdir,
+            ancestor_cache=ancestor_cache,
         )
 
     def invalidate_sync_targets(self, touched: set[tuple[str, str]] | list[tuple[str, str]]) -> None:

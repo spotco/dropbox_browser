@@ -1613,6 +1613,17 @@ body.has-log-panel .browse-horizontal-scrollbar {
   align-items: center;
   gap: 6px;
 }
+.gen-batch-dest-option.hidden,
+.gen-batch-dest-option[hidden],
+.gen-batch-dests-empty.hidden,
+.gen-batch-dests-empty[hidden] {
+  display: none;
+}
+.gen-batch-dests-empty {
+  color: #6b7280;
+  font-size: 12px;
+  line-height: 1.35;
+}
 .gen-batch-actions {
   display: flex;
   justify-content: flex-end;

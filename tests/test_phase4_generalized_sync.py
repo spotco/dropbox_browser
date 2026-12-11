@@ -1053,6 +1053,71 @@ class Phase4GeneralizedSyncTests(unittest.TestCase):
                 self.assertIn("--drive-skip-gdocs", gd_copy[0]["extra_args"])
                 self.assertIn("--drive-encoding", gd_copy[0]["extra_args"])
 
+    def test_nested_batch_sync_reuses_validated_ancestors_and_avoids_redundant_mkdir_lsjson(self) -> None:
+        """Batch syncing multiple files in a nested folder (dropbox -> gdrive) must not re-list
+        non-leaf ancestors on every file or re-run full ancestor guards on mkdir attempt 1."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            dropbox_entries: dict[str, dict[str, Any]] = {
+                "music": {"type": "dir"},
+                "music/misc_2026": {"type": "dir"},
+                "music/misc_2026/added": {"type": "dir"},
+            }
+            for i in range(1, 6):
+                dropbox_entries[f"music/misc_2026/added/track_{i}.mp3"] = {
+                    "type": "file",
+                    "content": f"audio-bytes-{i}".encode("utf-8"),
+                }
+            rclone = StatefulMultiRemoteRclone({"dropbox:": dropbox_entries, "gdrive:": {}})
+            config = {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "dropbox": {"Type": "rclone", "Label": "Dropbox", "Root": "dropbox:"},
+                    "gdrive": {"Type": "rclone", "Label": "GDrive", "Root": "gdrive:"},
+                },
+            }
+            registry = build_backend_registry_from_config(config, rclone=rclone)
+            app = DropboxBrowser(rclone, "dropbox:", None, backend_registry=registry)  # type: ignore[arg-type]
+            app.sync_jobs = SyncJobManager(app, workers=1)
+            with TestServer(app) as server:
+                pf = {
+                    "path": "music/misc_2026/added",
+                    "path_schema": "2",
+                    "action": "copy_all",
+                    "recursive": "1",
+                    "source_backend": "dropbox",
+                    "dest_backend": "gdrive",
+                    "enable_write_gdrive": "1",
+                }
+                st, ps = _post_form(server.base_url, "/sync-batch-plan", pf)
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server, ps["id"])
+                self.assertEqual(pres["status"], "complete")
+                self.assertEqual(pres["plan"]["create_count"], 5)
+
+                # Reset call log right before execution so we measure execution-only lsjson overhead.
+                rclone.calls.clear()
+                st2, rs = _post_form(server.base_url, "/sync-batch", {**pf, "plan_token": pres["plan_token"]})
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                bres = _wait_sync_done(server, rs["id"])
+                self.assertEqual(bres["status"], "complete")
+
+                for i in range(1, 6):
+                    self.assertEqual(
+                        rclone.get_file(f"gdrive:music/misc_2026/added/track_{i}.mp3"),
+                        f"audio-bytes-{i}".encode("utf-8"),
+                    )
+
+                ls_calls = [c["target"] for c in rclone.calls if c["cmd"] == "lsjson"]
+                # Non-leaf ancestors must NOT be re-listed for every file or every mkdir attempt!
+                # (1 in confirm + 1 on file 1 pre-mkdir + 1 on file 1 post-mkdir = at most 3; 0 on files 2..5!)
+                self.assertLessEqual(ls_calls.count("dropbox:"), 2, f"Excessive dropbox: lsjson calls: {ls_calls}")
+                self.assertLessEqual(ls_calls.count("dropbox:music"), 2, f"Excessive dropbox:music lsjson calls: {ls_calls}")
+                self.assertLessEqual(ls_calls.count("gdrive:"), 3, f"Excessive gdrive: lsjson calls: {ls_calls}")
+                self.assertLessEqual(ls_calls.count("gdrive:music"), 2, f"Excessive gdrive:music lsjson calls: {ls_calls}")
+                # Total execution lsjson calls for 5 files in a 3-deep folder should stay <= 24 (was 67!).
+                self.assertLessEqual(len(ls_calls), 24, f"Too many execution lsjson calls ({len(ls_calls)}): {ls_calls}")
+
     def test_throttle_marker_classification(self) -> None:
         self.assertTrue(is_retryable_provider_throttle_error(BrowserError(HTTPStatus.BAD_GATEWAY, "userRateLimitExceeded")))
         self.assertTrue(is_retryable_provider_throttle_error(BrowserError(HTTPStatus.BAD_GATEWAY, "HTTP 429 Too Many Requests")))

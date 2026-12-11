@@ -79,6 +79,7 @@ from .views import (
     icon_for_entry,
     page_html,
     preview_html,
+    remote_web_link_for_backend,
 )
 
 
@@ -1693,6 +1694,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             selection_payload["backend_states"] = snapshot.backend_states
         if snapshot.pending_comparison_backends:
             selection_payload["pending_comparison_backends"] = list(snapshot.pending_comparison_backends)
+        remote_web_url, remote_web_label = remote_web_link_for_backend(
+            self.app,
+            active_adapter,
+            snapshot.rel_path,
+        )
         payload = {
             "page": {
                 "title": folder_page_title(self.app.remote, snapshot.rel_path),
@@ -1704,6 +1710,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "local_root_prefix": local_root_prefix,
                 "local_root_name": local_root_name,
                 "dropbox_home_url": dropbox_home_url(snapshot.rel_path),
+                "remote_web_url": remote_web_url,
+                "remote_web_label": remote_web_label,
                 "refresh_href": refresh_href,
             },
             "selection": selection_payload,

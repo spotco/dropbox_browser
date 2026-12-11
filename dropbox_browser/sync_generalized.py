@@ -579,6 +579,62 @@ class GeneralizedSyncEngine:
         cache[key] = result
         return result
 
+    def _list_remote_dir_for_binding(
+        self,
+        adapter: RcloneBackendAdapter,
+        rel_dir: str,
+        *,
+        is_leaf: bool,
+        remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
+        allow_missing: bool = False,
+    ) -> tuple[dict[str, BackendEntry], bool]:
+        """List a remote directory for binding resolution.
+
+        Leaf parent directories (``is_leaf=True``) are ALWAYS listed live so every
+        file/dir write re-verifies current source and destination identity.
+        Non-leaf ancestor directories may reuse a batch-scoped ``ancestor_cache``
+        on attempt 1 to avoid O(N * depth) redundant root-to-parent lsjson calls.
+        """
+        if not is_leaf and ancestor_cache is not None:
+            cache_dict, cache_lock = ancestor_cache
+            key = (adapter.backend_id, rel_dir)
+            with cache_lock:
+                cached = cache_dict.get(key)
+            if cached is not None:
+                remote_cache[key] = cached
+                return cached
+            result = self._list_remote_dir_live(
+                adapter,
+                rel_dir,
+                cache=remote_cache,
+                allow_missing=allow_missing,
+            )
+            if result[1]:
+                with cache_lock:
+                    cache_dict[key] = result
+            return result
+        return self._list_remote_dir_live(
+            adapter,
+            rel_dir,
+            cache=remote_cache,
+            allow_missing=allow_missing,
+        )
+
+    @staticmethod
+    def _invalidate_ancestor_cache_for_prefix(
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None,
+        backend_id: str,
+        prefix: str,
+    ) -> None:
+        if ancestor_cache is None:
+            return
+        cache_dict, cache_lock = ancestor_cache
+        parent_rel = parent_canonical_path(prefix)
+        with cache_lock:
+            cache_dict.pop((backend_id, parent_rel), None)
+            cache_dict.pop((backend_id, prefix), None)
+
     def _list_local_dir_live(
         self,
         adapter: LocalBackendAdapter,
@@ -680,6 +736,7 @@ class GeneralizedSyncEngine:
         expect_dir: bool | None,
         remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
         local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
     ) -> tuple[str, BackendEntry | None, Path | None]:
         """Resolve an existing canonical path on the source backend live.
 
@@ -732,10 +789,13 @@ class GeneralizedSyncEngine:
         for idx, seg in enumerate(segments):
             if is_ignored_name(seg):
                 raise MissingPathError(f"Source path {rel_path!r} not found.")
-            entries, exists = self._list_remote_dir_live(
+            is_leaf = idx == len(segments) - 1
+            entries, exists = self._list_remote_dir_for_binding(
                 adapter,
                 parent_rel,
-                cache=remote_cache,
+                is_leaf=is_leaf,
+                remote_cache=remote_cache,
+                ancestor_cache=ancestor_cache,
                 allow_missing=False if parent_rel else True,
             )
             if not exists:
@@ -804,6 +864,7 @@ class GeneralizedSyncEngine:
         remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
         local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
         source_adapter: BaseBackendAdapter | None = None,
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
     ) -> tuple[str, BackendEntry | None, bool, tuple[str, ...]]:
         """Resolve destination target for ``rel_path`` live using complete sibling reservation.
 
@@ -953,10 +1014,12 @@ class GeneralizedSyncEngine:
                 if is_leaf:
                     return remote_target(dest_adapter.root, parent_rel), None, False, tuple(missing_prefixes)
                 continue
-            entries, exists = self._list_remote_dir_live(
+            entries, exists = self._list_remote_dir_for_binding(
                 dest_adapter,
                 parent_rel,
-                cache=remote_cache,
+                is_leaf=is_leaf,
+                remote_cache=remote_cache,
+                ancestor_cache=ancestor_cache,
                 allow_missing=True,
             )
             if not exists:
@@ -1466,6 +1529,8 @@ class GeneralizedSyncEngine:
         source_adapter: BaseBackendAdapter,
         dest_adapter: BaseBackendAdapter,
         item: dict[str, Any],
+        *,
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         """Re-verify exact bound source dir and destination dir/ancestors before any mkdir."""
         rel_path = str(item.get("path") or "")
@@ -1480,6 +1545,7 @@ class GeneralizedSyncEngine:
             expect_dir=True,
             remote_cache=remote_cache,
             local_cache=local_cache,
+            ancestor_cache=ancestor_cache,
         )
         if resolved_rel != rel_path or src_entry is None:
             raise BrowserError(
@@ -1504,6 +1570,7 @@ class GeneralizedSyncEngine:
             remote_cache=remote_cache,
             local_cache=local_cache,
             source_adapter=source_adapter,
+            ancestor_cache=ancestor_cache,
         )
         if live_dst_target != planned_dst_target:
             raise BrowserError(
@@ -1533,6 +1600,7 @@ class GeneralizedSyncEngine:
         item: dict[str, Any],
         *,
         attempt_num: int,
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         """Re-verify exact bound source and destination identity on EVERY attempt.
 
@@ -1556,6 +1624,7 @@ class GeneralizedSyncEngine:
 
         remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
         local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+        effective_ancestor_cache = ancestor_cache if attempt_num == 1 else None
 
         # 1. Live source guard on EVERY attempt.
         resolved_rel, src_entry, src_local = self._resolve_source_entry(
@@ -1564,6 +1633,7 @@ class GeneralizedSyncEngine:
             expect_dir=False,
             remote_cache=remote_cache,
             local_cache=local_cache,
+            ancestor_cache=effective_ancestor_cache,
         )
         if src_entry is None:
             raise MissingPathError(f"Source file {rel_path!r} disappeared on {source_adapter.label}.")
@@ -1607,6 +1677,7 @@ class GeneralizedSyncEngine:
             remote_cache=remote_cache,
             local_cache=local_cache,
             source_adapter=source_adapter,
+            ancestor_cache=effective_ancestor_cache,
         )
         if live_dst_target != planned_dst_target:
             raise BrowserError(
@@ -1725,18 +1796,25 @@ class GeneralizedSyncEngine:
         attempt: int = 1,
         cancel_token: RcloneCancelToken | None = None,
         ensure_remote_mkdir: Any = None,
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
     ) -> None:
         source_backend_id = str(item["source_backend"])
         dest_backend_id = str(item["dest_backend"])
         source_adapter, (dest_adapter,) = self.validate_endpoints(source_backend_id, [dest_backend_id])
         rel_path = str(item.get("path") or "")
+        effective_ancestor_cache = ancestor_cache if attempt == 1 else None
 
         if kind == "dir_copy":
             if not dest_adapter.capabilities.supports_empty_dirs:
                 raise UnsupportedPathError(
                     f"Destination backend {dest_adapter.label!r} does not support empty directories."
                 )
-            live_dst_target, missing_prefixes = self._guard_dir_operation(source_adapter, dest_adapter, item)
+            live_dst_target, missing_prefixes = self._guard_dir_operation(
+                source_adapter,
+                dest_adapter,
+                item,
+                ancestor_cache=effective_ancestor_cache,
+            )
             if isinstance(dest_adapter, LocalBackendAdapter):
                 dst_path = Path(live_dst_target)
                 dst_path.mkdir(parents=True, exist_ok=True)
@@ -1748,11 +1826,17 @@ class GeneralizedSyncEngine:
                 # Validated idempotent directory already exists on remote; zero mkdir calls needed.
                 return
 
-            def _guard_dir_attempt() -> None:
-                self._guard_dir_operation(source_adapter, dest_adapter, item)
-
             for prefix in missing_prefixes:
                 target = remote_target(dest_adapter.root, prefix)
+                mkdir_attempt = 0
+
+                def _guard_dir_attempt() -> None:
+                    nonlocal mkdir_attempt
+                    mkdir_attempt += 1
+                    if mkdir_attempt == 1:
+                        return
+                    self._guard_dir_operation(source_adapter, dest_adapter, item, ancestor_cache=None)
+
                 self._call_remote_mkdir(
                     dest_adapter,
                     target,
@@ -1760,6 +1844,7 @@ class GeneralizedSyncEngine:
                     before_attempt=_guard_dir_attempt,
                     ensure_remote_mkdir=ensure_remote_mkdir,
                 )
+                self._invalidate_ancestor_cache_for_prefix(ancestor_cache, dest_adapter.backend_id, prefix)
             return
 
         if kind != "file_copy":
@@ -1771,16 +1856,29 @@ class GeneralizedSyncEngine:
             dest_adapter,
             item,
             attempt_num=attempt,
+            ancestor_cache=effective_ancestor_cache,
         )
 
         # 2. Create only validated missing ancestors (serialized & guarded on remote;
         # confined & reparse-checked on local).
         if isinstance(dest_adapter, RcloneBackendAdapter) and missing_prefixes:
-            def _guard_parent_mkdir() -> None:
-                self._guard_file_transfer(source_adapter, dest_adapter, item, attempt_num=attempt)
-
             for prefix in missing_prefixes:
                 target = remote_target(dest_adapter.root, prefix)
+                mkdir_attempt = 0
+
+                def _guard_parent_mkdir() -> None:
+                    nonlocal mkdir_attempt
+                    mkdir_attempt += 1
+                    if mkdir_attempt == 1:
+                        return
+                    self._guard_file_transfer(
+                        source_adapter,
+                        dest_adapter,
+                        item,
+                        attempt_num=max(2, attempt),
+                        ancestor_cache=None,
+                    )
+
                 self._call_remote_mkdir(
                     dest_adapter,
                     target,
@@ -1788,6 +1886,7 @@ class GeneralizedSyncEngine:
                     before_attempt=_guard_parent_mkdir,
                     ensure_remote_mkdir=ensure_remote_mkdir,
                 )
+                self._invalidate_ancestor_cache_for_prefix(ancestor_cache, dest_adapter.backend_id, prefix)
         elif isinstance(dest_adapter, LocalBackendAdapter):
             dst_path = Path(live_dst_target)
             dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1805,7 +1904,13 @@ class GeneralizedSyncEngine:
                 current_attempt += 1
                 return
             first_prechecked = False
-            self._guard_file_transfer(source_adapter, dest_adapter, item, attempt_num=current_attempt)
+            self._guard_file_transfer(
+                source_adapter,
+                dest_adapter,
+                item,
+                attempt_num=current_attempt,
+                ancestor_cache=effective_ancestor_cache if current_attempt == 1 else None,
+            )
             if isinstance(dest_adapter, LocalBackendAdapter):
                 dst_p = Path(str(item["dest_target"]))
                 dst_p.parent.mkdir(parents=True, exist_ok=True)

@@ -29,6 +29,52 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
     server = null;
   });
 
+  test("direct deep-link to nested folder missing on inactive cloud settles size/date without reload loop", async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    let listingRequests = 0;
+    page.on("request", (req) => {
+      if (req.url().includes("/browse/endpoints/listing")) {
+        listingRequests += 1;
+      }
+    });
+
+    try {
+      // Cold deep-link to a 2-level nested folder present on local + dropbox, missing on gdrive, offline on archive.
+      await page.goto(baseURL + "/?path=Music%2FMisc_2026&path_schema=2");
+      await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(page.locator('tr[data-row-path="Music/Misc_2026/track.mp3"]')).toBeVisible();
+      await expect(page.locator('tr[data-row-path="Music/Misc_2026/Bonus"]')).toBeVisible();
+
+      // Wait for background comparison & subfolder size calculation to settle.
+      const trackStatus = page.locator('tr[data-row-path="Music/Misc_2026/track.mp3"] .browse-status-trigger');
+      await expect(trackStatus).toContainText("L:A", { timeout: 10000 });
+      await expect(trackStatus).toContainText("D:A", { timeout: 10000 });
+      await expect(trackStatus).toContainText("G:\u2014", { timeout: 10000 });
+      await expect(trackStatus).toContainText("A:!", { timeout: 12000 });
+
+      const bonusSizeCell = page.locator('tr[data-row-path="Music/Misc_2026/Bonus"] td.col-size');
+      await expect(bonusSizeCell).not.toContainText(/Calculating/i, { timeout: 10000 });
+      await expect(bonusSizeCell).toContainText("16 B", { timeout: 10000 });
+
+      // After settling, wait 1.5s and assert ZERO extra listing reloads (no infinite pending-comparison loop).
+      const countAtSettle = listingRequests;
+      expect(countAtSettle).toBeLessThanOrEqual(4);
+      await page.waitForTimeout(1500);
+      expect(listingRequests).toBe(countAtSettle);
+
+      // Re-visiting the same deep-linked URL directly must settle in 1 listing request with zero reload loop.
+      const beforeRevisit = listingRequests;
+      await page.goto(baseURL + "/?path=Music%2FMisc_2026&path_schema=2");
+      await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(page.locator('tr[data-row-path="Music/Misc_2026/track.mp3"]')).toBeVisible();
+      await page.waitForTimeout(1500);
+      expect(listingRequests - beforeRevisit).toBe(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
   test("backend selector, progressive late rows, status popover, active-only, history, two clients, and write gates", async ({ browser }) => {
     const contextA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const contextB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -93,6 +139,9 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await expect(pageA).toHaveURL(/backend=gdrive/);
       await expect(pageA.locator("body")).toHaveAttribute("data-active-backend", "gdrive");
       await expect(pageA.locator('tr[data-row-path="Projects/gdrive-nested.txt"]')).toBeVisible();
+      await expect(pageA.locator(".topbar-actions .dropbox-link")).toBeVisible();
+      await expect(pageA.locator(".topbar-actions .dropbox-link")).toHaveText("Go to GDrive");
+      await expect(pageA.locator(".topbar-actions .dropbox-link")).toHaveAttribute("href", /^https:\/\/drive\.google\.com\/drive\//);
 
       // Switching read backend MUST NOT enable any write gate!
       await expect(pageA.locator("#enable-to-local")).not.toBeChecked();
