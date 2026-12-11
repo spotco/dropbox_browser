@@ -101,9 +101,22 @@ arbitrary configured backend instances):
   `rclone rcat --size N`, `remote -> local` uses `rclone copyto` (with
   `--ignore-times` on overwrites), `remote -> remote` uses
   `rclone copyto --ignore-times` directly without full local disk staging, and
-  `local -> local` uses atomic temp-file copy + `os.replace`. Every write
-  attempt (attempt 1 and retries) re-runs `before_attempt` live source/dest
-  and local confinement/reparse guards.
+  `local -> local` uses atomic temp-file copy + `os.replace`. Configured
+  backend capability/encoding flags (`--drive-skip-gdocs`,
+  `--drive-skip-shortcuts`, custom `--<provider>-encoding`) are forwarded to
+  live listing, `mkdir`, and transfer commands. Every write attempt (attempt 1
+  and all rclone/job retries) re-runs `before_attempt` live source/destination
+  binding and identity guards — binding available provider `ID`/`ModTime`/size
+  and local `(st_dev, st_ino, st_size, st_mtime_ns)` separately from the
+  `name_type_size` equality/skip policy — BEFORE any remote `mkdir` or file
+  copy. Any external destination replacement, metadata drift, type change,
+  duplicate, or ancestor rebinding fails closed (`409 Conflict`) requiring
+  replan (normal throttle retries where the provider rejected the write before
+  mutating the destination recover cleanly). Unavoidable provider limitations:
+  if an external actor replaces a remote file in-place with identical size,
+  `ModTime`, and `ID` (or during the brief provider TOCTOU window between the
+  live `lsjson` pre-check and `rclone copyto`/`rcat`), rclone cannot enforce
+  an atomic compare-and-swap precondition at the provider layer.
 - **Concurrency, retries, cancellation, and invalidation**: single-file jobs
   retain priority over batch jobs; each destination target runs independently
   with per-target progress and errors in `/sync-status`; remote ancestor

@@ -636,9 +636,11 @@ class RcloneClient:
         *,
         flight_key: Any | None = None,
         bypass_singleflight: bool = False,
+        extra_args: tuple[str, ...] | list[str] = (),
     ) -> list[dict[str, Any]]:
         proc = self.run(
             "lsjson",
+            *extra_args,
             "--",
             target,
             flight_key=flight_key,
@@ -676,6 +678,7 @@ class RcloneClient:
         before_attempt: Callable[[], None] | None = None,
         ignore_times: bool = False,
         cancel_token: RcloneCancelToken | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
     ) -> None:
         if _is_local_upload(source, destination):
             source_path = Path(str(source))
@@ -698,6 +701,7 @@ class RcloneClient:
                 "rcat",
                 "--size",
                 str(upload_size),
+                *extra_args,
                 "--",
                 str(destination),
                 retry_policy=self.write_retry_policy,
@@ -714,6 +718,8 @@ class RcloneClient:
         args = ["copyto"]
         if force_ignore_times:
             args.append("--ignore-times")
+        if extra_args:
+            args.extend(extra_args)
         args += ["--", str(source), str(destination)]
         proc = self.run(
             *args,
@@ -726,13 +732,22 @@ class RcloneClient:
             message = proc.stderr.decode("utf-8", "replace").strip() or "File sync failed."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
 
-    def mkdir(self, target: str, *, cancel_token: RcloneCancelToken | None = None) -> None:
+    def mkdir(
+        self,
+        target: str,
+        *,
+        cancel_token: RcloneCancelToken | None = None,
+        before_attempt: Callable[[], None] | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> None:
         proc = self.run(
             "mkdir",
+            *extra_args,
             "--",
             target,
             retry_policy=self.write_retry_policy,
             size_bytes=0,
+            before_attempt=before_attempt,
             cancel_token=cancel_token,
         )
         if proc.returncode != 0:

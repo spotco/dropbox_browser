@@ -40,6 +40,7 @@ class StatefulMultiRemoteRclone:
         self.duplicates: dict[str, dict[str, list[dict[str, Any]]]] = {}
         self.errors: dict[str, str] = {}
         self.write_errors: dict[str, list[str]] = {}
+        self.on_write_error: Any = None
         self.calls: list[dict[str, Any]] = []
         self.copy_gate: threading.Event | None = None
         self.copy_started: threading.Event | None = None
@@ -70,11 +71,14 @@ class StatefulMultiRemoteRclone:
             bucket[rel] = dict(entry)
         self._ensure_parents(remote_key, rel)
 
-    def set_file(self, target: str, content: bytes) -> None:
+    def set_file(self, target: str, content: bytes, *, mod_time: str = "2024-01-01T12:00:00Z", file_id: str = "") -> None:
         with self._lock:
             rk, rel = self._split(target)
             self._ensure_parents(rk, rel)
-            self.remotes.setdefault(rk, {})[rel] = {"type": "file", "content": content}
+            rec: dict[str, Any] = {"type": "file", "content": content, "mod_time": mod_time}
+            if file_id:
+                rec["id"] = file_id
+            self.remotes.setdefault(rk, {})[rel] = rec
 
     def get_file(self, target: str) -> bytes | None:
         with self._lock:
@@ -90,9 +94,16 @@ class StatefulMultiRemoteRclone:
             entry = self.remotes.get(rk, {}).get(rel)
             return bool(entry and entry.get("type") == "dir")
 
-    def lsjson(self, target: str, *, flight_key: Any = None, bypass_singleflight: bool = False) -> list[dict[str, Any]]:
+    def lsjson(
+        self,
+        target: str,
+        *,
+        flight_key: Any = None,
+        bypass_singleflight: bool = False,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            self.calls.append({"cmd": "lsjson", "target": target})
+            self.calls.append({"cmd": "lsjson", "target": target, "extra_args": tuple(extra_args)})
             rk, rel_dir = self._split(target)
             if rk in self.errors:
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, self.errors[rk])
@@ -127,8 +138,10 @@ class StatefulMultiRemoteRclone:
                         "Path": child,
                         "IsDir": is_dir,
                         "Size": size,
-                        "ModTime": "2024-01-01T12:00:00Z",
+                        "ModTime": rec.get("mod_time", "2024-01-01T12:00:00Z"),
                     }
+                    if rec.get("id"):
+                        row["ID"] = rec["id"]
                     if rec.get("mime"):
                         row["MimeType"] = rec["mime"]
                     rows.append(row)
@@ -138,21 +151,35 @@ class StatefulMultiRemoteRclone:
                 out.extend(children[name])
             return out
 
-    def mkdir(self, target: str, *, cancel_token: RcloneCancelToken | None = None) -> None:
+    def mkdir(
+        self,
+        target: str,
+        *,
+        cancel_token: RcloneCancelToken | None = None,
+        before_attempt: Any = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> None:
         if cancel_token is not None and cancel_token.cancelled:
             from dropbox_browser.rclone import RcloneCancelled
             raise RcloneCancelled()
+        if callable(before_attempt):
+            before_attempt()
+        err_to_raise: str | None = None
         with self._lock:
-            self.calls.append({"cmd": "mkdir", "target": target})
+            self.calls.append({"cmd": "mkdir", "target": target, "extra_args": tuple(extra_args)})
             rk, rel = self._split(target)
             if rk in self.errors:
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, self.errors[rk])
             queued_errs = self.write_errors.get(rk)
             if queued_errs:
-                raise BrowserError(HTTPStatus.BAD_GATEWAY, queued_errs.pop(0))
-            if rel:
+                err_to_raise = queued_errs.pop(0)
+            elif rel:
                 self._ensure_parents(rk, rel)
                 self.remotes.setdefault(rk, {})[rel] = {"type": "dir"}
+        if err_to_raise is not None:
+            if callable(self.on_write_error):
+                self.on_write_error("mkdir", target, err_to_raise)
+            raise BrowserError(HTTPStatus.BAD_GATEWAY, err_to_raise)
 
     def copy_file_overwrite(
         self,
@@ -163,6 +190,7 @@ class StatefulMultiRemoteRclone:
         before_attempt: Any = None,
         ignore_times: bool = False,
         cancel_token: RcloneCancelToken | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
     ) -> None:
         if callable(before_attempt):
             before_attempt()
@@ -182,6 +210,7 @@ class StatefulMultiRemoteRclone:
         src_remote = ":" in src_str and not (len(src_str) > 1 and src_str[1] == ":" and src_str[0].isalpha())
         dst_remote = ":" in dst_str and not (len(dst_str) > 1 and dst_str[1] == ":" and dst_str[0].isalpha())
 
+        err_to_raise: str | None = None
         with self._lock:
             cmd = "rcat" if (not src_remote and dst_remote) else "copyto"
             self.calls.append({
@@ -190,6 +219,7 @@ class StatefulMultiRemoteRclone:
                 "destination": dst_str,
                 "ignore_times": ignore_times,
                 "size_bytes": size_bytes,
+                "extra_args": tuple(extra_args),
             })
             if dst_remote:
                 dst_rk, _ = self._split(dst_str)
@@ -197,27 +227,31 @@ class StatefulMultiRemoteRclone:
                     raise BrowserError(HTTPStatus.BAD_GATEWAY, self.errors[dst_rk])
                 queued_errs = self.write_errors.get(dst_rk)
                 if queued_errs:
-                    err_msg = queued_errs.pop(0)
-                    raise BrowserError(HTTPStatus.BAD_GATEWAY, err_msg)
-            if src_remote:
-                src_rk, src_rel = self._split(src_str)
-                if src_rk in self.errors:
-                    raise BrowserError(HTTPStatus.BAD_GATEWAY, self.errors[src_rk])
-                entry = self.remotes.get(src_rk, {}).get(src_rel)
-                if not entry or entry.get("type") != "file":
-                    raise BrowserError(HTTPStatus.NOT_FOUND, f"Source not found: {src_str}")
-                data = entry["content"]
-            else:
-                data = Path(src_str).read_bytes()
+                    err_to_raise = queued_errs.pop(0)
+            if err_to_raise is None:
+                if src_remote:
+                    src_rk, src_rel = self._split(src_str)
+                    if src_rk in self.errors:
+                        raise BrowserError(HTTPStatus.BAD_GATEWAY, self.errors[src_rk])
+                    entry = self.remotes.get(src_rk, {}).get(src_rel)
+                    if not entry or entry.get("type") != "file":
+                        raise BrowserError(HTTPStatus.NOT_FOUND, f"Source not found: {src_str}")
+                    data = entry["content"]
+                else:
+                    data = Path(src_str).read_bytes()
 
-            if dst_remote:
-                dst_rk, dst_rel = self._split(dst_str)
-                self._ensure_parents(dst_rk, dst_rel)
-                self.remotes.setdefault(dst_rk, {})[dst_rel] = {"type": "file", "content": data}
-            else:
-                dst_path = Path(dst_str)
-                dst_path.parent.mkdir(parents=True, exist_ok=True)
-                dst_path.write_bytes(data)
+                if dst_remote:
+                    dst_rk, dst_rel = self._split(dst_str)
+                    self._ensure_parents(dst_rk, dst_rel)
+                    self.remotes.setdefault(dst_rk, {})[dst_rel] = {"type": "file", "content": data}
+                else:
+                    dst_path = Path(dst_str)
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    dst_path.write_bytes(data)
+        if err_to_raise is not None:
+            if callable(self.on_write_error):
+                self.on_write_error("copy", dst_str, err_to_raise)
+            raise BrowserError(HTTPStatus.BAD_GATEWAY, err_to_raise)
 
 
 def _post_form(base_url: str, path: str, fields: dict[str, Any] | list[tuple[str, str]]) -> tuple[int, dict[str, Any] | str]:
@@ -818,6 +852,206 @@ class Phase4GeneralizedSyncTests(unittest.TestCase):
                 self.assertEqual(res["errors"], [])
                 self.assertTrue(rclone.has_dir("gdrive:Sub"))
                 self.assertEqual(rclone.get_file("gdrive:Sub/child.txt"), b"child-after-mkdir-retry")
+
+    def test_overwrite_retry_refuses_external_destination_replacement_and_metadata_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone = StatefulMultiRemoteRclone({
+                "dropbox:": {"doc.txt": {"type": "file", "content": b"new-source-payload-12345", "id": "src-1", "mod_time": "2024-02-01T00:00:00Z"}},
+                "gdrive:": {"doc.txt": {"type": "file", "content": b"old-gd", "id": "dst-v1", "mod_time": "2024-01-01T00:00:00Z"}},
+            })
+            # Attempt 1 hits throttle; before retry attempt 2 runs, external actor replaces
+            # gdrive:doc.txt with SAME SIZE (6 bytes) but NEW provider ID/ModTime!
+            rclone.write_errors["gdrive:"] = ["userRateLimitExceeded: rate limit"]
+            def _mutate_on_throttle(op_kind: str, target: str, _err: str) -> None:
+                if op_kind == "copy" and target == "gdrive:doc.txt":
+                    rclone.set_file("gdrive:doc.txt", b"ext-v2", mod_time="2024-03-01T00:00:00Z", file_id="dst-v2")
+            rclone.on_write_error = _mutate_on_throttle
+
+            _, _, server = self._make_three_backend_server(tmpdir, rclone, workers=1)
+            with server:
+                st, payload = _post_form(server.base_url, "/sync", {
+                    "path": "doc.txt", "path_schema": "2", "kind": "file",
+                    "source_backend": "dropbox", "dest_backend": "gdrive", "enable_write_gdrive": "1",
+                })
+                self.assertEqual(st, HTTPStatus.CONFLICT)
+                st2, payload2 = _post_form(server.base_url, "/sync", {
+                    "path": "doc.txt", "path_schema": "2", "kind": "file",
+                    "source_backend": "dropbox", "dest_backend": "gdrive", "enable_write_gdrive": "1",
+                    "confirm_token": payload["confirm_token"],
+                })
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                res = _wait_sync_done(server, payload2["id"])
+                self.assertEqual(res["status"], "error", res)
+                # External replacement bytes MUST be preserved untouched!
+                self.assertEqual(rclone.get_file("gdrive:doc.txt"), b"ext-v2")
+                # Exactly 1 copyto attempted (attempt 2 blocked by guard before calling copyto).
+                copy_calls = [c for c in rclone.calls if c["cmd"] == "copyto" and c["destination"] == "gdrive:doc.txt"]
+                self.assertEqual(len(copy_calls), 1)
+
+    def test_pre_mkdir_guards_block_file_and_dir_mkdir_when_state_mutates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone = StatefulMultiRemoteRclone({
+                "dropbox:": {
+                    "Block": {"type": "dir"},
+                    "Block/a.txt": {"type": "file", "content": b"first"},
+                    "NewDir": {"type": "dir"},
+                    "NewDir/nested.txt": {"type": "file", "content": b"nested"},
+                },
+                "gdrive:": {},
+            })
+            rclone.copy_started = threading.Event()
+            rclone.copy_gate = threading.Event()
+            _, _, server = self._make_three_backend_server(tmpdir, rclone, workers=1)
+            with server:
+                # 1. File copy with missing remote parent: if source disappears while queued,
+                # ZERO mkdir and ZERO copyto calls run for that target!
+                st, payload = _post_form(server.base_url, "/sync", {
+                    "path": "Block/a.txt", "path_schema": "2", "kind": "file",
+                    "source_backend": "dropbox", "dest_backend": "gdrive", "enable_write_gdrive": "1",
+                })
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                self.assertTrue(rclone.copy_started.wait(timeout=5.0))
+                # Queue a second single-file op for NewDir/nested.txt while worker is busy.
+                st2, payload2 = _post_form(server.base_url, "/sync", {
+                    "path": "NewDir/nested.txt", "path_schema": "2", "kind": "file",
+                    "source_backend": "dropbox", "dest_backend": "gdrive", "enable_write_gdrive": "1",
+                })
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                # Delete source NewDir/nested.txt before worker picks it up!
+                rclone.remotes["dropbox:"].pop("NewDir/nested.txt", None)
+                rclone.copy_gate.set()
+
+                res1 = _wait_sync_done(server, payload["id"])
+                res2 = _wait_sync_done(server, payload2["id"])
+                self.assertEqual(res1["status"], "complete")
+                self.assertEqual(res2["status"], "error")
+                # ZERO mkdir calls for gdrive:NewDir!
+                self.assertFalse(any(c["cmd"] == "mkdir" and c["target"] == "gdrive:NewDir" for c in rclone.calls))
+                self.assertFalse(rclone.has_dir("gdrive:NewDir"))
+
+                # 2. dir_copy throttle retry: if a file appears at destination before retry,
+                # retry guard rejects BEFORE calling mkdir and preserves the file bytes!
+                rclone.copy_started = None
+                rclone.copy_gate = None
+                rclone.remotes["dropbox:"]["DirRace"] = {"type": "dir"}
+                rclone.write_errors["gdrive:"] = ["userRateLimitExceeded: rate limit"]
+                def _turn_into_file(op_kind: str, target: str, _err: str) -> None:
+                    if op_kind == "mkdir" and target == "gdrive:DirRace":
+                        rclone.set_file("gdrive:DirRace", b"external-file-bytes")
+                rclone.on_write_error = _turn_into_file
+
+                pf = {
+                    "path": "", "path_schema": "2", "action": "copy_all", "recursive": "0",
+                    "source_backend": "dropbox", "dest_backend": "gdrive", "enable_write_gdrive": "1",
+                }
+                stp, psp = _post_form(server.base_url, "/sync-batch-plan", pf)
+                self.assertEqual(stp, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server, psp["id"])
+                self.assertEqual(pres["status"], "complete")
+                stb, rsb = _post_form(server.base_url, "/sync-batch", {**pf, "plan_token": pres["plan_token"]})
+                self.assertEqual(stb, HTTPStatus.ACCEPTED)
+                bres = _wait_sync_done(server, rsb["id"])
+                self.assertEqual(bres["status"], "complete")
+                self.assertTrue(bres["errors"])
+                self.assertEqual(rclone.get_file("gdrive:DirRace"), b"external-file-bytes")
+                # Only 1 mkdir attempted (attempt 2 blocked by guard before mkdir).
+                mkdir_calls = [c for c in rclone.calls if c["cmd"] == "mkdir" and c["target"] == "gdrive:DirRace"]
+                self.assertEqual(len(mkdir_calls), 1)
+
+    def test_complete_sibling_reservation_prevents_translated_name_stealing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone = StatefulMultiRemoteRclone({
+                "dropbox:": {
+                    "track?.mp3": {"type": "file", "content": b"ascii-question-bytes"},
+                    "track\uff1f.mp3": {"type": "file", "content": b"fullwidth-question-bytes"},
+                    "Dir\uff1f": {"type": "dir"},
+                    "Dir\uff1f/note.txt": {"type": "file", "content": b"fullwidth-dir-note"},
+                    "Dir?": {"type": "dir"},
+                    "Dir?/note.txt": {"type": "file", "content": b"ascii-dir-note"},
+                },
+                "gdrive:": {},
+            })
+            local_root, _, server = self._make_three_backend_server(tmpdir, rclone)
+            # Local has exact fullwidth sibling track？.mp3 and Dir？/note.txt
+            (local_root / "track\uff1f.mp3").write_bytes(b"exact-local-fullwidth")
+            (local_root / "Dir\uff1f").mkdir()
+            (local_root / "Dir\uff1f" / "note.txt").write_bytes(b"exact-local-nested")
+
+            with server:
+                # Syncing remote track?.mp3 -> local MUST NOT steal local track？.mp3!
+                st, _ = _post_form(server.base_url, "/sync", {
+                    "path": "track?.mp3", "path_schema": "2", "kind": "file",
+                    "source_backend": "dropbox", "dest_backend": "local", "enable_write_local": "1",
+                })
+                self.assertIn(st, {HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT})
+                self.assertEqual((local_root / "track\uff1f.mp3").read_bytes(), b"exact-local-fullwidth")
+
+                # Syncing remote Dir?/note.txt -> local MUST NOT steal local Dir？/note.txt!
+                st_nested, _ = _post_form(server.base_url, "/sync", {
+                    "path": "Dir?/note.txt", "path_schema": "2", "kind": "file",
+                    "source_backend": "dropbox", "dest_backend": "local", "enable_write_local": "1",
+                })
+                self.assertIn(st_nested, {HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT})
+                self.assertEqual((local_root / "Dir\uff1f" / "note.txt").read_bytes(), b"exact-local-nested")
+
+    def test_adapter_capability_flags_applied_to_live_listing_and_transfer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone = StatefulMultiRemoteRclone({
+                "dropbox:": {
+                    "item.txt": {"type": "file", "content": b"hello"},
+                    "EmptyFolder": {"type": "dir"},
+                },
+                "gdrive:": {},
+            })
+            config = {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "dropbox": {"Type": "rclone", "Label": "Dropbox", "Root": "dropbox:"},
+                    "gdrive": {
+                        "Type": "rclone",
+                        "Label": "GDrive",
+                        "Root": "gdrive:",
+                        "Capabilities": {
+                            "SkipNativeDocs": True,
+                            "SkipShortcuts": True,
+                            "Encoding": "Slash,Del,Ctl",
+                            "SupportsEmptyDirs": False,
+                        },
+                    },
+                },
+            }
+            registry = build_backend_registry_from_config(config, rclone=rclone)
+            app = DropboxBrowser(rclone, "dropbox:", None, backend_registry=registry)  # type: ignore[arg-type]
+            sync_jobs = SyncJobManager(app, workers=1)
+            app.sync_jobs = sync_jobs
+            with TestServer(app) as server:
+                pf = {
+                    "path": "", "path_schema": "2", "action": "copy_all", "recursive": "1",
+                    "source_backend": "dropbox", "dest_backend": "gdrive", "enable_write_gdrive": "1",
+                }
+                st, ps = _post_form(server.base_url, "/sync-batch-plan", pf)
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server, ps["id"])
+                self.assertEqual(pres["status"], "complete")
+                # SupportsEmptyDirs=False -> EmptyFolder dir_copy is NOT planned!
+                self.assertEqual(pres["plan"]["dir_count"], 0)
+                self.assertEqual(pres["plan"]["create_count"], 1)
+
+                st2, rs = _post_form(server.base_url, "/sync-batch", {**pf, "plan_token": pres["plan_token"]})
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                bres = _wait_sync_done(server, rs["id"])
+                self.assertEqual(bres["status"], "complete")
+                self.assertEqual(rclone.get_file("gdrive:item.txt"), b"hello")
+                # Verify gdrive lsjson & copyto received configured capability/encoding flags!
+                gd_ls = [c for c in rclone.calls if c["cmd"] == "lsjson" and c["target"].startswith("gdrive:")]
+                self.assertTrue(gd_ls)
+                self.assertIn("--drive-skip-gdocs", gd_ls[0]["extra_args"])
+                self.assertIn("--drive-skip-shortcuts", gd_ls[0]["extra_args"])
+                self.assertIn("--drive-encoding", gd_ls[0]["extra_args"])
+                gd_copy = [c for c in rclone.calls if c["cmd"] == "copyto" and c["destination"] == "gdrive:item.txt"]
+                self.assertEqual(len(gd_copy), 1)
+                self.assertIn("--drive-skip-gdocs", gd_copy[0]["extra_args"])
+                self.assertIn("--drive-encoding", gd_copy[0]["extra_args"])
 
     def test_throttle_marker_classification(self) -> None:
         self.assertTrue(is_retryable_provider_throttle_error(BrowserError(HTTPStatus.BAD_GATEWAY, "userRateLimitExceeded")))

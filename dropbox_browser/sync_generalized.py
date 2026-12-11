@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from http import HTTPStatus
+import inspect
 import os
 from pathlib import Path
 import shutil
+import stat as _stat
 import tempfile
 import threading
 import time
@@ -22,7 +24,6 @@ from .paths import (
     AmbiguousPathError,
     MissingPathError,
     UnsupportedPathError,
-    canonical_basename,
     canonical_path,
     child_canonical_path,
     logical_segments,
@@ -30,7 +31,18 @@ from .paths import (
     remote_target,
     safe_join_local,
 )
-import stat as _stat
+from .rclone import RcloneCancelToken, is_directory_not_found_message
+from .windows_names import (
+    decode_rclone_literal_escapes,
+    match_sibling_names,
+)
+
+GENERALIZED_PLAN_TTL_SECONDS = 15 * 60
+MAX_STORED_GENERALIZED_PLANS = 256
+_GOOGLE_NATIVE_DOC_PREFIX = "application/vnd.google-apps."
+_GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
+_GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+_BUILTIN_ENCODING_LABELS = {"default", "native", "dropbox", "drive"}
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -53,22 +65,82 @@ def _is_reparse_or_symlink(path: Path) -> bool:
         except OSError:
             pass
     return False
-from .rclone import RcloneCancelToken, is_directory_not_found_message
-from .windows_names import (
-    decode_rclone_literal_escapes,
-    match_sibling_names,
-)
 
-GENERALIZED_PLAN_TTL_SECONDS = 15 * 60
-MAX_STORED_GENERALIZED_PLANS = 256
-_GOOGLE_NATIVE_DOC_PREFIX = "application/vnd.google-apps."
-_GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
-_GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+
+def _local_stat_identity(path: Path) -> tuple[int, int, int, int]:
+    """Capture ``(st_dev, st_ino, st_size, st_mtime_ns)`` for drift detection."""
+    st = os.lstat(path)
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _normalize_stat_tuple(raw: Any) -> tuple[int, int, int, int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            return (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def rclone_flags_for_adapter(adapter: BaseBackendAdapter) -> tuple[str, ...]:
+    """Build rclone CLI flags honoring configured backend capabilities/encoding."""
+    if not isinstance(adapter, RcloneBackendAdapter):
+        return ()
+    caps = adapter.capabilities
+    flags: list[str] = []
+    if caps.skip_native_docs:
+        flags.append("--drive-skip-gdocs")
+    if caps.skip_shortcuts:
+        flags.append("--drive-skip-shortcuts")
+    enc = (caps.encoding or "").strip()
+    if enc and enc.casefold() not in _BUILTIN_ENCODING_LABELS:
+        remote_prefix = adapter.root.split(":", 1)[0].casefold()
+        if adapter.backend_id == "dropbox" or remote_prefix == "dropbox":
+            flags.extend(["--dropbox-encoding", enc])
+        elif adapter.backend_id in {"gdrive", "drive"} or remote_prefix in {"gdrive", "drive"}:
+            flags.extend(["--drive-encoding", enc])
+    return tuple(flags)
+
+
+def _merge_rclone_flags(*adapters: BaseBackendAdapter) -> tuple[str, ...]:
+    """Combine rclone flags from one or more adapters without duplicating bare flags."""
+    merged: list[str] = []
+    seen_flags: set[str] = set()
+    for adapter in adapters:
+        flags = rclone_flags_for_adapter(adapter)
+        idx = 0
+        while idx < len(flags):
+            flag = flags[idx]
+            if flag.endswith("-encoding") and idx + 1 < len(flags):
+                pair_key = f"{flag}={flags[idx + 1]}"
+                if pair_key not in seen_flags:
+                    seen_flags.add(pair_key)
+                    merged.extend([flag, flags[idx + 1]])
+                idx += 2
+                continue
+            if flag not in seen_flags:
+                seen_flags.add(flag)
+                merged.append(flag)
+            idx += 1
+    return tuple(merged)
+
+
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.name == name or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
 
 @dataclass(frozen=True)
 class BackendEntry:
-    """Normalized live entry on one backend directory."""
+    """Normalized live entry on one backend directory with drift-detection identity."""
 
     canonical_name: str
     raw_name: str
@@ -78,6 +150,9 @@ class BackendEntry:
     duplicate: bool = False
     unsupported: bool = False
     unsupported_reason: str = ""
+    mtime: str = ""
+    provider_id: str = ""
+    local_stat: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +171,12 @@ class GeneralizedSyncOp:
     overwrite: bool = False
     source_status: str = ""
     dest_parent_exists: bool = True
+    source_mtime: str = ""
+    source_provider_id: str = ""
+    source_local_stat: tuple[int, int, int, int] | None = None
+    dest_mtime: str = ""
+    dest_provider_id: str = ""
+    dest_local_stat: tuple[int, int, int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         item: dict[str, Any] = {
@@ -116,6 +197,18 @@ class GeneralizedSyncOp:
             item["dest_size"] = self.dest_size
         if self.source_status:
             item["source_status"] = self.source_status
+        if self.source_mtime:
+            item["source_mtime"] = self.source_mtime
+        if self.source_provider_id:
+            item["source_provider_id"] = self.source_provider_id
+        if self.source_local_stat is not None:
+            item["source_local_stat"] = list(self.source_local_stat)
+        if self.dest_mtime:
+            item["dest_mtime"] = self.dest_mtime
+        if self.dest_provider_id:
+            item["dest_provider_id"] = self.dest_provider_id
+        if self.dest_local_stat is not None:
+            item["dest_local_stat"] = list(self.dest_local_stat)
         return item
 
 
@@ -318,6 +411,44 @@ def _verify_local_target(adapter: LocalBackendAdapter, candidate: Path, rel_path
     return confined
 
 
+def _assert_entry_identity_matches(
+    entry: BackendEntry,
+    *,
+    role: str,
+    rel_path: str,
+    backend_label: str,
+    expected_size: int | None,
+    expected_provider_id: str,
+    expected_mtime: str,
+    expected_local_stat: tuple[int, int, int, int] | None,
+) -> None:
+    """Verify live entry metadata/identity matches the planned snapshot (drift detection)."""
+    if expected_size is not None and entry.size != int(expected_size):
+        raise BrowserError(
+            HTTPStatus.CONFLICT,
+            f"{role} file size changed since planning for {rel_path!r} on {backend_label}. "
+            "Please replan and confirm again.",
+        )
+    if expected_provider_id and entry.provider_id != expected_provider_id:
+        raise BrowserError(
+            HTTPStatus.CONFLICT,
+            f"{role} provider object identity changed since planning for {rel_path!r} on {backend_label}. "
+            "Please replan and confirm again.",
+        )
+    if expected_mtime and entry.mtime != expected_mtime:
+        raise BrowserError(
+            HTTPStatus.CONFLICT,
+            f"{role} modification time changed since planning for {rel_path!r} on {backend_label}. "
+            "Please replan and confirm again.",
+        )
+    if expected_local_stat is not None and entry.local_stat != expected_local_stat:
+        raise BrowserError(
+            HTTPStatus.CONFLICT,
+            f"{role} local file identity changed since planning for {rel_path!r} on {backend_label}. "
+            "Please replan and confirm again.",
+        )
+
+
 class GeneralizedSyncEngine:
     """Any-to-any explicit multi-target sync planner, revalidator, and executor."""
 
@@ -327,7 +458,7 @@ class GeneralizedSyncEngine:
         self._plans: dict[str, StoredGeneralizedPlan] = {}
 
     # ------------------------------------------------------------------
-    # Backend validation & gate checks
+    # Backend validation
     # ------------------------------------------------------------------
 
     def validate_endpoints(
@@ -395,8 +526,15 @@ class GeneralizedSyncEngine:
         if cached is not None:
             return cached
         target = remote_target(adapter.root, rel_dir)
+        extra_args = rclone_flags_for_adapter(adapter)
+        lsjson_fn = self.app.rclone.lsjson
+        kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(lsjson_fn, "bypass_singleflight"):
+            kwargs["bypass_singleflight"] = True
+        if extra_args and _accepts_kwarg(lsjson_fn, "extra_args"):
+            kwargs["extra_args"] = extra_args
         try:
-            items = self.app.rclone.lsjson(target, bypass_singleflight=True)
+            items = lsjson_fn(target, **kwargs)
         except BrowserError as exc:
             if allow_missing and is_directory_not_found_message(exc.message):
                 result: tuple[dict[str, BackendEntry], bool] = ({}, False)
@@ -423,6 +561,8 @@ class GeneralizedSyncEngine:
             size_val: int | None = None
             if not is_dir and not unsupported:
                 size_val = int(raw.get("Size"))
+            mtime_val = str(raw.get("ModTime") or "")
+            provider_id_val = str(raw.get("ID") or "")
             entries[name] = BackendEntry(
                 canonical_name=name,
                 raw_name=name,
@@ -432,6 +572,8 @@ class GeneralizedSyncEngine:
                 duplicate=dup,
                 unsupported=unsupported,
                 unsupported_reason=reason,
+                mtime=mtime_val,
+                provider_id=provider_id_val,
             )
         result = (entries, True)
         cache[key] = result
@@ -473,17 +615,62 @@ class GeneralizedSyncEngine:
                 )
                 continue
             is_dir = child.is_dir()
-            size_val = None if is_dir else child.stat().st_size
+            stat_id = None if is_dir else _local_stat_identity(child)
+            size_val = None if is_dir else (stat_id[2] if stat_id is not None else child.stat().st_size)
             entries[child.name] = BackendEntry(
                 canonical_name=decoded,
                 raw_name=child.name,
                 is_dir=is_dir,
                 size=size_val,
                 physical_path=child,
+                local_stat=stat_id,
             )
         result = (entries, True)
         cache[key] = result
         return result
+
+    def _source_sibling_names_at(
+        self,
+        source_adapter: BaseBackendAdapter | None,
+        parent_rel: str,
+        *,
+        fallback_seg: str,
+        remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
+        local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
+    ) -> list[str]:
+        """Return the complete list of canonical sibling names on ``source_adapter`` at ``parent_rel``."""
+        if source_adapter is None:
+            return [fallback_seg]
+        if isinstance(source_adapter, RcloneBackendAdapter):
+            entries, exists = self._list_remote_dir_live(
+                source_adapter,
+                parent_rel,
+                cache=remote_cache,
+                allow_missing=True,
+            )
+            if not exists:
+                return [fallback_seg]
+            names = [e.canonical_name for e in entries.values()]
+            if fallback_seg not in names:
+                names.append(fallback_seg)
+            return names
+        assert isinstance(source_adapter, LocalBackendAdapter)
+        _, _, parent_local = self._resolve_source_entry(
+            source_adapter,
+            parent_rel,
+            expect_dir=True,
+            remote_cache=remote_cache,
+            local_cache=local_cache,
+        )
+        if parent_local is None:
+            return [fallback_seg]
+        entries, exists = self._list_local_dir_live(source_adapter, parent_local, cache=local_cache)
+        if not exists:
+            return [fallback_seg]
+        names = [e.canonical_name for e in entries.values()]
+        if fallback_seg not in names:
+            names.append(fallback_seg)
+        return names
 
     def _resolve_source_entry(
         self,
@@ -521,7 +708,11 @@ class GeneralizedSyncEngine:
                 if matched_entry.unsupported:
                     raise UnsupportedPathError(matched_entry.unsupported_reason or f"Unsupported source {rel_path!r}.")
                 assert matched_entry.physical_path is not None
-                _verify_local_target(adapter, matched_entry.physical_path, child_canonical_path(canonical_path(resolved_segments), matched_entry.canonical_name))
+                _verify_local_target(
+                    adapter,
+                    matched_entry.physical_path,
+                    child_canonical_path(canonical_path(resolved_segments), matched_entry.canonical_name),
+                )
                 is_leaf = idx == len(segments) - 1
                 if not is_leaf and not matched_entry.is_dir:
                     raise AmbiguousPathError(f"Source parent {seg!r} is a file on {adapter.label}.")
@@ -534,7 +725,6 @@ class GeneralizedSyncEngine:
 
         assert isinstance(adapter, RcloneBackendAdapter)
         if not segments:
-            # Verify root is reachable live.
             self._list_remote_dir_live(adapter, "", cache=remote_cache, allow_missing=True)
             return "", None, None
         parent_rel = ""
@@ -542,7 +732,12 @@ class GeneralizedSyncEngine:
         for idx, seg in enumerate(segments):
             if is_ignored_name(seg):
                 raise MissingPathError(f"Source path {rel_path!r} not found.")
-            entries, exists = self._list_remote_dir_live(adapter, parent_rel, cache=remote_cache, allow_missing=False if parent_rel else True)
+            entries, exists = self._list_remote_dir_live(
+                adapter,
+                parent_rel,
+                cache=remote_cache,
+                allow_missing=False if parent_rel else True,
+            )
             if not exists:
                 raise MissingPathError(f"Source path {rel_path!r} not found on {adapter.label}.")
             matched_entry = self._match_remote_segment(adapter, seg, entries)
@@ -568,6 +763,12 @@ class GeneralizedSyncEngine:
         if seg in entries:
             return entries[seg]
         decoded = decode_rclone_literal_escapes(seg)
+        # Check exact canonical match across entries before falling back to compatibility matcher.
+        canonical_matches = [e for e in entries.values() if e.canonical_name == decoded]
+        if len(canonical_matches) > 1:
+            raise AmbiguousPathError(f"Local sibling canonical name match is ambiguous for {seg!r}.")
+        if len(canonical_matches) == 1:
+            return canonical_matches[0]
         locals_map = {name: entry.physical_path for name, entry in entries.items() if entry.physical_path is not None}
         pairing = match_sibling_names([decoded], locals_map)
         if pairing.ambiguous:
@@ -602,16 +803,19 @@ class GeneralizedSyncEngine:
         is_dir: bool,
         remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
         local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
-    ) -> tuple[str, BackendEntry | None, bool]:
-        """Resolve destination target for ``rel_path`` live.
+        source_adapter: BaseBackendAdapter | None = None,
+    ) -> tuple[str, BackendEntry | None, bool, tuple[str, ...]]:
+        """Resolve destination target for ``rel_path`` live using complete sibling reservation.
 
-        Returns ``(dest_target_str, existing_entry_or_None, dest_parent_exists)``.
+        Returns ``(dest_target_str, existing_entry_or_None, dest_parent_exists, missing_dir_prefixes)``.
         Raises ``AmbiguousPathError`` on type conflicts/duplicates/collisions and
         ``UnsupportedPathError`` if the path cannot be safely represented.
         """
         segments = logical_segments(rel_path)
         if not segments:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Destination path cannot be empty.")
+
+        missing_prefixes: list[str] = []
 
         if isinstance(dest_adapter, LocalBackendAdapter):
             if not dest_adapter.root_path.is_dir():
@@ -625,15 +829,19 @@ class GeneralizedSyncEngine:
                 )
             current_dir: Path | None = dest_adapter.root_path
             built_parts: list[str] = []
+            parent_rel = ""
             parent_exists = True
             for idx, seg in enumerate(segments):
                 is_leaf = idx == len(segments) - 1
+                cur_rel = child_canonical_path(parent_rel, seg)
                 if current_dir is None:
                     built_parts.append(seg)
-                    # Validate representability via safe_join_local
                     safe_join_local(dest_adapter.root_path, canonical_path(built_parts))
+                    if not is_leaf or is_dir:
+                        missing_prefixes.append(cur_rel)
                     if is_leaf:
-                        return str(dest_adapter.root_path.joinpath(*built_parts)), None, False
+                        return str(dest_adapter.root_path.joinpath(*built_parts)), None, False, tuple(missing_prefixes)
+                    parent_rel = cur_rel
                     continue
 
                 entries, exists = self._list_local_dir_live(dest_adapter, current_dir, cache=local_cache)
@@ -642,17 +850,31 @@ class GeneralizedSyncEngine:
                     current_dir = None
                     built_parts.append(seg)
                     safe_join_local(dest_adapter.root_path, canonical_path(built_parts))
+                    if not is_leaf or is_dir:
+                        missing_prefixes.append(cur_rel)
                     if is_leaf:
-                        return str(dest_adapter.root_path.joinpath(*built_parts)), None, False
+                        return str(dest_adapter.root_path.joinpath(*built_parts)), None, False, tuple(missing_prefixes)
+                    parent_rel = cur_rel
                     continue
 
+                # Complete sibling reservation: pass ALL source siblings at parent_rel so
+                # translated names (e.g. track?.mp3) cannot steal an exact sibling (track？.mp3).
+                all_source_siblings = self._source_sibling_names_at(
+                    source_adapter,
+                    parent_rel,
+                    fallback_seg=seg,
+                    remote_cache=remote_cache,
+                    local_cache=local_cache,
+                )
                 locals_map = {name: entry.physical_path for name, entry in entries.items() if entry.physical_path is not None}
-                pairing = match_sibling_names([seg], locals_map)
-                if pairing.ambiguous:
+                pairing = match_sibling_names(all_source_siblings, locals_map)
+                ambiguous_remote = {name for conflict in pairing.ambiguous for name in conflict.remote_names}
+                if seg in ambiguous_remote:
                     raise AmbiguousPathError(
                         f"Destination sibling name match is ambiguous for {rel_path!r} on {dest_adapter.label}."
                     )
-                matched_name = pairing.matched_names().get(seg)
+                matches = pairing.matched_names()
+                matched_name = matches.get(seg)
                 if matched_name is not None:
                     entry = entries[matched_name]
                     if entry.unsupported:
@@ -673,10 +895,18 @@ class GeneralizedSyncEngine:
                             raise AmbiguousPathError(
                                 f"File and folder type conflict for {rel_path!r} on {dest_adapter.label}."
                             )
-                        return str(entry.physical_path), entry, True
+                        return str(entry.physical_path), entry, True, tuple(missing_prefixes)
                 else:
-                    # Check case/compare-key collision against any existing sibling.
+                    # Reject if seg collides by compare-key with any unmatched source sibling
+                    # OR any existing local sibling (paired or unpaired!).
                     seg_key = filename_compare_key(seg)
+                    unmatched_key_count = sum(
+                        1 for name in pairing.unmatched_remote if filename_compare_key(name) == seg_key
+                    )
+                    if unmatched_key_count > 1:
+                        raise AmbiguousPathError(
+                            f"Multiple unmatched source siblings collide on local destination {dest_adapter.label} for {rel_path!r}."
+                        )
                     if any(filename_compare_key(existing_name) == seg_key for existing_name in entries):
                         raise AmbiguousPathError(
                             f"Destination sibling collision for {rel_path!r} on {dest_adapter.label}."
@@ -701,11 +931,14 @@ class GeneralizedSyncEngine:
                         raise AmbiguousPathError(
                             f"Local destination {rel_path!r} resolves outside its bound location."
                         )
+                    if not is_leaf or is_dir:
+                        missing_prefixes.append(cur_rel)
                     if not is_leaf:
                         parent_exists = False
                         current_dir = None
                     else:
-                        return str(candidate), None, parent_exists
+                        return str(candidate), None, parent_exists, tuple(missing_prefixes)
+                parent_rel = cur_rel
             raise BrowserError(HTTPStatus.INTERNAL_SERVER_ERROR, "Unreachable local destination state.")
 
         assert isinstance(dest_adapter, RcloneBackendAdapter)
@@ -715,8 +948,10 @@ class GeneralizedSyncEngine:
             is_leaf = idx == len(segments) - 1
             if not parent_exists:
                 parent_rel = child_canonical_path(parent_rel, seg)
+                if not is_leaf or is_dir:
+                    missing_prefixes.append(parent_rel)
                 if is_leaf:
-                    return remote_target(dest_adapter.root, parent_rel), None, False
+                    return remote_target(dest_adapter.root, parent_rel), None, False, tuple(missing_prefixes)
                 continue
             entries, exists = self._list_remote_dir_live(
                 dest_adapter,
@@ -727,8 +962,10 @@ class GeneralizedSyncEngine:
             if not exists:
                 parent_exists = False
                 parent_rel = child_canonical_path(parent_rel, seg)
+                if not is_leaf or is_dir:
+                    missing_prefixes.append(parent_rel)
                 if is_leaf:
-                    return remote_target(dest_adapter.root, parent_rel), None, False
+                    return remote_target(dest_adapter.root, parent_rel), None, False, tuple(missing_prefixes)
                 continue
             matched = self._match_remote_segment(dest_adapter, seg, entries)
             if matched is not None:
@@ -751,13 +988,15 @@ class GeneralizedSyncEngine:
                         raise AmbiguousPathError(
                             f"File and folder type conflict for {rel_path!r} on {dest_adapter.label}."
                         )
-                    return remote_target(dest_adapter.root, parent_rel), matched, True
+                    return remote_target(dest_adapter.root, parent_rel), matched, True, tuple(missing_prefixes)
             else:
                 parent_rel = child_canonical_path(parent_rel, seg)
+                if not is_leaf or is_dir:
+                    missing_prefixes.append(parent_rel)
                 if not is_leaf:
                     parent_exists = False
                 else:
-                    return remote_target(dest_adapter.root, parent_rel), None, True
+                    return remote_target(dest_adapter.root, parent_rel), None, True, tuple(missing_prefixes)
         raise BrowserError(HTTPStatus.INTERNAL_SERVER_ERROR, "Unreachable remote destination state.")
 
     # ------------------------------------------------------------------
@@ -792,12 +1031,13 @@ class GeneralizedSyncEngine:
         operations: list[GeneralizedSyncOp] = []
         skipped_matches = 0
         for dest_adapter in dest_adapters:
-            dest_target, dest_entry, dest_parent_exists = self._resolve_dest_binding(
+            dest_target, dest_entry, dest_parent_exists, _ = self._resolve_dest_binding(
                 dest_adapter,
                 resolved_rel,
                 is_dir=False,
                 remote_cache=remote_cache,
                 local_cache=local_cache,
+                source_adapter=source_adapter,
             )
             if dest_entry is not None:
                 if dest_entry.size == src_entry.size:
@@ -817,6 +1057,12 @@ class GeneralizedSyncEngine:
                         overwrite=True,
                         source_status="differs_on_dest",
                         dest_parent_exists=dest_parent_exists,
+                        source_mtime=src_entry.mtime,
+                        source_provider_id=src_entry.provider_id,
+                        source_local_stat=src_entry.local_stat,
+                        dest_mtime=dest_entry.mtime,
+                        dest_provider_id=dest_entry.provider_id,
+                        dest_local_stat=dest_entry.local_stat,
                     )
                 )
             else:
@@ -834,6 +1080,9 @@ class GeneralizedSyncEngine:
                         overwrite=False,
                         source_status="missing_on_dest",
                         dest_parent_exists=dest_parent_exists,
+                        source_mtime=src_entry.mtime,
+                        source_provider_id=src_entry.provider_id,
+                        source_local_stat=src_entry.local_stat,
                     )
                 )
         return GeneralizedSyncPlanSnapshot(
@@ -880,7 +1129,19 @@ class GeneralizedSyncEngine:
         any_case_insensitive_dest = any(not _dest_is_case_sensitive(d) for d in dest_adapters)
         dir_ops: list[GeneralizedSyncOp] = []
         file_ops: list[GeneralizedSyncOp] = []
+        bound_dest_targets: dict[tuple[str, str], str] = {}
         skipped_matches = 0
+
+        def _claim_dest_target(dest_adapter: BaseBackendAdapter, dest_target: str, child_rel: str) -> None:
+            norm = dest_target if _dest_is_case_sensitive(dest_adapter) else dest_target.casefold()
+            claim_key = (dest_adapter.backend_id, norm)
+            prev = bound_dest_targets.get(claim_key)
+            if prev is not None and prev != child_rel:
+                raise AmbiguousPathError(
+                    f"Multiple distinct source paths ({prev!r} and {child_rel!r}) bind to the same "
+                    f"destination target on {dest_adapter.label}."
+                )
+            bound_dest_targets[claim_key] = child_rel
 
         def _walk(cur_rel: str, cur_local: Path | None) -> None:
             nonlocal skipped_matches
@@ -923,15 +1184,17 @@ class GeneralizedSyncEngine:
                         raise AmbiguousPathError(
                             f"Source folder {cur_rel or '/'} has sibling names colliding on destination {dest_adapter.label}: {entry.canonical_name!r}."
                         )
-                    dest_target, dest_entry, dest_parent_exists = self._resolve_dest_binding(
+                    dest_target, dest_entry, dest_parent_exists, _ = self._resolve_dest_binding(
                         dest_adapter,
                         child_rel,
                         is_dir=entry.is_dir,
                         remote_cache=remote_cache,
                         local_cache=local_cache,
+                        source_adapter=source_adapter,
                     )
+                    _claim_dest_target(dest_adapter, dest_target, child_rel)
                     if entry.is_dir:
-                        if dest_entry is None:
+                        if dest_entry is None and dest_adapter.capabilities.supports_empty_dirs:
                             dir_ops.append(
                                 GeneralizedSyncOp(
                                     kind="dir_copy",
@@ -968,6 +1231,12 @@ class GeneralizedSyncEngine:
                                     overwrite=True,
                                     source_status="differs_on_dest",
                                     dest_parent_exists=dest_parent_exists,
+                                    source_mtime=entry.mtime,
+                                    source_provider_id=entry.provider_id,
+                                    source_local_stat=entry.local_stat,
+                                    dest_mtime=dest_entry.mtime,
+                                    dest_provider_id=dest_entry.provider_id,
+                                    dest_local_stat=dest_entry.local_stat,
                                 )
                             )
                         else:
@@ -985,13 +1254,15 @@ class GeneralizedSyncEngine:
                                     overwrite=False,
                                     source_status="missing_on_dest",
                                     dest_parent_exists=dest_parent_exists,
+                                    source_mtime=entry.mtime,
+                                    source_provider_id=entry.provider_id,
+                                    source_local_stat=entry.local_stat,
                                 )
                             )
                 if entry.is_dir and recursive:
                     _walk(child_rel, entry.physical_path)
 
         _walk(root_rel, root_local)
-        # Order directories shallowest-first per destination so parents precede children.
         dir_ops.sort(key=lambda op: (op.path.count("/"), op.path.casefold(), op.dest_backend_id))
         file_ops.sort(key=lambda op: (op.path.casefold(), op.dest_backend_id))
         return GeneralizedSyncPlanSnapshot(
@@ -1064,7 +1335,6 @@ class GeneralizedSyncEngine:
                 HTTPStatus.BAD_REQUEST,
                 "Sync plan does not match the confirmed request. Please replan and confirm again.",
             )
-        # Verify backend roots & fingerprints did not change since planning.
         source_adapter, dest_adapters = self.validate_endpoints(source_backend_id, dest_backend_ids)
         if (
             source_adapter.root != snap.source_root
@@ -1094,6 +1364,7 @@ class GeneralizedSyncEngine:
         dest_by_id = {d.backend_id: d for d in dest_adapters}
         remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
         local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+        bound_dest_targets: dict[tuple[str, str], str] = {}
 
         operations: list[tuple[str, dict[str, Any]]] = []
         for op in snapshot.operations:
@@ -1121,20 +1392,27 @@ class GeneralizedSyncEngine:
                     HTTPStatus.CONFLICT,
                     f"Source target changed since planning for {op.path!r}. Please replan and confirm again.",
                 )
-            if not is_dir and (op.source_size is None or src_entry.size != op.source_size):
-                raise BrowserError(
-                    HTTPStatus.CONFLICT,
-                    f"Source file changed since planning for {op.path!r}. Please replan and confirm again.",
+            if not is_dir:
+                _assert_entry_identity_matches(
+                    src_entry,
+                    role="Source",
+                    rel_path=op.path,
+                    backend_label=source_adapter.label,
+                    expected_size=op.source_size,
+                    expected_provider_id=op.source_provider_id,
+                    expected_mtime=op.source_mtime,
+                    expected_local_stat=op.source_local_stat,
                 )
 
-            # 2. Revalidate destination live.
+            # 2. Revalidate destination live with complete sibling reservation.
             dest_adapter = dest_by_id[op.dest_backend_id]
-            dest_target, dest_entry, _ = self._resolve_dest_binding(
+            dest_target, dest_entry, _, _ = self._resolve_dest_binding(
                 dest_adapter,
                 op.path,
                 is_dir=is_dir,
                 remote_cache=remote_cache,
                 local_cache=local_cache,
+                source_adapter=source_adapter,
             )
             if dest_target != op.dest_target:
                 raise BrowserError(
@@ -1142,6 +1420,15 @@ class GeneralizedSyncEngine:
                     f"Destination binding changed since planning for {op.path!r} on {dest_adapter.label}. "
                     "Please replan and confirm again.",
                 )
+            norm = dest_target if _dest_is_case_sensitive(dest_adapter) else dest_target.casefold()
+            claim_key = (dest_adapter.backend_id, norm)
+            prev = bound_dest_targets.get(claim_key)
+            if prev is not None and prev != op.path:
+                raise AmbiguousPathError(
+                    f"Multiple operations ({prev!r} and {op.path!r}) bind the same destination target on {dest_adapter.label}."
+                )
+            bound_dest_targets[claim_key] = op.path
+
             if op.dest_exists is False:
                 if dest_entry is not None:
                     raise BrowserError(
@@ -1156,18 +1443,88 @@ class GeneralizedSyncEngine:
                         f"Destination disappeared since planning for {op.path!r} on {dest_adapter.label}. "
                         "Please replan and confirm again.",
                     )
-                if not is_dir and (op.dest_size is None or dest_entry.size != op.dest_size):
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Destination file changed since planning for {op.path!r} on {dest_adapter.label}. "
-                        "Please replan and confirm again.",
+                if not is_dir:
+                    _assert_entry_identity_matches(
+                        dest_entry,
+                        role="Destination",
+                        rel_path=op.path,
+                        backend_label=dest_adapter.label,
+                        expected_size=op.dest_size,
+                        expected_provider_id=op.dest_provider_id,
+                        expected_mtime=op.dest_mtime,
+                        expected_local_stat=op.dest_local_stat,
                     )
             operations.append((op.kind, op.to_dict()))
         return operations
 
     # ------------------------------------------------------------------
-    # Execution-time guards & transfer
+    # Execution-time guards (run on EVERY attempt: attempt 1 and all retries)
     # ------------------------------------------------------------------
+
+    def _guard_dir_operation(
+        self,
+        source_adapter: BaseBackendAdapter,
+        dest_adapter: BaseBackendAdapter,
+        item: dict[str, Any],
+    ) -> tuple[str, tuple[str, ...]]:
+        """Re-verify exact bound source dir and destination dir/ancestors before any mkdir."""
+        rel_path = str(item.get("path") or "")
+        planned_src_target = str(item["source_target"])
+        planned_dst_target = str(item["dest_target"])
+        remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+        local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+
+        resolved_rel, src_entry, src_local = self._resolve_source_entry(
+            source_adapter,
+            rel_path,
+            expect_dir=True,
+            remote_cache=remote_cache,
+            local_cache=local_cache,
+        )
+        if resolved_rel != rel_path or src_entry is None:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Source folder identity changed before execution for {rel_path!r}. Please replan and confirm again.",
+            )
+        live_src_target = (
+            str(src_local)
+            if isinstance(source_adapter, LocalBackendAdapter) and src_local is not None
+            else remote_target(source_adapter.root, resolved_rel)
+        )
+        if live_src_target != planned_src_target:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Source folder target changed before execution for {rel_path!r}. Please replan and confirm again.",
+            )
+
+        live_dst_target, dest_entry, _, missing_prefixes = self._resolve_dest_binding(
+            dest_adapter,
+            rel_path,
+            is_dir=True,
+            remote_cache=remote_cache,
+            local_cache=local_cache,
+            source_adapter=source_adapter,
+        )
+        if live_dst_target != planned_dst_target:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Destination folder binding changed before execution for {rel_path!r} on {dest_adapter.label}. "
+                "Please replan and confirm again.",
+            )
+        if isinstance(dest_adapter, LocalBackendAdapter):
+            dst_path = _verify_local_target(dest_adapter, Path(live_dst_target), rel_path)
+            if _is_reparse_or_symlink(dst_path):
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    f"Local destination {rel_path!r} is a symlink or reparse point. Refusing write.",
+                )
+            if dst_path.exists() and not dst_path.is_dir():
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    f"Local destination {rel_path!r} is a file (type conflict). Refusing write.",
+                )
+        # dest_entry is either None (planned creation) or a validated existing directory (idempotent).
+        return live_dst_target, missing_prefixes
 
     def _guard_file_transfer(
         self,
@@ -1176,52 +1533,116 @@ class GeneralizedSyncEngine:
         item: dict[str, Any],
         *,
         attempt_num: int,
-    ) -> None:
+    ) -> tuple[str, tuple[str, ...]]:
+        """Re-verify exact bound source and destination identity on EVERY attempt.
+
+        Runs on attempt 1 AND every rclone/job retry. Any external replacement,
+        type change, duplicate, ancestor rebinding, or metadata drift fails closed
+        with 409 Conflict requiring replan (we never retry over an unverified
+        destination mutation without proven own-attempt provenance).
+        """
         rel_path = str(item.get("path") or "")
+        planned_src_target = str(item["source_target"])
+        planned_dst_target = str(item["dest_target"])
         expected_source_size = item.get("source_size", item.get("size"))
+        expected_source_mtime = str(item.get("source_mtime") or "")
+        expected_source_pid = str(item.get("source_provider_id") or "")
+        expected_source_stat = _normalize_stat_tuple(item.get("source_local_stat"))
         dest_exists = bool(item.get("dest_exists"))
         expected_dest_size = item.get("dest_size")
+        expected_dest_mtime = str(item.get("dest_mtime") or "")
+        expected_dest_pid = str(item.get("dest_provider_id") or "")
+        expected_dest_stat = _normalize_stat_tuple(item.get("dest_local_stat"))
+
         remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
         local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
 
-        # 1. Source guard on EVERY attempt (attempt 1 and retries).
+        # 1. Live source guard on EVERY attempt.
+        resolved_rel, src_entry, src_local = self._resolve_source_entry(
+            source_adapter,
+            rel_path,
+            expect_dir=False,
+            remote_cache=remote_cache,
+            local_cache=local_cache,
+        )
+        if src_entry is None:
+            raise MissingPathError(f"Source file {rel_path!r} disappeared on {source_adapter.label}.")
+        if resolved_rel != rel_path:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Source identity changed before execution for {rel_path!r} on {source_adapter.label}. "
+                "Please replan and confirm again.",
+            )
+        live_src_target = (
+            str(src_local)
+            if isinstance(source_adapter, LocalBackendAdapter) and src_local is not None
+            else remote_target(source_adapter.root, resolved_rel)
+        )
+        if live_src_target != planned_src_target:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Source target binding changed before execution for {rel_path!r} on {source_adapter.label}. "
+                "Please replan and confirm again.",
+            )
         if isinstance(source_adapter, LocalBackendAdapter):
-            src_path = _verify_local_target(source_adapter, Path(str(item["source_target"])), rel_path)
+            src_path = _verify_local_target(source_adapter, Path(live_src_target), rel_path)
             if _is_reparse_or_symlink(src_path) or not src_path.is_file():
                 raise BrowserError(HTTPStatus.NOT_FOUND, f"Local source file not found: {rel_path!r}.")
-            live_size = src_path.stat().st_size
-            if expected_source_size is not None and live_size != int(expected_source_size):
+        _assert_entry_identity_matches(
+            src_entry,
+            role="Source",
+            rel_path=rel_path,
+            backend_label=source_adapter.label,
+            expected_size=int(expected_source_size) if expected_source_size is not None else None,
+            expected_provider_id=expected_source_pid,
+            expected_mtime=expected_source_mtime,
+            expected_local_stat=expected_source_stat,
+        )
+
+        # 2. Live destination binding & identity guard on EVERY attempt (attempt 1 and retries!).
+        live_dst_target, dest_entry, _, missing_prefixes = self._resolve_dest_binding(
+            dest_adapter,
+            rel_path,
+            is_dir=False,
+            remote_cache=remote_cache,
+            local_cache=local_cache,
+            source_adapter=source_adapter,
+        )
+        if live_dst_target != planned_dst_target:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"Destination binding changed before execution for {rel_path!r} on {dest_adapter.label}. "
+                "Please replan and confirm again.",
+            )
+        if not dest_exists:
+            if dest_entry is not None:
+                stage = "retry" if attempt_num > 1 else "execution"
                 raise BrowserError(
                     HTTPStatus.CONFLICT,
-                    f"Source file changed before execution for {rel_path!r}. Please replan and confirm again.",
+                    f"Destination appeared before {stage} for {rel_path!r} on {dest_adapter.label}. "
+                    "Refusing unapproved overwrite.",
                 )
         else:
-            assert isinstance(source_adapter, RcloneBackendAdapter)
-            resolved_rel, src_entry, _ = self._resolve_source_entry(
-                source_adapter,
-                rel_path,
-                expect_dir=False,
-                remote_cache=remote_cache,
-                local_cache=local_cache,
+            if dest_entry is None:
+                stage = "retry" if attempt_num > 1 else "overwrite"
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    f"Destination disappeared before {stage} for {rel_path!r} on {dest_adapter.label}. "
+                    "Please replan and confirm again.",
+                )
+            _assert_entry_identity_matches(
+                dest_entry,
+                role="Destination",
+                rel_path=rel_path,
+                backend_label=dest_adapter.label,
+                expected_size=int(expected_dest_size) if expected_dest_size is not None else None,
+                expected_provider_id=expected_dest_pid,
+                expected_mtime=expected_dest_mtime,
+                expected_local_stat=expected_dest_stat,
             )
-            if src_entry is None:
-                raise MissingPathError(f"Source file {rel_path!r} disappeared on {source_adapter.label}.")
-            if resolved_rel != rel_path:
-                raise BrowserError(
-                    HTTPStatus.CONFLICT,
-                    f"Source identity changed before execution for {rel_path!r} on {source_adapter.label}. "
-                    "Please replan and confirm again.",
-                )
-            if expected_source_size is not None and src_entry.size != int(expected_source_size):
-                raise BrowserError(
-                    HTTPStatus.CONFLICT,
-                    f"Source file changed before execution for {rel_path!r} on {source_adapter.label}. "
-                    "Please replan and confirm again.",
-                )
 
-        # 2. Destination guard.
         if isinstance(dest_adapter, LocalBackendAdapter):
-            dst_path = _verify_local_target(dest_adapter, Path(str(item["dest_target"])), rel_path)
+            dst_path = _verify_local_target(dest_adapter, Path(live_dst_target), rel_path)
             if _is_reparse_or_symlink(dst_path):
                 raise BrowserError(
                     HTTPStatus.CONFLICT,
@@ -1237,64 +1658,12 @@ class GeneralizedSyncEngine:
                         HTTPStatus.CONFLICT,
                         f"Local destination appeared before execution for {rel_path!r}. Refusing unapproved overwrite.",
                     )
-                if dst_path.parent.is_dir():
-                    entries, _ = self._list_local_dir_live(dest_adapter, dst_path.parent, cache=local_cache)
-                    leaf_key = filename_compare_key(dst_path.name)
-                    if any(filename_compare_key(name) == leaf_key for name in entries):
-                        raise BrowserError(
-                            HTTPStatus.CONFLICT,
-                            f"Local destination sibling appeared before execution for {rel_path!r}. Refusing unapproved overwrite.",
-                        )
-            elif attempt_num == 1:
-                if not dst_path.is_file():
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Local destination disappeared or changed type before overwrite for {rel_path!r}.",
-                    )
-                if expected_dest_size is not None and dst_path.stat().st_size != int(expected_dest_size):
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Local destination changed before overwrite for {rel_path!r}. Please replan and confirm again.",
-                    )
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            _verify_local_target(dest_adapter, dst_path, rel_path)
-        else:
-            assert isinstance(dest_adapter, RcloneBackendAdapter)
-            if not dest_exists:
-                _, dest_entry, _ = self._resolve_dest_binding(
-                    dest_adapter,
-                    rel_path,
-                    is_dir=False,
-                    remote_cache=remote_cache,
-                    local_cache=local_cache,
+            elif not dst_path.is_file():
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    f"Local destination is not a regular file before overwrite for {rel_path!r}.",
                 )
-                if dest_entry is not None:
-                    stage = "retry" if attempt_num > 1 else "execution"
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Destination appeared before {stage} for {rel_path!r} on {dest_adapter.label}. "
-                        "Refusing unapproved overwrite.",
-                    )
-            elif attempt_num == 1:
-                _, dest_entry, _ = self._resolve_dest_binding(
-                    dest_adapter,
-                    rel_path,
-                    is_dir=False,
-                    remote_cache=remote_cache,
-                    local_cache=local_cache,
-                )
-                if dest_entry is None:
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Destination disappeared before overwrite for {rel_path!r} on {dest_adapter.label}. "
-                        "Please replan and confirm again.",
-                    )
-                if expected_dest_size is not None and dest_entry.size != int(expected_dest_size):
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Destination changed before overwrite for {rel_path!r} on {dest_adapter.label}. "
-                        "Please replan and confirm again.",
-                    )
+        return live_dst_target, missing_prefixes
 
     @staticmethod
     def _atomic_local_copy(src_path: Path, dst_path: Path) -> None:
@@ -1314,6 +1683,40 @@ class GeneralizedSyncEngine:
                 pass
             raise
 
+    def _call_remote_mkdir(
+        self,
+        dest_adapter: RcloneBackendAdapter,
+        target: str,
+        *,
+        cancel_token: RcloneCancelToken | None,
+        before_attempt: Any,
+        ensure_remote_mkdir: Any,
+    ) -> None:
+        extra_args = rclone_flags_for_adapter(dest_adapter)
+        if callable(ensure_remote_mkdir):
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(ensure_remote_mkdir, "cancel_token"):
+                kwargs["cancel_token"] = cancel_token
+            if _accepts_kwarg(ensure_remote_mkdir, "before_attempt"):
+                kwargs["before_attempt"] = before_attempt
+            elif callable(before_attempt):
+                before_attempt()
+            if extra_args and _accepts_kwarg(ensure_remote_mkdir, "extra_args"):
+                kwargs["extra_args"] = extra_args
+            ensure_remote_mkdir(dest_adapter.backend_id, target, **kwargs)
+            return
+        mkdir_fn = self.app.rclone.mkdir
+        kwargs = {}
+        if _accepts_kwarg(mkdir_fn, "cancel_token"):
+            kwargs["cancel_token"] = cancel_token
+        if _accepts_kwarg(mkdir_fn, "before_attempt"):
+            kwargs["before_attempt"] = before_attempt
+        elif callable(before_attempt):
+            before_attempt()
+        if extra_args and _accepts_kwarg(mkdir_fn, "extra_args"):
+            kwargs["extra_args"] = extra_args
+        mkdir_fn(target, **kwargs)
+
     def execute_operation(
         self,
         kind: str,
@@ -1329,66 +1732,84 @@ class GeneralizedSyncEngine:
         rel_path = str(item.get("path") or "")
 
         if kind == "dir_copy":
-            # Verify source dir still exists.
-            remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-            local_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-            self._resolve_source_entry(
-                source_adapter,
-                rel_path,
-                expect_dir=True,
-                remote_cache=remote_cache,
-                local_cache=local_cache,
-            )
+            if not dest_adapter.capabilities.supports_empty_dirs:
+                raise UnsupportedPathError(
+                    f"Destination backend {dest_adapter.label!r} does not support empty directories."
+                )
+            live_dst_target, missing_prefixes = self._guard_dir_operation(source_adapter, dest_adapter, item)
             if isinstance(dest_adapter, LocalBackendAdapter):
-                dst_path = _verify_local_target(dest_adapter, Path(str(item["dest_target"])), rel_path)
-                if _is_reparse_or_symlink(dst_path):
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Local destination {rel_path!r} is a symlink or reparse point. Refusing write.",
-                    )
-                if dst_path.exists() and not dst_path.is_dir():
-                    raise BrowserError(
-                        HTTPStatus.CONFLICT,
-                        f"Local destination {rel_path!r} is a file (type conflict). Refusing write.",
-                    )
+                dst_path = Path(live_dst_target)
                 dst_path.mkdir(parents=True, exist_ok=True)
                 _verify_local_target(dest_adapter, dst_path, rel_path)
                 return
 
             assert isinstance(dest_adapter, RcloneBackendAdapter)
-            segments = logical_segments(rel_path) if rel_path else []
-            for index in range(1, len(segments) + 1):
-                prefix = canonical_path(segments[:index])
+            if not missing_prefixes:
+                # Validated idempotent directory already exists on remote; zero mkdir calls needed.
+                return
+
+            def _guard_dir_attempt() -> None:
+                self._guard_dir_operation(source_adapter, dest_adapter, item)
+
+            for prefix in missing_prefixes:
                 target = remote_target(dest_adapter.root, prefix)
-                if callable(ensure_remote_mkdir):
-                    ensure_remote_mkdir(dest_adapter.backend_id, target, cancel_token=cancel_token)
-                else:
-                    self.app.rclone.mkdir(target, cancel_token=cancel_token)
+                self._call_remote_mkdir(
+                    dest_adapter,
+                    target,
+                    cancel_token=cancel_token,
+                    before_attempt=_guard_dir_attempt,
+                    ensure_remote_mkdir=ensure_remote_mkdir,
+                )
             return
 
         if kind != "file_copy":
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported generalized sync kind: {kind!r}.")
 
-        # If destination is remote and its parent did not exist at plan time,
-        # serialize ancestor mkdir creation before copying the file (prevents
-        # duplicate folder creation on allows_duplicate_names=True backends).
-        if isinstance(dest_adapter, RcloneBackendAdapter) and not item.get("dest_parent_exists", True):
-            parent_rel = parent_canonical_path(rel_path)
-            if parent_rel:
-                segments = logical_segments(parent_rel)
-                for index in range(1, len(segments) + 1):
-                    prefix = canonical_path(segments[:index])
-                    target = remote_target(dest_adapter.root, prefix)
-                    if callable(ensure_remote_mkdir):
-                        ensure_remote_mkdir(dest_adapter.backend_id, target, cancel_token=cancel_token)
-                    else:
-                        self.app.rclone.mkdir(target, cancel_token=cancel_token)
+        # 1. Run full file/ancestor guard BEFORE ANY mkdir or copy!
+        live_dst_target, missing_prefixes = self._guard_file_transfer(
+            source_adapter,
+            dest_adapter,
+            item,
+            attempt_num=attempt,
+        )
 
+        # 2. Create only validated missing ancestors (serialized & guarded on remote;
+        # confined & reparse-checked on local).
+        if isinstance(dest_adapter, RcloneBackendAdapter) and missing_prefixes:
+            def _guard_parent_mkdir() -> None:
+                self._guard_file_transfer(source_adapter, dest_adapter, item, attempt_num=attempt)
+
+            for prefix in missing_prefixes:
+                target = remote_target(dest_adapter.root, prefix)
+                self._call_remote_mkdir(
+                    dest_adapter,
+                    target,
+                    cancel_token=cancel_token,
+                    before_attempt=_guard_parent_mkdir,
+                    ensure_remote_mkdir=ensure_remote_mkdir,
+                )
+        elif isinstance(dest_adapter, LocalBackendAdapter):
+            dst_path = Path(live_dst_target)
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            _verify_local_target(dest_adapter, dst_path, rel_path)
+
+        # 3. Execute file transfer with per-attempt guard (attempt 1 AND all rclone internal retries).
         current_attempt = attempt
+        first_prechecked = True
 
         def _before_attempt() -> None:
-            nonlocal current_attempt
+            nonlocal current_attempt, first_prechecked
+            if first_prechecked and not missing_prefixes:
+                # Already ran _guard_file_transfer immediately above with no intervening mkdir.
+                first_prechecked = False
+                current_attempt += 1
+                return
+            first_prechecked = False
             self._guard_file_transfer(source_adapter, dest_adapter, item, attempt_num=current_attempt)
+            if isinstance(dest_adapter, LocalBackendAdapter):
+                dst_p = Path(str(item["dest_target"]))
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                _verify_local_target(dest_adapter, dst_p, rel_path)
             current_attempt += 1
 
         src_target = str(item["source_target"])
@@ -1407,21 +1828,17 @@ class GeneralizedSyncEngine:
         ignore_times = bool(item.get("overwrite")) or (
             isinstance(source_adapter, RcloneBackendAdapter) and isinstance(dest_adapter, RcloneBackendAdapter)
         )
+        extra_args = _merge_rclone_flags(source_adapter, dest_adapter)
         copy_fn = self.app.rclone.copy_file_overwrite
         kwargs: dict[str, Any] = {"size_bytes": size_bytes}
-        # Pass optional kwargs only if supported (keeps compatibility with lightweight test doubles).
-        import inspect
-        try:
-            params = inspect.signature(copy_fn).parameters
-        except (TypeError, ValueError):
-            params = {}
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if "before_attempt" in params or has_var_kw:
+        if _accepts_kwarg(copy_fn, "before_attempt"):
             kwargs["before_attempt"] = _before_attempt
         else:
             _before_attempt()
-        if "ignore_times" in params or has_var_kw:
+        if _accepts_kwarg(copy_fn, "ignore_times"):
             kwargs["ignore_times"] = ignore_times
-        if "cancel_token" in params or has_var_kw:
+        if _accepts_kwarg(copy_fn, "cancel_token"):
             kwargs["cancel_token"] = cancel_token
+        if extra_args and _accepts_kwarg(copy_fn, "extra_args"):
+            kwargs["extra_args"] = extra_args
         copy_fn(src_arg, dst_arg, **kwargs)

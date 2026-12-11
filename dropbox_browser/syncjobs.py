@@ -633,8 +633,15 @@ class SyncJobManager:
             if "cancel_token" in names or has_var_kw:
                 kwargs["cancel_token"] = cancel_token
             if "ensure_remote_mkdir" in names or has_var_kw:
-                kwargs["ensure_remote_mkdir"] = lambda bid, target, cancel_token=None: self._ensure_remote_mkdir_once(
-                    job.op_id, target, backend_id=bid, cancel_token=cancel_token
+                kwargs["ensure_remote_mkdir"] = (
+                    lambda bid, target, cancel_token=None, before_attempt=None, extra_args=(): self._ensure_remote_mkdir_once(
+                        job.op_id,
+                        target,
+                        backend_id=bid,
+                        cancel_token=cancel_token,
+                        before_attempt=before_attempt,
+                        extra_args=extra_args,
+                    )
                 )
             executor(job.kind, job.item, **kwargs)
             return
@@ -671,6 +678,8 @@ class SyncJobManager:
         *,
         backend_id: str = "dropbox",
         cancel_token: RcloneCancelToken | None = None,
+        before_attempt: Any = None,
+        extra_args: tuple[str, ...] | list[str] = (),
     ) -> None:
         key = (backend_id, target)
         owner = False
@@ -693,10 +702,16 @@ class SyncJobManager:
                         raise RcloneCancelled()
                     mkdir_fn = self.app.rclone.mkdir
                     names, has_var_kw = self._supported_executor_kwargs(mkdir_fn)
+                    kwargs: dict[str, Any] = {}
                     if "cancel_token" in names or has_var_kw:
-                        mkdir_fn(target, cancel_token=cancel_token)
-                    else:
-                        mkdir_fn(target)
+                        kwargs["cancel_token"] = cancel_token
+                    if "before_attempt" in names or has_var_kw:
+                        kwargs["before_attempt"] = before_attempt
+                    elif callable(before_attempt):
+                        before_attempt()
+                    if extra_args and ("extra_args" in names or has_var_kw):
+                        kwargs["extra_args"] = extra_args
+                    mkdir_fn(target, **kwargs)
             except Exception as exc:
                 failed = True
                 state.error = exc
