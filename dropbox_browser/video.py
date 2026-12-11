@@ -2447,7 +2447,6 @@ class VideoSessionManager:
                 backend_id=backend_id,
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
-                source_version=source_version,
                 backend_fingerprint=backend_fingerprint,
                 fallback_used=bool(fallback_used),
                 is_local=(local_path is not None),
