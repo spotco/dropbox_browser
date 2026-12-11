@@ -695,7 +695,12 @@ test("library loads complete tree, sort, playlist CRUD, and playback", async ({ 
     }, { timeout: 3000 })
     .toBe(true);
 
-  // Seek smoke (slider step is 1 second)
+  // Seek smoke (slider step is 1 second; wait for metadata to populate max > 0 on slower workers)
+  await expect
+    .poll(async () => Number((await page.locator("#music-progress-slider").getAttribute("max")) || "0"), {
+      timeout: 15000,
+    })
+    .toBeGreaterThan(0);
   await page.locator("#music-progress-slider").fill("1");
   await expect
     .poll(async () => {

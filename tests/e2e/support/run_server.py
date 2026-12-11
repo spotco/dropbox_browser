@@ -77,10 +77,12 @@ def main() -> int:
         "--rclone",
         str(fake_rclone),
     ]
+    from dropbox_browser import artifact_identity as artifact_identity_module
+    from dropbox_browser import config as config_module
+
+    artifact_identity_module.CACHE_DIR = run_root / "Cache"
     backends_cfg = fixture.get("backends_config")
     if isinstance(backends_cfg, dict):
-        from dropbox_browser import config as config_module
-
         rendered_cfg = json.loads(
             json.dumps(backends_cfg).replace("__LOCAL_ROOT__", str(local_root).replace("\\", "\\\\"))
         )
@@ -88,6 +90,9 @@ def main() -> int:
         config_module.load_app_config = lambda: dict(merged_cfg)
         cli.load_app_config = config_module.load_app_config
     else:
+        default_cfg = dict(config_module.DEFAULT_APP_CONFIG)
+        config_module.load_app_config = lambda: dict(default_cfg)
+        cli.load_app_config = config_module.load_app_config
         sys.argv.extend(["--remote", "dropbox:", "--local-root", str(local_root)])
     return cli.main()
 
