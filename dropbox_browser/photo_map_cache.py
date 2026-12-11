@@ -27,6 +27,7 @@ CACHE_DIR = PHOTO_MAP_CACHE_DIR
 CACHE_SCHEMA_VERSION = PATH_SCHEMA_CANONICAL
 MAX_BATCH_ENTRIES = PHOTO_MAP_CACHE_BATCH_LIMIT
 MAX_CACHED_ENTRIES = 50_000
+MAX_CONTENT_CACHE_ENTRIES = 10_000
 MAX_CAPTURE_DATE_LENGTH = 128
 _CACHE_LOCK = threading.RLock()
 
@@ -320,6 +321,22 @@ class PhotoMapCache:
         digest = hashlib.sha256(str(content_id).encode("utf-8")).hexdigest()
         return CACHE_DIR / "by_content" / digest[:2] / f"{digest}.json"
 
+    def has_content_entries(self) -> bool:
+        """Return True if at least one shared ``by_content/`` Photo Map record exists."""
+        root = CACHE_DIR / "by_content"
+        with _CACHE_LOCK:
+            if not root.is_dir():
+                return False
+            try:
+                for shard in root.iterdir():
+                    if shard.is_dir():
+                        for item in shard.iterdir():
+                            if item.is_file() and item.suffix == ".json":
+                                return True
+            except OSError:
+                return False
+            return False
+
     def read_by_content_id(self, content_id: str) -> dict[str, Any] | None:
         """Read validated Photo Map GPS/capture metadata keyed by verified ``content_id``."""
         cid = str(content_id or "").strip()
@@ -337,6 +354,10 @@ class PhotoMapCache:
                 return None
             if raw.get("content_id") != cid or not isinstance(raw.get("metadata"), dict):
                 return None
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
             return dict(raw["metadata"])
 
     def write_by_content_id(self, content_id: str, record: dict[str, Any]) -> bool:
@@ -384,7 +405,33 @@ class PhotoMapCache:
         }
         with _CACHE_LOCK:
             _write_payload(self._content_cache_path(cid), payload)
+            self._prune_content_cache_locked()
         return True
+
+    def _prune_content_cache_locked(self) -> int:
+        max_entries = max(1, int(MAX_CONTENT_CACHE_ENTRIES))
+        root = CACHE_DIR / "by_content"
+        if not root.is_dir():
+            return 0
+        files: list[tuple[int, str, Path]] = []
+        for item in root.rglob("*.json"):
+            try:
+                st = item.stat()
+                files.append((int(st.st_mtime_ns), item.name, item))
+            except OSError:
+                continue
+        if len(files) <= max_entries:
+            return 0
+        files.sort(key=lambda row: (row[0], row[1]))
+        evict_count = len(files) - max_entries
+        removed = 0
+        for _, _, victim in files[:evict_count]:
+            try:
+                victim.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+        return removed
 
     def clear_content_cache(self) -> int:
         """Remove all shared content-addressed Photo Map metadata files."""

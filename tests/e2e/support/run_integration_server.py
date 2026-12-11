@@ -25,6 +25,7 @@ except FileNotFoundError:
     VENDORED_FFMPEG_EXE = REPO_ROOT / "FFmpeg" / "bin" / "ffmpeg.exe"
     VENDORED_FFPROBE_EXE = REPO_ROOT / "FFmpeg" / "bin" / "ffprobe.exe"
 
+import dropbox_browser.artifact_identity as artifact_identity_module
 import dropbox_browser.config as config_module
 import dropbox_browser.foldercache as foldercache_module
 import dropbox_browser.listingcache as listingcache_module
@@ -511,6 +512,7 @@ def _patch_isolated_paths(temp_root: Path) -> None:
     config_module.TEMP_DIR = temp_dir
     foldercache_module.CACHE_DIR = folder_cache_dir
     listingcache_module.CACHE_DIR = listing_cache_dir
+    artifact_identity_module.CACHE_DIR = temp_root / "Cache"
     workertrace_module.TEMP_DIR = temp_dir
     workertrace_module.TRACE_LOG_PATH = temp_dir / "foldercache_threads.jsonl"
 

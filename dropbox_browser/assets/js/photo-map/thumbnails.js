@@ -85,6 +85,7 @@ export function runPhotoMapThumbnailQueue(items, options) {
         item.photoMapSourcePath || item.path,
         signal,
         item.mediaKind || item.photoMapMediaKind,
+        item && item.photoMapBackend,
       );
     };
   }
@@ -118,6 +119,7 @@ export function createPhotoMapThumbnailScheduler(options) {
         item.photoMapSourcePath || item.path,
         signal,
         item.mediaKind || item.photoMapMediaKind,
+        item && item.photoMapBackend,
       );
     };
   var onState = typeof config.onState === 'function' ? config.onState : function () {};

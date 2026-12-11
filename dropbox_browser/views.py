@@ -172,9 +172,20 @@ def entry_name_link(href: str, name: str, is_dir: bool) -> str:
     )
 
 
-def folder_page_title(remote: str, rel_path: str) -> str:
-    folder_name = canonical_basename(rel_path) or "Dropbox"
-    return f"SDB: {folder_name} ({remote_target(remote, rel_path)})"
+def folder_page_title(
+    remote: str,
+    rel_path: str,
+    *,
+    backend_label: str | None = None,
+    backend_root: str | None = None,
+) -> str:
+    root_label = backend_label or "Dropbox"
+    folder_name = canonical_basename(rel_path) or root_label
+    if backend_root is not None:
+        target = remote_target(backend_root, rel_path) if ":" in backend_root else f"{backend_root}:{rel_path}"
+    else:
+        target = remote_target(remote, rel_path)
+    return f"SDB: {folder_name} ({target})"
 
 
 def _local_root_display_parts(local_root: Path) -> tuple[str, str]:
@@ -579,7 +590,22 @@ def page_html(
         tbody_attrs = ""
     browse_filter_html = client_browse_filter_html() if client_render else ""
     crumbs = breadcrumbs(rel_path)
-    page_title = folder_page_title(app.remote, rel_path)
+    registry = getattr(app, "backend_registry", None)
+    title_adapter = None
+    if registry is not None:
+        try:
+            title_adapter = registry.get(effective_backend_id)
+        except Exception:
+            title_adapter = None
+    if title_adapter is not None and effective_backend_id != default_backend_id:
+        page_title = folder_page_title(
+            app.remote,
+            rel_path,
+            backend_label=title_adapter.label or effective_backend_id,
+            backend_root=(title_adapter.backend_id if title_adapter.is_local else title_adapter.root),
+        )
+    else:
+        page_title = folder_page_title(app.remote, rel_path)
     refresh_params: dict[str, Any] = {"path": rel_path, "refresh": "1", "path_schema": 2}
     if effective_backend_id != default_backend_id:
         refresh_params["backend"] = effective_backend_id

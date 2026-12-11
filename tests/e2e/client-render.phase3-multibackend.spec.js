@@ -85,6 +85,7 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await pageA.goto(baseURL + "/");
       await expect(pageA.locator("body")).toHaveAttribute("data-browse-client", "ready");
       await expect(pageA.locator("#browse-backend-select")).toHaveValue("dropbox");
+      expect(await pageA.title()).toContain("(dropbox:");
 
       // All write gates MUST be off by default.
       await expect(pageA.locator("#enable-to-local")).not.toBeChecked();
@@ -138,10 +139,39 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await expect(pageA).toHaveURL(/path=Projects/);
       await expect(pageA).toHaveURL(/backend=gdrive/);
       await expect(pageA.locator("body")).toHaveAttribute("data-active-backend", "gdrive");
+      expect(await pageA.title()).toContain("SDB: Projects (gdrive:Projects)");
       await expect(pageA.locator('tr[data-row-path="Projects/gdrive-nested.txt"]')).toBeVisible();
       await expect(pageA.locator(".topbar-actions .dropbox-link")).toBeVisible();
       await expect(pageA.locator(".topbar-actions .dropbox-link")).toHaveText("Go to GDrive");
       await expect(pageA.locator(".topbar-actions .dropbox-link")).toHaveAttribute("href", /^https:\/\/drive\.google\.com\/drive\//);
+
+      // Native Google Doc entry is skipped by --drive-skip-gdocs and never shown in the listing.
+      await expect(pageA.locator('tr[data-row-path="Projects/Native Notes.docx"]')).toHaveCount(0);
+
+      // Ambiguous duplicate sibling on active GDrive shows explicit reason (not "switch backend to open"),
+      // suppresses Preview/Download links, and /file fails closed with HTTP 409.
+      const dupRow = pageA.locator('tr[data-row-path="Projects/dup-report.pptx"]');
+      await expect(dupRow).toBeVisible();
+      await expect(dupRow.locator("a", { hasText: "Preview" })).toHaveCount(0);
+      await expect(dupRow.locator("a", { hasText: "Download" })).toHaveCount(0);
+      await expect(dupRow.locator(".view-inactive-note")).toContainText("Ambiguous duplicate on GDrive");
+      await expect(dupRow.locator(".view-inactive-note")).not.toContainText("switch backend to open");
+      const dupFileResp = await pageA.request.get(
+        `${baseURL}/file?backend=gdrive&path=${encodeURIComponent("Projects/dup-report.pptx")}&path_schema=2`,
+      );
+      expect(dupFileResp.status()).toBe(409);
+
+      // Clicking Refresh while browsing GDrive MUST send backend=gdrive to POST /refresh-cache
+      // so GDrive's cache (and its ancestors) are invalidated instead of defaulting to Dropbox.
+      const refreshPostPromise = pageA.waitForRequest(
+        (req) => req.method() === "POST" && req.url().includes("/refresh-cache"),
+      );
+      await pageA.locator("#refresh-cache").click();
+      const refreshPost = await refreshPostPromise;
+      const refreshParams = new URLSearchParams(refreshPost.postData() || "");
+      expect(refreshParams.get("backend")).toBe("gdrive");
+      expect(refreshParams.get("path")).toBe("Projects");
+      await expect(pageA.locator("#refresh-blocker")).toBeHidden({ timeout: 10000 });
 
       // Switching read backend MUST NOT enable any write gate!
       await expect(pageA.locator("#enable-to-local")).not.toBeChecked();
@@ -158,6 +188,7 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       // Active-only filter excludes local-only and inactive-cloud-only rows.
       await pageA.goto(baseURL + "/?backend=gdrive");
       await expect(pageA.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      expect(await pageA.title()).toContain("SDB: GDrive (gdrive:)");
       await expect(pageA.locator('tr[data-row-path="local-only.txt"]')).toBeVisible();
       await expect(pageA.locator('tr[data-row-path="dropbox-only.txt"]')).toBeVisible({ timeout: 10000 });
       await pageA.locator("#browse-active-only").check();
@@ -171,6 +202,13 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await pageA.goBack();
       await expect(pageA).not.toHaveURL(/active_only=1/);
       await expect(pageA.locator("#browse-active-only")).not.toBeChecked();
+
+      // Direct deep-link to Local backend reflects Local in document title and renders local-only.txt.
+      await pageA.goto(baseURL + "/?backend=local&path_schema=2");
+      await expect(pageA.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(pageA.locator("body")).toHaveAttribute("data-active-backend", "local");
+      expect(await pageA.title()).toContain("SDB: Local (local:");
+      await expect(pageA.locator('tr[data-row-path="local-only.txt"]')).toBeVisible();
 
       // Independent second client (pageB) defaults to Dropbox and is unaffected by pageA's GDrive selection.
       await pageB.goto(baseURL + "/");

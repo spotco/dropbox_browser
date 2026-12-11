@@ -618,6 +618,63 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             self.assertEqual(sum(1 for c in rclone.calls if c["target"].startswith("dropbox:")), db_calls_before)
             self.assertEqual(sum(1 for c in rclone.calls if c["target"].startswith("archive:")), ar_calls_before)
 
+        # Nested refresh with a stale FolderInfo root ancestor that omitted "music":
+        # refresh=1 must clear stale ancestor FolderInfo records so subsequent normal
+        # browse requests (even after ListingCache expires) do not fall back to ancestor_missing.
+        app_nested, _, _ = self._build_four_backend_app(
+            local_files={"music/misc/added/song.mp3": b"12345"},
+            rclone_responses={
+                "dropbox:": [SimulatedLsjsonResponse(items=[_dir("music")])],
+                "dropbox:music": [SimulatedLsjsonResponse(items=[_dir("misc")])],
+                "dropbox:music/misc": [SimulatedLsjsonResponse(items=[_dir("added")])],
+                "dropbox:music/misc/added": [SimulatedLsjsonResponse(items=[_file("song.mp3", 5)])],
+                "gdrive:": [
+                    SimulatedLsjsonResponse(items=[_dir("Media")]),
+                    SimulatedLsjsonResponse(items=[_dir("music")]),
+                ],
+                "gdrive:Media": [SimulatedLsjsonResponse(items=[])],
+                "gdrive:music": [SimulatedLsjsonResponse(items=[_dir("misc")])],
+                "gdrive:music/misc": [SimulatedLsjsonResponse(items=[_dir("added")])],
+                "gdrive:music/misc/added": [SimulatedLsjsonResponse(items=[_file("song.mp3", 5)])],
+                "archive:vault": [SimulatedLsjsonResponse(items=[])],
+            },
+        )
+        with TestServer(app_nested) as server:
+            # Clear prior phase's temp cache entries for gdrive before priming stale root.
+            app_nested.invalidate_backend_cache("gdrive", "", recursive=True)
+            # Prime gdrive root in FolderInfo with stale ["Media"] (missing "music").
+            st_root, _ = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=&path_schema=2")
+            self.assertEqual(st_root, HTTPStatus.OK)
+            wait_until(
+                lambda: (app_nested.folder_cache.get_for_backend("gdrive", "") or {}).get("complete"),
+                description="gdrive stale root cached in FolderInfo",
+            )
+            # Browsing nested path hits ancestor_missing before refresh.
+            st_miss, pay_miss = _http_json(
+                f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=music/misc/added&path_schema=2"
+            )
+            self.assertEqual(st_miss, HTTPStatus.OK)
+            self.assertEqual(pay_miss["selection"]["backend_states"]["gdrive"]["presence"], "missing")
+            self.assertEqual(pay_miss["selection"]["backend_states"]["gdrive"]["listing_source"], "ancestor_missing")
+
+            # Refreshing the nested path via refresh=1 recovers gdrive and must invalidate stale ancestor FolderInfo.
+            st_ref, pay_ref = _http_json(
+                f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=music/misc/added&refresh=1&path_schema=2"
+            )
+            self.assertEqual(st_ref, HTTPStatus.OK)
+            self.assertEqual(pay_ref["selection"]["backend_states"]["gdrive"]["presence"], "present")
+            self.assertEqual(pay_ref["rows"][0]["replicas"]["gdrive"]["state"], "present")
+
+            # Simulate ListingCache TTL expiry: stale FolderInfo root ["Media"] must NOT resurrect ancestor_missing.
+            g_adapter = app_nested.backend_registry.get("gdrive")
+            app_nested.listing_cache.invalidate(g_adapter.target(""), namespace=g_adapter.cache_namespace)
+            st_after, pay_after = _http_json(
+                f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=music/misc/added&path_schema=2"
+            )
+            self.assertEqual(st_after, HTTPStatus.OK)
+            self.assertEqual(pay_after["selection"]["backend_states"]["gdrive"]["presence"], "present")
+            self.assertEqual(pay_after["rows"][0]["replicas"]["gdrive"]["state"], "present")
+
     def test_offline_and_stale_backends_stay_distinct_and_never_become_empty(self) -> None:
         app, _, _ = self._build_four_backend_app(
             local_files={"keep.txt": b"12345"},
@@ -701,6 +758,38 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
 
         wait_until(lambda: len(completion_order) == 2, description="both queued jobs finished")
         self.assertEqual(completion_order, ["active", "comparison"])
+
+        # Regression: even when all worker slots are occupied by a stuck tier-0 background
+        # worker job, foreground HTTP navigation MUST preempt it and never starve/hang.
+        stuck_started = threading.Event()
+        stuck_never_finishes = threading.Event()
+        app2, _, _ = self._build_four_backend_app(
+            local_files={"quick.txt": b"ok"},
+            rclone_responses={
+                "dropbox:stuck": [
+                    SimulatedLsjsonResponse(
+                        items=[],
+                        started_event=stuck_started,
+                        wait_event=stuck_never_finishes,
+                    )
+                ],
+                "dropbox:": [SimulatedLsjsonResponse(items=[])],
+                "gdrive:": [SimulatedLsjsonResponse(items=[])],
+                "archive:vault": [SimulatedLsjsonResponse(items=[])],
+            },
+            workers=1,
+        )
+        assert app2.folder_cache is not None
+        app2.folder_cache.request_for_backend("dropbox", "stuck", 50.0, priority_tier=PRIORITY_TIER_ACTIVE_DIRECT)
+        wait_until(stuck_started.is_set, description="stuck tier-0 background job started")
+        with TestServer(app2) as server:
+            t0 = time.monotonic()
+            st_fg, pay_fg = _http_json(f"{server.base_url}/browse/endpoints/listing?backend=local&path=&path_schema=2")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(st_fg, HTTPStatus.OK)
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(any(r["display_name"] == "quick.txt" for r in pay_fg["rows"]))
+        stuck_never_finishes.set()
 
     def test_phase2_benchmark_2_3_4_backends(self) -> None:
         """Repeatable benchmark: 2/3/4-backend cold/warm listing counts, peak concurrency, cancel/resume, comparison cost."""

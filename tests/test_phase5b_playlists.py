@@ -15,17 +15,11 @@ from dropbox_browser.foldercache import FolderCacheManager
 from dropbox_browser.listingcache import ListingCacheManager
 from dropbox_browser.services import DropboxBrowser
 from dropbox_browser.syncjobs import SyncJobManager
-from tests.support import TestServer, wait_until
+from tests.support import IsolatedPathsTestCase, TestServer, wait_until
 from tests.test_phase4_generalized_sync import StatefulMultiRemoteRclone
 
 
-class Phase5BPlaylistTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="phase5b_playlists_")
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+class Phase5BPlaylistTests(IsolatedPathsTestCase):
 
     def _start_multicloud_server(self, *, playlist_sync_backend: str = "") -> tuple[TestServer, Path, StatefulMultiRemoteRclone]:
         local_root = self.root / f"local_{playlist_sync_backend or 'default'}"

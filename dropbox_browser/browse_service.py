@@ -10,7 +10,13 @@ import time
 from typing import Any
 
 from . import workertrace
-from .backends import BaseBackendAdapter, LocalBackendAdapter, RcloneBackendAdapter
+from .backends import (
+    BaseBackendAdapter,
+    LocalBackendAdapter,
+    RcloneBackendAdapter,
+    rclone_flags_for_adapter,
+    rclone_lsjson_flags_for_adapter,
+)
 from .comparison import (
     BackendDirectorySnapshot,
     COMPARISON_POLICY,
@@ -322,6 +328,7 @@ def call_rclone_lsjson(
     *,
     flight_key: Any | None = None,
     bypass_singleflight: bool = False,
+    extra_args: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     lsjson_fn = rclone.lsjson
     try:
@@ -334,6 +341,8 @@ def call_rclone_lsjson(
         kwargs["flight_key"] = flight_key
     if bypass_singleflight and ("bypass_singleflight" in params or has_var_kw):
         kwargs["bypass_singleflight"] = True
+    if extra_args and ("extra_args" in params or has_var_kw):
+        kwargs["extra_args"] = extra_args
     return lsjson_fn(remote, **kwargs)
 
 
@@ -345,6 +354,7 @@ def live_lsjson_with_retry(
     retry_delay_seconds: float,
     flight_key: Any | None = None,
     bypass_singleflight: bool = False,
+    extra_args: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """Foreground lsjson with one retry for transient/throttle failures."""
     attempts = 2
@@ -355,6 +365,7 @@ def live_lsjson_with_retry(
                 remote,
                 flight_key=flight_key,
                 bypass_singleflight=bypass_singleflight,
+                extra_args=extra_args,
             )
             if not isinstance(items, list):
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing returned unexpected data.")
@@ -920,6 +931,7 @@ def _validate_rclone_directory_ancestors(
                         retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
                         flight_key=(adapter.fingerprint, listing_gen),
                         bypass_singleflight=force_refresh,
+                        extra_args=rclone_lsjson_flags_for_adapter(adapter),
                     )
             except BrowserError as exc:
                 if is_directory_not_found_message(exc.message):
@@ -1232,6 +1244,7 @@ def list_backend_directory(
                     retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
                     flight_key=(adapter.fingerprint, listing_gen),
                     bypass_singleflight=force_refresh,
+                    extra_args=rclone_lsjson_flags_for_adapter(adapter),
                 )
         except BrowserError as exc:
             if is_directory_not_found_message(exc.message):
@@ -1388,7 +1401,7 @@ def build_multi_backend_browse_snapshot(
                             adapter.backend_id,
                             rel_path,
                             recursive=False,
-                            include_ancestors=False,
+                            include_ancestors=True,
                         )
             else:
                 inv_for_backend = getattr(cache, "invalidate_for_backend", None)

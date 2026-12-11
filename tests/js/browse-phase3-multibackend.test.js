@@ -188,4 +188,31 @@ test("renderBrowseRowsBody suppresses Preview/Download and file links for inacti
   assert.match(html, /On Dropbox \(switch backend to open\)/);
   assert.doesNotMatch(html, />Preview</);
   assert.doesNotMatch(html, />Download</);
+
+  const ambiguousOnActiveRow = {
+    id: "file:dup.pptx",
+    path: "dup.pptx",
+    display_name: "dup.pptx",
+    kind: "file",
+    type_label: "pptx",
+    icon_href: "/assets/icons/file.svg",
+    size_display: "\u2014",
+    date_display: "",
+    status_label: "Ambiguous",
+    status_class: "ambiguous",
+    preview_href: null,
+    download_href: null,
+    readable_in_active_view: false,
+    metadata_source: "gdrive",
+    read_source: null,
+    replicas: {
+      local: {state: "missing"},
+      dropbox: {state: "missing"},
+      gdrive: {state: "ambiguous"},
+    },
+    comparison: {complete: true, ambiguous: true, equality_groups: {}},
+  };
+  const ambHtml = render.renderBrowseRowsBody([ambiguousOnActiveRow], context);
+  assert.match(ambHtml, /Ambiguous duplicate on GDrive/);
+  assert.doesNotMatch(ambHtml, /switch backend to open/);
 });

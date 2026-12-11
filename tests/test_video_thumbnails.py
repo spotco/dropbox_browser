@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 from http import HTTPStatus
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from dropbox_browser.config import VideoToolsConfig
@@ -232,6 +232,62 @@ class VideoThumbnailHttpTests(AppTestCase):
         self.assertEqual(body, b"")
         self.assertEqual(headers["content-type"], "image/jpeg")
         self.assertEqual(headers["cache-control"], "no-store, no-cache, must-revalidate")
+
+        # Remote video thumbnail: ffmpeg makes multiple ranged loopback reads against
+        # the pinned /file URL; the ephemeral read-pin MUST avoid re-running live rclone
+        # lsjson on every single ffmpeg range request.
+        remote_video_bytes = b"0123456789ABCDEF" * 64
+        rclone = SimulatedRclone(
+            {
+                "dropbox:": [
+                    SimulatedLsjsonResponse(
+                        items=[
+                            {
+                                "Name": "remote_clip.mov",
+                                "Path": "remote_clip.mov",
+                                "IsDir": False,
+                                "Size": len(remote_video_bytes),
+                                "ModTime": "2025-01-01T00:00:00Z",
+                            }
+                        ]
+                    )
+                ]
+            },
+            cat_data={"dropbox:remote_clip.mov": remote_video_bytes},
+        )
+        remote_app = self._build_app(
+            rclone,
+            local_root=None,
+            workers=1,
+            thumbnail_config=self._thumbnail_config(),
+            video_tools_config=self._video_config(),
+        )
+        lsjson_during_ffmpeg: list[int] = []
+        captured_input_url: list[str] = []
+
+        def fake_remote_ffmpeg(command, **_kwargs):
+            input_url = command[8]
+            captured_input_url.append(input_url)
+            before = sum(1 for c in rclone.calls if c["args"] and c["args"][0] == "lsjson")
+            for start, end in ((0, 15), (16, 31), (32, 47)):
+                req = Request(input_url, headers={"Range": f"bytes={start}-{end}"})
+                with urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, HTTPStatus.PARTIAL_CONTENT)
+                    self.assertEqual(resp.read(), remote_video_bytes[start : end + 1])
+            after = sum(1 for c in rclone.calls if c["args"] and c["args"][0] == "lsjson")
+            lsjson_during_ffmpeg.append(after - before)
+            Path(command[-1]).write_bytes(b"remote-jpeg-thumb")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with patch.object(video_thumbnails_module.subprocess, "run", side_effect=fake_remote_ffmpeg):
+            with TestServer(remote_app) as server:
+                with urlopen(
+                    server.base_url + "/video/endpoints/thumbnail?path=remote_clip.mov&source=remote",
+                    timeout=5,
+                ) as response:
+                    self.assertEqual(response.status, HTTPStatus.OK)
+                    self.assertEqual(response.read(), b"remote-jpeg-thumb")
+        self.assertEqual(lsjson_during_ffmpeg, [0], "ffmpeg loopback ranges must not trigger extra rclone lsjson calls")
 
     def test_video_thumbnail_route_rejects_unsupported_extension(self) -> None:
         app = self._build_app(

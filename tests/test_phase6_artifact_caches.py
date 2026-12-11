@@ -31,7 +31,7 @@ from dropbox_browser.video import (
     build_subtitle_window_manifest_key,
 )
 from dropbox_browser.video_thumbnails import VideoThumbnailService, build_video_thumbnail_cache_key
-from tests.support import TestServer
+from tests.support import IsolatedPathsTestCase, TestServer
 from tests.test_phase4_generalized_sync import StatefulMultiRemoteRclone
 
 
@@ -132,13 +132,7 @@ class ArtifactIdentityStoreTests(unittest.TestCase):
         self.assertLessEqual(store.entry_count(), 32)
 
 
-class Phase6MultiCloudArtifactCacheTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="phase6_caches_")
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+class Phase6MultiCloudArtifactCacheTests(IsolatedPathsTestCase):
 
     def _build_multicloud_app(self) -> tuple[DropboxBrowser, Path, StatefulMultiRemoteRclone]:
         local_root = self.root / "local"
@@ -379,8 +373,101 @@ class Phase6MultiCloudArtifactCacheTests(unittest.TestCase):
         self.assertAlmostEqual(loaded["latitude"], 35.6762)
         self.assertAlmostEqual(loaded["longitude"], 139.6503)
 
-        # End-to-end Photo Map HTTP POST on Dropbox -> GET on GDrive reuses shared content_id metadata
+        # Verify RcloneClient.stat supports include_modtime=True and extra_args (real-rclone copy provenance fix)
+        from dropbox_browser.rclone import RcloneClient
+
+        captured_args: list[tuple[str, ...]] = []
+        client = RcloneClient("rclone", None)
+
+        def _fake_run(*args: str, **kwargs):
+            captured_args.append(args)
+            class _Proc:
+                returncode = 0
+                stdout = b'{"Name":"a.png","Size":10,"ModTime":"2026-12-11T10:00:00Z","ID":"id1"}'
+                stderr = b""
+            return _Proc()
+
+        client.run = _fake_run  # type: ignore[method-assign]
+        client.stat("gdrive:a.png", include_modtime=True, include_hash=True, extra_args=("--drive-skip-gdocs",))
+        self.assertEqual(len(captured_args), 1)
+        self.assertNotIn("--no-modtime", captured_args[0])
+        self.assertIn("--hash", captured_args[0])
+        self.assertIn("--drive-skip-gdocs", captured_args[0])
+
+        # Verify /file on a remote item with Size == -1 (e.g., native cloud doc) returns 422 instead of 500
+        app.rclone.remotes["gdrive:"]["Media/native.docx"] = {
+            "type": "file",
+            "content": b"",
+            "size": -1,
+        }
+        app.invalidate_backend_cache("gdrive", "Media", recursive=False)
+        with TestServer(app) as srv_unsized:
+            import urllib.error
+            try:
+                urlopen(
+                    Request(
+                        f"{srv_unsized.base_url}/file?backend=gdrive&path=Media/native.docx&path_schema=2",
+                        headers={"Range": "bytes=0-10"},
+                    ),
+                    timeout=5,
+                )
+                self.fail("Expected 422 on Size=-1 native doc")
+            except urllib.error.HTTPError as err:
+                self.assertEqual(err.code, 422)
         import json as _json
+        # Windows-escaped local Photo Map file (e.g. "photo?.jpg" stored locally as "photo\uf03f.jpg")
+        # must resolve its canonical path so by_content/ metadata shares with Dropbox/GDrive!
+        win_local = app.local_root / "Media" / "photo\uf03f.jpg"
+        win_local.write_bytes(b"WIN_ESCAPED_PHOTO_BYTES")
+        app.rclone.remotes["dropbox:"]["Media/photo?.jpg"] = {
+            "type": "file",
+            "content": b"WIN_ESCAPED_PHOTO_BYTES",
+        }
+        app.invalidate_backend_cache("dropbox", "Media", recursive=False)
+        # Prime Dropbox Media listing so local matcher knows canonical name "photo?.jpg"
+        win_dbx_src = resolve_read_source(app, ReadRequestContext("Media/photo?.jpg", requested_backend_id="dropbox"))
+        win_loc_src = resolve_read_source(
+            app,
+            ReadRequestContext("Media/photo?.jpg", requested_backend_id="dropbox", pinned_backend_id="local"),
+        )
+        from dropbox_browser.artifact_identity import ref_from_resolved_source
+        app.artifact_identity.record_verified_copy(
+            ref_from_resolved_source(win_loc_src),
+            ref_from_resolved_source(win_dbx_src),
+        )
+        with TestServer(app) as srv_win:
+            post_win = _json.dumps({
+                "path": "Media",
+                "backend": "local",
+                "path_schema": 2,
+                "entries": [{
+                    "path": "Media/photo?.jpg",
+                    "source_path": "Media/photo?.jpg",
+                    "size": len(b"WIN_ESCAPED_PHOTO_BYTES"),
+                    "modified_time": win_loc_src.modified_time,
+                    "status": "located",
+                    "media_kind": "photo",
+                    "latitude": 37.7749,
+                    "longitude": -122.4194,
+                }],
+            }).encode("utf-8")
+            req_w = Request(
+                f"{srv_win.base_url}/photo-map/endpoints/cache",
+                data=post_win,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(req_w, timeout=5) as resp_w:
+                self.assertEqual(resp_w.status, 200)
+            with urlopen(
+                f"{srv_win.base_url}/photo-map/endpoints/cache?path=Media&backend=dropbox&path_schema=2",
+                timeout=5,
+            ) as resp_r:
+                got_w = _json.loads(resp_r.read().decode("utf-8"))
+            win_matches = [e for e in got_w.get("entries", []) if e.get("path") == "Media/photo?.jpg"]
+            self.assertEqual(len(win_matches), 1, f"Expected Windows-escaped local photo to share Photo Map cache with Dropbox: {got_w}")
+            self.assertAlmostEqual(win_matches[0]["latitude"], 37.7749)
+
         with TestServer(app) as srv:
             post_body = _json.dumps({
                 "path": "Media",

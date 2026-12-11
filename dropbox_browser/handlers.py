@@ -5,7 +5,9 @@ import ipaddress
 import mimetypes
 from pathlib import Path
 import tempfile
+import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
@@ -136,6 +138,52 @@ class _FirstByteTimingReader:
 
     def close(self) -> None:
         self._handle.close()
+
+
+_EPHEMERAL_READ_PINS_LOCK = threading.Lock()
+
+
+def _register_ephemeral_read_pin(app: Any, resolved: ResolvedReadSource) -> str:
+    token = uuid.uuid4().hex
+    with _EPHEMERAL_READ_PINS_LOCK:
+        pins = getattr(app, "_ephemeral_read_pins", None)
+        if not isinstance(pins, dict):
+            pins = {}
+            setattr(app, "_ephemeral_read_pins", pins)
+        pins[token] = resolved
+    return token
+
+
+def _unregister_ephemeral_read_pin(app: Any, token: str) -> None:
+    if not token:
+        return
+    with _EPHEMERAL_READ_PINS_LOCK:
+        pins = getattr(app, "_ephemeral_read_pins", None)
+        if isinstance(pins, dict):
+            pins.pop(token, None)
+
+
+def _lookup_ephemeral_read_pin(
+    app: Any,
+    token: str,
+    rel_path: str,
+    pinned_backend_id: str | None,
+    pinned_version: str | None,
+) -> tuple[ResolvedReadSource | None, str]:
+    if not token:
+        return None, "missing"
+    with _EPHEMERAL_READ_PINS_LOCK:
+        pins = getattr(app, "_ephemeral_read_pins", None)
+        pin = pins.get(token) if isinstance(pins, dict) else None
+    if pin is None:
+        return None, "expired"
+    if pin.canonical_path != rel_path:
+        return None, "path_mismatch"
+    if pinned_backend_id and pin.resolved_backend_id != pinned_backend_id:
+        return None, "backend_mismatch"
+    if pinned_version and pin.source_version != pinned_version:
+        return None, "pinned_version_mismatch"
+    return pin, "ok"
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -884,7 +932,30 @@ class RequestHandler(BaseHTTPRequestHandler):
                     if isinstance(session_adapter, RcloneBackendAdapter)
                     else self.app.rclone
                 )
-        if tagged_input_metadata is None:
+        loopback_pin_token = (params.get("loopback_pin", [""])[0] or "").strip()
+        if tagged_input_metadata is None and loopback_pin_token:
+            ephemeral_pin, pin_status = _lookup_ephemeral_read_pin(
+                self.app,
+                loopback_pin_token,
+                rel_path,
+                pinned_backend_id,
+                pinned_version,
+            )
+            if pin_status == "pinned_version_mismatch":
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    "Pinned source version no longer matches; refusing to splice stream.",
+                )
+            if ephemeral_pin is not None and not ephemeral_pin.is_local:
+                pin_adapter = self.app.backend_registry.get(ephemeral_pin.resolved_backend_id)
+                if pin_adapter.capabilities.readable and isinstance(pin_adapter, RcloneBackendAdapter):
+                    resolved = ephemeral_pin
+                    remote_rel_path = ephemeral_pin.canonical_path
+                    file_size = ephemeral_pin.size
+                    rclone_target = str(ephemeral_pin.physical_path)
+                    rclone_client = pin_adapter.rclone or self.app.rclone
+
+        if tagged_input_metadata is None and resolved is None:
             ctx = ReadRequestContext(
                 rel_path=rel_path,
                 requested_backend_id=backend_id,
@@ -932,6 +1003,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             if tagged_request:
                 remote_resolution_ms = round((time.monotonic() - remote_resolution_started) * 1000, 3)
 
+        if file_size < 0:
+            raise BrowserError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "Remote file has unknown size (for example, a native cloud document) and cannot be streamed directly.",
+            )
         try:
             plan = plan_stream(range_header, file_size)
         except RangeNotSatisfiable:
@@ -1293,7 +1369,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             preserve_legacy_key=preserve_legacy_key,
         )
         input_url = None
+        pin_token = ""
         if not resolved.is_local:
+            pin_token = _register_ephemeral_read_pin(self.app, resolved)
             input_params: dict[str, object] = {
                 "path": resolved.canonical_path,
                 "path_schema": PATH_SCHEMA_CANONICAL,
@@ -1301,9 +1379,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "pinned_backend": resolved.resolved_backend_id,
                 "pinned_version": resolved.source_version,
                 "strict": "1",
+                "loopback_pin": pin_token,
             }
             input_url = self._internal_http_base_url() + "/file?" + urlencode(input_params)
-        result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
+        try:
+            result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
+        finally:
+            if pin_token:
+                _unregister_ephemeral_read_pin(self.app, pin_token)
         self._send_video_thumbnail_result(result, head_only=head_only)
 
     def _send_video_thumbnail_result(self, result: VideoThumbnailResult, *, head_only: bool = False) -> None:
@@ -1701,9 +1784,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             active_adapter,
             snapshot.rel_path,
         )
+        default_id = self.app.backend_registry.default_backend_id
+        if active_adapter.backend_id != default_id:
+            page_title = folder_page_title(
+                self.app.remote,
+                snapshot.rel_path,
+                backend_label=active_adapter.label or active_adapter.backend_id,
+                backend_root=(active_adapter.backend_id if active_adapter.is_local else active_adapter.root),
+            )
+        else:
+            page_title = folder_page_title(self.app.remote, snapshot.rel_path)
         payload = {
             "page": {
-                "title": folder_page_title(self.app.remote, snapshot.rel_path),
+                "title": page_title,
                 "remote": self.app.remote,
                 "backend": snapshot.active_backend_id or active_adapter.backend_id,
                 "path": snapshot.rel_path,
@@ -2575,37 +2668,98 @@ class RequestHandler(BaseHTTPRequestHandler):
         self,
         active_adapter: Any,
         folder_path: str,
+        *,
+        compute_local_hash: bool = False,
+        target_paths: set[str] | None = None,
     ) -> dict[str, tuple[str, int, float | None]]:
         """Return ``{child_rel_path: (content_id, size_bytes, mod_time_seconds)}`` from cached listing or local dir."""
         identity_store = getattr(self.app, "artifact_identity", None)
         if identity_store is None or active_adapter is None:
             return {}
+        import hashlib as _hashlib
         from .artifact_identity import BackendVersionRef
         from .read_resolver import _compute_source_version, _parse_mod_time_seconds
 
         results: dict[str, tuple[str, int, float | None]] = {}
         if getattr(active_adapter, "is_local", False):
             try:
-                folder_dir = safe_join_local(active_adapter.root_path, folder_path) if folder_path else active_adapter.root_path
+                from .browse_service import _merged_cached_cloud_siblings
+                from .windows_names import (
+                    decode_rclone_literal_escapes,
+                    match_dropbox_names_to_local_names,
+                    resolve_local_source,
+                )
+
+                if folder_path:
+                    loc_res = resolve_local_source(
+                        active_adapter.root_path.resolve(),
+                        folder_path,
+                        sibling_names_for_parent=lambda p: _merged_cached_cloud_siblings(self.app, p),
+                        legacy_when_unlisted=True,
+                    )
+                    if loc_res.status not in {ResolutionStatus.EXACT, ResolutionStatus.COMPATIBILITY} or not isinstance(loc_res.physical_path, Path):
+                        return results
+                    folder_dir = loc_res.physical_path
+                else:
+                    folder_dir = active_adapter.root_path.resolve()
                 if not folder_dir.is_dir():
-                    return {}
+                    return results
+                local_files: list[Path] = []
                 for child in folder_dir.iterdir():
                     try:
                         if child.is_symlink() or not child.is_file():
                             continue
-                        child_rel = child_canonical_path(folder_path, child.name)
-                        st = child.stat()
+                        local_files.append(child)
+                    except Exception:
+                        continue
+                local_to_canonical: dict[str, list[str]] = {}
+                cloud_siblings = _merged_cached_cloud_siblings(self.app, folder_path)
+                if cloud_siblings and local_files:
+                    match_res = match_dropbox_names_to_local_names(
+                        cloud_siblings,
+                        [p.name for p in local_files],
+                    )
+                    for cloud_name, local_name in match_res.items():
+                        local_to_canonical.setdefault(local_name, []).append(cloud_name)
+                for local_file in local_files:
+                    try:
+                        st = local_file.stat()
                         ver = _compute_source_version(
                             active_adapter.backend_id,
                             active_adapter.fingerprint,
-                            child.resolve(),
+                            local_file.resolve(),
                             int(st.st_size),
                             str(st.st_mtime_ns),
                         )
-                        ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
-                        cid = identity_store.resolve_content_id(ref)
-                        if cid:
-                            results[child_rel] = (cid, int(st.st_size), float(st.st_mtime))
+                        candidate_rels: list[str] = [child_canonical_path(folder_path, local_file.name)]
+                        for cname in local_to_canonical.get(local_file.name, ()):
+                            crel = child_canonical_path(folder_path, cname)
+                            if crel not in candidate_rels:
+                                candidate_rels.append(crel)
+                        decoded = decode_rclone_literal_escapes(local_file.name)
+                        if decoded and decoded != local_file.name:
+                            drel = child_canonical_path(folder_path, decoded)
+                            if drel not in candidate_rels:
+                                candidate_rels.append(drel)
+                        local_sha256: str | None = None
+                        for cand_rel in candidate_rels:
+                            if target_paths is not None and cand_rel not in target_paths:
+                                continue
+                            ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, cand_rel, ver)
+                            cid = identity_store.resolve_content_id(ref)
+                            if cid is None and compute_local_hash and 0 <= int(st.st_size) <= 64 * 1024 * 1024:
+                                if local_sha256 is None:
+                                    hasher = _hashlib.sha256()
+                                    with local_file.open("rb") as fh:
+                                        while True:
+                                            chunk = fh.read(65536)
+                                            if not chunk:
+                                                break
+                                            hasher.update(chunk)
+                                    local_sha256 = hasher.hexdigest()
+                                cid = identity_store.resolve_content_id(ref, hashes={"sha256": local_sha256})
+                            if cid:
+                                results[cand_rel] = (cid, int(st.st_size), float(st.st_mtime))
                     except Exception:
                         continue
             except Exception:
@@ -2672,7 +2826,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         backend_ns = self._photo_map_cache_namespace(active_adapter)
         entries = self.app.photo_map_cache.read(folder_path, backend_namespace=backend_ns)
         seen_paths = {str(e.get("path") or "") for e in entries if isinstance(e, dict)}
-        folder_cids = self._resolve_photo_map_folder_content_ids(active_adapter, folder_path)
+        folder_cids = self._resolve_photo_map_folder_content_ids(
+            active_adapter,
+            folder_path,
+            compute_local_hash=self.app.photo_map_cache.has_content_entries(),
+        )
         if folder_cids:
             from .photo_map_cache import photo_map_cache_key
             for child_rel, (cid, size_bytes, mod_sec) in folder_cids.items():
@@ -2718,7 +2876,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         folder_path = parse_http_path(raw_path, schema, remote=path_remote)
         backend_ns = self._photo_map_cache_namespace(active_adapter)
         written = self.app.photo_map_cache.write_batch(folder_path, entries, backend_namespace=backend_ns)
-        folder_cids = self._resolve_photo_map_folder_content_ids(active_adapter, folder_path)
+        written_paths = {
+            str(entry.get("path") or entry.get("source_path") or "")
+            for entry in (entries if isinstance(entries, list) else [])
+            if isinstance(entry, dict) and str(entry.get("path") or entry.get("source_path") or "")
+        }
+        folder_cids = self._resolve_photo_map_folder_content_ids(
+            active_adapter,
+            folder_path,
+            compute_local_hash=bool(written_paths),
+            target_paths=written_paths or None,
+        )
         if isinstance(entries, list):
             for entry in entries:
                 if not isinstance(entry, dict):

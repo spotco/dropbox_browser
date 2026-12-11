@@ -86,10 +86,21 @@
     refreshing = true;
     var recursive = !!event.shiftKey;
     showBlocker(recursive ? 'Refreshing current folder and known child folders' : 'Refreshing current folder');
+    var activeBackend = (pageState.activeBackend || '').trim();
+    if (!activeBackend) {
+      try {
+        activeBackend = (new URLSearchParams(window.location.search || '').get('backend') || '').trim();
+      } catch (_err) {
+        activeBackend = '';
+      }
+    }
     var refreshFields = {
       path: pageState.currentFolderPath || '',
       recursive: recursive ? '1' : '0'
     };
+    if (activeBackend) {
+      refreshFields.backend = activeBackend;
+    }
     if (window.__dropboxBrowseClientId) {
       refreshFields.client_id = String(window.__dropboxBrowseClientId);
       if (typeof window.__dropboxBrowseNavSeq === 'number') {

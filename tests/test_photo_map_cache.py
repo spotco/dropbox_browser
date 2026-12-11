@@ -109,6 +109,26 @@ class PhotoMapCacheTests(AppTestCase):
         self.assertEqual(payload["entries"][0]["path"], record["path"])
         self.assertEqual(payload["entries"][0]["latitude"], 40.5)
 
+        # Shared content-addressed cache must enforce bounded LRU eviction.
+        import time as _time
+        from unittest.mock import patch as _patch
+        from dropbox_browser import photo_map_cache as pm_mod
+
+        cache = PhotoMapCache()
+        with _patch.object(pm_mod, "MAX_CONTENT_CACHE_ENTRIES", 3):
+            for idx in range(1, 5):
+                cache.write_by_content_id(f"cid-{idx}", {"status": "located", "latitude": float(idx), "longitude": 1.0})
+                _time.sleep(0.02)
+            # Touch cid-2 so it becomes most recently used before writing cid-5.
+            self.assertIsNotNone(cache.read_by_content_id("cid-2"))
+            _time.sleep(0.02)
+            cache.write_by_content_id("cid-5", {"status": "located", "latitude": 5.0, "longitude": 1.0})
+            remaining = list((pm_mod.CACHE_DIR / "by_content").rglob("*.json"))
+            self.assertLessEqual(len(remaining), 3)
+            self.assertIsNotNone(cache.read_by_content_id("cid-2"))
+            self.assertIsNotNone(cache.read_by_content_id("cid-5"))
+            self.assertIsNone(cache.read_by_content_id("cid-1"))
+
     def test_cache_preserves_video_parser_version_for_non_destructive_migration(self) -> None:
         cache = PhotoMapCache()
         record = cache_record(path="Camera Uploads/video.mov")

@@ -79,6 +79,16 @@ test("Phase 5B: playlist sync targets PlaylistSyncBackend (Dropbox) independent 
   expect(dropboxJson.playlists[0].name).toBe("Unicode Mix 東京");
   expect(dropboxJson.playlists[0].songs).toEqual(["Music/Track A.mp3", "Music/Track B.mp3"]);
 
+  // Pre-first-sync local saved playlists (no lastSyncedSignature yet) MUST warn on Pull!
+  await page.evaluate(() => {
+    localStorage.removeItem("dropbox-browser.music-playlist-sync-state");
+  });
+  await page.locator("#music-playlist-sync-pull").click();
+  await expect(page.locator("#music-playlist-sync-dialog")).toBeVisible({ timeout: 30000 });
+  await expect(page.locator("#music-playlist-sync-notice")).toContainText("unsynced local playlist edits");
+  await page.locator("#music-playlist-sync-cancel").click();
+  await expect(page.locator("#music-playlist-sync-dialog")).toBeHidden();
+
   const gdriveResp = await page.request.get(`/file?path=${encodeURIComponent(syncPath)}&backend=gdrive&strict=1&path_schema=2`);
   expect(gdriveResp.status()).toBe(404);
 

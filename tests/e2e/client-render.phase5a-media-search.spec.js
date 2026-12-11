@@ -94,9 +94,18 @@ function buildPhase5AFixture(tempDir) {
   const localSong1 = generateWavBase64(1.5, 330);
   const localOnlySong = generateWavBase64(2.5, 580);
 
+  // Tiny real JPEG with valid EXIF GPS coordinates shared across Local, Dropbox, and GDrive.
+  const photoMapPreviewFixture = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, "tests", "e2e", "fixtures", "photo-map-preview.json"), "utf8"),
+  );
+  const sharedGpsPhotoBase64 = photoMapPreviewFixture.entries.find(
+    (entry) => entry.path.endsWith("group-newer.jpg"),
+  ).base64;
+
   baseFixture.local_files.push(
     { path: "Music/song1.wav", base64: localSong1 },
     { path: "Music/only-local.wav", base64: localOnlySong },
+    { path: "Photos/gps-shared.jpg", base64: sharedGpsPhotoBase64 },
   );
 
   if (!baseFixture.remotes["dropbox:"].entries.some((e) => e.path === "Music")) {
@@ -105,6 +114,8 @@ function buildPhase5AFixture(tempDir) {
   baseFixture.remotes["dropbox:"].entries.push(
     { path: "Music/song1.wav", type: "file", base64: dbSong1 },
     { path: "Music/song2.wav", type: "file", base64: dbSong2 },
+    { path: "Photos", type: "dir" },
+    { path: "Photos/gps-shared.jpg", type: "file", base64: sharedGpsPhotoBase64 },
   );
 
   baseFixture.remotes["gdrive:"].delay_ms = 100;
@@ -112,6 +123,8 @@ function buildPhase5AFixture(tempDir) {
     { path: "Music", type: "dir" },
     { path: "Music/song1.wav", type: "file", base64: gdSong1 },
     { path: "Music/song2.wav", type: "file", base64: gdSong2 },
+    { path: "Photos", type: "dir" },
+    { path: "Photos/gps-shared.jpg", type: "file", base64: sharedGpsPhotoBase64 },
   );
 
   let hasVideoFixtures = false;
@@ -199,12 +212,46 @@ test.describe("Phase 5A backend-aware search, media discovery, and real audio/vi
     expect(gdriveHref || "").toContain("backend=gdrive");
     await maybeScreenshot(page, "02-phase5a-gdrive-search.png");
 
-    // Verify Photo Map pane opens cleanly on GDrive and Local without disabling
+    // Verify Photo Map parses real GPS EXIF on GDrive, loads thumbnails from GDrive (zero Dropbox reads!),
+    // writes shared Phase 6 content-ID cache, and switching to Local reuses the cached GPS location with
+    // ZERO extra /file EXIF reads!
+    const photoFileRequests = [];
+    const photoThumbRequests = [];
+    page.on("request", (req) => {
+      const u = new URL(req.url());
+      if (u.pathname === "/file" && (u.searchParams.get("path") || "").includes("gps-shared.jpg")) {
+        photoFileRequests.push({ backend: u.searchParams.get("backend"), method: req.method() });
+      } else if (u.pathname === "/thumbnail" && (u.searchParams.get("path") || "").includes("gps-shared.jpg")) {
+        photoThumbRequests.push({
+          backend: u.searchParams.get("backend"),
+          source: u.searchParams.get("source"),
+        });
+      }
+    });
+
+    await page.goto(baseURL + "/?path=Photos&backend=gdrive&path_schema=2");
+    await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+    await expect(page.locator("body")).toHaveAttribute("data-active-backend", "gdrive");
     await page.locator("#bottom-pane-mode").selectOption("photo-map");
     await expect(page.locator("#photo-map-pane")).toBeVisible();
+    await expect.poll(() => page.evaluate(() => Boolean(
+      window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.getMap()
+    )), { timeout: 15000 }).toBe(true);
+    await expect(page.locator("#photo-map-status")).toHaveAttribute("aria-busy", "false", { timeout: 15000 });
+    await expect(page.locator("#photo-map-pane .leaflet-marker-icon")).toHaveCount(1, { timeout: 10000 });
+    expect(photoFileRequests.some((r) => r.backend === "gdrive")).toBe(true);
+    expect(photoFileRequests.some((r) => r.backend === "dropbox")).toBe(false);
+    expect(photoThumbRequests.some((r) => r.backend === "dropbox" || r.source === "remote")).toBe(false);
+
+    // Switch active backend to Local -> Photo Map reloads from shared Phase 6 content-ID cache with 0 Local /file reads!
+    const reqCountBeforeLocalMap = photoFileRequests.length;
     await page.locator("#browse-backend-select").selectOption("local");
     await expect(page.locator("body")).toHaveAttribute("data-active-backend", "local");
     await expect(page.locator("#photo-map-pane")).toBeVisible();
+    await expect(page.locator("#photo-map-status")).toHaveAttribute("aria-busy", "false", { timeout: 15000 });
+    await expect(page.locator("#photo-map-pane .leaflet-marker-icon")).toHaveCount(1, { timeout: 10000 });
+    const localPhotoReads = photoFileRequests.slice(reqCountBeforeLocalMap).filter((r) => r.backend === "local");
+    expect(localPhotoReads).toHaveLength(0);
   });
 
   test("real audio playback preserves Dropbox pin across mid-play GDrive switch, uses GDrive for next track, supports Local fallback, bounded skip, and explicit 409 drift", async ({ page }) => {
@@ -448,6 +495,14 @@ test.describe("Phase 5A backend-aware search, media discovery, and real audio/vi
       (r) => (r.query + r.postData).includes("clip2.mp4") && (r.query + r.postData).includes("dropbox"),
     );
     expect(dropboxClip2Reqs).toHaveLength(0);
+
+    // Verify GDrive video poster thumbnail endpoint generates and caches a real JPEG cleanly.
+    const posterResp = await page.request.get(
+      `${baseURL}/video/endpoints/thumbnail?backend=gdrive&path=${encodeURIComponent("Videos/clip1.mp4")}&path_schema=2`,
+    );
+    expect(posterResp.status()).toBe(200);
+    expect(posterResp.headers()["content-type"] || "").toContain("image/jpeg");
+    expect((await posterResp.body()).length).toBeGreaterThan(200);
 
     // Stale async probe race in browser: delay Dropbox HEAD/probe for clip1.mp4, switch to GDrive and play clip1.mp4,
     // then release Dropbox request -> GDrive session pin must win and never be clobbered!

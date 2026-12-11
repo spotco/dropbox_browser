@@ -34,6 +34,26 @@ function renderSyncCell(row, context) {
   return '<td class="sync"' + attrs + '>' + html + '</td>';
 }
 
+function unreadableFileReason(row, context) {
+  var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
+  var activeLabel = backendLabel(context, activeBackend) || activeBackend;
+  var activeReplica = (row && row.replicas && activeBackend) ? row.replicas[activeBackend] : null;
+  if (activeReplica && activeReplica.state === 'ambiguous') {
+    return activeLabel ? ('Ambiguous duplicate on ' + activeLabel) : 'Ambiguous duplicate';
+  }
+  if (row && row.type_conflict) {
+    return 'Type conflict across backends';
+  }
+  if (activeReplica && activeReplica.state === 'unsupported') {
+    return activeLabel ? ('Unsupported on ' + activeLabel) : 'Unsupported in active view';
+  }
+  var ownerLabel = backendLabel(context, row && row.metadata_source);
+  if (ownerLabel && (!activeBackend || String(row.metadata_source || '') !== activeBackend)) {
+    return 'On ' + ownerLabel + ' (switch backend to open)';
+  }
+  return 'Inactive backend only';
+}
+
 function renderNameCell(row, context) {
   var unreadableFile = row.kind === 'file' && row.readable_in_active_view === false;
   var href = row.kind === 'folder' ? row.folder_href : row.preview_href;
@@ -58,10 +78,8 @@ function renderNameCell(row, context) {
     '</span>' +
     '<span class="entry-name">' + esc(row.display_name) + '</span>';
   if (unreadableFile || !href) {
-    var ownerLabel = backendLabel(context, row.metadata_source);
-    var titleText = ownerLabel
-      ? (row.display_name + ' (only on ' + ownerLabel + ' — switch backend to open)')
-      : row.display_name;
+    var reason = unreadableFileReason(row, context);
+    var titleText = reason ? (row.display_name + ' (' + reason + ')') : row.display_name;
     return '<span class="name name-unreadable" title="' + esc(titleText) + '">' + inner + '</span>';
   }
   return '<a class="name" href="' + esc(href) + '" title="' + esc(row.display_name) + '">' + inner + '</a>';
@@ -73,10 +91,7 @@ function renderViewCell(row, context) {
     return '<td class="view-actions">' + copyButton + '</td>';
   }
   if (row.readable_in_active_view === false || !row.preview_href || !row.download_href) {
-    var ownerLabel = backendLabel(context, row.metadata_source);
-    var noteText = ownerLabel
-      ? ('On ' + ownerLabel + ' (switch backend to open)')
-      : 'Inactive backend only';
+    var noteText = unreadableFileReason(row, context);
     return '<td class="view-actions"><span class="view-inactive-note" data-inactive-read-guard="1">'
       + esc(noteText) + '</span>' + copyButton + '</td>';
   }

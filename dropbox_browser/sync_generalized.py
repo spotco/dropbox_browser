@@ -16,7 +16,13 @@ from typing import Any
 import uuid
 
 from .artifact_identity import BackendVersionRef
-from .backends import BaseBackendAdapter, LocalBackendAdapter, RcloneBackendAdapter
+from .backends import (
+    BaseBackendAdapter,
+    LocalBackendAdapter,
+    RcloneBackendAdapter,
+    rclone_flags_for_adapter,
+    rclone_lsjson_flags_for_adapter,
+)
 from .browse_service import remote_siblings
 from .errors import BrowserError
 from .ignored import is_ignored_name
@@ -83,26 +89,6 @@ def _normalize_stat_tuple(raw: Any) -> tuple[int, int, int, int] | None:
         except (TypeError, ValueError):
             return None
     return None
-
-
-def rclone_flags_for_adapter(adapter: BaseBackendAdapter) -> tuple[str, ...]:
-    """Build rclone CLI flags honoring configured backend capabilities/encoding."""
-    if not isinstance(adapter, RcloneBackendAdapter):
-        return ()
-    caps = adapter.capabilities
-    flags: list[str] = []
-    if caps.skip_native_docs:
-        flags.append("--drive-skip-gdocs")
-    if caps.skip_shortcuts:
-        flags.append("--drive-skip-shortcuts")
-    enc = (caps.encoding or "").strip()
-    if enc and enc.casefold() not in _BUILTIN_ENCODING_LABELS:
-        remote_prefix = adapter.root.split(":", 1)[0].casefold()
-        if adapter.backend_id == "dropbox" or remote_prefix == "dropbox":
-            flags.extend(["--dropbox-encoding", enc])
-        elif adapter.backend_id in {"gdrive", "drive"} or remote_prefix in {"gdrive", "drive"}:
-            flags.extend(["--drive-encoding", enc])
-    return tuple(flags)
 
 
 def _merge_rclone_flags(*adapters: BaseBackendAdapter) -> tuple[str, ...]:
@@ -527,7 +513,7 @@ class GeneralizedSyncEngine:
         if cached is not None:
             return cached
         target = remote_target(adapter.root, rel_dir)
-        extra_args = rclone_flags_for_adapter(adapter)
+        extra_args = rclone_lsjson_flags_for_adapter(adapter)
         lsjson_fn = self.app.rclone.lsjson
         kwargs: dict[str, Any] = {}
         if _accepts_kwarg(lsjson_fn, "bypass_singleflight"):
@@ -2050,7 +2036,16 @@ class GeneralizedSyncEngine:
         if not is_batch and isinstance(dest_adapter, RcloneBackendAdapter):
             try:
                 rclone = dest_adapter.rclone or self.app.rclone
-                stat_item = rclone.stat(dst_target)
+                dst_flags = rclone_flags_for_adapter(dest_adapter)
+                try:
+                    stat_item = rclone.stat(
+                        dst_target,
+                        include_modtime=True,
+                        include_hash=True,
+                        extra_args=dst_flags,
+                    )
+                except TypeError:
+                    stat_item = rclone.stat(dst_target)
                 if not isinstance(stat_item, dict) or stat_item.get("IsDir"):
                     return
                 dst_size_val = stat_item.get("Size")

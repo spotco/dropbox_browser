@@ -62,7 +62,10 @@
         {"path": "conflict-item", "type": "dir"},
         {"path": "Projects", "type": "dir"},
         {"path": "Projects/plan.txt", "type": "file", "content": "gdrive-plan-v2"},
-        {"path": "Projects/gdrive-nested.txt", "type": "file", "content": "nested-gdrive-only"}
+        {"path": "Projects/gdrive-nested.txt", "type": "file", "content": "nested-gdrive-only"},
+        {"path": "Projects/dup-report.pptx", "type": "file", "id": "gd-dup-1", "content": "duplicate-copy-a"},
+        {"path": "Projects/dup-report.pptx", "type": "file", "id": "gd-dup-2", "content": "duplicate-copy-b"},
+        {"path": "Projects/Native Notes.docx", "type": "file", "gdoc": true, "content": ""}
       ]
     },
     "archive:": {

@@ -657,10 +657,21 @@ class RcloneClient:
             return []
         return json.loads(proc.stdout.decode("utf-8"))
 
-    def stat(self, target: str, *, include_hash: bool = False) -> dict[str, Any]:
-        args = ["lsjson", "--stat", "--no-modtime", "--no-mimetype"]
+    def stat(
+        self,
+        target: str,
+        *,
+        include_hash: bool = False,
+        include_modtime: bool = False,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> dict[str, Any]:
+        args = ["lsjson", "--stat"]
+        if not include_modtime:
+            args.append("--no-modtime")
+        args.append("--no-mimetype")
         if include_hash:
             args.append("--hash")
+        args.extend(extra_args)
         args += ["--", target]
         proc = self.run(*args)
         if proc.returncode != 0:

@@ -27,7 +27,7 @@ from dropbox_browser.rclone import (
 )
 from dropbox_browser.services import DropboxBrowser
 from dropbox_browser.syncjobs import SyncJobManager
-from tests.support import TestServer, wait_until
+from tests.support import IsolatedPathsTestCase, TestServer, wait_until
 
 
 class StatefulMultiRemoteRclone:
@@ -285,7 +285,7 @@ def _wait_sync_done(server: TestServer, op_id: str) -> dict[str, Any]:
     return wait_until(_poll, description=f"sync op {op_id}")
 
 
-class Phase4GeneralizedSyncTests(unittest.TestCase):
+class Phase4GeneralizedSyncTests(IsolatedPathsTestCase):
     def _make_three_backend_server(
         self,
         tmpdir: str,
@@ -1042,16 +1042,21 @@ class Phase4GeneralizedSyncTests(unittest.TestCase):
                 bres = _wait_sync_done(server, rs["id"])
                 self.assertEqual(bres["status"], "complete")
                 self.assertEqual(rclone.get_file("gdrive:item.txt"), b"hello")
-                # Verify gdrive lsjson & copyto received configured capability/encoding flags!
+                # Verify browse lsjson + sync lsjson + copyto received configured capability/encoding flags,
+                # and --hash is passed on lsjson (never copyto) for SHA-256-capable backends like GDrive.
+                with urlopen(f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=&path_schema=2", timeout=10) as resp:
+                    self.assertEqual(resp.status, HTTPStatus.OK)
                 gd_ls = [c for c in rclone.calls if c["cmd"] == "lsjson" and c["target"].startswith("gdrive:")]
                 self.assertTrue(gd_ls)
-                self.assertIn("--drive-skip-gdocs", gd_ls[0]["extra_args"])
-                self.assertIn("--drive-skip-shortcuts", gd_ls[0]["extra_args"])
-                self.assertIn("--drive-encoding", gd_ls[0]["extra_args"])
+                self.assertIn("--drive-skip-gdocs", gd_ls[-1]["extra_args"])
+                self.assertIn("--drive-skip-shortcuts", gd_ls[-1]["extra_args"])
+                self.assertIn("--drive-encoding", gd_ls[-1]["extra_args"])
+                self.assertIn("--hash", gd_ls[-1]["extra_args"])
                 gd_copy = [c for c in rclone.calls if c["cmd"] == "copyto" and c["destination"] == "gdrive:item.txt"]
                 self.assertEqual(len(gd_copy), 1)
                 self.assertIn("--drive-skip-gdocs", gd_copy[0]["extra_args"])
                 self.assertIn("--drive-encoding", gd_copy[0]["extra_args"])
+                self.assertNotIn("--hash", gd_copy[0]["extra_args"])
 
     def test_nested_batch_sync_reuses_validated_ancestors_and_avoids_redundant_mkdir_lsjson(self) -> None:
         """Batch syncing multiple files in a nested folder (dropbox -> gdrive) must not re-list

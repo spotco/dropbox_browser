@@ -16,17 +16,11 @@ from dropbox_browser.foldercache import FolderCacheManager
 from dropbox_browser.listingcache import ListingCacheManager
 from dropbox_browser.read_resolver import ReadRequestContext, resolve_read_source
 from dropbox_browser.services import DropboxBrowser
-from tests.support import TestServer
+from tests.support import IsolatedPathsTestCase, TestServer
 from tests.test_phase4_generalized_sync import StatefulMultiRemoteRclone
 
 
-class Phase7EngineeringReadinessTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="phase7_readiness_")
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+class Phase7EngineeringReadinessTests(IsolatedPathsTestCase):
 
     def _build_four_backend_server(self) -> tuple[TestServer, DropboxBrowser, Path, StatefulMultiRemoteRclone]:
         local_root = self.root / "local"

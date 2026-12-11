@@ -39,6 +39,7 @@ from .backends import (
     LocalBackendAdapter,
     RcloneBackendAdapter,
     build_legacy_backend_registry,
+    rclone_lsjson_flags_for_adapter,
 )
 from .cacheio import write_json_atomic
 from .config import PROJECT_ROOT
@@ -491,7 +492,7 @@ class FolderCacheManager:
             return True
 
     @contextmanager
-    def track_io(self, *, priority: int = PRIORITY_TIER_ACTIVE_DIRECT):
+    def track_io(self, *, priority: int = PRIORITY_TIER_ACTIVE_DIRECT, allow_preempt: bool = True):
         """Acquire one global priority-aware I/O slot shared by foreground and background listings."""
         tier = max(
             PRIORITY_TIER_ACTIVE_DIRECT,
@@ -509,7 +510,7 @@ class FolderCacheManager:
                         if self._in_flight_io_count > self._peak_in_flight_io_count:
                             self._peak_in_flight_io_count = self._in_flight_io_count
                         break
-                    if tier == PRIORITY_TIER_ACTIVE_DIRECT and self._in_flight_io_count >= self._io_limit:
+                    if allow_preempt and tier == PRIORITY_TIER_ACTIVE_DIRECT and self._in_flight_io_count >= self._io_limit:
                         # Release _io_cond before acquiring self._lock to keep lock order consistent.
                         self._io_cond.release()
                         try:
@@ -581,7 +582,7 @@ class FolderCacheManager:
         old_job = record.active_job
         if old_job is not None:
             self._running_background_jobs.pop(id(old_job), None)
-        if active_job is not None and active_job.priority_tier > PRIORITY_TIER_ACTIVE_DIRECT:
+        if active_job is not None:
             self._running_background_jobs[id(active_job)] = active_job
         had_active = old_job is not None
         has_active = active_job is not None
@@ -2435,15 +2436,16 @@ class FolderCacheManager:
         cancel_token: RcloneCancelToken,
         *,
         priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
+        extra_args: tuple[str, ...] = (),
     ):
         context_factory = getattr(rclone_client, "progress_context", None)
-        with self.track_io(priority=priority_tier):
+        with self.track_io(priority=priority_tier, allow_preempt=False):
             if cancel_token.cancelled or self._shutdown:
                 raise RcloneCancelled()
             if context_factory is None:
-                return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
+                return rclone_client.run("lsjson", *extra_args, "--", remote_path, cancel_token=cancel_token)
             with context_factory(lambda: self._progress_text_for_epoch(page_time)):
-                return rclone_client.run("lsjson", "--", remote_path, cancel_token=cancel_token)
+                return rclone_client.run("lsjson", *extra_args, "--", remote_path, cancel_token=cancel_token)
 
     def _sleep_before_listing_retry(self, delay: float, cancel_token: RcloneCancelToken) -> None:
         deadline = time.monotonic() + delay
@@ -2466,6 +2468,7 @@ class FolderCacheManager:
         cancel_token: RcloneCancelToken,
         *,
         priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
+        extra_args: tuple[str, ...] = (),
     ) -> tuple[list[dict] | None, str, str | None]:
         """Run a live lsjson with bounded retries and generation-safe namespaced listing publication."""
         delays = self.listing_retry_delays
@@ -2489,6 +2492,7 @@ class FolderCacheManager:
                 page_time,
                 cancel_token,
                 priority_tier=priority_tier,
+                extra_args=extra_args,
             )
             stderr = (proc.stderr or b"").decode("utf-8", "replace").strip()
             if proc.returncode == 0:
@@ -2621,7 +2625,7 @@ class FolderCacheManager:
         if isinstance(adapter, LocalBackendAdapter):
             if cancel_token.cancelled or self._shutdown:
                 raise RcloneCancelled()
-            with self.track_io(priority=priority_tier):
+            with self.track_io(priority=priority_tier, allow_preempt=False):
                 if cancel_token.cancelled or self._shutdown:
                     raise RcloneCancelled()
                 enum = enumerate_local_directory(
@@ -2678,6 +2682,7 @@ class FolderCacheManager:
                     # Legacy compatibility strictly for unmodified default Dropbox tests seeding unscoped cache.
                     items = self.listing_cache.get(remote_path)
             if items is None:
+                extra_args = rclone_lsjson_flags_for_adapter(adapter) if isinstance(adapter, RcloneBackendAdapter) else ()
                 items, listing_source, last_error = self._fetch_direct_listing(
                     key,
                     remote_path,
@@ -2687,6 +2692,7 @@ class FolderCacheManager:
                     generation,
                     cancel_token,
                     priority_tier=priority_tier,
+                    extra_args=extra_args,
                 )
                 if items is None:
                     return listing_source
@@ -2824,13 +2830,14 @@ class FolderCacheManager:
                     if not parent_holders:
                         record.abandoned = True
                     elif child.direct_done:
+                        child_tier = max(PRIORITY_TIER_ACTIVE_RECURSIVE, effective_tier)
                         for holder in parent_holders:
                             resumed = self._resume_unfinished_descendants_locked(
                                 sf_key,
                                 page_time,
                                 child_depth,
                                 holder,
-                                priority_tier=effective_tier,
+                                priority_tier=child_tier,
                             )
                             for desc_key, desc_remote, desc_epoch, desc_depth, desc_tier in resumed:
                                 jobs_to_enqueue.append(
@@ -2848,10 +2855,11 @@ class FolderCacheManager:
                     elif child.state in {STATE_IDLE, STATE_FAILED, STATE_CANCELLED}:
                         cooldown = child.failure_cooldown_until
                         if cooldown is None or now_mono >= cooldown:
+                            child_tier = max(PRIORITY_TIER_ACTIVE_RECURSIVE, effective_tier)
                             child.failure_cooldown_until = None
                             self._set_record_state_locked(child, STATE_QUEUED)
                             child.priority_epoch = max(child.priority_epoch, page_time)
-                            child.priority_tier = min(child.priority_tier, effective_tier)
+                            child.priority_tier = min(child.priority_tier, child_tier)
                             child.abandoned = False
                             self._record_dispatched(page_time)
                             self._trace_locked(
@@ -2869,7 +2877,7 @@ class FolderCacheManager:
                                         page_time,
                                         child_depth,
                                         record_key=sf_key,
-                                        priority_tier=effective_tier,
+                                        priority_tier=child_tier,
                                     ),
                                     "child_folder",
                                 )

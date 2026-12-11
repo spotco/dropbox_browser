@@ -4,7 +4,7 @@ const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0
 process.env.PLAYWRIGHT_PORT = String(8043 + workerPortOffset);
 const baseURL = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT}`;
 test.use({ baseURL });
-test.describe.configure({ timeout: 45000 });
+test.describe.configure({ mode: "serial", timeout: 45000 });
 
 const { startServer, stopServer } = require("./support/server");
 
@@ -118,5 +118,103 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     // Destination-only files MUST NOT be deleted!
     expect((await readBackendFileText(page.request, "local", "local-keep.txt")).text).toBe("never-delete-local");
     expect((await readBackendFileText(page.request, "gdrive", "gdrive-keep.txt")).text).toBe("never-delete-gdrive");
+  });
+
+  test("security boundaries across all 6 directions, reverse GDrive->Dropbox & complex-name Local->GDrive sync, Phase 6 content identity, and reviewable delete bat", async ({ page }) => {
+    // 1. Security & write-gate boundaries (zero writes allowed when gates are OFF).
+    const uploadResp = await page.request.post(`${baseURL}/upload`, { form: { path: "evil.txt" } });
+    expect([404, 405]).toContain(uploadResp.status());
+
+    for (const ep of ["/file", "/download"]) {
+      const travResp = await page.request.get(`${baseURL}${ep}?backend=dropbox&path=${encodeURIComponent("../secret.txt")}&path_schema=2`);
+      expect(travResp.status()).toBe(400);
+    }
+
+    const localFileOff = await page.request.post(`${baseURL}/local-file?path=blocked.txt&path_schema=2`, { data: "nope" });
+    expect(localFileOff.status()).toBe(403);
+
+    for (const [src, dst] of [
+      ["local", "dropbox"],
+      ["local", "gdrive"],
+      ["dropbox", "gdrive"],
+      ["gdrive", "dropbox"],
+      ["dropbox", "local"],
+      ["gdrive", "local"],
+    ]) {
+      const gatedResp = await page.request.post(`${baseURL}/sync`, {
+        form: {
+          source_backend: src,
+          dest_backend: dst,
+          kind: "file",
+          path: "shared-diff.txt",
+          path_schema: "2",
+        },
+      });
+      expect(gatedResp.status()).toBe(403);
+    }
+
+    // 2. UI reverse cloud-to-cloud copy (GDrive -> Dropbox) and complex-name Local -> GDrive copy.
+    await page.goto(baseURL + "/");
+    await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+    const complexRowPath = "unicode_\u30c6\u30b9\u30c8_[1] #a%2520b.txt";
+    const complexRow = page.locator(`tr[data-row-path="${complexRowPath}"]`);
+    const gdriveKeepRow = page.locator('tr[data-row-path="gdrive-keep.txt"]');
+    await expect(complexRow).toBeVisible();
+    await expect(gdriveKeepRow).toBeVisible({ timeout: 10000 });
+
+    // Enable Dropbox + GDrive write gates (checking overflow menu if present).
+    await page.locator("#enable-write-dropbox").check();
+    const overflowToggle = page.locator("#sync-gates-overflow-toggle");
+    if (await overflowToggle.isVisible()) {
+      await overflowToggle.click();
+    }
+    await page.locator("#enable-write-backend-gdrive").check();
+
+    // Reverse cloud-to-cloud: GDrive -> Dropbox on gdrive-keep.txt
+    await gdriveKeepRow.locator(".row-sync-menu-trigger").click();
+    const g2dBtn = gdriveKeepRow.locator('form[data-sync-source="gdrive"][data-sync-dest="dropbox"] button[type="submit"]');
+    await expect(g2dBtn).toBeEnabled();
+    await g2dBtn.click();
+    await expect(page.locator("#sync-popup-message")).toContainText(/Sync complete/i, { timeout: 15000 });
+    expect((await readBackendFileText(page.request, "dropbox", "gdrive-keep.txt")).text).toBe("never-delete-gdrive");
+    expect((await readBackendFileText(page.request, "local", "gdrive-keep.txt")).status).toBe(404);
+
+    // Complex filename (Unicode + spaces + literal %20 + # + [1]): Local -> GDrive, then GDrive -> Dropbox
+    await complexRow.locator(".row-sync-menu-trigger").click();
+    const l2gComplexBtn = complexRow.locator('form[data-sync-source="local"][data-sync-dest="gdrive"] button[type="submit"]');
+    await expect(l2gComplexBtn).toBeEnabled();
+    await l2gComplexBtn.click();
+    await expect(page.locator("#sync-popup-message")).toContainText(/Sync complete/i, { timeout: 15000 });
+    expect((await readBackendFileText(page.request, "gdrive", complexRowPath)).text).toBe("hello-unicode-percent-hash-bytes");
+
+    await complexRow.locator(".row-sync-menu-trigger").click();
+    const g2dComplexBtn = complexRow.locator('form[data-sync-source="gdrive"][data-sync-dest="dropbox"] button[type="submit"]');
+    await expect(g2dComplexBtn).toBeEnabled();
+    await g2dComplexBtn.click();
+    await expect(page.locator("#sync-popup-message")).toContainText(/Sync complete/i, { timeout: 15000 });
+    expect((await readBackendFileText(page.request, "dropbox", complexRowPath)).text).toBe("hello-unicode-percent-hash-bytes");
+
+    // 3. Phase 6 shared content-identity verification: HEAD /file across Local, Dropbox, and GDrive
+    // returns the EXACT same strong X-Content-Identity (SHA-256 on Local & GDrive + copy provenance on Dropbox).
+    const cids = {};
+    for (const backendId of ["local", "dropbox", "gdrive"]) {
+      const headResp = await page.request.head(
+        `${baseURL}/file?backend=${backendId}&strict=1&path=${encodeURIComponent(complexRowPath)}&path_schema=2`,
+      );
+      expect(headResp.status()).toBe(200);
+      cids[backendId] = headResp.headers()["x-content-identity"] || "";
+      expect(cids[backendId]).toMatch(/^hash:sha256:/);
+    }
+    expect(cids.dropbox).toBe(cids.local);
+    expect(cids.gdrive).toBe(cids.local);
+
+    // 4. Reviewable /local-only-delete-bat downloads a .bat script without deleting local-only files!
+    const batResp = await page.request.post(`${baseURL}/local-only-delete-bat`, {
+      form: { path: "", path_schema: "2", enable_to_local: "1" },
+    });
+    expect(batResp.status()).toBe(200);
+    const batText = await batResp.text();
+    expect(batText).toContain("local-keep.txt");
+    expect((await readBackendFileText(page.request, "local", "local-keep.txt")).text).toBe("never-delete-local");
   });
 });

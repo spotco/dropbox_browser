@@ -321,6 +321,8 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     )
                     self.assertEqual(st_l, HTTPStatus.OK)
                     payload = json.loads(list_bytes.decode("utf-8"))
+                    self.assertIn("(gdrive:", payload["page"]["title"])
+                    self.assertNotIn("(dropbox:", payload["page"]["title"])
                     self.assertIn("backend=gdrive", payload["page"]["refresh_href"])
                     self.assertIn("backend=gdrive", payload["breadcrumbs"][0]["href"])
                     rows_by_name = {row["display_name"]: row for row in payload["rows"]}

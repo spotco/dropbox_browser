@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -94,6 +95,8 @@ class FakeRemoteState:
                 }
                 if entry.get("id"):
                     record["id"] = str(entry["id"])
+                if entry.get("gdoc"):
+                    record["gdoc"] = True
                 if rel_path in bucket:
                     dups.setdefault(rel_path, [bucket[rel_path]]).append(record)
                 else:
@@ -106,6 +109,8 @@ class FakeRemoteState:
                 }
                 if entry.get("id"):
                     record["id"] = str(entry["id"])
+                if entry.get("gdoc"):
+                    record["gdoc"] = True
                 if rel_path in bucket:
                     dups.setdefault(rel_path, [bucket[rel_path]]).append(record)
                 else:
@@ -141,6 +146,8 @@ class FakeRemoteState:
                 }
                 if rec.get("id"):
                     record["id"] = rec["id"]
+                if rec.get("gdoc"):
+                    record["gdoc"] = True
                 if rec["type"] == "file":
                     record["base64"] = base64.b64encode(rec["content"]).decode("ascii")
                 entries.append(record)
@@ -156,7 +163,7 @@ class FakeRemoteState:
             parent = "/".join(parts[:count])
             bucket.setdefault(parent, {"type": "dir", "mod_time": DEFAULT_MOD_TIME})
 
-    def list_dir(self, remote_path: str) -> list[dict[str, Any]]:
+    def list_dir(self, remote_path: str, *, include_hash: bool = False, skip_gdocs: bool = False) -> list[dict[str, Any]]:
         remote_key, rel_dir = self._split_target(remote_path)
         delay_ms = self.remote_delays_ms.get(remote_key, 0)
         if delay_ms > 0:
@@ -188,23 +195,33 @@ class FakeRemoteState:
                 records = [bucket.get(child_rel) or {"type": "dir", "mod_time": DEFAULT_MOD_TIME}]
             rows: list[dict[str, Any]] = []
             for rec in records:
+                is_gdoc = bool(rec.get("gdoc"))
+                if is_gdoc and skip_gdocs:
+                    continue
                 row: dict[str, Any] = {
                     "Name": child_name,
                     "Path": child_name,
                     "IsDir": rec["type"] == "dir",
-                    "Size": 0 if rec["type"] == "dir" else len(rec["content"]),
+                    "Size": -1 if is_gdoc else (0 if rec["type"] == "dir" else len(rec["content"])),
                     "ModTime": rec.get("mod_time", DEFAULT_MOD_TIME),
                 }
                 if rec.get("id"):
                     row["ID"] = rec["id"]
+                if include_hash and rec["type"] == "file" and not is_gdoc:
+                    content = rec["content"]
+                    row["Hashes"] = {
+                        "sha256": hashlib.sha256(content).hexdigest(),
+                        "md5": hashlib.md5(content).hexdigest(),
+                    }
                 rows.append(row)
-            children[child_name] = rows
+            if rows:
+                children[child_name] = rows
         flattened: list[dict[str, Any]] = []
         for child_name in sorted(children.keys(), key=str.casefold):
             flattened.extend(children[child_name])
         return flattened
 
-    def stat_entry(self, remote_path: str) -> dict[str, Any]:
+    def stat_entry(self, remote_path: str, *, include_hash: bool = False) -> dict[str, Any]:
         remote_key, rel_path = self._split_target(remote_path)
         if remote_key in self.remote_errors:
             raise RuntimeError(self.remote_errors[remote_key])
@@ -212,15 +229,22 @@ class FakeRemoteState:
         entry = bucket.get(rel_path)
         if entry is None:
             raise FileNotFoundError(remote_path)
+        is_gdoc = bool(entry.get("gdoc"))
         row: dict[str, Any] = {
             "Name": rel_path.rsplit("/", 1)[-1],
             "Path": rel_path,
             "IsDir": entry["type"] == "dir",
-            "Size": 0 if entry["type"] == "dir" else len(entry["content"]),
+            "Size": -1 if is_gdoc else (0 if entry["type"] == "dir" else len(entry["content"])),
             "ModTime": entry.get("mod_time", DEFAULT_MOD_TIME),
         }
         if entry.get("id"):
             row["ID"] = entry["id"]
+        if include_hash and entry["type"] == "file" and not is_gdoc:
+            content = entry["content"]
+            row["Hashes"] = {
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "md5": hashlib.md5(content).hexdigest(),
+            }
         return row
 
     def cat(self, remote_path: str) -> bytes:
@@ -439,9 +463,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "lsjson":
         target = rest[-1]
+        include_hash = "--hash" in rest
+        skip_gdocs = "--drive-skip-gdocs" in rest
         if "--stat" in rest:
             try:
-                sys.stdout.write(json.dumps(state.stat_entry(target)))
+                sys.stdout.write(json.dumps(state.stat_entry(target, include_hash=include_hash)))
             except RuntimeError as exc:
                 sys.stderr.write(str(exc) + "\n")
                 return 1
@@ -451,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(fault + "\n")
             return 1
         try:
-            sys.stdout.write(json.dumps(state.list_dir(target)))
+            sys.stdout.write(json.dumps(state.list_dir(target, include_hash=include_hash, skip_gdocs=skip_gdocs)))
         except RuntimeError as exc:
             sys.stderr.write(str(exc) + "\n")
             return 1

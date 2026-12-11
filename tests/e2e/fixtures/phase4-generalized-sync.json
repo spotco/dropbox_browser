@@ -27,7 +27,8 @@
   },
   "local_files": [
     {"path": "shared-diff.txt", "content": "old-local"},
-    {"path": "local-keep.txt", "content": "never-delete-local"}
+    {"path": "local-keep.txt", "content": "never-delete-local"},
+    {"path": "unicode_テスト_[1] #a%20b.txt", "content": "hello-unicode-percent-hash-bytes"}
   ],
   "remotes": {
     "dropbox:": {

@@ -29,6 +29,7 @@ from .backends import (
     BaseBackendAdapter,
     LocalBackendAdapter,
     RcloneBackendAdapter,
+    rclone_lsjson_flags_for_adapter,
 )
 from .browse_service import (
     live_lsjson_with_retry,
@@ -179,6 +180,7 @@ def _fresh_backend_directory_listing(
         retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
         flight_key=(adapter.fingerprint, listing_gen),
         bypass_singleflight=bypass_cache,
+        extra_args=rclone_lsjson_flags_for_adapter(adapter),
     )
     app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
     if publish_cache and listing_cache is not None:

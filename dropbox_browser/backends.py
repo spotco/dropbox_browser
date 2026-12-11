@@ -799,3 +799,40 @@ def build_backend_registry_from_config(
         local_backend_id=local_backend_id,
         playlist_sync_backend_id=playlist_sync_backend_id,
     )
+
+
+_BUILTIN_ENCODING_LABELS = {"default", "native", "dropbox", "drive"}
+
+
+def rclone_flags_for_adapter(adapter: BaseBackendAdapter) -> tuple[str, ...]:
+    """Build rclone CLI flags honoring configured backend capabilities/encoding."""
+    if not isinstance(adapter, RcloneBackendAdapter):
+        return ()
+    caps = adapter.capabilities
+    flags: list[str] = []
+    if caps.skip_native_docs:
+        flags.append("--drive-skip-gdocs")
+    if caps.skip_shortcuts:
+        flags.append("--drive-skip-shortcuts")
+    enc = (caps.encoding or "").strip()
+    if enc and enc.casefold() not in _BUILTIN_ENCODING_LABELS:
+        remote_prefix = adapter.root.split(":", 1)[0].casefold()
+        if adapter.backend_id == "dropbox" or remote_prefix == "dropbox":
+            flags.extend(["--dropbox-encoding", enc])
+        elif adapter.backend_id in {"gdrive", "drive"} or remote_prefix in {"gdrive", "drive"}:
+            flags.extend(["--drive-encoding", enc])
+    return tuple(flags)
+
+
+_STANDARD_HASH_ALGORITHMS = frozenset({"sha256", "sha1", "md5"})
+
+
+def rclone_lsjson_flags_for_adapter(adapter: BaseBackendAdapter) -> tuple[str, ...]:
+    """Build rclone ``lsjson`` flags (capabilities/encoding plus ``--hash`` when standard hashes are supported)."""
+    if not isinstance(adapter, RcloneBackendAdapter):
+        return ()
+    flags = list(rclone_flags_for_adapter(adapter))
+    algos = {str(a).strip().lower() for a in adapter.capabilities.hash_algorithms}
+    if algos & _STANDARD_HASH_ALGORITHMS and "--hash" not in flags:
+        flags.append("--hash")
+    return tuple(flags)

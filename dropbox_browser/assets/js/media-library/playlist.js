@@ -853,10 +853,27 @@ export function initPlaylist(ctx) {
     });
   }
 
-  function persistPlaylistStore() {
+  function persistPlaylistStore(options) {
     state.playlistStore.persist();
     ctx.syncPlaylistState();
     renderPlaylistLoadList();
+    if (!(options && options.skipUnsyncedMark)) {
+      var storage = playlistSyncStorage();
+      var prevSync = readPlaylistSyncState(storage, cfg.mediaKind);
+      var newSig = collectionContentSignature(state.playlistStore.persistedPlaylists);
+      var hasSaved = Array.isArray(state.playlistStore.persistedPlaylists)
+        && state.playlistStore.persistedPlaylists.length > 0;
+      var dirty = prevSync.lastSyncedSignature ? (newSig !== prevSync.lastSyncedSignature) : hasSaved;
+      if (dirty && !prevSync.unsyncedLocal) {
+        writePlaylistSyncState(storage, cfg.mediaKind, {
+          unsyncedLocal: true,
+          lastSyncedSignature: prevSync.lastSyncedSignature,
+          lastSyncedBackend: prevSync.lastSyncedBackend,
+          lastSyncedAt: prevSync.lastSyncedAt,
+          lastLocalSaveAt: Math.floor(Date.now() / 1000),
+        });
+      }
+    }
   }
 
   function hidePlaylistLoadContextMenu() {
@@ -1270,7 +1287,7 @@ export function initPlaylist(ctx) {
         showPlaylistErrorToast((err && err.message) || 'Playlist import failed.');
         return;
       }
-      persistPlaylistStore();
+      persistPlaylistStore({skipUnsyncedMark: true});
       applyPulledActivePlaylist();
       var pulledSig = collectionContentSignature(state.playlistStore.persistedPlaylists);
       var prevSyncState = readPlaylistSyncState(storage, cfg.mediaKind);
@@ -1413,9 +1430,13 @@ export function initPlaylist(ctx) {
       return;
     }
     var currentLocalSig = collectionContentSignature(state.playlistStore.persistedPlaylists);
+    var hasLocalSavedPlaylists = Array.isArray(state.playlistStore.persistedPlaylists)
+      && state.playlistStore.persistedPlaylists.length > 0;
     var hasUnsyncedLocalEdits = !!(
       syncState.unsyncedLocal
-      || (syncState.lastSyncedSignature && currentLocalSig !== syncState.lastSyncedSignature)
+      || (syncState.lastSyncedSignature
+        ? currentLocalSig !== syncState.lastSyncedSignature
+        : hasLocalSavedPlaylists)
     );
     var useLegacyRemote = !syncBackend.hasRegistry && syncBackend.id === 'dropbox';
     readPlaylistFileFromBackend(syncPath, syncBackend.id, useLegacyRemote).then(function (remote) {
