@@ -3,6 +3,7 @@ import {
   buildMediaFileUrl,
   createBoundedSkipState,
   resolveMediaPinViaHead,
+  verifyPinnedMediaViaHead,
 } from '../media-library/backend-playback.js';
 import {formatPlaybackTime, setPlaylistPlaybackStatus} from '../media-library/shared.js';
 import {registerAudioSessionTarget} from '../media-library/audio-session.js';
@@ -62,8 +63,6 @@ export function initPlayback(ctx) {
     clearPlaybackRetryTimer();
     state.playbackLoadRetryCount = 0;
     state.playbackRetryRemotePath = remotePath || null;
-    state.playbackPinReResolved = false;
-    state.playbackPendingResumeTime = null;
   }
 
   function setButtonLabel(button, text) {
@@ -393,7 +392,9 @@ export function initPlayback(ctx) {
     }
     var backend = activeBrowseBackendId();
     if (backend) {
-      return buildMediaFileUrl({path: path, backend: backend});
+      // Never build an unpinned /file?backend=... URL in backend-aware mode;
+      // audio loads must always carry an established pin from HEAD resolution.
+      return '';
     }
     return '/file?path=' + encodeURIComponent(path) + '&source=remote&path_schema=2';
   }
@@ -458,6 +459,7 @@ export function initPlayback(ctx) {
 
   function loadSongIntoAudio(song, forceReload) {
     if (!els.audio) return;
+    if (!streamUrl(song)) return;
     if (forceReload) {
       els.audio.pause();
       els.audio.removeAttribute('src');
@@ -465,6 +467,13 @@ export function initPlayback(ctx) {
     }
     els.audio.src = streamUrl(song);
     handlePlayPromise(els.audio.play());
+  }
+
+  function clearAudioElementSource() {
+    if (!els.audio) return;
+    els.audio.pause();
+    els.audio.removeAttribute('src');
+    els.audio.load();
   }
 
   function startPinnedOrLegacyLoad(song, index, skipState, direction) {
@@ -476,6 +485,9 @@ export function initPlayback(ctx) {
       loadSongIntoAudio(song, false);
       return;
     }
+    // Stop and clear any previous track immediately so old audio never keeps
+    // playing while HEAD is pending or after a transient HEAD failure.
+    clearAudioElementSource();
     abortActivePinResolve();
     var gen = activePinResolveGeneration;
     activePinResolveController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -494,6 +506,7 @@ export function initPlayback(ctx) {
         return;
       }
       if (result.kind === 'transient') {
+        clearAudioElementSource();
         setPlayPauseVisualState(false);
         markMusicPaused();
         var errMsg = 'Backend "' + requestedBackend + '" is temporarily unavailable (HTTP ' + (result.status || 'network') + ').';
@@ -503,20 +516,23 @@ export function initPlayback(ctx) {
         }
         return;
       }
-      // Unavailable (404/403/409): skip with bounded traversal.
+      var unavailableReason = result.reason === 'missing_identity_headers'
+        ? '"' + currentSongFailureLabel(song) + '" returned incomplete source identity from ' + requestedBackend + '. Skipping.'
+        : '"' + currentSongFailureLabel(song) + '" is unavailable on ' + requestedBackend + ' or Local. Skipping.';
+      // Unavailable (404/403/409 or missing identity headers): skip with bounded traversal.
       var tracker = skipState || createBoundedSkipState(state.playlist.length);
       tracker.markTried(index);
       var nextIdx = direction === 'prev' ? previousPlaylistIndex() : nextPlaylistIndex();
       if (nextIdx !== -1 && tracker.canTry(nextIdx)) {
         if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
-          ctx.playlistApi.showPlaylistErrorToast(
-            '"' + currentSongFailureLabel(song) + '" is unavailable on ' + requestedBackend + ' or Local. Skipping.'
-          );
+          ctx.playlistApi.showPlaylistErrorToast(unavailableReason);
         }
         playPlaylistIndex(nextIdx, {skipState: tracker, direction: direction || 'next'});
         return;
       }
-      var noneMsg = 'No playable tracks found on ' + requestedBackend + ' or Local.';
+      var noneMsg = result.reason === 'missing_identity_headers'
+        ? 'Could not verify source identity on ' + requestedBackend + '.'
+        : 'No playable tracks found on ' + requestedBackend + ' or Local.';
       clearCurrentSong();
       setPlaybackStatus(noneMsg);
       if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
@@ -525,60 +541,13 @@ export function initPlayback(ctx) {
     });
   }
 
-  function queueSongLoadRetry(song) {
+  function scheduleExactSongLoadRetry(song) {
     var retryCount;
     var retryLimit = playbackLoadRetryLimit();
     if (!song) return false;
     if (state.playbackRetryRemotePath !== song.remote_path) {
       state.playbackRetryRemotePath = song.remote_path;
       state.playbackLoadRetryCount = 0;
-      state.playbackPinReResolved = false;
-    }
-    // Phase 5A (H6): if a pinned audio URL fails (e.g. 409 after version drift),
-    // re-resolve the pin ONCE via HEAD and resume at currentTime before skipping.
-    if (state.activePlaybackPin && !state.playbackPinReResolved && typeof fetch === 'function') {
-      var prevPin = state.activePlaybackPin;
-      var resumeTime = finiteCurrentTime();
-      state.playbackPinReResolved = true;
-      state.activePlaybackPin = null;
-      state.playbackPendingResumeTime = resumeTime > 0 ? resumeTime : null;
-      var reResolveBackend = prevPin.requestedBackend || activeBrowseBackendId();
-      var songPath = String(song.stream_path || song.rel_path || '');
-      abortActivePinResolve();
-      var gen = activePinResolveGeneration;
-      activePinResolveController = typeof AbortController === 'function' ? new AbortController() : null;
-      setPlaybackStatus('Re-resolving "' + currentSongFailureLabel(song) + '"...');
-      resolveMediaPinViaHead(fetch, {
-        path: songPath,
-        backend: reResolveBackend,
-        signal: activePinResolveController ? activePinResolveController.signal : undefined,
-      }).then(function (result) {
-        if (gen !== activePinResolveGeneration) return;
-        activePinResolveController = null;
-        if (result.aborted) return;
-        var current = currentSong();
-        if (!current || current.remote_path !== song.remote_path) return;
-        if (result.ok && result.pin) {
-          state.activePlaybackPin = result.pin;
-          if (ctx.waveformApi) ctx.waveformApi.setActiveSong(songWithPinMetadata(current, result.pin));
-          loadSongIntoAudio(current, true);
-          return;
-        }
-        if (result.kind === 'transient') {
-          state.playbackPendingResumeTime = null;
-          setPlayPauseVisualState(false);
-          markMusicPaused();
-          var transientMsg = 'Backend "' + reResolveBackend + '" is temporarily unavailable (HTTP ' + (result.status || 'network') + ').';
-          setPlaybackStatus(transientMsg);
-          if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
-            ctx.playlistApi.showPlaylistErrorToast(transientMsg);
-          }
-          return;
-        }
-        state.playbackPendingResumeTime = null;
-        skipFailedSong(current);
-      });
-      return true;
     }
     if (state.playbackLoadRetryCount >= retryLimit) return false;
     state.playbackLoadRetryCount += 1;
@@ -594,6 +563,77 @@ export function initPlayback(ctx) {
       'Retrying "' + currentSongFailureLabel(song) + '" (' + retryCount + '/' + retryLimit + ')...'
     );
     return true;
+  }
+
+  function handlePinnedIdentityFailure(song, pin, result) {
+    var label = currentSongFailureLabel(song);
+    var backendLabel = (pin && (pin.pinnedBackend || pin.requestedBackend)) || 'active backend';
+    var nextIndex = nextPlaylistIndex();
+    var detail = result.kind === 'drift'
+      ? '"' + label + '" changed on ' + backendLabel + ' (HTTP ' + (result.status || 409) + ').'
+      : '"' + label + '" is no longer available on ' + backendLabel + ' (HTTP ' + (result.status || 404) + ').';
+    resetPlaybackLoadRetries(null);
+    if (nextIndex === -1) {
+      clearCurrentSong();
+      setPlaybackStatus(detail + ' Replay explicitly to load the updated file.');
+      if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+        ctx.playlistApi.showPlaylistErrorToast(detail + ' Replay explicitly to load the updated file.');
+      }
+      return;
+    }
+    if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+      ctx.playlistApi.showPlaylistErrorToast(detail + ' Skipping to next song.');
+    }
+    var tracker = createBoundedSkipState(state.playlist.length);
+    tracker.markTried(state.currentPlaylistIndex);
+    if (tracker.canTry(nextIndex)) {
+      playPlaylistIndex(nextIndex, {skipState: tracker, direction: 'next'});
+      return;
+    }
+    clearCurrentSong();
+    setPlaybackStatus(detail);
+  }
+
+  function queueSongLoadRetry(song) {
+    if (!song) return false;
+    if (state.playbackRetryRemotePath !== song.remote_path) {
+      state.playbackRetryRemotePath = song.remote_path;
+      state.playbackLoadRetryCount = 0;
+    }
+    // Preserve exact pinned identity (resolved backend + version) on retries.
+    // Never silently re-resolve or replace a pinned track with a new version or
+    // fallback backend. Check the exact pinned URL via HEAD to distinguish
+    // identity drift / unavailable (explicit report + stop/skip) from transient
+    // failures (retry the exact same pinned URL).
+    if (state.activePlaybackPin && typeof fetch === 'function') {
+      var pinnedSnapshot = state.activePlaybackPin;
+      abortActivePinResolve();
+      var gen = activePinResolveGeneration;
+      activePinResolveController = typeof AbortController === 'function' ? new AbortController() : null;
+      verifyPinnedMediaViaHead(fetch, pinnedSnapshot, {
+        signal: activePinResolveController ? activePinResolveController.signal : undefined,
+      }).then(function (result) {
+        if (gen !== activePinResolveGeneration) return;
+        activePinResolveController = null;
+        if (result.aborted) return;
+        var current = currentSong();
+        if (!current || current.remote_path !== song.remote_path) return;
+        if (state.activePlaybackPin !== pinnedSnapshot) return;
+        if (result.kind === 'drift' || result.kind === 'unavailable') {
+          handlePinnedIdentityFailure(current, pinnedSnapshot, result);
+          return;
+        }
+        if (!scheduleExactSongLoadRetry(current)) {
+          skipFailedSong(current);
+        }
+      });
+      return true;
+    }
+    if (activeBrowseBackendId()) {
+      // Refuse unpinned retries in backend-aware mode.
+      return false;
+    }
+    return scheduleExactSongLoadRetry(song);
   }
 
   function skipFailedSong(song) {
@@ -648,7 +688,14 @@ export function initPlayback(ctx) {
 
   function playCurrentOrFirst() {
     markMusicPlaying();
-    if (currentSong()) {
+    var song = currentSong();
+    if (song) {
+      if (activeBrowseBackendId() && !state.activePlaybackPin) {
+        clearPlaybackRetryTimer();
+        setPlayPauseVisualState(true);
+        startPinnedOrLegacyLoad(song, state.currentPlaylistIndex, null, 'next');
+        return;
+      }
       if (els.audio) {
         clearPlaybackRetryTimer();
         setPlayPauseVisualState(true);
@@ -817,12 +864,7 @@ export function initPlayback(ctx) {
   }
   if (els.audio) {
     els.audio.addEventListener('loadedmetadata', function () {
-      var pendingResume = state.playbackPendingResumeTime;
       resetPlaybackLoadRetries(currentSong() && currentSong().remote_path);
-      if (pendingResume !== null && Number.isFinite(pendingResume) && pendingResume > 0) {
-        var dur = finiteDuration();
-        els.audio.currentTime = dur !== null ? Math.min(pendingResume, dur) : pendingResume;
-      }
       syncDurationDisplay();
       syncCurrentTimeDisplay();
       publishMusicMediaSessionPosition(true);
@@ -877,6 +919,11 @@ export function initPlayback(ctx) {
       state.scrubberDragging = false;
       syncCurrentTimeDisplay();
       setPlayPauseVisualState(false);
+      if (activeBrowseBackendId() && !state.activePlaybackPin) {
+        // Ignore stray audio errors while HEAD is pending or after a transient
+        // HEAD failure; never issue an unpinned retry or skip.
+        return;
+      }
       if (queueSongLoadRetry(song)) return;
       if (!song) {
         setPlaybackStatus('Could not play this audio file.');

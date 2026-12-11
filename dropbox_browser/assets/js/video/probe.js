@@ -142,16 +142,47 @@ function videoBackendQueryParts(item) {
   return ['source=remote'];
 }
 
-function probeStorageKeyFor(path) {
+function activePinForPath(path) {
   var pin = ctx.state.activeVideoPin;
-  var backend = (pin && pin.path === path && (pin.pinnedBackend || pin.requestedBackend))
-    || activeBrowseBackendId();
-  return backend ? (backend + ':' + path) : path;
+  if (pin && pin.path === path) return pin;
+  return null;
+}
+
+function isPinStillCurrent(expectedPin, path, expectedSyncToken) {
+  if (expectedPin) {
+    return ctx.state.activeVideoPin === expectedPin
+      && ctx.state.activeVideoPin.generation === expectedPin.generation
+      && ctx.state.activeVideoPin.path === path;
+  }
+  return ctx.activeItemPath() === path && ctx.state.playbackSyncToken === expectedSyncToken;
+}
+
+function probeStorageKeyFor(path, pinOverride) {
+  var pin = pinOverride || activePinForPath(path);
+  if (pin && pin.pinnedBackend && pin.pinnedVersion) {
+    return pin.pinnedBackend + '|' + pin.pinnedVersion + '|' + path;
+  }
+  var backend = (pin && (pin.pinnedBackend || pin.requestedBackend)) || activeBrowseBackendId();
+  if (backend) {
+    return backend + '|unpinned|' + path;
+  }
+  return path;
+}
+
+function canReadCachedProbeFor(path, pin) {
+  // In backend-aware mode, ONLY read cached probe metadata when exact
+  // (pinnedBackend, pinnedVersion) identity has already been established for
+  // the current playback item. Never restore backend/version from an
+  // unversioned cache entry.
+  if (pin && pin.pinnedBackend && pin.pinnedVersion) return true;
+  if (activeBrowseBackendId()) return false;
+  return true;
 }
 
 async function fetchProbeMetadata(path, options) {
   var forceReload = Boolean(options && options.forceReload);
-  var storageKey = probeStorageKeyFor(path);
+  var expectedPin = (options && options.expectedPin) || activePinForPath(path);
+  var expectedSyncToken = ctx.state.playbackSyncToken;
   var backendParts = videoBackendQueryParts({path: path});
   var url = '/video/endpoints/probe?path=' + encodeURIComponent(path)
     + '&' + backendParts.join('&')
@@ -167,18 +198,37 @@ async function fetchProbeMetadata(path, options) {
     throw err;
   }
   var payload = await response.json();
+  var resolvedBackend = String(
+    (payload && payload.resolved_backend_id)
+    || (expectedPin && expectedPin.pinnedBackend)
+    || ''
+  ).trim();
+  var resolvedVersion = String(
+    (payload && payload.source_version)
+    || (expectedPin && expectedPin.pinnedVersion)
+    || ''
+  ).trim();
+  var versionedKey = (resolvedBackend && resolvedVersion)
+    ? (resolvedBackend + '|' + resolvedVersion + '|' + path)
+    : probeStorageKeyFor(path, expectedPin);
+  ctx.state.probeCache[versionedKey] = payload;
+  setProbeInSessionStorage(versionedKey, payload);
+  delete ctx.state.probeFailures[versionedKey];
+
+  // Guard active-pin / active-item mutations against stale async responses
+  // (including same path across different backends or playback generations).
+  if (!isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+    return null;
+  }
   ctx.state.lastProbeError = null;
-  ctx.state.probeCache[storageKey] = payload;
   ctx.state.probeCache[path] = payload;
-  setProbeInSessionStorage(storageKey, payload);
-  delete ctx.state.probeFailures[storageKey];
   delete ctx.state.probeFailures[path];
-  if (ctx.state.activeVideoPin && ctx.state.activeVideoPin.path === path) {
-    if (payload && payload.resolved_backend_id) {
-      ctx.state.activeVideoPin.pinnedBackend = String(payload.resolved_backend_id);
+  if (expectedPin) {
+    if (!expectedPin.pinnedBackend && resolvedBackend) {
+      expectedPin.pinnedBackend = resolvedBackend;
     }
-    if (payload && payload.source_version) {
-      ctx.state.activeVideoPin.pinnedVersion = String(payload.source_version);
+    if (!expectedPin.pinnedVersion && resolvedVersion) {
+      expectedPin.pinnedVersion = resolvedVersion;
     }
   }
   ctx.syncPlaybackProgress();
@@ -188,37 +238,40 @@ async function fetchProbeMetadata(path, options) {
 async function loadProbeMetadata(item) {
   if (!item || !item.path) return null;
   var path = item.path;
-  var storageKey = probeStorageKeyFor(path);
-  if (ctx.state.probeCache[storageKey]) {
-    var cachedMem = ctx.state.probeCache[storageKey];
-    ctx.state.probeCache[path] = cachedMem;
-    if (ctx.state.activeVideoPin && ctx.state.activeVideoPin.path === path) {
-      if (cachedMem.resolved_backend_id) ctx.state.activeVideoPin.pinnedBackend = String(cachedMem.resolved_backend_id);
-      if (cachedMem.source_version) ctx.state.activeVideoPin.pinnedVersion = String(cachedMem.source_version);
+  var expectedPin = activePinForPath(path);
+  var expectedSyncToken = ctx.state.playbackSyncToken;
+  var storageKey = probeStorageKeyFor(path, expectedPin);
+  if (canReadCachedProbeFor(path, expectedPin)) {
+    if (ctx.state.probeCache[storageKey]) {
+      var cachedMem = ctx.state.probeCache[storageKey];
+      if (isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+        ctx.state.probeCache[path] = cachedMem;
+      }
+      return cachedMem;
     }
-    return cachedMem;
-  }
-  var storedPayload = getProbeFromSessionStorage(storageKey);
-  if (storedPayload) {
-    ctx.state.probeCache[storageKey] = storedPayload;
-    ctx.state.probeCache[path] = storedPayload;
-    if (ctx.state.activeVideoPin && ctx.state.activeVideoPin.path === path) {
-      if (storedPayload.resolved_backend_id) ctx.state.activeVideoPin.pinnedBackend = String(storedPayload.resolved_backend_id);
-      if (storedPayload.source_version) ctx.state.activeVideoPin.pinnedVersion = String(storedPayload.source_version);
+    var storedPayload = getProbeFromSessionStorage(storageKey);
+    if (storedPayload) {
+      ctx.state.probeCache[storageKey] = storedPayload;
+      if (isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+        ctx.state.probeCache[path] = storedPayload;
+      }
+      return storedPayload;
     }
-    return storedPayload;
   }
   if (ctx.state.probeFailures[storageKey]) return null;
   try {
-    return await fetchProbeMetadata(path);
+    return await fetchProbeMetadata(path, {expectedPin: expectedPin});
   }
   catch (error) {
-    ctx.state.lastProbeError = {
-      path: path,
-      status: Number(error && error.httpStatus) || 0,
-      kind: (error && error.errorKind) || 'transient',
-    };
-    ctx.state.probeFailures[storageKey] = true;
+    if (isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+      ctx.state.lastProbeError = {
+        path: path,
+        status: Number(error && error.httpStatus) || 0,
+        kind: (error && error.errorKind) || 'transient',
+      };
+      ctx.state.probeFailures[storageKey] = true;
+      ctx.state.probeFailures[path] = true;
+    }
     return null;
   }
 }
@@ -226,7 +279,9 @@ async function loadProbeMetadata(item) {
 async function reloadProbeMetadata(item) {
   if (!item || !item.path) return null;
   var path = item.path;
-  var storageKey = probeStorageKeyFor(path);
+  var expectedPin = activePinForPath(path);
+  var expectedSyncToken = ctx.state.playbackSyncToken;
+  var storageKey = probeStorageKeyFor(path, expectedPin);
   delete ctx.state.probeCache[storageKey];
   delete ctx.state.probeCache[path];
   delete ctx.state.probeFailures[storageKey];
@@ -234,15 +289,18 @@ async function reloadProbeMetadata(item) {
   removeProbeStorageEntry(storageKey);
   removeProbeStorageEntry(path);
   try {
-    return await fetchProbeMetadata(path, {forceReload: true});
+    return await fetchProbeMetadata(path, {forceReload: true, expectedPin: expectedPin});
   }
   catch (error) {
-    ctx.state.lastProbeError = {
-      path: path,
-      status: Number(error && error.httpStatus) || 0,
-      kind: (error && error.errorKind) || 'transient',
-    };
-    ctx.state.probeFailures[storageKey] = true;
+    if (isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+      ctx.state.lastProbeError = {
+        path: path,
+        status: Number(error && error.httpStatus) || 0,
+        kind: (error && error.errorKind) || 'transient',
+      };
+      ctx.state.probeFailures[storageKey] = true;
+      ctx.state.probeFailures[path] = true;
+    }
     return null;
   }
 }
@@ -252,9 +310,11 @@ async function ensureAudioTracksForItem(item) {
     ctx.renderAudioTrackSelector(null, null);
     return null;
   }
+  var expectedPin = activePinForPath(item.path || '');
+  var expectedSyncToken = ctx.state.playbackSyncToken;
   ctx.renderAudioTrackSelector(item, ctx.state.probeCache[item.path || ''] || null);
   var payload = await loadProbeMetadata(item);
-  if (item.path !== ctx.activeItemPath()) return payload;
+  if (!isPinStillCurrent(expectedPin, item.path || '', expectedSyncToken)) return payload;
   ctx.renderAudioTrackSelector(item, payload);
   return payload;
 }
@@ -264,9 +324,11 @@ async function ensureSubtitleTracksForItem(item) {
     ctx.renderSubtitleTrackSelector(null, null);
     return null;
   }
+  var expectedPin = activePinForPath(item.path || '');
+  var expectedSyncToken = ctx.state.playbackSyncToken;
   ctx.renderSubtitleTrackSelector(item, ctx.state.probeCache[item.path || ''] || null);
   var payload = await loadProbeMetadata(item);
-  if (item.path !== ctx.activeItemPath()) return payload;
+  if (!isPinStillCurrent(expectedPin, item.path || '', expectedSyncToken)) return payload;
   ctx.renderSubtitleTrackSelector(item, payload);
   return payload;
 }

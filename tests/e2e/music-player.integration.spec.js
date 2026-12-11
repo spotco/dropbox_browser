@@ -684,6 +684,7 @@ test("library loads complete tree, sort, playlist CRUD, and playback", async ({ 
 
   await page.locator("#music-prev").click();
   await waitForCurrentPlaylistSong(page, "TrackB.wav");
+  await waitForPlaying(page);
 
   // Volume smoke
   await page.locator("#music-volume-slider").fill("0.35");

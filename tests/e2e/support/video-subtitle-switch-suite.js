@@ -3729,7 +3729,9 @@ test("clear cache button recovers track selectors from stale server and client p
   const clearResponse = await page.request.post("/video/endpoints/cache/clear");
   expect(clearResponse.ok()).toBe(true);
   await seedIncompleteProbeCache(page.request, "Videos/alpha.mkv");
-  await page.evaluate(() => {
+  const headAlpha = await page.request.head("/file?backend=dropbox&path=Videos%2Falpha.mkv&path_schema=2");
+  const alphaVersion = headAlpha.headers()["x-source-version"] || "";
+  await page.evaluate((version) => {
     const path = "Videos/alpha.mkv";
     const stalePayload = {
       status: "ok",
@@ -3749,17 +3751,20 @@ test("clear cache button recovers track selectors from stale server and client p
       cachedAt: Date.now(),
       accessedAt: Date.now(),
     };
+    const entries = {
+      [path]: staleEntry,
+    };
+    if (version) {
+      entries[`dropbox|${version}|${path}`] = staleEntry;
+    }
     window.sessionStorage.setItem(
       "dropbox-browser:video-probe-v1",
       JSON.stringify({
-        entries: {
-          [path]: staleEntry,
-          [`dropbox:${path}`]: staleEntry,
-        },
+        entries,
         totalBytes: 1024,
       }),
     );
-  });
+  }, alphaVersion);
   await openVideoPane(page);
   await playLibraryFile(page, "alpha.mkv");
   await expectTrackSelectors(page, {
@@ -3780,7 +3785,7 @@ test("clear cache button recovers track selectors from stale server and client p
   // Phase 2 (merged from the former standalone reload test,
   // e2e-dedup-faster): with healthy selectors, poison only the client
   // probe cache, reload, and the same Clear Cache recovery must work.
-  await page.evaluate(() => {
+  await page.evaluate((version) => {
     const path = "Videos/alpha.mkv";
     const stalePayload = {
       status: "ok",
@@ -3800,17 +3805,20 @@ test("clear cache button recovers track selectors from stale server and client p
       cachedAt: Date.now(),
       accessedAt: Date.now(),
     };
+    const entries = {
+      [path]: staleEntry,
+    };
+    if (version) {
+      entries[`dropbox|${version}|${path}`] = staleEntry;
+    }
     window.sessionStorage.setItem(
       "dropbox-browser:video-probe-v1",
       JSON.stringify({
-        entries: {
-          [path]: staleEntry,
-          [`dropbox:${path}`]: staleEntry,
-        },
+        entries,
         totalBytes: 1024,
       }),
     );
-  });
+  }, alphaVersion);
 
   await page.reload();
   await openVideoPane(page);

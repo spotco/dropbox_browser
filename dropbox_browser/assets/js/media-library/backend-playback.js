@@ -95,6 +95,15 @@ export async function resolveMediaPinViaHead(fetchImpl, options) {
   var requestedBackend = headers ? String(headers.get('X-Requested-Backend') || backend).trim() : backend;
   var sourceVersion = headers ? String(headers.get('X-Source-Version') || '').trim() : '';
   var fallbackUsed = headers ? headers.get('X-Source-Fallback') === '1' : false;
+  if (backend && (!resolvedBackend || !sourceVersion)) {
+    return {
+      ok: false,
+      aborted: false,
+      status: status,
+      kind: 'unavailable',
+      reason: 'missing_identity_headers',
+    };
+  }
   var pinnedUrl = resolvedBackend
     ? buildMediaFileUrl({
       path: path,
@@ -118,6 +127,48 @@ export async function resolveMediaPinViaHead(fetchImpl, options) {
       url: pinnedUrl,
     },
   };
+}
+
+export async function verifyPinnedMediaViaHead(fetchImpl, pin, options) {
+  var opts = options || {};
+  var fetchFn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!pin || !pin.url || typeof fetchFn !== 'function') {
+    return {ok: false, aborted: false, status: 0, kind: 'transient'};
+  }
+  var response;
+  try {
+    response = await fetchFn(pin.url, {
+      method: 'HEAD',
+      signal: opts.signal,
+    });
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      return {ok: false, aborted: true, status: 0, kind: 'aborted', error: error};
+    }
+    return {ok: false, aborted: false, status: 0, kind: 'transient', error: error};
+  }
+  var status = response ? Number(response.status) || 0 : 0;
+  if (status === 409) {
+    return {ok: false, aborted: false, status: 409, kind: 'drift'};
+  }
+  var kind = classifyMediaHttpStatus(status);
+  if (kind !== 'ok') {
+    return {ok: false, aborted: false, status: status, kind: kind};
+  }
+  var headers = response && response.headers && typeof response.headers.get === 'function'
+    ? response.headers
+    : null;
+  var resolvedBackend = headers ? String(headers.get('X-Resolved-Backend') || '').trim() : '';
+  var sourceVersion = headers ? String(headers.get('X-Source-Version') || '').trim() : '';
+  if (
+    !resolvedBackend ||
+    !sourceVersion ||
+    (pin.pinnedBackend && resolvedBackend !== pin.pinnedBackend) ||
+    (pin.pinnedVersion && sourceVersion !== pin.pinnedVersion)
+  ) {
+    return {ok: false, aborted: false, status: 409, kind: 'drift', reason: 'identity_mismatch'};
+  }
+  return {ok: true, aborted: false, status: status, kind: 'ok'};
 }
 
 export function createBoundedSkipState(playlistLength, maxAttempts) {

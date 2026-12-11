@@ -1475,7 +1475,7 @@ export function initPlaylist(ctx) {
   }
 
   function playlistIndexByRemotePath(remotePath) {
-    var remotePathKey = playlistAbsolutePathKey({remote_path: remotePath, stream_path: remotePath});
+    var remotePathKey = playlistAbsolutePathKey({remote_path: remotePath});
     for (var i = 0; i < state.playlist.length; i += 1) {
       if (state.playlist[i].remote_path === remotePath) return i;
       if (remotePathKey && playlistAbsolutePathKey(state.playlist[i]) === remotePathKey) return i;

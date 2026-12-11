@@ -60,7 +60,9 @@ async function startServer(options = {}) {
   const port = resolvePort();
   const baseURL = resolveBaseURL();
   const fixtureName = options.fixtureName || "basic-library.json";
-  const fixturePath = path.join(repoRoot, "tests", "e2e", "fixtures", fixtureName);
+  const fixturePath = options.fixturePath
+    ? path.resolve(options.fixturePath)
+    : path.join(repoRoot, "tests", "e2e", "fixtures", fixtureName);
   const pythonExe = resolvePython(repoRoot);
   const child = spawn(
     pythonExe,

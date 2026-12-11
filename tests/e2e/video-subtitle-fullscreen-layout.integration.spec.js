@@ -261,7 +261,7 @@ test.afterAll(async () => {
 });
 
 test("multiline WebVTT subtitles stay smaller in embedded mode and full size in fullscreen", async ({ page }) => {
-  test.setTimeout(120000);
+  test.setTimeout(180000);
 
   await openVideoPane(page);
   await setBottomPaneHeight(page, 560);

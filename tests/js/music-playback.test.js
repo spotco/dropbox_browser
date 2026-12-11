@@ -614,7 +614,7 @@ test("a rejected play() (autoplay block) publishes paused unless a newer request
   }
 });
 
-test("Phase 5A H6: pinned audio error re-resolves once via HEAD, restores currentTime, and falls back to normal retries on second error", async () => {
+test("Phase 5A: pinned audio retries preserve exact identity, report 409 drift explicitly without silent repin, and allow fresh explicit replay", async () => {
   const playbackModule = await importPlaybackModuleFromWorkspace();
   const audio = createFakeAudio();
   audio.duration = 120;
@@ -634,10 +634,10 @@ test("Phase 5A H6: pinned audio error re-resolves once via HEAD, restores curren
   const originalFetch = global.fetch;
 
   const headCalls = [];
-  let headVersion = "v1";
-  let headStatus = 200;
+  let unpinnedVersion = "v1";
+  let pinnedHeadStatus = 200;
   const flushMicrotasks = async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
   };
 
   global.Settings = {
@@ -657,14 +657,17 @@ test("Phase 5A H6: pinned audio error re-resolves once via HEAD, restores curren
   };
   global.fetch = async (url, init) => {
     headCalls.push({url, method: init && init.method});
+    const isPinnedCheck = String(url).includes("pinned_version=");
+    const status = isPinnedCheck ? pinnedHeadStatus : 200;
+    const version = isPinnedCheck ? "v1" : unpinnedVersion;
     return {
-      ok: headStatus >= 200 && headStatus < 300,
-      status: headStatus,
+      ok: status >= 200 && status < 300,
+      status: status,
       headers: {
         get(name) {
           const lower = String(name).toLowerCase();
           if (lower === "x-resolved-backend") return "gdrive";
-          if (lower === "x-source-version") return headVersion;
+          if (lower === "x-source-version") return version;
           if (lower === "x-source-fallback") return "0";
           return null;
         },
@@ -678,48 +681,144 @@ test("Phase 5A H6: pinned audio error re-resolves once via HEAD, restores curren
     await flushMicrotasks();
 
     assert.equal(headCalls.length, 1);
+    assert.match(audio.src, /pinned_backend=gdrive/);
     assert.match(audio.src, /pinned_version=v1/);
     assert.equal(audio.playCalls, 1);
 
-    // Simulate playback reaching 42.5s, then hitting a pinned 409 error
-    audio.currentTime = 42.5;
-    headVersion = "v2";
+    // 1. Transient 503 on pinned audio error retries the EXACT SAME pinned URL (v1), never repins.
+    pinnedHeadStatus = 503;
+    unpinnedVersion = "v2";
     audio.dispatch("error");
     await flushMicrotasks();
-
-    // Re-resolved ONCE via HEAD and reloaded audio with v2
     assert.equal(headCalls.length, 2);
-    assert.match(audio.src, /pinned_version=v2/);
+    assert.match(headCalls[1].url, /pinned_version=v1/);
+    assert.match(statusMessages.at(-1), /Retrying "music\/alpha\.mp3" \(1\/1\)\.\.\./);
+    assert.equal(timers.flushNext(), true);
+    assert.match(audio.src, /pinned_version=v1/);
     assert.equal(audio.playCalls, 2);
 
-    // loadedmetadata restores currentTime to 42.5s and resets retry state
-    audio.currentTime = 0;
+    // 2. Identity drift (409 on pinned HEAD) reports explicitly and skips to next track
+    // instead of silently repinning current track to v2.
     audio.dispatch("loadedmetadata");
-    assert.equal(audio.currentTime, 42.5);
-
-    // Trigger a fresh error after loadedmetadata (which reset retries), re-resolving once to v3;
-    // then a second error BEFORE loadedmetadata (re-resolve already spent) falls back to normal retries.
-    audio.currentTime = 50;
-    headVersion = "v3";
+    pinnedHeadStatus = 409;
     audio.dispatch("error");
     await flushMicrotasks();
-    assert.equal(headCalls.length, 3);
-    assert.match(audio.src, /pinned_version=v3/);
+    assert.match(headCalls[2].url, /pinned_version=v1/);
+    assert.match(toastMessages.at(-1), /changed on gdrive \(HTTP 409\)/i);
+    assert.equal(ctx.state.currentPlaylistIndex, 1);
+    assert.match(audio.src, /bravo\.mp3/);
+    assert.match(audio.src, /pinned_version=v2/);
 
-    // Second error without loadedmetadata uses normal retry (not another HEAD)
-    audio.dispatch("error");
+    // 3. Explicit new playback of alpha.mp3 resolves afresh to v2.
+    ctx.playbackApi.playPlaylistIndex(0);
     await flushMicrotasks();
-    assert.equal(headCalls.length, 3);
-    assert.match(statusMessages.at(-1), /Retrying "music\/alpha\.mp3" \(1\/1\)\.\.\./);
-
-    // After loadedmetadata resets state, a transient 503 during re-resolve stops with status instead of skipping
-    audio.dispatch("loadedmetadata");
-    headStatus = 503;
-    audio.dispatch("error");
-    await flushMicrotasks();
-    assert.equal(headCalls.length, 4);
     assert.equal(ctx.state.currentPlaylistIndex, 0);
+    assert.match(audio.src, /alpha\.mp3/);
+    assert.match(audio.src, /pinned_version=v2/);
+  }
+  finally {
+    global.Settings = originalSettings;
+    global.window = originalWindow;
+    global.document = originalDocument;
+    global.fetch = originalFetch;
+  }
+});
+
+test("Phase 5A: transient HEAD on track switch clears previous audio src, blocks unpinned loads, and Play triggers fresh HEAD", async () => {
+  const playbackModule = await importPlaybackModuleFromWorkspace();
+  const audio = createFakeAudio();
+  audio.duration = 120;
+  const toastMessages = [];
+  const statusMessages = [];
+  const ctx = createPlaybackContext(
+    audio,
+    [song("music/alpha.mp3"), song("music/bravo.mp3")],
+    toastMessages,
+    statusMessages,
+  );
+  const timers = createTimerHarness();
+  const originalSettings = global.Settings;
+  const originalWindow = global.window;
+  const originalDocument = global.document;
+  const originalFetch = global.fetch;
+
+  const headCalls = [];
+  let bravoHeadStatus = 503;
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  global.Settings = {
+    get(_key, fallback) {
+      return fallback;
+    },
+    set() {},
+  };
+  global.window = timers;
+  global.document = {
+    body: {
+      dataset: {
+        activeBackend: "gdrive",
+        defaultBackend: "dropbox",
+      },
+    },
+  };
+  global.fetch = async (url, init) => {
+    headCalls.push({url: String(url), method: init && init.method});
+    const isBravo = String(url).includes("bravo.mp3");
+    const status = isBravo ? bravoHeadStatus : 200;
+    return {
+      ok: status >= 200 && status < 300,
+      status: status,
+      headers: {
+        get(name) {
+          const lower = String(name).toLowerCase();
+          if (lower === "x-resolved-backend") return "gdrive";
+          if (lower === "x-source-version") return isBravo ? "bravo-v1" : "alpha-v1";
+          if (lower === "x-source-fallback") return "0";
+          return null;
+        },
+      },
+    };
+  };
+
+  try {
+    playbackModule.initPlayback(ctx);
+    ctx.playbackApi.playPlaylistIndex(0);
+    await flushMicrotasks();
+    assert.match(audio.src, /alpha\.mp3/);
+    assert.match(audio.src, /pinned_version=alpha-v1/);
+
+    // Switch to bravo.mp3 while HEAD returns transient 503:
+    // alpha.mp3's src MUST be cleared immediately and no unpinned /file URL may be assigned.
+    ctx.playbackApi.playPlaylistIndex(1);
+    assert.equal(audio.src, "");
+    assert.equal(audio.paused, true);
+    await flushMicrotasks();
+
+    assert.equal(ctx.state.currentPlaylistIndex, 1);
+    assert.equal(ctx.state.activePlaybackPin, null);
+    assert.equal(audio.src, "");
+    assert.equal(ctx.playbackApi.streamUrl(ctx.state.playlist[1]), "");
     assert.match(statusMessages.at(-1), /temporarily unavailable/i);
+
+    // A stray audio error in this unpinned state must NOT issue an unpinned retry or skip.
+    audio.dispatch("error");
+    await flushMicrotasks();
+    assert.equal(ctx.state.currentPlaylistIndex, 1);
+    assert.equal(audio.src, "");
+    assert.equal(timers.flushNext(), false);
+
+    // Pressing Play (playCurrentOrFirst) triggers a fresh HEAD for bravo.mp3 and plays it once 200.
+    bravoHeadStatus = 200;
+    const headsBeforePlay = headCalls.length;
+    ctx.playbackApi.playCurrentOrFirst();
+    await flushMicrotasks();
+    assert.equal(headCalls.length, headsBeforePlay + 1);
+    assert.match(headCalls.at(-1).url, /bravo\.mp3/);
+    assert.match(audio.src, /bravo\.mp3/);
+    assert.match(audio.src, /pinned_version=bravo-v1/);
+    assert.equal(audio.paused, false);
   }
   finally {
     global.Settings = originalSettings;

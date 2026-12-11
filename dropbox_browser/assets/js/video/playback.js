@@ -1,6 +1,7 @@
 import {
   activeBrowseBackendId,
   createBoundedSkipState,
+  resolveMediaPinViaHead,
 } from '../media-library/backend-playback.js';
 
 export function initPlayback(ctx) {
@@ -66,12 +67,28 @@ async function syncPlaybackForActiveItem(options) {
 
   var activePath = String(active.path || '');
   var requestedBackend = activeBrowseBackendId();
-  ctx.state.activeVideoPin = {
-    path: activePath,
-    requestedBackend: requestedBackend,
-    pinnedBackend: '',
-    pinnedVersion: '',
-  };
+  var shouldPreservePin = Boolean(
+    opts.preservePin
+    && ctx.state.activeVideoPin
+    && ctx.state.activeVideoPin.path === activePath
+  );
+  if (!shouldPreservePin) {
+    ctx.state.activeVideoPin = {
+      generation: syncToken,
+      path: activePath,
+      requestedBackend: requestedBackend,
+      pinnedBackend: '',
+      pinnedVersion: '',
+    };
+    if (ctx.state.probeCache && activePath) {
+      delete ctx.state.probeCache[activePath];
+    }
+    if (ctx.state.probeFailures && activePath) {
+      delete ctx.state.probeFailures[activePath];
+    }
+  }
+  var activePin = ctx.state.activeVideoPin;
+  var effectiveRequestedBackend = (activePin && activePin.requestedBackend) || requestedBackend;
   var previousSessionId = String(ctx.state.compatibilitySessionId || '');
   var previousSessionPath = String(ctx.state.compatibilitySessionPath || '');
   resetPlaybackSurface();
@@ -115,15 +132,66 @@ async function syncPlaybackForActiveItem(options) {
     0.22
   ));
   ctx.setStatus(ctx.compatibilityNeededStatus());
+  if (
+    effectiveRequestedBackend
+    && activePin
+    && !activePin.pinnedVersion
+    && typeof fetch === 'function'
+  ) {
+    var headPin = await resolveMediaPinViaHead(fetch, {
+      path: activePath,
+      backend: effectiveRequestedBackend,
+    });
+    if (syncToken !== ctx.state.playbackSyncToken || ctx.state.activeVideoPin !== activePin) return;
+    if (!headPin.ok || !headPin.pin) {
+      if (
+        headPin.kind === 'unavailable'
+        && Array.isArray(ctx.state.playlist)
+        && ctx.state.playlist.length > 1
+      ) {
+        var headTracker = opts.skipState || createBoundedSkipState(ctx.state.playlist.length);
+        headTracker.markTried(ctx.state.currentPlaylistIndex);
+        var headNextIdx = (ctx.state.currentPlaylistIndex + 1) % ctx.state.playlist.length;
+        if (headTracker.canTry(headNextIdx)) {
+          if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+            ctx.playlistApi.showPlaylistErrorToast(
+              '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + effectiveRequestedBackend + ' or Local. Skipping.'
+            );
+          }
+          ctx.state.currentPlaylistIndex = headNextIdx;
+          ctx.state.activeQueueIndex = headNextIdx;
+          ctx.state.selectedQueueIndex = headNextIdx;
+          if (ctx.playlistApi && typeof ctx.playlistApi.renderPlaylist === 'function') {
+            ctx.playlistApi.renderPlaylist();
+          }
+          void syncPlaybackForActiveItem({skipState: headTracker});
+          return;
+        }
+      }
+      ctx.state.pendingAutoplay = false;
+      ctx.state.transportWantsPlay = false;
+      ctx.state.playbackMode = 'compatibility-error';
+      var headErrMsg = headPin.kind === 'transient'
+        ? 'Backend "' + effectiveRequestedBackend + '" is temporarily unavailable (HTTP ' + (headPin.status || 'network') + ').'
+        : 'No playable videos available on ' + effectiveRequestedBackend + ' or Local.';
+      ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), headErrMsg);
+      ctx.setStatus(headErrMsg);
+      ctx.resetPlaybackProgress();
+      return;
+    }
+    activePin.requestedBackend = headPin.pin.requestedBackend || effectiveRequestedBackend;
+    activePin.pinnedBackend = headPin.pin.pinnedBackend;
+    activePin.pinnedVersion = headPin.pin.pinnedVersion;
+  }
   ctx.reportPlaybackTiming('probe_start', {probe_cache_hit: Boolean(ctx.state.probeCache[active.path || ''])});
   var probePayload = await ctx.ensureAudioTracksForItem(active);
   ctx.reportPlaybackTiming('probe_complete', {probe_cache_hit: Boolean(ctx.state.probeCache[active.path || ''])});
   ctx.renderSubtitleTrackSelector(active, probePayload);
-  if (syncToken !== ctx.state.playbackSyncToken) return;
+  if (syncToken !== ctx.state.playbackSyncToken || ctx.state.activeVideoPin !== activePin) return;
   if (!probePayload) {
     var probeErr = ctx.state.lastProbeError;
     if (
-      requestedBackend
+      effectiveRequestedBackend
       && probeErr
       && probeErr.path === activePath
       && probeErr.kind === 'unavailable'
@@ -136,7 +204,7 @@ async function syncPlaybackForActiveItem(options) {
       if (tracker.canTry(nextIdx) && ctx.playlistApi && typeof ctx.playlistApi.playPlaylistIndex === 'function') {
         if (typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
           ctx.playlistApi.showPlaylistErrorToast(
-            '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + requestedBackend + ' or Local. Skipping.'
+            '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + effectiveRequestedBackend + ' or Local. Skipping.'
           );
         }
         ctx.state.currentPlaylistIndex = nextIdx;
@@ -150,8 +218,8 @@ async function syncPlaybackForActiveItem(options) {
     ctx.state.pendingAutoplay = false;
     ctx.state.transportWantsPlay = false;
     ctx.state.playbackMode = 'compatibility-error';
-    var unavailableMsg = requestedBackend && probeErr && probeErr.kind === 'unavailable'
-      ? 'No playable videos available on ' + requestedBackend + ' or Local.'
+    var unavailableMsg = effectiveRequestedBackend && probeErr && probeErr.kind === 'unavailable'
+      ? 'No playable videos available on ' + effectiveRequestedBackend + ' or Local.'
       : 'Could not inspect video tracks for compatibility playback.';
     ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), unavailableMsg);
     ctx.setStatus(unavailableMsg);

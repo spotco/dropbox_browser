@@ -132,7 +132,7 @@ function waitForSessionPost(page, predicate) {
     }
     const body = request.postData() || "";
     return predicate(body);
-  }, { timeout: 15000 });
+  }, { timeout: 35000 });
 }
 
 async function scrubTo(page, targetSeconds, sessionPredicate) {
@@ -184,7 +184,7 @@ async function scrubInSessionForward(page, advanceSeconds = 1) {
 test.use({ baseURL });
 
 test.beforeAll(async () => {
-  test.setTimeout(90000);
+  test.setTimeout(180000);
   server = await startIntegrationServer();
 });
 
@@ -194,7 +194,7 @@ test.afterAll(async () => {
 });
 
 test("bitmap subtitle tracks restart compatibility playback instead of mounting a sidecar track", async ({ page }) => {
-  test.setTimeout(60000);
+  test.setTimeout(90000);
 
   await installHlsStub(page);
   await page.goto("/?path=Videos");

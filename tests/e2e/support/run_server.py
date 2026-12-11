@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -53,7 +54,10 @@ def main() -> int:
     for file_entry in fixture.get("local_files", []):
         target = local_root.joinpath(*str(file_entry["path"]).split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(file_entry.get("content", "")), encoding="utf-8")
+        if "base64" in file_entry:
+            target.write_bytes(base64.b64decode(str(file_entry["base64"])))
+        else:
+            target.write_text(str(file_entry.get("content", "")), encoding="utf-8")
 
     os.environ["DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE"] = str(fixture_path)
     os.environ["DROPBOX_BROWSER_FAKE_RCLONE_CALL_LOG"] = str(temp_root / "fake-rclone-calls.jsonl")

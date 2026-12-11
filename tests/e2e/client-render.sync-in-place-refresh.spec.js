@@ -1,7 +1,7 @@
 const { test, expect } = require("@playwright/test");
 
 const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0") * 100;
-process.env.PLAYWRIGHT_PORT = String(8035 + workerPortOffset);
+process.env.PLAYWRIGHT_PORT = String(8054 + workerPortOffset);
 const baseURL = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT}`;
 test.use({ baseURL, viewport: { width: 1280, height: 760 } });
 test.describe.configure({ mode: "serial", timeout: 45000 });

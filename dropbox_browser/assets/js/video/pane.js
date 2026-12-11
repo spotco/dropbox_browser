@@ -31,7 +31,7 @@ function syncPaneMode(mode) {
   if (!ctx.state.libraryRequested) {
     ctx.setStatus('Current folder video library is ready to load.');
   }
-  void ctx.syncPlaybackForActiveItem();
+  void ctx.syncPlaybackForActiveItem({preservePin: true});
   void ctx.loadPlaybackStatus();
 }
 

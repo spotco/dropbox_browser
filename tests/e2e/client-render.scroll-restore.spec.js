@@ -4,6 +4,7 @@ const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0
 process.env.PLAYWRIGHT_PORT = String(8031 + workerPortOffset);
 const scrollRestoreBaseURL = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT}`;
 test.use({ baseURL: scrollRestoreBaseURL, viewport: { width: 1280, height: 720 } });
+test.describe.configure({ timeout: 30000 });
 
 const { startServer, stopServer } = require("./support/server");
 

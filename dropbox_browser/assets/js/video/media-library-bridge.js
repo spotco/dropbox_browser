@@ -50,7 +50,7 @@ export function initMediaLibraryBridge(ctx) {
         maxWaterSeconds: Number(thresholds && thresholds.max_water_seconds) || 600,
       };
       if (ctx.state.paneActive && typeof ctx.syncPlaybackForActiveItem === 'function') {
-        void ctx.syncPlaybackForActiveItem();
+        void ctx.syncPlaybackForActiveItem({preservePin: true});
       }
     } catch (_error) {
       ctx.state.playbackStatusLoaded = true;
@@ -58,7 +58,7 @@ export function initMediaLibraryBridge(ctx) {
       ctx.state.ffprobeAvailable = false;
       ctx.state.compatibilityAvailable = false;
       if (ctx.state.paneActive && typeof ctx.syncPlaybackForActiveItem === 'function') {
-        void ctx.syncPlaybackForActiveItem();
+        void ctx.syncPlaybackForActiveItem({preservePin: true});
       }
     } finally {
       ctx.state.loadingPlaybackStatus = false;
