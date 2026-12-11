@@ -637,10 +637,14 @@ class RcloneClient:
         flight_key: Any | None = None,
         bypass_singleflight: bool = False,
         extra_args: tuple[str, ...] | list[str] = (),
+        include_hash: bool = False,
     ) -> list[dict[str, Any]]:
+        args_list = list(extra_args)
+        if include_hash and "--hash" not in args_list:
+            args_list.append("--hash")
         proc = self.run(
             "lsjson",
-            *extra_args,
+            *args_list,
             "--",
             target,
             flight_key=flight_key,
@@ -653,8 +657,12 @@ class RcloneClient:
             return []
         return json.loads(proc.stdout.decode("utf-8"))
 
-    def stat(self, target: str) -> dict[str, Any]:
-        proc = self.run("lsjson", "--stat", "--no-modtime", "--no-mimetype", "--", target)
+    def stat(self, target: str, *, include_hash: bool = False) -> dict[str, Any]:
+        args = ["lsjson", "--stat", "--no-modtime", "--no-mimetype"]
+        if include_hash:
+            args.append("--hash")
+        args += ["--", target]
+        proc = self.run(*args)
         if proc.returncode != 0:
             message = proc.stderr.decode("utf-8", "replace").strip() or "Could not stat Dropbox path."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)

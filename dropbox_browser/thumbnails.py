@@ -116,7 +116,17 @@ def build_thumbnail_cache_key(
     output_format: str = THUMBNAIL_OUTPUT_FORMAT,
     thumbnailer_version: str = THUMBNAILER_VERSION,
     backend_scope: str | None = None,
+    content_id: str | None = None,
 ) -> str:
+    if content_id:
+        shared_payload: dict[str, Any] = {
+            "content_id": str(content_id),
+            "output_format": str(output_format).lower(),
+            "thumbnail_size": int(thumbnail_size),
+            "thumbnailer_version": str(thumbnailer_version),
+        }
+        encoded = json.dumps(shared_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
     normalized_rel_path = clean_rel_path(rel_path)
     payload: dict[str, Any] = {
         "modified_time": None if modified_time is None else round(float(modified_time), 6),
@@ -156,6 +166,7 @@ def _descriptor_from_parts(
     thumbnailer_version: str = THUMBNAILER_VERSION,
     cache_dir: Path | None = None,
     backend_scope: str | None = None,
+    content_id: str | None = None,
     rclone_target: str | None = None,
     backend_id: str | None = None,
 ) -> ThumbnailDescriptor:
@@ -168,6 +179,7 @@ def _descriptor_from_parts(
         output_format=output_format,
         thumbnailer_version=thumbnailer_version,
         backend_scope=backend_scope,
+        content_id=content_id,
     )
     return ThumbnailDescriptor(
         source=source,
@@ -299,6 +311,7 @@ class ThumbnailService:
         source = "local" if resolved.is_local else "remote"
         local_path = resolved.physical_path if resolved.is_local and isinstance(resolved.physical_path, Path) else None
         rclone_target = None if resolved.is_local else str(resolved.physical_path)
+        resolved_content_id = None if preserve_legacy_key else getattr(resolved, "content_id", None)
         backend_scope = (
             None
             if preserve_legacy_key
@@ -312,6 +325,7 @@ class ThumbnailService:
             modified_time=resolved.modified_time,
             thumbnail_size=self.thumbnail_config.size,
             backend_scope=backend_scope,
+            content_id=resolved_content_id,
             rclone_target=rclone_target,
             backend_id=resolved.resolved_backend_id,
         )

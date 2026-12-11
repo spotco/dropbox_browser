@@ -98,7 +98,18 @@ def build_video_thumbnail_cache_key(
     output_format: str = VIDEO_THUMBNAIL_OUTPUT_FORMAT,
     thumbnailer_version: str = VIDEO_THUMBNAILER_VERSION,
     backend_scope: str | None = None,
+    content_id: str | None = None,
 ) -> str:
+    if content_id:
+        shared_payload: dict[str, Any] = {
+            "content_id": str(content_id),
+            "frame_seconds": VIDEO_THUMBNAIL_FRAME_SECONDS,
+            "output_format": str(output_format).casefold(),
+            "thumbnail_size": int(thumbnail_size),
+            "thumbnailer_version": str(thumbnailer_version),
+        }
+        encoded = json.dumps(shared_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
     payload: dict[str, Any] = {
         "frame_seconds": VIDEO_THUMBNAIL_FRAME_SECONDS,
         "modified_time": None if modified_time is None else round(float(modified_time), 6),
@@ -239,6 +250,7 @@ class VideoThumbnailService:
             return None
         source = "local" if resolved.is_local else "remote"
         local_path = resolved.physical_path if resolved.is_local and isinstance(resolved.physical_path, Path) else None
+        resolved_content_id = None if preserve_legacy_key else getattr(resolved, "content_id", None)
         backend_scope = (
             None
             if preserve_legacy_key
@@ -252,6 +264,7 @@ class VideoThumbnailService:
             resolved.modified_time,
             backend_id=resolved.resolved_backend_id,
             backend_scope=backend_scope,
+            content_id=resolved_content_id,
         )
 
     def _descriptor(
@@ -264,6 +277,7 @@ class VideoThumbnailService:
         *,
         backend_id: str | None = None,
         backend_scope: str | None = None,
+        content_id: str | None = None,
     ) -> VideoThumbnailDescriptor:
         size = max(16, int(self.video_tools_config.video_thumbnail_size or 256))
         key = build_video_thumbnail_cache_key(
@@ -273,6 +287,7 @@ class VideoThumbnailService:
             modified_time=modified_time,
             thumbnail_size=size,
             backend_scope=backend_scope,
+            content_id=content_id,
         )
         return VideoThumbnailDescriptor(
             source=source,

@@ -314,3 +314,89 @@ class PhotoMapCache:
                 out_payload["backend_namespace"] = ns
             _write_payload(path, out_payload)
         return len(normalized_records)
+
+    @staticmethod
+    def _content_cache_path(content_id: str) -> Path:
+        digest = hashlib.sha256(str(content_id).encode("utf-8")).hexdigest()
+        return CACHE_DIR / "by_content" / digest[:2] / f"{digest}.json"
+
+    def read_by_content_id(self, content_id: str) -> dict[str, Any] | None:
+        """Read validated Photo Map GPS/capture metadata keyed by verified ``content_id``."""
+        cid = str(content_id or "").strip()
+        if not cid:
+            return None
+        path = self._content_cache_path(cid)
+        with _CACHE_LOCK:
+            if not path.is_file():
+                return None
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return None
+            if not isinstance(raw, dict) or raw.get("schema_version") != CACHE_SCHEMA_VERSION:
+                return None
+            if raw.get("content_id") != cid or not isinstance(raw.get("metadata"), dict):
+                return None
+            return dict(raw["metadata"])
+
+    def write_by_content_id(self, content_id: str, record: dict[str, Any]) -> bool:
+        """Store validated Photo Map GPS/capture metadata under a verified ``content_id``."""
+        cid = str(content_id or "").strip()
+        if not cid or not isinstance(record, dict):
+            return False
+        status = str(record.get("status") or "").strip()
+        if status not in {"located", "no-location", "unsupported", "error"}:
+            raise _bad("Photo Map content cache status is invalid.")
+        media_kind = record.get("media_kind")
+        if media_kind is not None:
+            media_kind = str(media_kind).strip()
+            if media_kind not in {"photo", "video"}:
+                raise _bad("Photo Map media_kind must be photo or video.")
+        lat = _finite_optional(record.get("latitude"), "Photo Map latitude must be finite.")
+        lon = _finite_optional(record.get("longitude"), "Photo Map longitude must be finite.")
+        if status == "located":
+            if lat is None or lon is None:
+                raise _bad("Located Photo Map records require finite latitude and longitude.")
+        if lat is not None and not (-90.0 <= lat <= 90.0):
+            raise _bad("Photo Map latitude is out of range.")
+        if lon is not None and not (-180.0 <= lon <= 180.0):
+            raise _bad("Photo Map longitude is out of range.")
+        capture_date = record.get("capture_date")
+        if capture_date is not None:
+            capture_date = str(capture_date)[:MAX_CAPTURE_DATE_LENGTH]
+        capture_date_ms = _finite_optional(record.get("capture_date_ms"), "Photo Map capture_date_ms must be finite.")
+        listing_date_ms = _finite_optional(record.get("listing_date_ms"), "Photo Map listing_date_ms must be finite.")
+        metadata = {
+            "status": status,
+            "media_kind": media_kind,
+            "latitude": lat,
+            "longitude": lon,
+            "capture_date": capture_date,
+            "capture_date_ms": capture_date_ms,
+            "listing_date_ms": listing_date_ms,
+            "reason": str(record.get("reason"))[:256] if record.get("reason") is not None else None,
+            "quicktime_parser_version": record.get("quicktime_parser_version"),
+        }
+        payload = {
+            "schema_version": CACHE_SCHEMA_VERSION,
+            "content_id": cid,
+            "metadata": metadata,
+        }
+        with _CACHE_LOCK:
+            _write_payload(self._content_cache_path(cid), payload)
+        return True
+
+    def clear_content_cache(self) -> int:
+        """Remove all shared content-addressed Photo Map metadata files."""
+        root = CACHE_DIR / "by_content"
+        removed = 0
+        with _CACHE_LOCK:
+            if not root.is_dir():
+                return 0
+            for item in list(root.rglob("*.json")):
+                try:
+                    item.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed

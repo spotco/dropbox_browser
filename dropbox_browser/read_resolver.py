@@ -17,7 +17,7 @@ Phase 1 invariants:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
@@ -35,6 +35,7 @@ from .browse_service import (
     publish_listing_cache,
     remote_siblings,
 )
+from .artifact_identity import normalize_typed_hashes, ref_from_resolved_source
 from .errors import BrowserError
 from .namekeys import filename_compare_key
 from .paths import (
@@ -82,6 +83,8 @@ class ResolvedReadSource:
     fallback_used: bool = False
     primary_status: PrimaryStatus = "ok"
     modified_time: float | None = None
+    hashes: tuple[tuple[str, str], ...] = ()
+    content_id: str | None = None
 
     @property
     def is_local(self) -> bool:
@@ -102,6 +105,18 @@ def _parse_mod_time_seconds(value: Any) -> float | None:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _attach_content_id(app: Any, resolved: ResolvedReadSource) -> ResolvedReadSource:
+    identity_store = getattr(app, "artifact_identity", None)
+    if identity_store is not None and resolved.content_id is None:
+        cid = identity_store.resolve_content_id(
+            ref_from_resolved_source(resolved),
+            hashes=resolved.hashes,
+        )
+        if cid is not None:
+            return replace(resolved, content_id=cid)
+    return resolved
 
 
 def _compute_source_version(
@@ -262,6 +277,7 @@ def _resolve_rclone_file(
             size_val = item.get("Size")
             mod_time = str(item.get("ModTime") or "")
             item_id = str(item.get("ID") or "")
+            raw_hashes = item.get("Hashes") if isinstance(item.get("Hashes"), dict) else None
             if size_val is None:
                 rclone = adapter.rclone or app.rclone
                 try:
@@ -283,7 +299,10 @@ def _resolve_rclone_file(
                     )
                 mod_time = str(stat_item.get("ModTime") or mod_time)
                 item_id = str(stat_item.get("ID") or item_id)
+                if isinstance(stat_item.get("Hashes"), dict):
+                    raw_hashes = stat_item.get("Hashes")
             size_int = int(size_val)
+            norm_hashes = normalize_typed_hashes(raw_hashes)
             stamp = f"{item_id}|{mod_time}"
             version = _compute_source_version(
                 adapter.backend_id,
@@ -305,6 +324,7 @@ def _resolve_rclone_file(
                 fallback_used=False,
                 primary_status="ok",
                 modified_time=_parse_mod_time_seconds(mod_time),
+                hashes=norm_hashes,
             )
     raise MissingPathError("Remote file not found.")
 
@@ -516,7 +536,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 HTTPStatus.CONFLICT,
                 "Pinned source version no longer matches; refusing to splice stream.",
             )
-        return resolved
+        return _attach_content_id(app, resolved)
 
     if ctx.requested_backend_id is not None:
         primary_adapter = registry.get(ctx.requested_backend_id)
@@ -623,4 +643,4 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
             HTTPStatus.CONFLICT,
             "Pinned source version no longer matches; refusing to splice stream.",
         )
-    return resolved
+    return _attach_content_id(app, resolved)

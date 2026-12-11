@@ -819,3 +819,66 @@ test("closing the waveform panel aborts its deferred fetch and rejects late byte
     global.fetch = originalFetch;
   }
 });
+
+test("Phase 6: waveform cache key shares verified content_identity across backends and isolates unknown same-size files", async () => {
+  const keyModule = await import(
+    require("node:url").pathToFileURL(
+      path.resolve(__dirname, "..", "..", "dropbox_browser/assets/js/music/waveform/cache-key.js")
+    ).href
+  );
+  const playbackModule = await import(
+    require("node:url").pathToFileURL(
+      path.resolve(__dirname, "..", "..", "dropbox_browser/assets/js/media-library/backend-playback.js")
+    ).href
+  );
+
+  // Verified content_identity reuses the exact same cache key across Dropbox and GDrive
+  const dbxVerified = {
+    remote_path: "Music/Track.mp3",
+    size: 1000,
+    mtime: 100,
+    pinned_backend_id: "dropbox",
+    pinned_version: "v_dbx_1",
+    content_identity: "hash:sha256:1111111111111111",
+  };
+  const gdVerified = {
+    remote_path: "Other/Track.mp3",
+    size: 1000,
+    mtime: 200,
+    pinned_backend_id: "gdrive",
+    pinned_version: "v_gd_1",
+    content_identity: "hash:sha256:1111111111111111",
+  };
+  assert.equal(keyModule.waveformCacheKey(dbxVerified), "music-waveform-v2:cid:hash:sha256:1111111111111111");
+  assert.equal(keyModule.waveformCacheKey(dbxVerified), keyModule.waveformCacheKey(gdVerified));
+  assert.equal(
+    keyModule.sameWaveformIdentity(
+      keyModule.waveformIdentityForSong(dbxVerified),
+      keyModule.waveformIdentityForSong(gdVerified),
+    ),
+    true,
+  );
+
+  // Unknown identity (same path/size/mtime, no content_identity) stays isolated per backend/version
+  const dbxUnknown = { remote_path: "Music/Diff.mp3", size: 1000, mtime: 100, pinned_backend_id: "dropbox", pinned_version: "v1" };
+  const gdUnknown = { remote_path: "Music/Diff.mp3", size: 1000, mtime: 100, pinned_backend_id: "gdrive", pinned_version: "v2" };
+  assert.notEqual(keyModule.waveformCacheKey(dbxUnknown), keyModule.waveformCacheKey(gdUnknown));
+
+  // resolveMediaPinViaHead captures X-Content-Identity
+  const headResult = await playbackModule.resolveMediaPinViaHead(async () => ({
+    status: 200,
+    headers: {
+      get(name) {
+        const map = {
+          "X-Requested-Backend": "dropbox",
+          "X-Resolved-Backend": "dropbox",
+          "X-Source-Version": "v_abc",
+          "X-Content-Identity": "hash:sha256:2222222222222222",
+        };
+        return map[name] || null;
+      },
+    },
+  }), { path: "Music/Track.mp3", backend: "dropbox" });
+  assert.equal(headResult.ok, true);
+  assert.equal(headResult.pin.contentIdentity, "hash:sha256:2222222222222222");
+});

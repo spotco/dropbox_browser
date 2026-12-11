@@ -32,6 +32,7 @@ from .config import (
     ThumbnailConfig,
     VideoToolsConfig,
 )
+from .artifact_identity import ArtifactIdentityStore, ref_from_resolved_source
 from .errors import BrowserError
 from .listingcache import ListingCacheManager
 from .paths import (
@@ -115,6 +116,7 @@ class DropboxBrowser:
         video_tools_config: VideoToolsConfig | None = None,
         photo_map_cache: PhotoMapCache | None = None,
         backend_registry: BackendRegistry | None = None,
+        artifact_identity: ArtifactIdentityStore | None = None,
     ):
         self.rclone = rclone
         self.remote = remote
@@ -130,6 +132,7 @@ class DropboxBrowser:
         self.thumbnail_config = thumbnail_config
         self.video_tools_config = video_tools_config
         self.photo_map_cache = photo_map_cache or PhotoMapCache()
+        self.artifact_identity = artifact_identity or ArtifactIdentityStore.default_store()
         self.listing_retry_delay_seconds = self.LISTING_RETRY_DELAY_SECONDS
         self.video_debug_logs = False
         self.music_waveform_cache_entry_limit = MUSIC_WAVEFORM_CACHE_ENTRY_LIMIT_DEFAULT
@@ -389,9 +392,15 @@ class DropboxBrowser:
         *,
         recursive: bool = False,
         include_ancestors: bool = True,
+        invalidate_artifact_identity: bool = True,
     ) -> list[str]:
         """Invalidate listing and folder caches for one backend without touching other instances."""
         adapter = self.backend_registry.get(backend_id)
+        if invalidate_artifact_identity and getattr(self, "artifact_identity", None) is not None:
+            if recursive:
+                self.artifact_identity.invalidate_tree(adapter.backend_id, rel_path)
+            else:
+                self.artifact_identity.invalidate_direct_children(adapter.backend_id, rel_path)
         invalidated: list[str] = []
         full_target = (
             remote_target(adapter.root, rel_path)

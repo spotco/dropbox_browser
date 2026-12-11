@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import config as config_module
 from .config import TEMP_DIR
+from .artifact_identity import BackendVersionRef
 from .errors import BrowserError
 from .namekeys import filename_compare_key
 from .paths import PATH_SCHEMA_CANONICAL, clean_rel_path, http_path_param, remote_target
@@ -216,12 +217,45 @@ def _video_backend_scope(
     pinned_version: str | None = None,
     source_version: str | None = None,
     preserve_legacy_key: bool = False,
+    content_id: str | None = None,
+    app: Any = None,
+    rel_path: str | None = None,
 ) -> str | None:
     if preserve_legacy_key:
         return None
+    if content_id:
+        return f"cid:{content_id}"
+    effective_backend = pinned_backend_id or backend_id or ""
     effective_version = pinned_version or source_version or ""
-    if backend_id or pinned_backend_id or effective_version:
-        return f"{pinned_backend_id or backend_id or ''}:{backend_fingerprint or ''}:{effective_version}"
+    identity_store = getattr(app, "artifact_identity", None) if app is not None else None
+    if (
+        identity_store is not None
+        and effective_backend
+        and backend_fingerprint
+        and effective_version
+        and rel_path
+    ):
+        resolved_cid = identity_store.resolve_content_id(
+            BackendVersionRef(
+                backend_id=effective_backend,
+                backend_fingerprint=backend_fingerprint,
+                rel_path=rel_path,
+                source_version=effective_version,
+            )
+        )
+        if resolved_cid:
+            return f"cid:{resolved_cid}"
+    if effective_backend or effective_version:
+        return f"{effective_backend}:{backend_fingerprint or ''}:{effective_version}"
+    return None
+
+
+def _extract_content_id(backend_scope: str | None, content_id: str | None = None) -> str | None:
+    if content_id:
+        return str(content_id)
+    if isinstance(backend_scope, str) and backend_scope.startswith("cid:"):
+        cid = backend_scope[4:].strip()
+        return cid or None
     return None
 
 
@@ -1258,7 +1292,27 @@ def build_subtitle_cache_key(
     window_duration_seconds: float | None = None,
     cache_version: str = SUBTITLE_CACHE_VERSION,
     backend_scope: str | None = None,
+    content_id: str | None = None,
 ) -> str:
+    effective_cid = _extract_content_id(backend_scope, content_id)
+    if effective_cid:
+        shared_payload: dict[str, Any] = {
+            "cache_version": str(cache_version),
+            "content_id": effective_cid,
+            "subtitle_stream_index": int(subtitle_stream_index),
+            "window_duration_seconds": (
+                None
+                if window_duration_seconds is None
+                else _require_finite_non_negative_seconds(window_duration_seconds, "window_duration_seconds")
+            ),
+            "window_start_seconds": (
+                None
+                if window_start_seconds is None
+                else _require_finite_non_negative_seconds(window_start_seconds, "window_start_seconds")
+            ),
+        }
+        encoded = json.dumps(shared_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
     payload: dict[str, Any] = {
         "cache_version": str(cache_version),
         "file_size": None if file_size is None else int(file_size),
@@ -2393,6 +2447,7 @@ class VideoSessionManager:
                 backend_id=backend_id,
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
+                source_version=source_version,
                 backend_fingerprint=backend_fingerprint,
                 fallback_used=bool(fallback_used),
                 is_local=(local_path is not None),
@@ -3316,7 +3371,17 @@ def build_probe_cache_key(
     probe_size_bytes: int = DEFAULT_PROBE_PROBE_SIZE_BYTES,
     analyze_duration_us: int = DEFAULT_PROBE_ANALYZE_DURATION_US,
     backend_scope: str | None = None,
+    content_id: str | None = None,
 ) -> str:
+    effective_cid = _extract_content_id(backend_scope, content_id)
+    if effective_cid:
+        shared_payload: dict[str, Any] = {
+            "version": PROBE_CACHE_VERSION,
+            "content_id": effective_cid,
+            "probe_size_bytes": int(probe_size_bytes),
+            "analyze_duration_us": int(analyze_duration_us),
+        }
+        return hashlib.sha256(json.dumps(shared_payload, sort_keys=True).encode("utf-8")).hexdigest()
     payload: dict[str, Any] = {
         "version": PROBE_CACHE_VERSION,
         "path": clean_rel_path(rel_path),
@@ -3335,7 +3400,16 @@ def build_header_cache_key(
     *,
     header_bytes: int = DEFAULT_HEADER_CACHE_BYTES,
     backend_scope: str | None = None,
+    content_id: str | None = None,
 ) -> str:
+    effective_cid = _extract_content_id(backend_scope, content_id)
+    if effective_cid:
+        shared_payload: dict[str, Any] = {
+            "version": HEADER_CACHE_VERSION,
+            "content_id": effective_cid,
+            "header_bytes": int(header_bytes),
+        }
+        return hashlib.sha256(json.dumps(shared_payload, sort_keys=True).encode("utf-8")).hexdigest()
     payload: dict[str, Any] = {
         "version": HEADER_CACHE_VERSION,
         "path": clean_rel_path(rel_path),
@@ -3797,6 +3871,8 @@ def probe_remote_media(
         pinned_version=pinned_version,
         source_version=source_version,
         preserve_legacy_key=preserve_legacy_key,
+        app=app,
+        rel_path=rel_path,
     )
     source_kind = "local" if local_path is not None else "remote"
     resolved_backend_id = pinned_backend_id or backend_id
@@ -3967,6 +4043,8 @@ def extract_remote_subtitles_to_webvtt(
         pinned_version=pinned_version,
         source_version=source_version,
         preserve_legacy_key=preserve_legacy_key,
+        app=app,
+        rel_path=rel_path,
     )
     probe_payload = probe_remote_media(
         app,
@@ -4076,6 +4154,8 @@ def extract_remote_subtitle_window_to_webvtt(
         pinned_version=pinned_version,
         source_version=source_version,
         preserve_legacy_key=preserve_legacy_key,
+        app=app,
+        rel_path=rel_path,
     )
     probe_payload = probe_remote_media(
         app,
@@ -4192,6 +4272,7 @@ def extract_remote_subtitle_window_to_webvtt(
             backend_id=backend_id,
             pinned_backend_id=pinned_backend_id,
             pinned_version=pinned_version,
+            source_version=source_version,
             backend_fingerprint=backend_fingerprint,
             local_path=local_path,
             fallback_used=fallback_used,
@@ -4272,6 +4353,17 @@ def extract_remote_subtitle_window_to_webvtt(
             window_request=window_request,
             response_payload=return_payload,
             window_status=str(window_request.get("window_status") or ""),
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+            source_version=source_version,
+            backend_fingerprint=backend_fingerprint,
+            local_path=local_path,
+            fallback_used=fallback_used,
+            rclone_client=rclone_client,
+            rclone_target=rclone_target,
+            preserve_legacy_key=preserve_legacy_key,
+            backend_scope=backend_scope,
         )
         _log_subtitle_window_request(
             app,
@@ -4362,6 +4454,7 @@ def extract_remote_subtitle_window_to_webvtt(
             backend_id=backend_id,
             pinned_backend_id=pinned_backend_id,
             pinned_version=pinned_version,
+            source_version=source_version,
             backend_fingerprint=backend_fingerprint,
             local_path=local_path,
             fallback_used=fallback_used,
@@ -4454,6 +4547,7 @@ def _run_subtitle_window_backfill(
     backend_id: str | None = None,
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
+    source_version: str | None = None,
     backend_fingerprint: str | None = None,
     local_path: Path | None = None,
     fallback_used: bool = False,
@@ -4486,6 +4580,7 @@ def _run_subtitle_window_backfill(
                 backend_id=backend_id,
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
+                source_version=source_version,
                 backend_fingerprint=backend_fingerprint,
                 local_path=local_path,
                 fallback_used=fallback_used,
@@ -4529,6 +4624,7 @@ def _maybe_schedule_subtitle_window_backfill(
     backend_id: str | None = None,
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
+    source_version: str | None = None,
     backend_fingerprint: str | None = None,
     local_path: Path | None = None,
     fallback_used: bool = False,
@@ -4588,6 +4684,7 @@ def _maybe_schedule_subtitle_window_backfill(
                 "backend_id": backend_id,
                 "pinned_backend_id": pinned_backend_id,
                 "pinned_version": pinned_version,
+                "source_version": source_version,
                 "backend_fingerprint": backend_fingerprint,
                 "local_path": local_path,
                 "fallback_used": fallback_used,
@@ -4931,6 +5028,8 @@ def extract_all_remote_subtitles_to_webvtt(
         pinned_version=pinned_version,
         source_version=source_version,
         preserve_legacy_key=preserve_legacy_key,
+        app=app,
+        rel_path=rel_path,
     )
     probe_payload = probe_remote_media(
         app,

@@ -797,6 +797,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("X-Requested-Backend", resolved.requested_backend_id)
             self.send_header("X-Resolved-Backend", resolved.resolved_backend_id)
             self.send_header("X-Source-Version", resolved.source_version)
+            if resolved.content_id:
+                self.send_header("X-Content-Identity", resolved.content_id)
             if resolved.fallback_used:
                 self.send_header("X-Source-Fallback", "1")
         self._send_no_store_headers()
@@ -2569,6 +2571,90 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _resolve_photo_map_folder_content_ids(
+        self,
+        active_adapter: Any,
+        folder_path: str,
+    ) -> dict[str, tuple[str, int, float | None]]:
+        """Return ``{child_rel_path: (content_id, size_bytes, mod_time_seconds)}`` from cached listing or local dir."""
+        identity_store = getattr(self.app, "artifact_identity", None)
+        if identity_store is None or active_adapter is None:
+            return {}
+        from .artifact_identity import BackendVersionRef
+        from .read_resolver import _compute_source_version, _parse_mod_time_seconds
+
+        results: dict[str, tuple[str, int, float | None]] = {}
+        if getattr(active_adapter, "is_local", False):
+            try:
+                folder_dir = safe_join_local(active_adapter.root_path, folder_path) if folder_path else active_adapter.root_path
+                if not folder_dir.is_dir():
+                    return {}
+                for child in folder_dir.iterdir():
+                    if not child.is_file():
+                        continue
+                    child_rel = f"{folder_path}/{child.name}" if folder_path else child.name
+                    st = child.stat()
+                    ver = _compute_source_version(
+                        active_adapter.backend_id,
+                        active_adapter.fingerprint,
+                        child.resolve(),
+                        int(st.st_size),
+                        str(st.st_mtime_ns),
+                    )
+                    ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
+                    cid = identity_store.resolve_content_id(ref)
+                    if cid:
+                        results[child_rel] = (cid, int(st.st_size), float(st.st_mtime))
+            except Exception:
+                return results
+            return results
+
+        raw_items: list[dict[str, Any]] | None = None
+        listing_cache = getattr(self.app, "listing_cache", None)
+        if listing_cache is not None:
+            for ns in (active_adapter.cache_namespace, "legacy"):
+                try:
+                    cached = listing_cache.get(active_adapter.target(folder_path), namespace=ns)
+                except Exception:
+                    cached = None
+                if isinstance(cached, list):
+                    raw_items = [item for item in cached if isinstance(item, dict)]
+                    break
+        if raw_items is None and getattr(self.app, "folder_cache", None) is not None:
+            getter = getattr(self.app.folder_cache, "get_for_backend", None)
+            if callable(getter):
+                try:
+                    rec = getter(active_adapter.backend_id, folder_path)
+                    direct = rec.get("direct_items") if isinstance(rec, dict) else None
+                    if isinstance(direct, list):
+                        raw_items = [item for item in direct if isinstance(item, dict)]
+                except Exception:
+                    raw_items = None
+        if not raw_items:
+            return results
+        for raw_item in raw_items:
+            if raw_item.get("IsDir"):
+                continue
+            name = str(raw_item.get("Name") or "")
+            size_val = raw_item.get("Size")
+            if not name or size_val is None:
+                continue
+            child_rel = f"{folder_path}/{name}" if folder_path else name
+            mod_time = str(raw_item.get("ModTime") or "")
+            item_id = str(raw_item.get("ID") or "")
+            ver = _compute_source_version(
+                active_adapter.backend_id,
+                active_adapter.fingerprint,
+                active_adapter.target(child_rel),
+                int(size_val),
+                f"{item_id}|{mod_time}",
+            )
+            ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
+            cid = identity_store.resolve_content_id(ref, hashes=raw_item.get("Hashes"))
+            if cid:
+                results[child_rel] = (cid, int(size_val), _parse_mod_time_seconds(mod_time))
+        return results
+
     def serve_photo_map_endpoint(self, path: str, query: str) -> None:
         endpoint = path.removeprefix(PHOTO_MAP_ENDPOINT_PREFIX)
         if endpoint != "cache":
@@ -2579,6 +2665,25 @@ class RequestHandler(BaseHTTPRequestHandler):
         folder_path = http_path_param(params, remote=path_remote)
         backend_ns = self._photo_map_cache_namespace(active_adapter)
         entries = self.app.photo_map_cache.read(folder_path, backend_namespace=backend_ns)
+        seen_paths = {str(e.get("path") or "") for e in entries if isinstance(e, dict)}
+        folder_cids = self._resolve_photo_map_folder_content_ids(active_adapter, folder_path)
+        if folder_cids:
+            from .photo_map_cache import photo_map_cache_key
+            for child_rel, (cid, size_bytes, mod_sec) in folder_cids.items():
+                if child_rel in seen_paths:
+                    continue
+                shared_meta = self.app.photo_map_cache.read_by_content_id(cid)
+                if shared_meta is None:
+                    continue
+                entries.append({
+                    "path": child_rel,
+                    "source_path": child_rel,
+                    "size": size_bytes,
+                    "modified_time": mod_sec,
+                    "cache_key": photo_map_cache_key(child_rel, size_bytes, mod_sec),
+                    **shared_meta,
+                })
+                seen_paths.add(child_rel)
         response: dict[str, object] = {"status": "ok", "path": folder_path, "entries": entries}
         if req_backend_id is not None or backend_ns is not None:
             response["backend"] = active_adapter.backend_id
@@ -2607,6 +2712,20 @@ class RequestHandler(BaseHTTPRequestHandler):
         folder_path = parse_http_path(raw_path, schema, remote=path_remote)
         backend_ns = self._photo_map_cache_namespace(active_adapter)
         written = self.app.photo_map_cache.write_batch(folder_path, entries, backend_namespace=backend_ns)
+        folder_cids = self._resolve_photo_map_folder_content_ids(active_adapter, folder_path)
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                entry_path = str(entry.get("path") or entry.get("source_path") or "")
+                cid = str(entry.get("content_id") or "").strip()
+                if not cid and entry_path in folder_cids:
+                    cid = folder_cids[entry_path][0]
+                if cid:
+                    try:
+                        self.app.photo_map_cache.write_by_content_id(cid, entry)
+                    except BrowserError:
+                        pass
         response: dict[str, object] = {"status": "ok", "path": folder_path, "written": written}
         if req_backend_id is not None or backend_ns is not None:
             response["backend"] = active_adapter.backend_id
@@ -2720,6 +2839,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             _write_bytes_atomic(destination, data)
         except OSError as exc:
             raise BrowserError(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not write the local file.") from exc
+        identity_store = getattr(self.app, "artifact_identity", None)
+        local_adapter = getattr(self.app.backend_registry, "local_backend", None)
+        if identity_store is not None and local_adapter is not None:
+            identity_store.invalidate_path(local_adapter.backend_id, rel_path)
         body = _json.dumps({"bytes": length, "path": rel_path}).encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json")

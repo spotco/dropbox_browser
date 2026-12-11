@@ -454,6 +454,7 @@ export function initPlayback(ctx) {
       pinned_version: pin.pinnedVersion || '',
       resolved_backend_id: pin.pinnedBackend,
       source_version: pin.pinnedVersion || '',
+      content_identity: pin.contentIdentity || '',
     });
   }
 

@@ -15,6 +15,7 @@ import time
 from typing import Any
 import uuid
 
+from .artifact_identity import BackendVersionRef
 from .backends import BaseBackendAdapter, LocalBackendAdapter, RcloneBackendAdapter
 from .browse_service import remote_siblings
 from .errors import BrowserError
@@ -1928,6 +1929,15 @@ class GeneralizedSyncEngine:
         if isinstance(source_adapter, LocalBackendAdapter) and isinstance(dest_adapter, LocalBackendAdapter):
             _before_attempt()
             self._atomic_local_copy(Path(src_target), Path(dst_target))
+            self._record_copy_provenance(
+                source_adapter,
+                dest_adapter,
+                rel_path,
+                src_target,
+                dst_target,
+                item,
+                is_batch=(ancestor_cache is not None),
+            )
             return
 
         src_arg: str | Path = Path(src_target) if isinstance(source_adapter, LocalBackendAdapter) else src_target
@@ -1949,3 +1959,123 @@ class GeneralizedSyncEngine:
         if extra_args and _accepts_kwarg(copy_fn, "extra_args"):
             kwargs["extra_args"] = extra_args
         copy_fn(src_arg, dst_arg, **kwargs)
+        self._record_copy_provenance(
+            source_adapter,
+            dest_adapter,
+            rel_path,
+            src_target,
+            dst_target,
+            item,
+            is_batch=(ancestor_cache is not None),
+        )
+
+    def _record_copy_provenance(
+        self,
+        source_adapter: BaseBackendAdapter,
+        dest_adapter: BaseBackendAdapter,
+        rel_path: str,
+        src_target: str,
+        dst_target: str,
+        item: dict[str, Any],
+        *,
+        is_batch: bool = False,
+    ) -> None:
+        """Invalidate destination aliases and record verified copy provenance when versions are known."""
+        identity_store = getattr(self.app, "artifact_identity", None)
+        if identity_store is None:
+            return
+        from .read_resolver import _compute_source_version
+
+        identity_store.invalidate_path(dest_adapter.backend_id, rel_path)
+
+        src_version = ""
+        if isinstance(source_adapter, LocalBackendAdapter):
+            src_local_stat = item.get("source_local_stat")
+            # _local_stat_identity stores (st_dev, st_ino, st_size, st_mtime_ns)
+            if isinstance(src_local_stat, (list, tuple)) and len(src_local_stat) >= 4:
+                src_size, src_mtime_ns = int(src_local_stat[2]), int(src_local_stat[3])
+                src_version = _compute_source_version(
+                    source_adapter.backend_id,
+                    source_adapter.fingerprint,
+                    Path(src_target),
+                    src_size,
+                    str(src_mtime_ns),
+                )
+        else:
+            src_size_val = item.get("source_size")
+            if src_size_val is not None:
+                stamp = f"{item.get('source_provider_id') or ''}|{item.get('source_mtime') or ''}"
+                src_version = _compute_source_version(
+                    source_adapter.backend_id,
+                    source_adapter.fingerprint,
+                    src_target,
+                    int(src_size_val),
+                    stamp,
+                )
+        if not src_version:
+            return
+
+        src_ref = BackendVersionRef(
+            backend_id=source_adapter.backend_id,
+            backend_fingerprint=source_adapter.fingerprint,
+            rel_path=rel_path,
+            source_version=src_version,
+        )
+        src_hashes = item.get("source_hashes") if isinstance(item.get("source_hashes"), dict) else None
+
+        if isinstance(dest_adapter, LocalBackendAdapter):
+            try:
+                dst_path = Path(dst_target)
+                st = dst_path.stat()
+                dst_version = _compute_source_version(
+                    dest_adapter.backend_id,
+                    dest_adapter.fingerprint,
+                    dst_path,
+                    int(st.st_size),
+                    str(st.st_mtime_ns),
+                )
+            except OSError:
+                return
+            dst_ref = BackendVersionRef(
+                backend_id=dest_adapter.backend_id,
+                backend_fingerprint=dest_adapter.fingerprint,
+                rel_path=rel_path,
+                source_version=dst_version,
+            )
+            identity_store.record_verified_copy(src_ref, dst_ref, src_hashes=src_hashes)
+            return
+
+        # For single-file remote destinations (non-batch), verify post-write remote version
+        # via stat() so local -> cloud and cross-cloud copies establish provenance too.
+        if not is_batch and isinstance(dest_adapter, RcloneBackendAdapter):
+            try:
+                rclone = dest_adapter.rclone or self.app.rclone
+                stat_item = rclone.stat(dst_target)
+                if not isinstance(stat_item, dict) or stat_item.get("IsDir"):
+                    return
+                dst_size_val = stat_item.get("Size")
+                if dst_size_val is None:
+                    return
+                dst_stamp = f"{stat_item.get('ID') or ''}|{stat_item.get('ModTime') or ''}"
+                dst_version = _compute_source_version(
+                    dest_adapter.backend_id,
+                    dest_adapter.fingerprint,
+                    dst_target,
+                    int(dst_size_val),
+                    dst_stamp,
+                )
+                dst_hashes = stat_item.get("Hashes") if isinstance(stat_item.get("Hashes"), dict) else None
+            except Exception:
+                return
+            dst_ref = BackendVersionRef(
+                backend_id=dest_adapter.backend_id,
+                backend_fingerprint=dest_adapter.fingerprint,
+                rel_path=rel_path,
+                source_version=dst_version,
+            )
+            identity_store.record_verified_copy(
+                src_ref,
+                dst_ref,
+                src_hashes=src_hashes,
+                dst_hashes=dst_hashes,
+            )

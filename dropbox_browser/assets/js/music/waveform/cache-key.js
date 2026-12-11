@@ -23,11 +23,15 @@ export function waveformIdentityForSong(song) {
     || ''
   ).trim();
   var versionScope = String(song.pinned_version || song.source_version || '').trim();
+  var contentIdentity = String(song.content_identity || song.contentIdentity || '').trim();
   var identity = {
     path: remotePath,
     size: identityValue(song.size),
     modified: identityValue(modified),
   };
+  if (contentIdentity) {
+    identity.contentIdentity = contentIdentity;
+  }
   if (backendScope || versionScope) {
     identity.backend = backendScope;
     identity.version = versionScope;
@@ -40,6 +44,9 @@ export function waveformCacheKey(songOrIdentity) {
     ? songOrIdentity
     : waveformIdentityForSong(songOrIdentity);
   if (!identity || !identity.path) return null;
+  if (identity.contentIdentity) {
+    return 'music-waveform-v2:cid:' + String(identity.contentIdentity);
+  }
   var tuple = [
     identity.path,
     identityValue(identity.size),
@@ -54,6 +61,9 @@ export function waveformCacheKey(songOrIdentity) {
 
 export function sameWaveformIdentity(left, right) {
   if (!left || !right) return left === right;
+  if (left.contentIdentity || right.contentIdentity) {
+    return identityValue(left.contentIdentity) === identityValue(right.contentIdentity);
+  }
   return left.path === right.path &&
     identityValue(left.size) === identityValue(right.size) &&
     identityValue(left.modified) === identityValue(right.modified) &&

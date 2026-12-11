@@ -1619,6 +1619,7 @@ class SyncService:
                     ancestor,
                     recursive=False,
                     include_ancestors=False,
+                    invalidate_artifact_identity=False,
                 )
             if local_adapter is not None and adapter.backend_id == local_adapter.backend_id:
                 local_touched_parents.add(normalized)

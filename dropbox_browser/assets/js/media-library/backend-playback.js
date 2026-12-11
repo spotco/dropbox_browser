@@ -94,6 +94,7 @@ export async function resolveMediaPinViaHead(fetchImpl, options) {
   var resolvedBackend = headers ? String(headers.get('X-Resolved-Backend') || '').trim() : '';
   var requestedBackend = headers ? String(headers.get('X-Requested-Backend') || backend).trim() : backend;
   var sourceVersion = headers ? String(headers.get('X-Source-Version') || '').trim() : '';
+  var contentIdentity = headers ? String(headers.get('X-Content-Identity') || '').trim() : '';
   var fallbackUsed = headers ? headers.get('X-Source-Fallback') === '1' : false;
   if (backend && (!resolvedBackend || !sourceVersion)) {
     return {
@@ -123,6 +124,7 @@ export async function resolveMediaPinViaHead(fetchImpl, options) {
       requestedBackend: requestedBackend || backend || resolvedBackend,
       pinnedBackend: resolvedBackend || backend,
       pinnedVersion: sourceVersion,
+      contentIdentity: contentIdentity,
       fallbackUsed: fallbackUsed,
       url: pinnedUrl,
     },
