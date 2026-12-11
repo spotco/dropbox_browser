@@ -109,17 +109,69 @@ test("invalid imports do not modify the live playlist store", async () => {
     "{",
     exportDocument([{ name: "Broken" }]),
     exportDocument([playlist("Favorites", songs(1)), playlist("Favorites", songs(2))]),
-    exportDocument([playlist("Future", songs(1))], 2),
+    exportDocument([playlist("Future", songs(1))], 3),
   ]) {
     assert.throws(() => sync.parsePlaylistExport(payload));
     assert.deepEqual(live.persistedPlaylists.map((playlist) => playlist.name), before);
     assert.equal(live.persistedPlaylists[0].songs.length, 20);
   }
 
-  const missingVersion = sync.parsePlaylistExport(exportDocument([playlist("Legacy", songs(3))]));
+  const missingVersion = sync.parsePlaylistExport(exportDocument([playlist("Legacy", ["dropbox:Music/100%.mp3", "/Music/song-2.mp3", "Music/song-3.mp3"])]));
   assert.equal(missingVersion.persistedPlaylists[0].name, "Legacy");
   assert.equal(missingVersion.persistedPlaylists[0].songs.length, 3);
+  assert.equal(missingVersion.persistedPlaylists[0].songs[0].stream_path, "Music/100%25.mp3");
+  assert.equal(missingVersion.persistedPlaylists[0].songs[1].stream_path, "Music/song-2.mp3");
+  const v2Canonical = sync.parsePlaylistExport(exportDocument([playlist("Canonical", ["Music/100%25.mp3", "Music/東京.mp3"])], 2));
+  assert.equal(v2Canonical.persistedPlaylists[0].songs[0].stream_path, "Music/100%25.mp3");
+  assert.equal(v2Canonical.persistedPlaylists[0].songs[1].stream_path, "Music/東京.mp3");
   assert.deepEqual(live.persistedPlaylists.map((playlist) => playlist.name), before);
+});
+
+test("Phase 5B: resolvePlaylistSyncBackend is independent of active selector and formats headings/notices/warnings", async () => {
+  const sync = await importSyncModule();
+  const doc = {
+    body: {
+      dataset: {
+        activeBackend: "gdrive",
+        defaultBackend: "dropbox",
+        localBackend: "local",
+        backendsJson: JSON.stringify({
+          default_backend: "dropbox",
+          local_backend: "local",
+          playlist_sync_backend: "dropbox",
+          backends: [
+            { id: "local", label: "Local", is_local: true, writable: true },
+            { id: "dropbox", label: "Dropbox", is_local: false, writable: true },
+            { id: "gdrive", label: "GDrive", is_local: false, writable: true },
+          ],
+        }),
+      },
+    },
+  };
+  const resolved = sync.resolvePlaylistSyncBackend(doc);
+  assert.equal(resolved.id, "dropbox");
+  assert.equal(resolved.label, "Dropbox");
+  assert.equal(resolved.localId, "local");
+  assert.equal(resolved.isLocal, false);
+
+  assert.equal(sync.pullHeadingForBackend("Dropbox"), "Replace Local Saved Playlists from Dropbox");
+  assert.equal(sync.pushHeadingForBackend("Dropbox"), "Replace Dropbox Saved Playlists from Local");
+  assert.equal(sync.pullHeadingForBackend("GDrive", { localFallback: true, localLabel: "Local" }), "Replace Local Saved Playlists from Local (Fallback)");
+  assert.equal(sync.pushHeadingForBackend("GDrive", { localOnly: true }), "Save Local Playlist Copy Only (GDrive Unavailable)");
+  assert.match(sync.pullNoticeForBackend("Dropbox", { hasUnsyncedLocal: true }), /unsynced local playlist edits/);
+  assert.match(sync.pushNoticeForBackend("GDrive", { conflictDrift: true }), /GDrive changed since your last sync/);
+  assert.match(sync.pushNoticeForBackend("Dropbox", { localOnly: true }), /local file only/);
+
+  const mem = {};
+  const storage = {
+    get(k, fb) { return Object.prototype.hasOwnProperty.call(mem, k) ? mem[k] : fb; },
+    set(k, v) { mem[k] = v; },
+  };
+  sync.writePlaylistSyncState(storage, "music", { unsyncedLocal: true, lastSyncedSignature: "sig1", lastSyncedBackend: "dropbox" });
+  sync.writePlaylistSyncState(storage, "videos", { unsyncedLocal: false, lastSyncedSignature: "sig2", lastSyncedBackend: "gdrive" });
+  assert.equal(sync.readPlaylistSyncState(storage, "music").unsyncedLocal, true);
+  assert.equal(sync.readPlaylistSyncState(storage, "videos").unsyncedLocal, false);
+  assert.equal(sync.readPlaylistSyncState(storage, "videos").lastSyncedBackend, "gdrive");
 });
 
 test("music and video sync paths stay separate", async () => {

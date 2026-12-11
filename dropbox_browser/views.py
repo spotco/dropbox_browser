@@ -390,6 +390,7 @@ def _public_backends_for_page(app: Any) -> dict[str, Any]:
     return {
         "default_backend": "dropbox",
         "local_backend": "local" if getattr(app, "local_root", None) else None,
+        "playlist_sync_backend": "dropbox",
         "backends": backends,
     }
 

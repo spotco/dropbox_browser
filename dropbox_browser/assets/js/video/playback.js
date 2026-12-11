@@ -182,6 +182,17 @@ async function syncPlaybackForActiveItem(options) {
     activePin.requestedBackend = headPin.pin.requestedBackend || effectiveRequestedBackend;
     activePin.pinnedBackend = headPin.pin.pinnedBackend;
     activePin.pinnedVersion = headPin.pin.pinnedVersion;
+    if (ctx.recentApi && typeof ctx.recentApi.recordPlaybackStart === 'function' && headPin.pin.pinnedBackend) {
+      var activePlaylistItem = ctx.state.playlist && ctx.state.playlist[ctx.state.currentPlaylistIndex];
+      if (activePlaylistItem) {
+        ctx.recentApi.recordPlaybackStart(
+          activePlaylistItem,
+          ctx.state.activePlaylist && ctx.state.activePlaylist.name ? ctx.state.activePlaylist.name : 'New Playlist',
+          undefined,
+          {backend: headPin.pin.pinnedBackend, updateResolvedBackend: true}
+        );
+      }
+    }
   }
   ctx.reportPlaybackTiming('probe_start', {probe_cache_hit: Boolean(ctx.state.probeCache[active.path || ''])});
   var probePayload = await ctx.ensureAudioTracksForItem(active);

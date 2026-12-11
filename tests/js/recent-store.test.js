@@ -71,7 +71,50 @@ test("RecentStore evicts oldest records at the bounded limit and recovers malfor
   store.recordPlaybackStart(song("music/c.mp3"), "A", 3);
   store.recordPlaybackStart(song("music/d.mp3"), "A", 4);
   assert.deepEqual(store.records.map((record) => record.item.remote_path), ["music/b.mp3", "music/c.mp3", "music/d.mp3"]);
-  assert.equal(storage.values["music-recent-history"].version, 1);
+  assert.equal(storage.values["music-recent-history"].version, 2);
+});
+
+test("RecentStore migrates v1 records and preserves actual backend + canonical path", async () => {
+  const recent = await importRecentStore();
+  const storage = memoryStorage({
+    "music-recent-history": {
+      version: 1,
+      records: [
+        { id: 1, played_at: 100, playlist_name: "Legacy", item: song("dropbox:Music/100% Legacy.mp3", "100% Legacy.mp3") },
+        {
+          id: 2,
+          played_at: 110,
+          playlist_name: "AlreadyCanonical",
+          item: {
+            display_name: "100%.mp3",
+            filename: "100%.mp3",
+            remote_path: "dropbox:Music/100%.mp3",
+            rel_path: "Music/100%25.mp3",
+            stream_path: "Music/100%25.mp3",
+          },
+        },
+      ],
+    },
+  });
+  const store = new recent.RecentStore({ mediaKind: "music", storage, clock: () => 500 });
+  assert.equal(store.records.length, 2);
+  assert.equal(store.records[0].playlist_name, "Legacy");
+  assert.equal(store.records[0].item.stream_path, "Music/100%25 Legacy.mp3");
+  assert.equal(store.records[1].item.stream_path, "Music/100%25.mp3");
+  assert.equal(store.records[0].backend, undefined);
+
+  const rec = store.recordPlaybackStart(song("Music/Track.mp3", "Track.mp3"), "Mix", 200, { backend: "gdrive" });
+  assert.equal(rec.backend, "gdrive");
+  assert.equal(rec.item.backend, "gdrive");
+
+  // Updating resolved backend (e.g. local fallback) collapses onto the same consecutive record
+  const updated = store.recordPlaybackStart(song("Music/Track.mp3", "Track.mp3"), "Mix", 205, {
+    backend: "local",
+    updateResolvedBackend: true,
+  });
+  assert.equal(store.records.length, 3);
+  assert.equal(updated.backend, "local");
+  assert.equal(updated.played_at, 200);
 });
 
 test("Recent sorting defaults newest first, toggles directions, and keeps ties deterministic", async () => {

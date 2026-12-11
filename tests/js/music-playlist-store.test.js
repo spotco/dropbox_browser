@@ -213,7 +213,8 @@ test("PlaylistStore exports, imports, and sorts persisted playlists", async () =
     imported.listPersistedPlaylists("last_modified", "desc").map((playlist) => playlist.name),
     ["Gamma", "Beta", "Alpha"],
   );
-  assert.equal(exported.version, 1);
+  assert.equal(exported.version, 2);
+  assert.equal(exported.path_schema, 2);
   assert.equal(exported.exported_at, 4000);
 });
 

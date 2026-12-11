@@ -501,6 +501,14 @@ export function initPlayback(ctx) {
       if (result.aborted) return;
       if (result.ok && result.pin) {
         state.activePlaybackPin = result.pin;
+        if (ctx.recentApi && typeof ctx.recentApi.recordPlaybackStart === 'function' && result.pin.pinnedBackend) {
+          ctx.recentApi.recordPlaybackStart(
+            song,
+            state.activePlaylist && state.activePlaylist.name ? state.activePlaylist.name : 'New Playlist',
+            undefined,
+            {backend: result.pin.pinnedBackend, updateResolvedBackend: true}
+          );
+        }
         if (ctx.waveformApi) ctx.waveformApi.setActiveSong(songWithPinMetadata(song, result.pin));
         loadSongIntoAudio(song, false);
         return;
@@ -668,7 +676,9 @@ export function initPlayback(ctx) {
     if (ctx.recentApi && typeof ctx.recentApi.recordPlaybackStart === 'function') {
       ctx.recentApi.recordPlaybackStart(
         song,
-        state.activePlaylist && state.activePlaylist.name ? state.activePlaylist.name : 'New Playlist'
+        state.activePlaylist && state.activePlaylist.name ? state.activePlaylist.name : 'New Playlist',
+        undefined,
+        {backend: activeBrowseBackendId() || ''}
       );
     }
     state.currentPlaylistIndex = index;

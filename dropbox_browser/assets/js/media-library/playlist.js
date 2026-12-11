@@ -21,10 +21,21 @@ import {
   REMOTE_MISSING_MESSAGE,
   REMOTE_READ_ERROR_MESSAGE,
   UPLOAD_UNVERIFIED_MESSAGE,
+  collectionContentSignature,
   parsePlaylistExport,
   pullActivePlaylistAction,
+  pullHeadingForBackend,
+  pullNoticeForBackend,
+  pushHeadingForBackend,
+  pushNoticeForBackend,
+  readPlaylistSyncState,
+  remoteMissingMessageForBackend,
+  remoteReadErrorMessageForBackend,
+  resolvePlaylistSyncBackend,
   stringifyPlaylistExport,
-  summarizePlaylistChanges
+  summarizePlaylistChanges,
+  uploadUnverifiedMessageForBackend,
+  writePlaylistSyncState
 } from './playlist-sync.js';
 
 function copySelectedRemotePathMap(selectedRemotePaths) {
@@ -362,6 +373,7 @@ export function initPlaylist(ctx) {
     state.playlistSyncMode = null;
     state.playlistSyncPayload = null;
     state.playlistSyncText = '';
+    state.playlistSyncContext = null;
     setPlaylistModalVisible(els.playlistSyncDialog, false);
     setPlaylistSyncBusy(false);
   }
@@ -562,7 +574,7 @@ export function initPlaylist(ctx) {
       filePrimary.textContent = fileName;
       var fileSecondary = document.createElement('div');
       fileSecondary.className = 'music-playlist-recent-secondary';
-      fileSecondary.textContent = filePath;
+      fileSecondary.textContent = record.backend ? (filePath + ' [' + record.backend + ']') : filePath;
       fileCell.appendChild(filePrimary);
       fileCell.appendChild(fileSecondary);
       playlistCell.setAttribute('role', 'cell');
@@ -1115,15 +1127,31 @@ export function initPlaylist(ctx) {
     if (els.playlistSyncPushButton) els.playlistSyncPushButton.disabled = disabled;
   }
 
-  function readRemotePlaylistFile(syncPath) {
-    return fetch('/file?path=' + encodeURIComponent(syncPath) + '&source=remote&path_schema=2').then(function (response) {
-      if (response.status === 404) return {kind: 'missing'};
-      if (!response.ok) return {kind: 'error', message: REMOTE_READ_ERROR_MESSAGE};
+  function playlistSyncStorage() {
+    if (state.playlistStore && state.playlistStore.storage) return state.playlistStore.storage;
+    if (typeof Settings !== 'undefined' && Settings) return Settings;
+    return null;
+  }
+
+  function currentSyncBackend() {
+    return resolvePlaylistSyncBackend(typeof document !== 'undefined' ? document : null);
+  }
+
+  function readPlaylistFileFromBackend(syncPath, backendId, useLegacySource) {
+    var query = 'path=' + encodeURIComponent(syncPath) + '&path_schema=2';
+    if (useLegacySource || !backendId) {
+      query += '&source=remote';
+    } else {
+      query += '&backend=' + encodeURIComponent(backendId) + '&strict=1';
+    }
+    return fetch('/file?' + query, {cache: 'no-store'}).then(function (response) {
+      if (response.status === 404) return {kind: 'missing', status: 404};
+      if (!response.ok) return {kind: 'error', status: response.status, message: REMOTE_READ_ERROR_MESSAGE};
       return response.text().then(function (text) {
         return {kind: 'ok', text: text};
       });
     }).catch(function () {
-      return {kind: 'error', message: REMOTE_READ_ERROR_MESSAGE};
+      return {kind: 'error', status: 0, message: REMOTE_READ_ERROR_MESSAGE};
     });
   }
 
@@ -1134,7 +1162,8 @@ export function initPlaylist(ctx) {
     return element;
   }
 
-  function openSyncDialog(mode, summary) {
+  function openSyncDialog(mode, summary, dialogMeta) {
+    var meta = dialogMeta || {};
     var titleEl = connectedElement(els.playlistSyncTitleEl);
     var noticeEl = connectedElement(els.playlistSyncNoticeEl);
     var summaryEl = connectedElement(els.playlistSyncSummaryEl);
@@ -1142,10 +1171,10 @@ export function initPlaylist(ctx) {
     hidePlaylistSaveToast();
     state.playlistSyncMode = mode;
     if (titleEl) {
-      titleEl.textContent = mode === 'push' ? PUSH_HEADING : PULL_HEADING;
+      titleEl.textContent = meta.heading || (mode === 'push' ? PUSH_HEADING : PULL_HEADING);
     }
     if (noticeEl) {
-      noticeEl.textContent = mode === 'push' ? PUSH_NOTICE : PULL_NOTICE;
+      noticeEl.textContent = meta.notice || (mode === 'push' ? PUSH_NOTICE : PULL_NOTICE);
     }
     if (summaryEl) {
       summaryEl.value = summary.text;
@@ -1166,18 +1195,72 @@ export function initPlaylist(ctx) {
     ctx.syncPlaylistState();
   }
 
+  function submitPlaylistUploadSync(syncPath, syncBackend) {
+    var uploadErr = uploadUnverifiedMessageForBackend(syncBackend.label);
+    if (!syncBackend.hasRegistry && syncBackend.id === 'dropbox') {
+      var legacyFields = new URLSearchParams();
+      legacyFields.set('direction', 'local_to_dropbox');
+      legacyFields.set('enable_write_dropbox', '1');
+      legacyFields.set('kind', 'file');
+      legacyFields.set('path', syncPath);
+      legacyFields.set('path_schema', '2');
+      return fetch('/sync', {body: legacyFields, method: 'POST'}).then(function (syncResponse) {
+        if (!syncResponse.ok) throw new Error(uploadErr);
+        return syncResponse.json();
+      }).then(function (payload) {
+        return pollPlaylistSyncStatus(payload && payload.id, uploadErr);
+      });
+    }
+    var localId = syncBackend.localId || 'local';
+    var gateParam = 'enable_write_' + syncBackend.id;
+    function postGeneralized(confirmToken) {
+      var fields = new URLSearchParams();
+      fields.set('source_backend', localId);
+      fields.set('dest_backend', syncBackend.id);
+      fields.set(gateParam, '1');
+      if (syncBackend.id === 'dropbox') fields.set('enable_write_dropbox', '1');
+      fields.set('kind', 'file');
+      fields.set('path', syncPath);
+      fields.set('path_schema', '2');
+      fields.set('force_overwrite', '1');
+      if (confirmToken) fields.set('confirm_token', confirmToken);
+      return fetch('/sync', {body: fields, method: 'POST'}).then(function (syncResponse) {
+        if (syncResponse.status === 409 && !confirmToken) {
+          return syncResponse.json().then(function (body) {
+            if (body && body.code === 'overwrite_confirmation_required' && body.confirm_token) {
+              return postGeneralized(body.confirm_token);
+            }
+            throw new Error(uploadErr);
+          });
+        }
+        if (!syncResponse.ok) throw new Error(uploadErr);
+        return syncResponse.json();
+      });
+    }
+    return postGeneralized('').then(function (payload) {
+      if (payload && Number(payload.total) === 0 && !payload.id) return;
+      return pollPlaylistSyncStatus(payload && payload.id, uploadErr);
+    });
+  }
+
   function confirmSyncDialog() {
     var mode = state.playlistSyncMode;
     var payload = state.playlistSyncPayload;
     var text = state.playlistSyncText;
+    var syncCtx = state.playlistSyncContext || {};
+    var syncBackend = syncCtx.backend || currentSyncBackend();
     var syncPath = playlistSyncPath();
+    var storage = playlistSyncStorage();
     if (!syncPath || !mode) return;
     if (els.playlistSyncConfirmButton && els.playlistSyncConfirmButton.disabled) return;
     closeSyncDialog();
     setPlaylistSyncBusy(true);
-    showPlaylistToastMessage(mode === 'pull' ? 'Replacing local saved playlists...' : 'Uploading playlist to Dropbox...', {
-      durationMs: 0
-    });
+    var busyMessage = mode === 'pull'
+      ? 'Replacing local saved playlists...'
+      : (mode === 'push_local_only' || syncBackend.isLocal
+        ? 'Saving playlists locally...'
+        : 'Uploading playlist to ' + syncBackend.label + '...');
+    showPlaylistToastMessage(busyMessage, {durationMs: 0});
     if (mode === 'pull') {
       try {
         state.playlistStore.importPersistedPlaylists(payload);
@@ -1189,63 +1272,116 @@ export function initPlaylist(ctx) {
       }
       persistPlaylistStore();
       applyPulledActivePlaylist();
+      var pulledSig = collectionContentSignature(state.playlistStore.persistedPlaylists);
+      var prevSyncState = readPlaylistSyncState(storage, cfg.mediaKind);
+      writePlaylistSyncState(storage, cfg.mediaKind, {
+        unsyncedLocal: !!syncCtx.localFallback,
+        lastSyncedSignature: syncCtx.localFallback ? prevSyncState.lastSyncedSignature : pulledSig,
+        lastSyncedBackend: syncCtx.localFallback ? prevSyncState.lastSyncedBackend : syncBackend.id,
+        lastSyncedAt: syncCtx.localFallback ? prevSyncState.lastSyncedAt : Math.floor(Date.now() / 1000),
+        lastLocalSaveAt: prevSyncState.lastLocalSaveAt,
+      });
       setPlaylistSyncBusy(false);
-      ctx.setStatus('Replaced local saved playlists from Dropbox.');
-      showPlaylistToastMessage('Replaced local saved playlists from Dropbox.');
+      var pullDoneMsg = syncCtx.localFallback
+        ? 'Replaced local saved playlists from ' + syncBackend.localLabel + ' fallback (' + syncBackend.label + ' not synced).'
+        : 'Replaced local saved playlists from ' + syncBackend.label + '.';
+      ctx.setStatus(pullDoneMsg);
+      showPlaylistToastMessage(pullDoneMsg);
       return;
     }
-    fetch('/local-file?path=' + encodeURIComponent(syncPath) + '&enable_write_dropbox=1&path_schema=2', {
+    var localWriteGate = (mode === 'push_local_only' || syncBackend.isLocal)
+      ? 'enable_to_local=1'
+      : ('enable_write_' + encodeURIComponent(syncBackend.id) + '=1' + (syncBackend.id === 'dropbox' ? '&enable_write_dropbox=1' : ''));
+    var localWriteSucceeded = false;
+    fetch('/local-file?path=' + encodeURIComponent(syncPath) + '&' + localWriteGate + '&path_schema=2', {
       body: text,
       headers: {'Content-Type': 'application/octet-stream'},
       method: 'POST'
     }).then(function (response) {
       if (!response.ok) throw new Error(LOCAL_WRITE_ERROR_MESSAGE);
-      var fields = new URLSearchParams();
-      fields.set('direction', 'local_to_dropbox');
-      fields.set('enable_write_dropbox', '1');
-      fields.set('kind', 'file');
-      fields.set('path', syncPath);
-      fields.set('path_schema', '2');
-      return fetch('/sync', {body: fields, method: 'POST'}).then(function (syncResponse) {
-        if (!syncResponse.ok) throw new Error(UPLOAD_UNVERIFIED_MESSAGE);
-        return syncResponse.json();
+      localWriteSucceeded = true;
+      if (mode === 'push_local_only' || syncBackend.isLocal) {
+        return {localOnlyDone: true};
+      }
+      return submitPlaylistUploadSync(syncPath, syncBackend).then(function () {
+        return {localOnlyDone: false};
       });
-    }).then(function (payload) {
-      return pollPlaylistSyncStatus(payload && payload.id);
-    }).then(function () {
-      ctx.setStatus('Replaced the Dropbox playlist file from local saved playlists.');
-      showPlaylistToastMessage('Replaced the Dropbox playlist file from local saved playlists.');
+    }).then(function (outcome) {
+      var prevState = readPlaylistSyncState(storage, cfg.mediaKind);
+      var pushedSig = collectionContentSignature(
+        (payload && Array.isArray(payload.playlists))
+          ? parsePlaylistExport(payload, state.playlistStore.songFactory).persistedPlaylists
+          : state.playlistStore.persistedPlaylists
+      );
+      if (outcome && outcome.localOnlyDone) {
+        var isOfflineLocalOnly = mode === 'push_local_only';
+        writePlaylistSyncState(storage, cfg.mediaKind, {
+          unsyncedLocal: isOfflineLocalOnly,
+          lastSyncedSignature: isOfflineLocalOnly ? prevState.lastSyncedSignature : pushedSig,
+          lastSyncedBackend: isOfflineLocalOnly ? prevState.lastSyncedBackend : syncBackend.id,
+          lastSyncedAt: isOfflineLocalOnly ? prevState.lastSyncedAt : Math.floor(Date.now() / 1000),
+          lastLocalSaveAt: Math.floor(Date.now() / 1000),
+        });
+        var localMsg = isOfflineLocalOnly
+          ? 'Saved playlists locally; ' + syncBackend.label + ' is not synced.'
+          : 'Replaced the ' + syncBackend.label + ' playlist file from local saved playlists.';
+        ctx.setStatus(localMsg);
+        showPlaylistToastMessage(localMsg);
+        return;
+      }
+      writePlaylistSyncState(storage, cfg.mediaKind, {
+        unsyncedLocal: false,
+        lastSyncedSignature: pushedSig,
+        lastSyncedBackend: syncBackend.id,
+        lastSyncedAt: Math.floor(Date.now() / 1000),
+        lastLocalSaveAt: Math.floor(Date.now() / 1000),
+      });
+      var okMsg = 'Replaced the ' + syncBackend.label + ' playlist file from local saved playlists.';
+      ctx.setStatus(okMsg);
+      showPlaylistToastMessage(okMsg);
     }).catch(function (err) {
-      ctx.setStatus((err && err.message) || UPLOAD_UNVERIFIED_MESSAGE);
-      showPlaylistErrorToast((err && err.message) || UPLOAD_UNVERIFIED_MESSAGE);
+      if (localWriteSucceeded) {
+        var prevState = readPlaylistSyncState(storage, cfg.mediaKind);
+        writePlaylistSyncState(storage, cfg.mediaKind, {
+          unsyncedLocal: true,
+          lastSyncedSignature: prevState.lastSyncedSignature,
+          lastSyncedBackend: prevState.lastSyncedBackend,
+          lastSyncedAt: prevState.lastSyncedAt,
+          lastLocalSaveAt: Math.floor(Date.now() / 1000),
+        });
+      }
+      var errMsg = (err && err.message) || uploadUnverifiedMessageForBackend(syncBackend.label);
+      ctx.setStatus(errMsg);
+      showPlaylistErrorToast(errMsg);
     }).finally(function () {
       setPlaylistSyncBusy(false);
     });
   }
 
-  function pollPlaylistSyncStatus(id) {
-    if (!id) return Promise.reject(new Error(UPLOAD_UNVERIFIED_MESSAGE));
+  function pollPlaylistSyncStatus(id, errorMessage) {
+    var fallbackError = errorMessage || UPLOAD_UNVERIFIED_MESSAGE;
+    if (!id) return Promise.reject(new Error(fallbackError));
     return new Promise(function (resolve, reject) {
       function poll() {
         fetch('/sync-status?id=' + encodeURIComponent(id)).then(function (response) {
-          if (!response.ok) throw new Error(UPLOAD_UNVERIFIED_MESSAGE);
+          if (!response.ok) throw new Error(fallbackError);
           return response.json();
         }).then(function (data) {
           if (data.status === 'complete') {
             if (data.errors && data.errors.length) {
-              reject(new Error(UPLOAD_UNVERIFIED_MESSAGE));
+              reject(new Error(fallbackError));
               return;
             }
             resolve();
             return;
           }
-          if (data.status === 'error') {
-            reject(new Error(UPLOAD_UNVERIFIED_MESSAGE));
+          if (data.status === 'error' || data.status === 'cancelled') {
+            reject(new Error(fallbackError));
             return;
           }
           window.setTimeout(poll, 300);
         }).catch(function () {
-          reject(new Error(UPLOAD_UNVERIFIED_MESSAGE));
+          reject(new Error(fallbackError));
         });
       }
       poll();
@@ -1254,6 +1390,9 @@ export function initPlaylist(ctx) {
 
   function beginPlaylistSync(mode) {
     var syncPath = playlistSyncPath();
+    var syncBackend = currentSyncBackend();
+    var storage = playlistSyncStorage();
+    var syncState = readPlaylistSyncState(storage, cfg.mediaKind);
     var confirmedExport;
     var confirmedText;
     if (!syncPath) {
@@ -1263,7 +1402,7 @@ export function initPlaylist(ctx) {
     }
     var opened = false;
     setPlaylistSyncBusy(true);
-    showPlaylistToastMessage('Loading Dropbox playlist...', {durationMs: 0});
+    showPlaylistToastMessage('Loading ' + syncBackend.label + ' playlist...', {durationMs: 0});
     try {
       confirmedExport = state.playlistStore.exportPersistedPlaylists();
       confirmedText = stringifyPlaylistExport(confirmedExport);
@@ -1273,33 +1412,135 @@ export function initPlaylist(ctx) {
       showPlaylistErrorToast((err && err.message) || 'Playlist export failed.');
       return;
     }
-    readRemotePlaylistFile(syncPath).then(function (remote) {
-      var remoteStore = null;
-      var beforePlaylists;
-      var afterPlaylists;
-      if (remote.kind === 'error') throw new Error(remote.message || REMOTE_READ_ERROR_MESSAGE);
-      if (remote.kind === 'missing') {
-        if (mode === 'pull') throw new Error(REMOTE_MISSING_MESSAGE);
-      } else {
-        remoteStore = parsePlaylistExport(remote.text, state.playlistStore.songFactory);
+    var currentLocalSig = collectionContentSignature(state.playlistStore.persistedPlaylists);
+    var hasUnsyncedLocalEdits = !!(
+      syncState.unsyncedLocal
+      || (syncState.lastSyncedSignature && currentLocalSig !== syncState.lastSyncedSignature)
+    );
+    var useLegacyRemote = !syncBackend.hasRegistry && syncBackend.id === 'dropbox';
+    readPlaylistFileFromBackend(syncPath, syncBackend.id, useLegacyRemote).then(function (remote) {
+      if (mode === 'pull') {
+        if (remote.kind === 'ok') {
+          var remoteStore = parsePlaylistExport(remote.text, state.playlistStore.songFactory);
+          state.playlistSyncPayload = remoteStore.exportPersistedPlaylists();
+          state.playlistSyncText = confirmedText;
+          state.playlistSyncContext = {backend: syncBackend, localFallback: false};
+          openSyncDialog(
+            'pull',
+            summarizePlaylistChanges(state.playlistStore.persistedPlaylists, remoteStore.persistedPlaylists),
+            {
+              heading: pullHeadingForBackend(syncBackend.label, {localFallback: false}),
+              notice: pullNoticeForBackend(syncBackend.label, {
+                localFallback: false,
+                hasUnsyncedLocal: hasUnsyncedLocalEdits,
+              }),
+            }
+          );
+          opened = true;
+          return;
+        }
+        var canTryLocalFallback = !syncBackend.isLocal && !!syncBackend.localId && syncBackend.localId !== syncBackend.id;
+        var primaryErrorMsg = remote.kind === 'missing'
+          ? remoteMissingMessageForBackend(syncBackend.label)
+          : remoteReadErrorMessageForBackend(syncBackend.label);
+        if (!canTryLocalFallback) {
+          throw new Error(primaryErrorMsg);
+        }
+        return readPlaylistFileFromBackend(syncPath, syncBackend.localId, false).then(function (localFallback) {
+          if (localFallback.kind !== 'ok') {
+            throw new Error(primaryErrorMsg);
+          }
+          var localStore = parsePlaylistExport(localFallback.text, state.playlistStore.songFactory);
+          state.playlistSyncPayload = localStore.exportPersistedPlaylists();
+          state.playlistSyncText = confirmedText;
+          state.playlistSyncContext = {
+            backend: syncBackend,
+            localFallback: true,
+            remoteReason: remote.kind,
+          };
+          openSyncDialog(
+            'pull',
+            summarizePlaylistChanges(state.playlistStore.persistedPlaylists, localStore.persistedPlaylists),
+            {
+              heading: pullHeadingForBackend(syncBackend.label, {
+                localFallback: true,
+                localLabel: syncBackend.localLabel,
+              }),
+              notice: pullNoticeForBackend(syncBackend.label, {
+                localFallback: true,
+                localLabel: syncBackend.localLabel,
+                remoteReason: remote.kind,
+                hasUnsyncedLocal: hasUnsyncedLocalEdits,
+              }),
+            }
+          );
+          opened = true;
+        });
       }
-      state.playlistSyncPayload = mode === 'pull' && remoteStore
-        ? remoteStore.exportPersistedPlaylists()
-        : confirmedExport;
+
+      // Push flow:
+      if (remote.kind === 'error') {
+        var canOfferLocalOnly = !syncBackend.isLocal && !!syncBackend.localId && syncBackend.localId !== syncBackend.id;
+        if (!canOfferLocalOnly) {
+          throw new Error(remoteReadErrorMessageForBackend(syncBackend.label));
+        }
+        return readPlaylistFileFromBackend(syncPath, syncBackend.localId, false).then(function (localCopy) {
+          var baselinePlaylists = [];
+          if (localCopy.kind === 'ok') {
+            try {
+              baselinePlaylists = parsePlaylistExport(localCopy.text, state.playlistStore.songFactory).persistedPlaylists;
+            } catch (_parseErr) {
+              baselinePlaylists = [];
+            }
+          }
+          state.playlistSyncPayload = confirmedExport;
+          state.playlistSyncText = confirmedText;
+          state.playlistSyncContext = {backend: syncBackend, localOnly: true};
+          var localSummary = summarizePlaylistChanges(baselinePlaylists, state.playlistStore.persistedPlaylists);
+          // Even if the local disk copy already matches browser saved playlists,
+          // allow explicit local-only save when unsynced/offline unless both are identical.
+          openSyncDialog('push_local_only', localSummary, {
+            heading: pushHeadingForBackend(syncBackend.label, {localOnly: true}),
+            notice: pushNoticeForBackend(syncBackend.label, {localOnly: true}),
+          });
+          opened = true;
+        });
+      }
+      var pushRemoteStore = null;
+      if (remote.kind === 'ok') {
+        pushRemoteStore = parsePlaylistExport(remote.text, state.playlistStore.songFactory);
+      }
+      var remoteSig = pushRemoteStore ? collectionContentSignature(pushRemoteStore.persistedPlaylists) : '';
+      var hasConflictDrift = !!(
+        pushRemoteStore
+        && syncState.lastSyncedSignature
+        && syncState.lastSyncedBackend === syncBackend.id
+        && remoteSig !== syncState.lastSyncedSignature
+      );
+      state.playlistSyncPayload = confirmedExport;
       state.playlistSyncText = confirmedText;
-      beforePlaylists = mode === 'push'
-        ? (remoteStore ? remoteStore.persistedPlaylists : [])
-        : state.playlistStore.persistedPlaylists;
-      afterPlaylists = mode === 'push'
-        ? state.playlistStore.persistedPlaylists
-        : (remoteStore ? remoteStore.persistedPlaylists : []);
-      openSyncDialog(mode, summarizePlaylistChanges(beforePlaylists, afterPlaylists));
+      state.playlistSyncContext = {backend: syncBackend, localOnly: false};
+      openSyncDialog(
+        'push',
+        summarizePlaylistChanges(
+          pushRemoteStore ? pushRemoteStore.persistedPlaylists : [],
+          state.playlistStore.persistedPlaylists
+        ),
+        {
+          heading: pushHeadingForBackend(syncBackend.label, {localOnly: false}),
+          notice: pushNoticeForBackend(syncBackend.label, {
+            localOnly: false,
+            conflictDrift: hasConflictDrift,
+          }),
+        }
+      );
       opened = true;
     }).catch(function (err) {
       state.playlistSyncPayload = null;
       state.playlistSyncText = '';
-      ctx.setStatus((err && err.message) || REMOTE_READ_ERROR_MESSAGE);
-      showPlaylistErrorToast((err && err.message) || REMOTE_READ_ERROR_MESSAGE);
+      state.playlistSyncContext = null;
+      ctx.setStatus((err && err.message) || remoteReadErrorMessageForBackend(syncBackend.label));
+      showPlaylistErrorToast((err && err.message) || remoteReadErrorMessageForBackend(syncBackend.label));
     }).finally(function () {
       if (!opened) setPlaylistSyncBusy(false);
     });

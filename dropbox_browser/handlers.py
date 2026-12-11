@@ -2685,8 +2685,18 @@ class RequestHandler(BaseHTTPRequestHandler):
     def handle_local_file(self) -> None:
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query, keep_blank_values=True)
-        if params.get("enable_write_dropbox", [""])[0] != "1":
-            raise BrowserError(HTTPStatus.FORBIDDEN, "Enable write to Dropbox before writing a local file.")
+        write_gate_ok = params.get("enable_write_dropbox", [""])[0] == "1"
+        if not write_gate_ok and params.get("enable_to_local", [""])[0] == "1":
+            write_gate_ok = True
+        if not write_gate_ok and params.get("enable_write_local", [""])[0] == "1":
+            write_gate_ok = True
+        if not write_gate_ok:
+            for backend in self.app.backend_registry.backends:
+                if backend.capabilities.writable and params.get(f"enable_write_{backend.backend_id}", [""])[0] == "1":
+                    write_gate_ok = True
+                    break
+        if not write_gate_ok:
+            raise BrowserError(HTTPStatus.FORBIDDEN, "Enable a write gate before writing a local file.")
         if self.app.local_root is None:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Local comparison is not configured.")
         rel_path = http_path_param(params, remote=self.app.remote)
@@ -2832,7 +2842,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                     )
                     operations = self.app.generalized_sync.revalidate_plan(snapshot)
                 else:
-                    snapshot = self.app.generalized_sync.build_single_file_plan(rel_path, source_id, dest_ids)
+                    force_overwrite = self._single_form_value(params, "force_overwrite", json_error=True) == "1"
+                    snapshot = self.app.generalized_sync.build_single_file_plan(
+                        rel_path,
+                        source_id,
+                        dest_ids,
+                        force_overwrite=force_overwrite,
+                    )
                     if snapshot.overwrite_count > 0:
                         token = self.app.generalized_sync.store_plan(snapshot)
                         raise BrowserError(

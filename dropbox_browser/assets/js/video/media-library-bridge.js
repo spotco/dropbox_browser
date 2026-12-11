@@ -119,9 +119,12 @@ export function initMediaLibraryBridge(ctx) {
       return;
     }
     if (ctx.recentApi && typeof ctx.recentApi.recordPlaybackStart === 'function') {
+      var initialBackend = (typeof document !== 'undefined' && document.body && document.body.dataset ? (document.body.dataset.activeBackend || '') : '');
       ctx.recentApi.recordPlaybackStart(
         ctx.state.playlist[index],
-        ctx.state.activePlaylist && ctx.state.activePlaylist.name ? ctx.state.activePlaylist.name : 'New Playlist'
+        ctx.state.activePlaylist && ctx.state.activePlaylist.name ? ctx.state.activePlaylist.name : 'New Playlist',
+        undefined,
+        {backend: initialBackend}
       );
     }
     ctx.state.currentPlaylistIndex = index;

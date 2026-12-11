@@ -1071,6 +1071,8 @@ class GeneralizedSyncEngine:
         rel_path: str,
         source_backend_id: str,
         dest_backend_ids: list[str] | tuple[str, ...],
+        *,
+        force_overwrite: bool = False,
     ) -> GeneralizedSyncPlanSnapshot:
         if not rel_path:
             raise MissingPathError("Sync file path is required.")
@@ -1103,7 +1105,7 @@ class GeneralizedSyncEngine:
                 source_adapter=source_adapter,
             )
             if dest_entry is not None:
-                if dest_entry.size == src_entry.size:
+                if dest_entry.size == src_entry.size and not force_overwrite:
                     skipped_matches += 1
                     continue
                 operations.append(

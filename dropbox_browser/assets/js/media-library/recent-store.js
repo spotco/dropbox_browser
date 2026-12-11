@@ -1,6 +1,6 @@
-import {logicalBasename, playlistAbsolutePathKey} from './playlist-store.js';
+import {canonicalFromLegacyReference, logicalBasename, playlistAbsolutePathKey} from './playlist-store.js';
 
-export var RECENT_HISTORY_VERSION = 1;
+export var RECENT_HISTORY_VERSION = 2;
 export var RECENT_HISTORY_LIMIT = 100;
 export var RECENT_STORAGE_KEYS = Object.freeze({
   music: 'music-recent-history',
@@ -23,21 +23,47 @@ function finiteTimestamp(value, fallback) {
   return Number.isFinite(number) && number > 0 ? number : fallback;
 }
 
-function cloneItem(item) {
+function normalizeBackendId(value) {
+  return String(value || '').trim();
+}
+
+function isAlreadyCanonicalStreamPath(rawStream, rawRemote, item) {
+  if (!rawStream || rawStream.charAt(0) === '/' || rawStream.indexOf('\\') >= 0) return false;
+  if (/%(?!(?:25|2F|5C))/.test(rawStream)) return false;
+  if (rawRemote && canonicalFromLegacyReference(rawRemote) === rawStream) return true;
+  var label = String((item && (item.filename || item.display_name)) || '');
+  if (/(?:%25|%2F|%5C)/.test(rawStream) && label && logicalBasename(rawStream) === label) return true;
+  if (rawStream.indexOf('%') < 0 && canonicalFromLegacyReference(rawStream) === rawStream) return true;
+  return false;
+}
+
+function cloneItem(item, explicitBackend, options) {
   if (!item || typeof item !== 'object') return null;
+  var opts = options && typeof options === 'object' ? options : {};
+  var rawStream = String(item.stream_path || item.rel_path || '');
+  var rawRemote = String(item.remote_path || '');
+  var canonicalStream;
+  if (opts.legacy) {
+    canonicalStream = isAlreadyCanonicalStreamPath(rawStream, rawRemote, item)
+      ? rawStream
+      : canonicalFromLegacyReference(rawStream || rawRemote);
+  } else if (rawStream) {
+    canonicalStream = rawStream.replace(/^\/+/, '');
+  } else {
+    canonicalStream = canonicalFromLegacyReference(rawRemote);
+  }
   var copied = {
     display_name: String(item.display_name || item.filename || ''),
     extension: String(item.extension || ''),
     filename: String(item.filename || item.display_name || ''),
-    rel_path: String(item.rel_path || ''),
-    remote_path: String(item.remote_path || ''),
-    stream_path: String(item.stream_path || item.rel_path || '')
+    rel_path: canonicalStream,
+    remote_path: rawRemote || canonicalStream,
+    stream_path: canonicalStream
   };
-  if (!copied.remote_path && copied.stream_path) copied.remote_path = copied.stream_path;
-  if (!copied.stream_path && copied.remote_path) copied.stream_path = copied.remote_path;
-  if (!copied.rel_path) copied.rel_path = copied.stream_path;
+  var backend = normalizeBackendId(explicitBackend || item.backend || item.resolved_backend || '');
   if (!copied.display_name) copied.display_name = copied.filename || logicalBasename(copied.stream_path) || '';
   if (!copied.filename) copied.filename = copied.display_name;
+  if (backend) copied.backend = backend;
   if (!copied.remote_path || !playlistAbsolutePathKey(copied)) return null;
   return copied;
 }
@@ -47,27 +73,36 @@ export function cloneRecentItem(item) {
   return copied ? Object.assign({}, copied) : null;
 }
 
-export function normalizeRecentRecord(record, fallbackSequence) {
+export function normalizeRecentRecord(record, fallbackSequence, options) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
-  var item = cloneItem(record.item || record.song || record);
+  var backend = normalizeBackendId(record.backend || (record.item && (record.item.backend || record.item.resolved_backend)) || '');
+  var item = cloneItem(record.item || record.song || record, backend, options);
   var playlistName = String(record.playlist_name || record.playlistName || '').trim();
   var playedAt = finiteTimestamp(record.played_at, finiteTimestamp(record.playedAt, 0));
   if (!item || !playlistName || !playedAt) return null;
-  return {
+  var normalized = {
     id: finiteTimestamp(record.id, fallbackSequence || playedAt),
     item: item,
     playlist_name: playlistName,
     played_at: playedAt
   };
+  if (backend) normalized.backend = backend;
+  return normalized;
 }
 
 function cloneRecord(record) {
-  return {
+  var copied = {
     id: record.id,
     item: cloneRecentItem(record.item),
     playlist_name: record.playlist_name,
     played_at: record.played_at
   };
+  var backend = normalizeBackendId(record.backend || (copied.item && copied.item.backend) || '');
+  if (backend) {
+    copied.backend = backend;
+    if (copied.item) copied.item.backend = backend;
+  }
+  return copied;
 }
 
 export function compareRecentRecords(left, right, sortKey, direction) {
@@ -153,8 +188,10 @@ export class RecentStore {
       stored = this.storage.get(this.storageKey, null);
       rawRecords = Array.isArray(stored) ? stored : stored && stored.records;
       if (!Array.isArray(rawRecords)) return this.records;
+      var storedVersion = Array.isArray(stored) ? 1 : Number(stored && stored.version || 1);
+      var isLegacy = storedVersion < RECENT_HISTORY_VERSION;
       this.records = rawRecords.map(function (record, index) {
-        return normalizeRecentRecord(record, index + 1);
+        return normalizeRecentRecord(record, index + 1, {legacy: isLegacy});
       }).filter(Boolean).slice(-this.limit);
       this.records.forEach(function (record) {
         this.nextId = Math.max(this.nextId, Number(record.id || 0) + 1);
@@ -178,8 +215,10 @@ export class RecentStore {
     }
   }
 
-  recordPlaybackStart(item, playlistName, playedAt) {
-    var copiedItem = cloneItem(item);
+  recordPlaybackStart(item, playlistName, playedAt, options) {
+    var opts = options && typeof options === 'object' ? options : {};
+    var backend = normalizeBackendId(opts.backend || (item && (item.backend || item.resolved_backend)) || '');
+    var copiedItem = cloneItem(item, backend);
     var name = String(playlistName || '').trim();
     var timestamp = finiteTimestamp(playedAt, finiteTimestamp(this.clock(), Date.now()));
     var pathKey;
@@ -188,9 +227,13 @@ export class RecentStore {
     if (!copiedItem || !name) return null;
     pathKey = playlistAbsolutePathKey(copiedItem);
     previous = this.records[this.records.length - 1];
-    if (previous && previous.playlist_name === name && playlistAbsolutePathKey(previous.item) === pathKey) {
+    var samePreviousItem = !!(previous && previous.playlist_name === name && playlistAbsolutePathKey(previous.item) === pathKey);
+    var prevBackend = previous ? normalizeBackendId(previous.backend || (previous.item && previous.item.backend) || '') : '';
+    if (samePreviousItem && (prevBackend === backend || opts.updateResolvedBackend)) {
       previous.item = copiedItem;
-      previous.played_at = timestamp;
+      if (backend) previous.backend = backend;
+      else delete previous.backend;
+      if (!opts.updateResolvedBackend) previous.played_at = timestamp;
       this.persist();
       return cloneRecord(previous);
     }
@@ -200,6 +243,7 @@ export class RecentStore {
       playlist_name: name,
       played_at: timestamp
     };
+    if (backend) record.backend = backend;
     this.records.push(record);
     if (this.records.length > this.limit) this.records.splice(0, this.records.length - this.limit);
     this.persist();
