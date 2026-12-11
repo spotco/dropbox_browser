@@ -12,7 +12,20 @@ for these image extensions:
 `.apng`, `.avif`, `.bmp`, `.gif`, `.ico`, `.jpeg`, `.jpg`, `.png`, `.svg`, and
 `.webp`.
 
-`GET /thumbnail?path=&source=remote|local` (and `GET/HEAD /thumbnail?backend=<id>&path=&path_schema=2`) resolves a source through the shared read resolver, validates backend readability and any `pinned_backend`/`pinned_version` constraints, and returns a cached PNG. Multi-backend requests scope cache keys by `(resolved_backend_id, backend_fingerprint, source_version)` so identical paths or same-size edits across backends never collide (no Phase 6 cross-backend artifact reuse). Legacy default-Dropbox and `source=local` requests preserve legacy cache keys.
+`GET /thumbnail?path=&source=remote|local` (and `GET/HEAD /thumbnail?backend=<id>&path=&path_schema=2`) resolves a source through the shared read resolver, validates backend readability and any `pinned_backend`/`pinned_version` constraints, and returns a cached PNG.
+
+## Phase 6 shared derived artifact identity
+
+`dropbox_browser/artifact_identity.py` provides `ArtifactIdentityStore` (bounded LRU, thread-safe, persisted atomically under `Cache/artifact_identity_v1.json`) to separate logical paths, exact backend/root/config/version aliases (`BackendVersionRef`), strong typed content identity (`ContentIdentity`), and derived artifact keys:
+
+- **Shared only when proven**: Two backends share a `content_id` ONLY when both present a verified matching digest for the **same** hash algorithm (`hash:<alg>:<digest>`, never matching unlike algorithms such as Dropbox vs MD5/SHA-256) OR when verified copy provenance from an explicit transfer links the exact source version to the exact post-write destination version (`prov:<digest>`). Name, size, and modification time alone NEVER establish content equality.
+- **Fail-closed unknown isolation**: When `content_id` is unknown or uncertain, every multi-backend cache falls back to `(resolved_backend_id, backend_fingerprint, source_version)` so same-size differing bytes across backends never collide. Legacy unparameterized `?source=remote`/`?source=local` requests preserve legacy cache keys.
+- **Migrated caches**:
+  - Image thumbnails (`thumbnails.py`) and video thumbnails (`video_thumbnails.py`) key by `(content_id, generator params)` when `content_id` is verified.
+  - Video probe, subtitle, subtitle window manifest, and header disk caches (`video.py`) key by `cid:<content_id>` when verified. Active HLS sessions remain strictly isolated and pinned to their resolved source.
+  - Photo Map metadata (`photo_map_cache.py`, `/photo-map/endpoints/cache`) validates and stores shared GPS/capture metadata under `Cache/PhotoMap/by_content/` for verified `content_id`s, projecting onto other backends on `GET`.
+  - `GET/HEAD /file` emits `X-Content-Identity` when verified; the browser waveform cache (`waveform/cache-key.js`) uses `music-waveform-v2:cid:<content_id>` when present and backend/version-scoped v1 keys otherwise.
+- **Invalidation**: Sync overwrites (`_record_copy_provenance`), `POST /local-file`, and manual `/refresh-cache` (`invalidate_direct_children` / `invalidate_tree`) purge stale aliases immediately while preserving freshly recorded copy provenance. No full-tree hashing or background downloads are performed.
 
 `GET/HEAD /video/endpoints/thumbnail?backend=<id>&path=&path_schema=2` resolves identically: local-resolved sources invoke FFmpeg directly with `file:<path>` and `-protocol_whitelist file` (stat-bracketed before cache writes), while cloud-resolved sources read through loopback `/file` pinned to `(backend, pinned_backend, pinned_version, strict=1)`.
 

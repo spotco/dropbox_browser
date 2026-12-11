@@ -240,3 +240,10 @@ The following routes now accept optional `backend=<id>` (including `local`, `dro
 - `GET /video/endpoints/probe`, `GET /video/endpoints/subtitles`, `GET /video/endpoints/subtitles/all`, `GET /video/endpoints/subtitles/window`, and `POST /video/endpoints/session` (`backend`, `pinned_backend`, `pinned_version`, `strict`).
 - `GET` / `POST /photo-map/endpoints/cache` (`backend` query param on GET, JSON `backend` field on POST; isolated per backend namespace).
 - Never combine `source=remote|local` with a conflicting `backend` or `pinned_backend` (`400`); legacy `source=remote` without `backend` under `DefaultBackend="local"` continues returning `501`.
+
+## Phase 5B & Phase 6 additions
+
+- `GET/HEAD /file`: emits `X-Content-Identity: <content_id>` when the resolved backend/version has a verified strong content identity (matching typed hash or verified copy provenance); omitted when identity is unknown.
+- `POST /local-file`: accepts `enable_write_dropbox=1` (legacy), `enable_to_local=1`, `enable_write_local=1`, or `enable_write_<backend_id>=1` for any configured writable backend; enforces `local_root` path confinement, `Content-Length` <= 8 MiB, atomic replace, and invalidates `artifact_identity` for the written path.
+- `POST /sync` (generalized single-file): accepts optional `force_overwrite=1` (still enforcing destination write gates, HTTP `409 overwrite_confirmation_required` with a bound one-time `confirm_token`, and per-attempt identity guards) so explicit same-size overwrites (such as reordered playlists) are not skipped.
+- `GET/POST /photo-map/endpoints/cache`: resolves verified `content_id`s server-side for both local and remote backends to share validated GPS/capture metadata via `Cache/PhotoMap/by_content/`.

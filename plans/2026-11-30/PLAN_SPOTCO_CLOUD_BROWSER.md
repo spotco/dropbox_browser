@@ -35,8 +35,8 @@ refactor commits separable from intentional product behavior changes.
 - [x] M2 — Independent hierarchy caches, comparison and demand scheduling.
 - [x] M3 — Scalable merged browse/status/backend/sync UI.
 - [x] M4 — Generalized copy-only sync and batch operations.
-- [ ] M5 — All media/search/Photo Map/playlist functionality on all initial backends.
-- [ ] M6 — Shared media artifact identity and cache migration.
+- [x] M5 — All media/search/Photo Map/playlist functionality on all initial backends.
+- [x] M6 — Shared media artifact identity and cache migration.
 - [ ] M7 — Full regression, live provider validation, docs and release readiness.
 
 ## Implementation phases
@@ -406,28 +406,28 @@ M0a.3 (`search_service.py`). Original metrics are archived in
   items with bounded traversal. Preserve Media Session and existing lifecycle.
 - [x] Verify direct HTTP range seek, HLS/FFmpeg input, alternate audio,
   subtitle extraction/windowing/burn-in, backpressure and cleanup.
-- [ ] Version/migrate shared playlist canonical paths and legacy JSON/M3U,
+- [x] Version/migrate shared playlist canonical paths and legacy JSON/M3U,
   saved/active stores and Recent; retain per-player independent storage.
-- [ ] Configure playlist sync backend default Dropbox independent of selector;
+- [x] Configure playlist sync backend default Dropbox independent of selector;
   local pull fallback and local-only push on outage with explicit status,
   confirmation, conflict warning and no automatic reconnect overwrite.
-- [ ] Preserve existing playlist sync exact confirmed export bytes, pull
+- [x] Preserve existing playlist sync exact confirmed export bytes, pull
   active-playlist reload/reset semantics, paths, and cancel/no-op behavior.
-- [ ] Gate: all music/video/playlist/media-session/search/photo-map groups
+- [x] Gate: all music/video/playlist/media-session/search/photo-map groups
   and integration specs plus local fallback and backend-switch tests.
 
 ### Phase 6 — Shared derived artifact cache
 
-- [ ] Introduce strong content identity and backend version alias model;
+- [x] Introduce strong content identity and backend version alias model;
   prove matching hash or verified copy provenance, never size/date alone.
-- [ ] Scope unknown identity to exact backend/root/version; invalidate stale
+- [x] Scope unknown identity to exact backend/root/version; invalidate stale
   aliases on mutations/refresh/identity uncertainty.
-- [ ] Migrate image/video thumbnails and video probe/subtitle/header caches
+- [x] Migrate image/video thumbnails and video probe/subtitle/header caches
   first; preserve TTL, byte limits, generation parameters and atomic writes.
-- [ ] Migrate Photo Map metadata and browser waveform/cover-art caches where
+- [x] Migrate Photo Map metadata and browser waveform/cover-art caches where
   applicable; retain existing storage lifetime/limits; no full-tree hash scans.
-- [ ] Keep active HLS sessions isolated and pinned; retain cache clear behavior.
-- [ ] Gate: same-content cross-backend reuse, same-size different bytes
+- [x] Keep active HLS sessions isolated and pinned; retain cache clear behavior.
+- [x] Gate: same-content cross-backend reuse, same-size different bytes
   isolation, overwrite invalidation, concurrency and old-cache migration tests.
 
 ### Phase 7 — Google Drive live verification and release
@@ -451,9 +451,9 @@ M0a.3 (`search_service.py`). Original metrics are archived in
   commands, SHAs, results, failures and performance evidence.
 - [ ] Verify physical iPhone background playback/interruptions if available;
   record NOT EVALUATED otherwise. Do not misrepresent desktop coverage.
-- [ ] Review fourth fictional backend to prove registry-driven extensibility;
+- [x] Review fourth fictional backend to prove registry-driven extensibility;
   review access control and traversal, no new dependencies or upload routes.
-- [ ] Update README/product branding, docs/architecture.md, configuration,
+- [x] Update README/product branding, docs/architecture.md, configuration,
   HTTP API, browse UI, sync, workers, media caches, music/video/Photo Map,
   Windows paths, testing and AGENTS.md contracts to match actual implementation.
 - [ ] Independent review of implementation and regression evidence; owner
