@@ -1345,7 +1345,14 @@ function initBrowse() {
       li.className = 'browse-status-popover-item' + (item.isActive ? ' is-active' : '');
       var nameSpan = document.createElement('span');
       nameSpan.className = 'browse-status-popover-backend';
-      nameSpan.textContent = item.displayName + ' [' + item.shortLabel + ']' + (item.isActive ? ' (Active)' : '');
+      if (item.badgeText) {
+        var chipSpan = document.createElement('span');
+        chipSpan.className = 'replica-chip ' + (item.badgeClass || '') + (item.isActive ? ' is-active-backend' : '');
+        chipSpan.textContent = item.badgeText;
+        nameSpan.appendChild(chipSpan);
+        nameSpan.appendChild(document.createTextNode(' '));
+      }
+      nameSpan.appendChild(document.createTextNode(item.displayName + (item.isActive ? ' (Active)' : '')));
       var stateSpan = document.createElement('span');
       stateSpan.className = 'browse-status-popover-state';
       stateSpan.textContent = item.stateText + (item.sizeText && item.sizeText !== '—' ? (' · ' + item.sizeText) : '');
@@ -1360,6 +1367,13 @@ function initBrowse() {
       list.appendChild(li);
     });
     popover.appendChild(list);
+
+    if (model.colorLegend) {
+      var legend = document.createElement('div');
+      legend.className = 'browse-status-popover-legend';
+      legend.textContent = model.colorLegend;
+      popover.appendChild(legend);
+    }
 
     var note = document.createElement('div');
     note.className = 'browse-status-popover-note';

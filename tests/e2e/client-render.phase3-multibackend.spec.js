@@ -105,12 +105,24 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await expect(inactiveRow.locator("a", { hasText: "Download" })).toHaveCount(0);
       await expect(inactiveRow.locator(".view-inactive-note")).toContainText("On GDrive");
 
-      // Status strip shows L/D/G/A chips with equality groups A/B and offline Archive error (!).
+      // Status strip anchors active Dropbox as green baseline (D:A), matching Local as green (L:A),
+      // differing GDrive as yellow (G:B), and offline Archive as crimson error (A:!).
       const sharedStatusTrigger = pageA.locator('tr[data-row-path="shared.txt"] .browse-status-trigger');
       await expect(sharedStatusTrigger).toContainText("L:A", { timeout: 10000 });
       await expect(sharedStatusTrigger).toContainText("D:A");
       await expect(sharedStatusTrigger).toContainText("G:B");
       await expect(sharedStatusTrigger).toContainText("A:!", { timeout: 12000 });
+      await expect(sharedStatusTrigger.locator('[data-backend-id="dropbox"]')).toHaveAttribute("data-replica-relation", "baseline");
+      await expect(sharedStatusTrigger.locator('[data-backend-id="local"]')).toHaveAttribute("data-replica-relation", "match");
+      await expect(sharedStatusTrigger.locator('[data-backend-id="gdrive"]')).toHaveAttribute("data-replica-relation", "diff");
+      await expect(sharedStatusTrigger.locator('[data-backend-id="archive"]')).toHaveAttribute("data-replica-relation", "error");
+
+      // Dropbox-only file while browsing Dropbox keeps Dropbox green baseline and missing peers red missing.
+      const dbOnlyStatus = pageA.locator('tr[data-row-path="dropbox-only.txt"] .browse-status-trigger');
+      await expect(dbOnlyStatus.locator('[data-backend-id="dropbox"]')).toHaveText("D:A");
+      await expect(dbOnlyStatus.locator('[data-backend-id="dropbox"]')).toHaveAttribute("data-replica-relation", "baseline");
+      await expect(dbOnlyStatus.locator('[data-backend-id="local"]')).toHaveAttribute("data-replica-relation", "missing");
+      await expect(dbOnlyStatus.locator('[data-backend-id="gdrive"]')).toHaveAttribute("data-replica-relation", "missing");
 
       // Clicking status trigger opens accessible detail popover with non-content-identity wording.
       await sharedStatusTrigger.click();
@@ -189,6 +201,18 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await pageA.goto(baseURL + "/?backend=gdrive");
       await expect(pageA.locator("body")).toHaveAttribute("data-browse-client", "ready");
       expect(await pageA.title()).toContain("SDB: GDrive (gdrive:)");
+      // On GDrive, shared.txt re-anchors GDrive as green baseline (G:A), while Local & Dropbox share yellow diff (L:B, D:B)!
+      const sharedOnGdrive = pageA.locator('tr[data-row-path="shared.txt"] .browse-status-trigger');
+      await expect(sharedOnGdrive.locator('[data-backend-id="gdrive"]')).toHaveText("G:A", { timeout: 10000 });
+      await expect(sharedOnGdrive.locator('[data-backend-id="gdrive"]')).toHaveAttribute("data-replica-relation", "baseline");
+      await expect(sharedOnGdrive.locator('[data-backend-id="local"]')).toHaveText("L:B");
+      await expect(sharedOnGdrive.locator('[data-backend-id="local"]')).toHaveAttribute("data-replica-relation", "diff");
+      await expect(sharedOnGdrive.locator('[data-backend-id="dropbox"]')).toHaveText("D:B");
+      await expect(sharedOnGdrive.locator('[data-backend-id="dropbox"]')).toHaveAttribute("data-replica-relation", "diff");
+      // Local-only file viewed from GDrive: Local is sky-blue other-present, GDrive is red missing (active).
+      const localOnlyOnGdrive = pageA.locator('tr[data-row-path="local-only.txt"] .browse-status-trigger');
+      await expect(localOnlyOnGdrive.locator('[data-backend-id="local"]')).toHaveAttribute("data-replica-relation", "other-present");
+      await expect(localOnlyOnGdrive.locator('[data-backend-id="gdrive"]')).toHaveAttribute("data-replica-relation", "missing");
       await expect(pageA.locator('tr[data-row-path="local-only.txt"]')).toBeVisible();
       await expect(pageA.locator('tr[data-row-path="dropbox-only.txt"]')).toBeVisible({ timeout: 10000 });
       await pageA.locator("#browse-active-only").check();

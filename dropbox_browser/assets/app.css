@@ -1343,53 +1343,86 @@ body.has-log-panel .browse-horizontal-scrollbar {
   white-space: nowrap;
 }
 .replica-chip.is-active-backend {
-  box-shadow: 0 0 0 1px #174a7c;
+  box-shadow: 0 0 0 1.5px #1e3a5f;
 }
-.replica-chip-present {
+/* Green: active baseline & full matches with active */
+.replica-chip-present,
+.replica-chip-match {
   background: #e6f4ea;
-  border-color: #81c995;
+  border-color: #68b684;
   color: #13532c;
 }
+.replica-chip-present.replica-chip-baseline {
+  background: #dcfce7;
+  border-color: #16a34a;
+  color: #14532d;
+}
+.replica-chip-present.replica-chip-baseline.is-active-backend {
+  box-shadow: 0 0 0 1.5px #15803d;
+}
+/* Yellow / Amber: present on peer, differs from active baseline */
+.replica-chip-present.replica-chip-diff,
 .replica-chip-present.replica-group-b {
   background: #fef3c7;
   border-color: #f59e0b;
   color: #78350f;
 }
-.replica-chip-present.replica-group-c {
-  background: #e0e7ff;
-  border-color: #6366f1;
-  color: #312e81;
+.replica-chip-present.replica-chip-diff.replica-group-c,
+.replica-chip-present.replica-chip-diff.replica-group-d,
+.replica-chip-present.replica-chip-diff.replica-group-e {
+  background: #fde68a;
+  border-color: #d97706;
+  color: #78350f;
 }
+/* Red: confirmed missing */
 .replica-chip-missing {
-  background: #f4f6f8;
-  border-color: #d8dde3;
-  color: #7b8794;
-}
-.replica-chip-unknown {
-  background: #eef2f6;
-  border-color: #bcccdc;
-  color: #486581;
-}
-.replica-chip-stale {
-  background: #fff7ed;
-  border-color: #fdba74;
-  color: #9a3412;
-}
-.replica-chip-error {
-  background: #fde8e8;
+  background: #fee2e2;
   border-color: #f87171;
   color: #991b1b;
 }
-.replica-chip-unsupported {
-  background: #f3f4f6;
-  border-color: #9ca3af;
-  color: #4b5563;
+/* Sky Blue: present on another backend while absent/unavailable on active */
+.replica-chip-other-present {
+  background: #e0f2fe;
+  border-color: #38bdf8;
+  color: #075985;
 }
+.replica-chip-other-present.replica-group-b,
+.replica-chip-other-present.replica-group-c {
+  background: #dbeafe;
+  border-color: #60a5fa;
+  color: #1e3a8a;
+}
+/* Cool Slate: loading / unknown / folder still calculating */
+.replica-chip-unknown,
+.replica-chip-calculating {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #475569;
+}
+/* Orange: stale cached listing */
+.replica-chip-stale {
+  background: #ffedd5;
+  border-color: #fb923c;
+  color: #9a3412;
+}
+/* Solid Dark Crimson: error / offline (distinct from soft-red Missing) */
+.replica-chip-error {
+  background: #991b1b;
+  border-color: #7f1d1d;
+  color: #ffffff;
+}
+/* Muted Charcoal: unsupported path / non-readable backend */
+.replica-chip-unsupported {
+  background: #e5e7eb;
+  border-color: #6b7280;
+  color: #374151;
+}
+/* Purple: structural conflict (duplicate siblings or file-vs-folder type conflict) */
 .replica-chip-ambiguous,
 .replica-chip-conflict {
-  background: #fef2f2;
-  border-color: #ef4444;
-  color: #7f1d1d;
+  background: #f3e8ff;
+  border-color: #a855f7;
+  color: #581c87;
 }
 .replica-chip-aggregate {
   background: #e8eef5;
@@ -1408,8 +1441,8 @@ body.has-log-panel .browse-horizontal-scrollbar {
   border-radius: 8px;
   box-shadow: 0 10px 28px rgba(15, 23, 42, 0.2);
   color: #1f2933;
-  max-width: min(360px, calc(100vw - 24px));
-  min-width: 240px;
+  max-width: min(400px, calc(100vw - 24px));
+  min-width: 260px;
   padding: 10px 12px;
   position: fixed;
   z-index: 1200;
@@ -1465,6 +1498,12 @@ body.has-log-panel .browse-horizontal-scrollbar {
   color: #991b1b;
   flex-basis: 100%;
   font-size: 11px;
+}
+.browse-status-popover-legend {
+  color: #52606d;
+  font-size: 10.5px;
+  line-height: 1.4;
+  margin-bottom: 6px;
 }
 .browse-status-popover-note {
   background: #f4f6f8;

@@ -119,13 +119,71 @@ test("status module renders stable replica strip, equality groups, non-content-i
     },
   };
 
+  // Active backend is GDrive -> GDrive is anchored as group A (green baseline), while Local & Dropbox share diff group B (yellow).
   const model = status.buildStatusStripModel(row, fourBackends, "gdrive");
   assert.equal(model.compacted, false);
-  assert.deepEqual(model.visibleBadges.map((b) => b.text), ["L:A", "D:A", "G:B", "A:!"]);
+  assert.deepEqual(model.visibleBadges.map((b) => b.text), ["L:B", "D:B", "G:A", "A:!"]);
+  assert.deepEqual(model.visibleBadges.map((b) => b.relation), ["diff", "diff", "baseline", "error"]);
+  assert.match(model.visibleBadges[2].badgeClass, /replica-chip-baseline/);
+  assert.match(model.visibleBadges[0].badgeClass, /replica-chip-diff/);
   assert.match(model.nonContentIdentityNote, /not content/i);
+
+  // Active backend is Dropbox -> Dropbox is baseline A (green), Local matches A (green), GDrive is diff B (yellow).
+  const dropboxActiveModel = status.buildStatusStripModel(row, fourBackends, "dropbox");
+  assert.deepEqual(dropboxActiveModel.visibleBadges.map((b) => b.text), ["L:A", "D:A", "G:B", "A:!"]);
+  assert.deepEqual(dropboxActiveModel.visibleBadges.map((b) => b.relation), ["match", "baseline", "diff", "error"]);
+
+  // Active-only file (Dropbox-only while Dropbox is active) -> Dropbox is green baseline, missing peers are red missing.
+  const dropboxOnlyRow = {
+    id: "file:only-db.txt",
+    display_name: "only-db.txt",
+    path: "only-db.txt",
+    kind: "file",
+    replicas: {
+      local: {state: "missing"},
+      dropbox: {state: "present", size: 50},
+      gdrive: {state: "missing"},
+      archive: {state: "missing"},
+    },
+    comparison: {complete: true, equality_groups: {A: ["dropbox"]}},
+  };
+  const dbOnlyActive = status.buildStatusStripModel(dropboxOnlyRow, fourBackends, "dropbox");
+  assert.deepEqual(dbOnlyActive.visibleBadges.map((b) => b.text), ["L:—", "D:A", "G:—", "A:—"]);
+  assert.deepEqual(dbOnlyActive.visibleBadges.map((b) => b.relation), ["missing", "baseline", "missing", "missing"]);
+  assert.match(dbOnlyActive.visibleBadges[1].badgeClass, /replica-chip-baseline/);
+
+  // Same Dropbox-only file viewed from GDrive -> GDrive is red missing (active), Dropbox is sky-blue other-present.
+  const dbOnlyFromGdrive = status.buildStatusStripModel(dropboxOnlyRow, fourBackends, "gdrive");
+  assert.deepEqual(dbOnlyFromGdrive.visibleBadges.map((b) => b.relation), ["missing", "other-present", "missing", "missing"]);
+  assert.match(dbOnlyFromGdrive.visibleBadges[1].badgeClass, /replica-chip-other-present/);
+
+  // Folder where Local differs from Dropbox+GDrive (screenshot scenario: L:A vs D:B, G:B raw -> anchored to Dropbox!).
+  const folderDiffRow = {
+    id: "folder:music/misc_10_8_2026",
+    display_name: "misc_10_8_2026",
+    path: "music/misc_10_8_2026",
+    kind: "folder",
+    is_dir: true,
+    replicas: {
+      local: {state: "present", is_dir: true, complete: true, recursive_size: 4000, file_count: 8},
+      dropbox: {state: "present", is_dir: true, complete: true, recursive_size: 5000, file_count: 10},
+      gdrive: {state: "present", is_dir: true, complete: true, recursive_size: 5000, file_count: 10},
+      archive: {state: "stale"},
+    },
+    comparison: {complete: true, equality_groups: {A: ["local"], B: ["dropbox", "gdrive"]}},
+  };
+  const folderDbActive = status.buildStatusStripModel(folderDiffRow, fourBackends, "dropbox");
+  assert.deepEqual(folderDbActive.visibleBadges.map((b) => b.text), ["L:B", "D:A", "G:A", "A:~"]);
+  assert.deepEqual(folderDbActive.visibleBadges.map((b) => b.relation), ["diff", "baseline", "match", "stale"]);
+  const folderDetail = status.buildStatusDetailModel(folderDiffRow, fourBackends, "dropbox");
+  assert.match(folderDetail.items[1].sizeText, /10 files/);
+  assert.match(folderDetail.items[0].stateText, /Differs from Dropbox/);
+  assert.match(folderDetail.items[2].stateText, /Matches Dropbox/);
+  assert.ok(folderDetail.colorLegend.includes("Green"));
 
   const html = status.renderStatusCellHtml(row, fourBackends, "gdrive");
   assert.match(html, /browse-status-trigger/);
+  assert.match(html, /data-replica-relation="baseline"/);
   assert.match(html, /GDrive &lt;Main&gt;/);
   assert.doesNotMatch(html, /<Main>/);
 
