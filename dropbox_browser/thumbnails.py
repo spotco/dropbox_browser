@@ -56,6 +56,9 @@ class ThumbnailDescriptor:
     thumbnailer_version: str
     cache_key: str
     cache_path: Path
+    rclone_target: str | None = None
+    backend_id: str | None = None
+    backend_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +155,9 @@ def _descriptor_from_parts(
     output_format: str = THUMBNAIL_OUTPUT_FORMAT,
     thumbnailer_version: str = THUMBNAILER_VERSION,
     cache_dir: Path | None = None,
+    backend_scope: str | None = None,
+    rclone_target: str | None = None,
+    backend_id: str | None = None,
 ) -> ThumbnailDescriptor:
     cache_key = build_thumbnail_cache_key(
         source=source,
@@ -161,6 +167,7 @@ def _descriptor_from_parts(
         thumbnail_size=thumbnail_size,
         output_format=output_format,
         thumbnailer_version=thumbnailer_version,
+        backend_scope=backend_scope,
     )
     return ThumbnailDescriptor(
         source=source,
@@ -173,6 +180,9 @@ def _descriptor_from_parts(
         thumbnailer_version=str(thumbnailer_version),
         cache_key=cache_key,
         cache_path=thumbnail_cache_path(cache_key, output_format=output_format, cache_dir=cache_dir),
+        rclone_target=rclone_target,
+        backend_id=backend_id,
+        backend_scope=backend_scope,
     )
 
 
@@ -271,7 +281,47 @@ class ThumbnailService:
             return self._remote_descriptor(normalized_rel_path)
         raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported thumbnail source.")
 
-    def ensure_thumbnail(self, descriptor: ThumbnailDescriptor | None) -> ThumbnailResult:
+    def descriptor_for_resolved_source(
+        self,
+        resolved: Any,
+        *,
+        preserve_legacy_key: bool = False,
+    ) -> ThumbnailDescriptor | None:
+        normalized_rel_path = clean_rel_path(resolved.canonical_path)
+        if not is_thumbnailable_image(normalized_rel_path, False):
+            workertrace.append(
+                "thumbnail_unsupported_format",
+                rel_path=normalized_rel_path,
+                source="local" if resolved.is_local else "remote",
+                backend_id=resolved.resolved_backend_id,
+            )
+            return None
+        source = "local" if resolved.is_local else "remote"
+        local_path = resolved.physical_path if resolved.is_local and isinstance(resolved.physical_path, Path) else None
+        rclone_target = None if resolved.is_local else str(resolved.physical_path)
+        backend_scope = (
+            None
+            if preserve_legacy_key
+            else f"{resolved.resolved_backend_id}:{resolved.backend_fingerprint}:{resolved.source_version}"
+        )
+        return _descriptor_from_parts(
+            source=source,
+            rel_path=normalized_rel_path,
+            local_path=local_path,
+            size_bytes=resolved.size,
+            modified_time=resolved.modified_time,
+            thumbnail_size=self.thumbnail_config.size,
+            backend_scope=backend_scope,
+            rclone_target=rclone_target,
+            backend_id=resolved.resolved_backend_id,
+        )
+
+    def ensure_thumbnail(
+        self,
+        descriptor: ThumbnailDescriptor | None,
+        *,
+        rclone_client: RcloneClient | None = None,
+    ) -> ThumbnailResult:
         if descriptor is None:
             return ThumbnailResult(status="unsupported", descriptor=None, path=None, cache_hit=False)
         if descriptor.cache_path.exists():
@@ -318,7 +368,10 @@ class ThumbnailService:
             )
         try:
             self._trace_event("thumbnail_cache_miss", descriptor)
-            result = self._generate_thumbnail(descriptor)
+            if rclone_client is not None and rclone_client is not self.rclone:
+                result = self._generate_thumbnail(descriptor, rclone_client=rclone_client)
+            else:
+                result = self._generate_thumbnail(descriptor)
             inflight["result"] = result
             return result
         finally:
@@ -370,7 +423,12 @@ class ThumbnailService:
             thumbnail_size=self.thumbnail_config.size,
         )
 
-    def _generate_thumbnail(self, descriptor: ThumbnailDescriptor) -> ThumbnailResult:
+    def _generate_thumbnail(
+        self,
+        descriptor: ThumbnailDescriptor,
+        *,
+        rclone_client: RcloneClient | None = None,
+    ) -> ThumbnailResult:
         if descriptor.cache_path.exists():
             self._trace_event("thumbnail_cache_hit", descriptor)
             return ThumbnailResult(status="ready", descriptor=descriptor, path=descriptor.cache_path, cache_hit=True)
@@ -378,8 +436,15 @@ class ThumbnailService:
         temp_input_path: Path | None = None
         temp_output_path: Path | None = None
         started = time.perf_counter()
+        local_stat_before: tuple[int, int] | None = None
         try:
-            source_path, temp_input_path = self._materialize_source(descriptor)
+            source_path, temp_input_path = self._materialize_source(descriptor, rclone_client=rclone_client)
+            if descriptor.source == "local" and source_path is not None:
+                try:
+                    st_before = source_path.stat()
+                    local_stat_before = (int(st_before.st_size), int(st_before.st_mtime_ns))
+                except OSError:
+                    local_stat_before = None
             temp_output_path = self._thumbnail_output_temp_path()
             proc = self._run_magick(source_path, temp_output_path, descriptor.thumbnail_size)
             if proc.returncode != 0:
@@ -411,6 +476,25 @@ class ThumbnailService:
                     cache_hit=False,
                     error_message="Thumbnail generation produced no output.",
                 )
+            if local_stat_before is not None and source_path is not None:
+                try:
+                    st_after = source_path.stat()
+                    if (int(st_after.st_size), int(st_after.st_mtime_ns)) != local_stat_before:
+                        return ThumbnailResult(
+                            status="failed",
+                            descriptor=descriptor,
+                            path=None,
+                            cache_hit=False,
+                            error_message="Local source changed during thumbnail generation.",
+                        )
+                except OSError:
+                    return ThumbnailResult(
+                        status="failed",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Local source became unavailable during thumbnail generation.",
+                    )
             output_size_bytes = temp_output_path.stat().st_size
             _write_file_atomic(descriptor.cache_path, temp_output_path)
             self._trace_event(
@@ -478,7 +562,12 @@ class ThumbnailService:
                 except OSError:
                     pass
 
-    def _materialize_source(self, descriptor: ThumbnailDescriptor) -> tuple[Path, Path | None]:
+    def _materialize_source(
+        self,
+        descriptor: ThumbnailDescriptor,
+        *,
+        rclone_client: RcloneClient | None = None,
+    ) -> tuple[Path, Path | None]:
         if descriptor.source == "local":
             if descriptor.local_path is None:
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Local thumbnail source is unavailable.")
@@ -496,11 +585,23 @@ class ThumbnailService:
             delete=False,
         ) as handle:
             temp_input_path = Path(handle.name)
-        self.rclone.copy_file_overwrite(
-            remote_target(self.remote, descriptor.rel_path),
+        target = descriptor.rclone_target or remote_target(self.remote, descriptor.rel_path)
+        client = rclone_client or self.rclone
+        client.copy_file_overwrite(
+            target,
             temp_input_path,
             size_bytes=descriptor.size_bytes,
         )
+        if descriptor.size_bytes is not None:
+            try:
+                copied_size = temp_input_path.stat().st_size
+            except OSError:
+                copied_size = -1
+            if copied_size != int(descriptor.size_bytes):
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    "Remote thumbnail source changed size during download.",
+                )
         return temp_input_path, temp_input_path
 
     def _thumbnail_output_temp_path(self) -> Path:

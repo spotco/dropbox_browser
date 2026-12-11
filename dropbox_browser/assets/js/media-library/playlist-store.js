@@ -14,6 +14,12 @@ function knownRemoteSet(options) {
     var text = String(name || '').replace(/\/+$/, '').replace(/:$/, '');
     if (text && text.indexOf(':') < 0 && text.indexOf('/') < 0 && text.indexOf('\\') < 0) set[text] = true;
   });
+  if (typeof document !== 'undefined' && document && document.body && document.body.dataset) {
+    ['activeBackend', 'defaultBackend', 'localBackend'].forEach(function (key) {
+      var id = String(document.body.dataset[key] || '').trim();
+      if (id && id.indexOf(':') < 0 && id.indexOf('/') < 0 && id.indexOf('\\') < 0) set[id] = true;
+    });
+  }
   return set;
 }
 

@@ -78,6 +78,7 @@ from .paths import (
     AmbiguousPathError,
     CanonicalPathError,
     ResolutionStatus,
+    clean_rel_path,
     canonical_from_remote_path,
     remote_target,
 )
@@ -2088,6 +2089,90 @@ class FolderCacheManager:
                 child_remote_path = child.get("remote_path")
                 if isinstance(child_remote_path, str) and child_remote_path:
                     queue.append((child_remote_path, child_depth))
+
+        return result
+
+    def ensure_known_subtree_for_backend(
+        self,
+        backend_id: str,
+        rel_path: str,
+        page_epoch: float,
+        *,
+        record_lookup=None,
+        trace_dedup: bool = True,
+        consumer: str | None = None,
+        priority_tier: int = PRIORITY_TIER_ACTIVE_DIRECT,
+    ) -> dict[str, int | float]:
+        """Queue known missing or incomplete subtree records for one backend without blocking."""
+        result: dict[str, int | float] = {
+            "page_epoch": page_epoch,
+            "queued_folder_count": 0,
+            "pending_folder_count": 0,
+            "missing_folder_count": 0,
+        }
+        if self.backend_registry is None:
+            return result
+        adapter = self.backend_registry.get(backend_id)
+        if not adapter.capabilities.readable:
+            return result
+        root_rel = clean_rel_path(rel_path)
+        seen: set[str] = set()
+        queue: list[tuple[str, int]] = [(root_rel, 0)]
+        index = 0
+
+        while index < len(queue):
+            current_rel, breadth_depth = queue[index]
+            index += 1
+            if current_rel in seen:
+                continue
+            seen.add(current_rel)
+
+            current_data = (
+                record_lookup(current_rel)
+                if record_lookup is not None
+                else self.get_for_backend(backend_id, current_rel)
+            )
+            if current_data is not None:
+                current_status = "complete" if current_data.get("complete") else "partial"
+            else:
+                current_status = self.status_for_backend(backend_id, current_rel)
+            if current_status != "complete":
+                result["pending_folder_count"] += 1
+                if current_data is None:
+                    result["missing_folder_count"] += 1
+                ckey = (adapter.backend_id, adapter.fingerprint, current_rel)
+                ctarget = self._provider_target_for_key(ckey)
+                if self._request_key_with_depth(
+                    ckey,
+                    ctarget,
+                    page_epoch,
+                    breadth_depth,
+                    cached_data=current_data,
+                    cached_data_provided=record_lookup is not None,
+                    trace_dedup=trace_dedup,
+                    consumer=consumer or f"media:{backend_id}:{root_rel}",
+                    priority_tier=priority_tier,
+                ):
+                    result["queued_folder_count"] += 1
+
+            if current_data is None:
+                continue
+
+            direct_folders = current_data.get("direct_folders", [])
+            if not isinstance(direct_folders, list):
+                continue
+            child_depth = min(breadth_depth + 1, BREADTH_FIRST_DEPTH_CAP)
+            for child in direct_folders:
+                if not isinstance(child, dict):
+                    continue
+                child_name = child.get("name") or child.get("path") or ""
+                if not isinstance(child_name, str) or not child_name:
+                    continue
+                try:
+                    child_rel = child_canonical_path(current_rel, child_name)
+                except Exception:
+                    continue
+                queue.append((child_rel, child_depth))
 
         return result
 

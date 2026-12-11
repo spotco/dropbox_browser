@@ -265,12 +265,14 @@ def build_srt_extraction_command(
     The full stream is extracted (no ``-ss``); seek alignment is handled by
     :func:`rebase_srt_file` so mid-playback restarts keep correct timings.
     """
+    protocol_args = ["-protocol_whitelist", "file"] if str(input_url).startswith("file:") else []
     command = [
         str(ffmpeg_exe),
         "-hide_banner",
         "-loglevel",
         "error",
         "-y",
+        *protocol_args,
         "-i",
         str(input_url),
         "-map",

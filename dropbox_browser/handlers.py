@@ -387,7 +387,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if parsed.path in {"/logs", "/sync-status"} or parsed.path.startswith(ASSET_ROUTE_PREFIX):
                     if query_params:
                         self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
-                elif parsed.path in {"/", "/browse/endpoints/listing", "/folder-info"}:
+                elif (
+                    parsed.path in {"/", "/browse/endpoints/listing", "/browse/endpoints/search", "/folder-info", "/thumbnail"}
+                    or parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX)
+                    or parsed.path.startswith(MUSIC_ENDPOINT_PREFIX)
+                    or parsed.path.startswith(VIDEO_ENDPOINT_PREFIX)
+                ):
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
                 else:
                     self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
@@ -435,7 +440,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if parsed.path.startswith(ASSET_ROUTE_PREFIX):
                     if query_params:
                         self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
-                elif parsed.path == "/":
+                elif parsed.path in {"/", "/thumbnail", VIDEO_ENDPOINT_PREFIX + "thumbnail"}:
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
                 else:
                     self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
@@ -503,6 +508,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
             elif parsed.path in {"/sync", "/sync-batch-plan", "/sync-batch", "/sync-cancel"}:
                 pass
+            elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX) or parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
+                if query_params:
+                    self._resolve_browse_backend_access(query_params, operation=parsed.path)
             else:
                 self._enforce_legacy_route_backend_access(query_params, operation=parsed.path)
             if parsed.path == "/sync":
@@ -818,11 +826,6 @@ class RequestHandler(BaseHTTPRequestHandler):
         tagged_fast_path_eligible = (
             video_session_id is not None
             and legacy_source != "local"
-            and (backend_id is None or backend_id == default_backend.backend_id)
-            and (pinned_backend_id is None or pinned_backend_id == default_backend.backend_id)
-            and pinned_version is None
-            and not default_backend.is_local
-            and default_backend.capabilities.readable
         )
         tagged_request = tagged_fast_path_eligible
         name = canonical_basename(rel_path)
@@ -854,19 +857,31 @@ class RequestHandler(BaseHTTPRequestHandler):
             tagged_input_metadata, validation_result = tagged_video_session_manager.tagged_input_file_metadata(
                 video_session_id,
                 rel_path,
+                expected_pinned_version=pinned_version,
             )
+            if validation_result == "pinned_version_mismatch":
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    "Pinned source version does not match active video session.",
+                )
 
         if tagged_input_metadata is not None:
-            remote_rel_path = tagged_input_metadata.rel_path
-            file_size = tagged_input_metadata.file_size
-            remote_resolution_ms = 0.0
-            rclone_target = remote_target(self.app.remote, remote_rel_path)
-            rclone_client = (
-                default_backend.rclone or self.app.rclone
-                if isinstance(default_backend, RcloneBackendAdapter)
-                else self.app.rclone
-            )
-        else:
+            session_obj = tagged_input_metadata.session
+            session_backend_id = session_obj.pinned_backend_id or session_obj.backend_id or default_backend.backend_id
+            session_adapter = self.app.backend_registry.get(session_backend_id)
+            if not session_adapter.capabilities.readable or session_adapter.is_local:
+                tagged_input_metadata = None
+            else:
+                remote_rel_path = tagged_input_metadata.rel_path
+                file_size = tagged_input_metadata.file_size
+                remote_resolution_ms = 0.0
+                rclone_target = session_obj.rclone_target or session_adapter.target(remote_rel_path)
+                rclone_client = (
+                    session_adapter.rclone or self.app.rclone
+                    if isinstance(session_adapter, RcloneBackendAdapter)
+                    else self.app.rclone
+                )
+        if tagged_input_metadata is None:
             ctx = ReadRequestContext(
                 rel_path=rel_path,
                 requested_backend_id=backend_id,
@@ -1137,31 +1152,105 @@ class RequestHandler(BaseHTTPRequestHandler):
             resolved = self.app.resolve_read_source(ctx)
         return backend_id, pinned_backend_id, pinned_version, resolved
 
+    def _resolve_media_read_source(
+        self,
+        params: dict[str, list[str]],
+        *,
+        rel_path: str,
+        operation: str,
+    ) -> tuple[ResolvedReadSource, Any, bool]:
+        """Resolve one media read/thumbnail/probe/subtitle/HLS request via the single read resolver.
+
+        Precedence (Phase 5A H1):
+        - When ``backend`` or ``pinned_backend`` is present, forward ``legacy_source`` ONLY if
+          the caller explicitly passed ``source`` (never default absent ``source`` to ``remote``).
+        - When neither ``backend`` nor ``pinned_backend`` is present and ``source`` is explicit,
+          forward ``legacy_source`` directly (so ``source=remote`` under ``DefaultBackend=local``
+          keeps returning 501).
+        - When none of ``backend``, ``pinned_backend``, or ``source`` is present, use the active
+          default backend (legacy strict-remote when default is remote; local when default is local).
+        """
+        del operation
+        backend_id = self._parse_single_backend_param(params, "backend")
+        pinned_backend_id = self._parse_single_backend_param(params, "pinned_backend")
+        raw_pinned_ver = self._parse_single_optional_param(params, "pinned_version")
+        pinned_version = (raw_pinned_ver or "").strip() or None
+        raw_strict = self._parse_single_optional_param(params, "strict")
+        strict_source = (raw_strict or "").strip().lower() in {"1", "true", "yes"}
+        raw_source = self._parse_single_optional_param(params, "source")
+        if raw_source is not None and raw_source not in {"remote", "local"}:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {raw_source!r}.")
+
+        default_adapter = self.app.backend_registry.default_backend
+        if backend_id is not None or pinned_backend_id is not None:
+            effective_legacy_source = raw_source
+        elif raw_source is not None:
+            effective_legacy_source = raw_source
+        elif not default_adapter.is_local:
+            effective_legacy_source = "remote"
+        else:
+            effective_legacy_source = None
+
+        ctx = ReadRequestContext(
+            rel_path=rel_path,
+            requested_backend_id=backend_id,
+            legacy_source=effective_legacy_source,  # type: ignore[arg-type]
+            strict_source=strict_source,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+        )
+        resolved = self.app.resolve_read_source(ctx)
+        resolved_adapter = self.app.backend_registry.get(resolved.resolved_backend_id)
+        preserve_legacy_key = bool(
+            backend_id is None
+            and pinned_backend_id is None
+            and pinned_version is None
+            and (
+                resolved.is_local
+                or (
+                    resolved.resolved_backend_id == "dropbox"
+                    and default_adapter.backend_id == "dropbox"
+                    and not default_adapter.is_local
+                    and getattr(resolved_adapter, "root", None) == self.app.remote
+                )
+            )
+        )
+        return resolved, resolved_adapter, preserve_legacy_key
+
+    def _photo_map_cache_namespace(self, adapter: Any) -> str | None:
+        default_adapter = self.app.backend_registry.default_backend
+        if (
+            not adapter.is_local
+            and adapter.backend_id == "dropbox"
+            and default_adapter.backend_id == "dropbox"
+            and getattr(adapter, "root", None) == self.app.remote
+        ):
+            return None
+        return str(adapter.cache_namespace)
+
     def serve_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = http_path_param(params, remote=self.app.remote)
-        source = params.get("source", ["remote"])[0]
-        if source == "local":
-            local_adapter = self.app.backend_registry.local_backend
-            if local_adapter is not None and not local_adapter.capabilities.readable:
-                raise BrowserError(
-                    HTTPStatus.FORBIDDEN,
-                    f"Backend {local_adapter.backend_id!r} is not readable.",
-                )
-        self._validate_legacy_pin_params(
+        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/thumbnail")
+        path_remote = None if active_adapter.is_local else active_adapter.root
+        rel_path = http_path_param(params, remote=path_remote)
+        resolved, resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
             params,
             rel_path=rel_path,
-            source=source,
             operation="/thumbnail",
-            allow_local_pin=True,
         )
         service = self.app.thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail service is unavailable.")
-        if source == "remote":
-            self.app.validate_remote_path(rel_path)
-        descriptor = service.descriptor_for_path(rel_path, source)
-        result = service.ensure_thumbnail(descriptor)
+        descriptor = service.descriptor_for_resolved_source(
+            resolved,
+            preserve_legacy_key=preserve_legacy_key,
+        )
+        rclone_client = (
+            resolved_adapter.rclone or self.app.rclone
+            if isinstance(resolved_adapter, RcloneBackendAdapter)
+            else self.app.rclone
+        )
+        result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
         self._send_thumbnail_result(result, head_only=head_only)
 
     def _send_thumbnail_result(self, result: ThumbnailResult, *, head_only: bool = False) -> None:
@@ -1185,44 +1274,31 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def serve_video_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = http_path_param(params, remote=self.app.remote)
-        source = params.get("source", ["remote"])[0]
-        if source == "local":
-            local_adapter = self.app.backend_registry.local_backend
-            if local_adapter is not None and not local_adapter.capabilities.readable:
-                raise BrowserError(
-                    HTTPStatus.FORBIDDEN,
-                    f"Backend {local_adapter.backend_id!r} is not readable.",
-                )
-        backend_id, pinned_backend_id, pinned_version, _resolved = self._validate_legacy_pin_params(
+        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/video/endpoints/thumbnail")
+        path_remote = None if active_adapter.is_local else active_adapter.root
+        rel_path = http_path_param(params, remote=path_remote)
+        resolved, _resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
             params,
             rel_path=rel_path,
-            source=source,
             operation="/video/endpoints/thumbnail",
-            allow_local_pin=True,
         )
         service = self.app.video_thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Video thumbnail service is unavailable.")
-        if source == "remote":
-            self.app.validate_remote_path(rel_path)
-        descriptor = service.descriptor_for_path(rel_path, source)
+        descriptor = service.descriptor_for_resolved_source(
+            resolved,
+            preserve_legacy_key=preserve_legacy_key,
+        )
         input_url = None
-        if source == "remote":
+        if not resolved.is_local:
             input_params: dict[str, object] = {
-                "path": rel_path,
+                "path": resolved.canonical_path,
                 "path_schema": PATH_SCHEMA_CANONICAL,
+                "backend": resolved.requested_backend_id,
+                "pinned_backend": resolved.resolved_backend_id,
+                "pinned_version": resolved.source_version,
+                "strict": "1",
             }
-            if backend_id or pinned_backend_id or pinned_version:
-                if backend_id:
-                    input_params["backend"] = backend_id
-                if pinned_backend_id:
-                    input_params["pinned_backend"] = pinned_backend_id
-                    input_params["strict"] = "1"
-                if pinned_version:
-                    input_params["pinned_version"] = pinned_version
-            else:
-                input_params["source"] = "remote"
             input_url = self._internal_http_base_url() + "/file?" + urlencode(input_params)
         result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         self._send_video_thumbnail_result(result, head_only=head_only)
@@ -1399,29 +1475,41 @@ class RequestHandler(BaseHTTPRequestHandler):
             count_display = ""
             metadata_complete = True
 
-        default_backend = self.app.backend_registry.default_backend
-        legacy_thumbnails_allowed = (
-            readable_in_active_view
-            and (
-                not is_multi_row
-                or (
-                    not default_backend.is_local
-                    and (active_backend_id is None or str(active_backend_id) == default_backend.backend_id)
-                )
-            )
-        )
-        thumbnail_source = thumbnail_source_for_row(row, status_label=status) if (thumbnailable and legacy_thumbnails_allowed) else None
-        thumbnail_href = None
-        if thumbnail_source is not None:
-            thumbnail_href = "/thumbnail?" + urlencode({"path": child_path, "source": thumbnail_source, "path_schema": PATH_SCHEMA_CANONICAL})
-        video_thumbnail_source = video_thumbnail_source_for_row(row, status_label=status) if (video_thumbnailable and legacy_thumbnails_allowed) else None
-        video_thumbnail_href = None
-        if video_thumbnail_source is not None:
-            video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode({
-                "path": child_path,
-                "source": video_thumbnail_source,
-                "path_schema": PATH_SCHEMA_CANONICAL,
-            })
+        local_adapter = self.app.backend_registry.local_backend
+        local_id = local_adapter.backend_id if local_adapter is not None else None
+        read_source_id = str(row.get("read_source") or "") if row.get("read_source") else None
+        use_backend_thumbnail_params = bool(is_multi_row or active_backend_id is not None)
+        thumbnail_source: str | None = None
+        thumbnail_href: str | None = None
+        video_thumbnail_source: str | None = None
+        video_thumbnail_href: str | None = None
+        if readable_in_active_view and not is_dir:
+            if use_backend_thumbnail_params and active_backend_id:
+                thumb_params: dict[str, object] = {
+                    "backend": str(active_backend_id),
+                    "path": child_path,
+                    "path_schema": PATH_SCHEMA_CANONICAL,
+                }
+                if local_id and read_source_id == local_id and str(active_backend_id) != local_id:
+                    thumb_params["pinned_backend"] = local_id
+                resolved_thumb_source = "local" if (local_id and (read_source_id == local_id or str(active_backend_id) == local_id)) else "remote"
+                if thumbnailable:
+                    thumbnail_source = resolved_thumb_source
+                    thumbnail_href = "/thumbnail?" + urlencode(thumb_params)
+                if video_thumbnailable:
+                    video_thumbnail_source = resolved_thumb_source
+                    video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode(thumb_params)
+            else:
+                thumbnail_source = thumbnail_source_for_row(row, status_label=status) if thumbnailable else None
+                if thumbnail_source is not None:
+                    thumbnail_href = "/thumbnail?" + urlencode({"path": child_path, "source": thumbnail_source, "path_schema": PATH_SCHEMA_CANONICAL})
+                video_thumbnail_source = video_thumbnail_source_for_row(row, status_label=status) if video_thumbnailable else None
+                if video_thumbnail_source is not None:
+                    video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode({
+                        "path": child_path,
+                        "source": video_thumbnail_source,
+                        "path_schema": PATH_SCHEMA_CANONICAL,
+                    })
 
         sort_date_value = (
             date_value
@@ -1445,18 +1533,21 @@ class RequestHandler(BaseHTTPRequestHandler):
         if ambiguous or bool(row.get("type_conflict", False)):
             sync_directions = []
 
-        if is_multi_row:
+        if is_multi_row or active_backend_id:
             if not readable_in_active_view:
                 original_file_href = None
                 download_href = None
                 preview_href = None
                 source = None
             elif not is_dir and active_backend_id:
-                multi_query = urlencode({
-                    "backend": active_backend_id,
+                multi_params: dict[str, object] = {
+                    "backend": str(active_backend_id),
                     "path": child_path,
                     "path_schema": PATH_SCHEMA_CANONICAL,
-                })
+                }
+                if local_id and read_source_id == local_id and str(active_backend_id) != local_id:
+                    multi_params["pinned_backend"] = local_id
+                multi_query = urlencode(multi_params)
                 original_file_href = "/file?" + multi_query
                 download_href = "/download?" + multi_query
                 preview_href = "/preview?" + multi_query if video_thumbnailable else original_file_href
@@ -1783,12 +1874,16 @@ class RequestHandler(BaseHTTPRequestHandler):
     def serve_browse_search_endpoint(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
-        rel_path = http_path_param(params, remote=self.app.remote)
+        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/browse/endpoints/search")
+        active_only = params.get("active_only", [""])[0].strip().lower() in {"1", "true", "yes"}
+        path_remote = None if active_adapter.is_local else active_adapter.root
+        rel_path = http_path_param(params, remote=path_remote)
         recursive = params.get("recursive", ["1"])[0]
         if recursive not in {"1", "true", "True"}:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Recursive cached search requires recursive=1.")
         session_mode = params.get("session", [""])[0]
         session_id = params.get("session_id", [""])[0]
+        effective_search_backend = active_adapter.backend_id if (backend_id is not None or active_adapter.is_local) else None
         if session_mode == "1" or session_id:
             try:
                 limit = int(params.get("limit", ["100"])[0])
@@ -1797,24 +1892,35 @@ class RequestHandler(BaseHTTPRequestHandler):
             if limit < 1 or limit > 5000:
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Search limit must be between 1 and 5000.")
             if session_id and params.get("cancel", [""])[0] in {"1", "true", "True"}:
-                payload = self.app.cancel_cached_search_session(session_id)
+                payload = self.app.cancel_cached_search_session(
+                    session_id,
+                    backend_id=active_adapter.backend_id if backend_id is not None else None,
+                )
             elif session_id:
-                payload = self.app.poll_cached_search_session(session_id, limit=limit)
+                payload = self.app.poll_cached_search_session(
+                    session_id,
+                    limit=limit,
+                    backend_id=active_adapter.backend_id if backend_id is not None else None,
+                )
             else:
                 payload = self.app.start_cached_search_session(
                     rel_path,
                     params.get("query", [""])[0],
                     recursive=True,
                     limit=limit,
+                    backend_id=effective_search_backend,
+                    active_only=active_only,
                 )
             self._serve_search_session_payload(payload, started=started)
             return
         snapshot = self.app.build_cached_recursive_search(
             rel_path,
             params.get("query", [""])[0],
+            backend_id=effective_search_backend,
+            active_only=active_only,
             recursive=True,
         )
-        root_label = canonical_basename(snapshot.rel_path) or "Dropbox"
+        root_label = canonical_basename(snapshot.rel_path) or str(getattr(active_adapter.config, "label", "") or active_adapter.backend_id or "Dropbox")
         result_serialization_started = time.perf_counter()
         serialized_results = [
             dict(
@@ -2157,6 +2263,51 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _video_resolve_kwargs(
+        self,
+        params: dict[str, list[str]],
+        *,
+        operation: str,
+    ) -> dict[str, Any]:
+        req_backend_id, active_adapter = self._resolve_browse_backend_access(params, operation=operation)
+        req_pinned_backend = self._parse_single_backend_param(params, "pinned_backend")
+        req_pinned_version = (self._parse_single_optional_param(params, "pinned_version") or "").strip() or None
+        path_remote = None if active_adapter.is_local else active_adapter.root
+        rel_path = http_path_param(params, remote=path_remote)
+        resolved, resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
+            params,
+            rel_path=rel_path,
+            operation=operation,
+        )
+        local_path = resolved.physical_path if resolved.is_local and isinstance(resolved.physical_path, Path) else None
+        rclone_client = (
+            resolved_adapter.rclone or self.app.rclone
+            if isinstance(resolved_adapter, RcloneBackendAdapter)
+            else None
+        )
+        rclone_target = None if resolved.is_local else str(resolved.physical_path)
+        use_legacy_unpinned = bool(
+            preserve_legacy_key
+            and req_backend_id is None
+            and req_pinned_backend is None
+            and req_pinned_version is None
+            and not resolved.is_local
+        )
+        return {
+            "rel_path": resolved.canonical_path,
+            "file_size": resolved.size,
+            "backend_id": None if use_legacy_unpinned else resolved.requested_backend_id,
+            "pinned_backend_id": None if use_legacy_unpinned else (req_pinned_backend or resolved.resolved_backend_id),
+            "pinned_version": None if use_legacy_unpinned else (req_pinned_version or (resolved.source_version if (req_pinned_backend or resolved.is_local) else None)),
+            "source_version": None if use_legacy_unpinned else resolved.source_version,
+            "backend_fingerprint": None if use_legacy_unpinned else resolved.backend_fingerprint,
+            "local_path": local_path,
+            "fallback_used": resolved.fallback_used,
+            "rclone_client": rclone_client,
+            "rclone_target": rclone_target,
+            "preserve_legacy_key": preserve_legacy_key,
+        }
+
     def serve_video_endpoint(self, path: str, query: str) -> None:
         endpoint = path.removeprefix(VIDEO_ENDPOINT_PREFIX)
         if endpoint == "thumbnail":
@@ -2164,55 +2315,22 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if endpoint == "probe":
             params = parse_qs(query, keep_blank_values=True)
-            rel_path = http_path_param(params, remote=self.app.remote)
-            source = params.get("source", ["remote"])[0]
-            backend_id, pinned_backend_id, pinned_version, resolved = self._validate_legacy_pin_params(
-                params,
-                rel_path=rel_path,
-                source=source,
-                operation="/video/endpoints/probe",
-                allow_local_pin=False,
-            )
-            if source != "remote":
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video probe is supported.")
-            if resolved is not None:
-                resolved_rel_path = resolved.canonical_path
-                file_size = resolved.size
-                effective_backend_id = resolved.requested_backend_id
-                effective_pinned_backend_id = resolved.resolved_backend_id
-                effective_pinned_version = resolved.source_version
-                backend_fingerprint = resolved.backend_fingerprint
-            else:
-                resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
-                effective_backend_id = backend_id
-                effective_pinned_backend_id = pinned_backend_id
-                effective_pinned_version = pinned_version
-                backend_fingerprint = None
+            vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/probe")
             base_url = self._internal_http_base_url()
             payload = probe_remote_media(
                 self.app,
-                rel_path=resolved_rel_path,
                 base_url=base_url,
-                file_size=file_size,
-                backend_id=effective_backend_id,
-                pinned_backend_id=effective_pinned_backend_id,
-                pinned_version=effective_pinned_version,
-                backend_fingerprint=backend_fingerprint,
+                **vkw,
             )
             status = HTTPStatus.OK
         elif endpoint == "subtitles/all":
             params = parse_qs(query, keep_blank_values=True)
-            source = params.get("source", ["remote"])[0]
-            if source != "remote":
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote subtitle extraction is supported.")
-            rel_path = http_path_param(params, remote=self.app.remote)
-            resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+            vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles/all")
             base_url = self._internal_http_base_url()
             payload = extract_all_remote_subtitles_to_webvtt(
                 self.app,
-                rel_path=resolved_rel_path,
                 base_url=base_url,
-                file_size=file_size,
+                **vkw,
             )
             body = _json.dumps(payload).encode("utf-8")
             self.send_response(HTTPStatus.OK)
@@ -2224,11 +2342,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         elif endpoint == "subtitles":
             params = parse_qs(query, keep_blank_values=True)
-            source = params.get("source", ["remote"])[0]
-            if source != "remote":
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote subtitle extraction is supported.")
-            rel_path = http_path_param(params, remote=self.app.remote)
-            resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+            vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles")
             track_raw = params.get("track", [""])[0].strip()
             if not track_raw:
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track is required.")
@@ -2239,10 +2353,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             base_url = self._internal_http_base_url()
             body, language = extract_remote_subtitles_to_webvtt(
                 self.app,
-                rel_path=resolved_rel_path,
                 subtitle_stream_index=subtitle_stream_index,
                 base_url=base_url,
-                file_size=file_size,
+                **vkw,
             )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/vtt; charset=utf-8")
@@ -2255,11 +2368,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         elif endpoint == "subtitles/window":
             params = parse_qs(query, keep_blank_values=True)
-            source = params.get("source", ["remote"])[0]
-            if source != "remote":
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote subtitle extraction is supported.")
-            rel_path = http_path_param(params, remote=self.app.remote)
-            resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
+            vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles/window")
             track_raw = params.get("track", [""])[0].strip()
             if not track_raw:
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track is required.")
@@ -2274,14 +2383,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             base_url = self._internal_http_base_url()
             payload = extract_remote_subtitle_window_to_webvtt(
                 self.app,
-                rel_path=resolved_rel_path,
                 subtitle_stream_index=subtitle_stream_index,
                 base_url=base_url,
-                file_size=file_size,
                 window_start_seconds=window_start_seconds,
                 window_duration_seconds=window_duration_seconds,
                 window_status=window_status,
                 playback_sync_token=playback_sync_token,
+                **vkw,
             )
             body = _json.dumps(payload).encode("utf-8")
             self.send_response(HTTPStatus.OK)
@@ -2336,33 +2444,10 @@ class RequestHandler(BaseHTTPRequestHandler):
     def serve_video_endpoint_post(self, path: str) -> None:
         try:
             endpoint = path.removeprefix(VIDEO_ENDPOINT_PREFIX)
-            params = self._read_form()
+            params = self._read_form(skip_backend_guard=True)
             if endpoint == "session":
-                rel_path = http_path_param(params, remote=self.app.remote)
-                source = params.get("source", ["remote"])[0]
-                backend_id, pinned_backend_id, pinned_version, resolved = self._validate_legacy_pin_params(
-                    params,
-                    rel_path=rel_path,
-                    source=source,
-                    operation="/video/endpoints/session",
-                    allow_local_pin=False,
-                )
-                if source != "remote":
-                    raise BrowserError(HTTPStatus.BAD_REQUEST, "Only remote video compatibility playback is supported.")
+                vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/session")
                 client_id = params.get("client_id", [""])[0].strip()[:128]
-                if resolved is not None:
-                    resolved_rel_path = resolved.canonical_path
-                    file_size = resolved.size
-                    effective_backend_id = resolved.requested_backend_id
-                    effective_pinned_backend_id = resolved.resolved_backend_id
-                    effective_pinned_version = resolved.source_version
-                    backend_fingerprint = resolved.backend_fingerprint
-                else:
-                    resolved_rel_path, file_size = self._resolve_remote_file(rel_path)
-                    effective_backend_id = backend_id
-                    effective_pinned_backend_id = pinned_backend_id
-                    effective_pinned_version = pinned_version
-                    backend_fingerprint = None
                 audio_stream_index_raw = params.get("audio_stream_index", [""])[0].strip()
                 audio_stream_index = int(audio_stream_index_raw) if audio_stream_index_raw else None
                 subtitle_stream_index_raw = params.get("subtitle_stream_index", [""])[0].strip()
@@ -2383,9 +2468,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 transition_token = parse_video_transition_token(params.get("transition_token", [""])[0])
                 base_url = self._internal_http_base_url()
                 payload = video_session_manager(self.app).create_session(
-                    rel_path=resolved_rel_path,
                     base_url=base_url,
-                    file_size=file_size,
                     client_id=client_id,
                     audio_stream_index=audio_stream_index,
                     subtitle_stream_index=subtitle_stream_index,
@@ -2400,10 +2483,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     force_video_transcode=force_video_transcode,
                     force_audio_transcode=force_audio_transcode,
                     transition_token=transition_token,
-                    backend_id=effective_backend_id,
-                    pinned_backend_id=effective_pinned_backend_id,
-                    pinned_version=effective_pinned_version,
-                    backend_fingerprint=backend_fingerprint,
+                    **vkw,
                 )
                 status = HTTPStatus.OK
             elif endpoint == "session/stop":
@@ -2486,9 +2566,15 @@ class RequestHandler(BaseHTTPRequestHandler):
         if endpoint != "cache":
             raise BrowserError(HTTPStatus.NOT_FOUND, "Photo Map endpoint not found.")
         params = parse_qs(query, keep_blank_values=True)
-        folder_path = http_path_param(params, remote=self.app.remote)
-        entries = self.app.photo_map_cache.read(folder_path)
-        self._send_photo_map_json({"status": "ok", "path": folder_path, "entries": entries})
+        req_backend_id, active_adapter = self._resolve_browse_backend_access(params, operation=path)
+        path_remote = None if active_adapter.is_local else active_adapter.root
+        folder_path = http_path_param(params, remote=path_remote)
+        backend_ns = self._photo_map_cache_namespace(active_adapter)
+        entries = self.app.photo_map_cache.read(folder_path, backend_namespace=backend_ns)
+        response: dict[str, object] = {"status": "ok", "path": folder_path, "entries": entries}
+        if req_backend_id is not None or backend_ns is not None:
+            response["backend"] = active_adapter.backend_id
+        self._send_photo_map_json(response)
 
     def handle_photo_map_endpoint(self, path: str) -> None:
         endpoint = path.removeprefix(PHOTO_MAP_ENDPOINT_PREFIX)
@@ -2497,19 +2583,26 @@ class RequestHandler(BaseHTTPRequestHandler):
         payload = self._read_json_body()
         if not isinstance(payload, dict):
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Photo Map cache body must be an object.")
+        backend_params: dict[str, list[str]] = {}
         if "backend" in payload and payload["backend"] is not None:
             raw_backend = payload["backend"]
             if not isinstance(raw_backend, str):
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Backend ID must be a string.")
-            self._enforce_legacy_route_backend_access({"backend": [raw_backend]}, operation=path)
+            backend_params["backend"] = [raw_backend]
+        req_backend_id, active_adapter = self._resolve_browse_backend_access(backend_params, operation=path)
         entries = payload.get("entries")
         raw_path = payload.get("path", "")
         if not isinstance(raw_path, str):
             raise CanonicalPathError("Photo Map cache path must be a string.")
         schema = str(payload["path_schema"]) if "path_schema" in payload else None
-        folder_path = parse_http_path(raw_path, schema, remote=self.app.remote)
-        written = self.app.photo_map_cache.write_batch(folder_path, entries)
-        self._send_photo_map_json({"status": "ok", "path": folder_path, "written": written})
+        path_remote = None if active_adapter.is_local else active_adapter.root
+        folder_path = parse_http_path(raw_path, schema, remote=path_remote)
+        backend_ns = self._photo_map_cache_namespace(active_adapter)
+        written = self.app.photo_map_cache.write_batch(folder_path, entries, backend_namespace=backend_ns)
+        response: dict[str, object] = {"status": "ok", "path": folder_path, "written": written}
+        if req_backend_id is not None or backend_ns is not None:
+            response["backend"] = active_adapter.backend_id
+        self._send_photo_map_json(response)
 
     def _send_photo_map_json(self, payload: dict[str, object]) -> None:
         body = _json.dumps(payload, ensure_ascii=False).encode("utf-8")

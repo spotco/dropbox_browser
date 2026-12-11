@@ -1,3 +1,4 @@
+import {activeBrowseBackendId, activeBrowseOnlyFlag} from './backend-playback.js';
 import {clearObject, formatShortDateTime, itemCount, plural} from './shared.js';
 import {bindTouchLongPress, showContextMenuAt, touchDoubleTapSuppressesNativeDblclick} from './context-menu-position.js';
 import {mediaKindPresentation} from './media-kind.js';
@@ -84,7 +85,13 @@ export function initLibrary(ctx) {
 
   function libraryUrl(isRefresh, scheduledDelayMs) {
     state.libraryPollSequence += 1;
+    var backendParam = state.libraryBackend
+      ? '&backend=' + encodeURIComponent(state.libraryBackend)
+      : '';
+    var activeOnlyParam = state.libraryActiveOnly ? '&active_only=1' : '';
     return libraryEndpoint + '?path=' + encodeURIComponent(state.libraryRoot) +
+      backendParam +
+      activeOnlyParam +
       '&path_schema=2' +
       '&poll_seq=' + encodeURIComponent(String(state.libraryPollSequence)) +
       '&poll_delay_ms=' + encodeURIComponent(String(scheduledDelayMs || 0)) +
@@ -584,6 +591,8 @@ export function initLibrary(ctx) {
 
   function fetchLibrary(isRefresh, scheduledDelayMs) {
     var requestFailed = false;
+    var requestBackend = state.libraryBackend || '';
+    var requestRoot = state.libraryRoot;
     if (state.loading) return;
     state.loading = true;
     els.loadButton.disabled = true;
@@ -594,6 +603,7 @@ export function initLibrary(ctx) {
         return response.json();
       })
       .then(function (data) {
+        if (state.libraryBackend !== requestBackend || state.libraryRoot !== requestRoot) return;
         state.lastLibraryPollResponseAt = Date.now();
         updateLoadButtonTimer();
         applyLibrarySnapshot(data);
@@ -670,12 +680,16 @@ export function initLibrary(ctx) {
     // navigation event can occur before this module registers its listener,
     // so read the browse shell's current path when the user starts a load.
     var currentFolder = readCurrentFolderPath(ctx, state);
-    if (currentFolder !== state.currentFolder) {
+    var currentBackend = activeBrowseBackendId();
+    var currentActiveOnly = activeBrowseOnlyFlag();
+    if (currentFolder !== state.currentFolder || currentBackend !== (state.libraryBackend || '')) {
       if (typeof ctx.updateCurrentFolder === 'function') ctx.updateCurrentFolder(currentFolder);
       else state.currentFolder = currentFolder;
       resetLibraryForCurrentFolder();
     }
     state.libraryRoot = currentFolder;
+    state.libraryBackend = currentBackend;
+    state.libraryActiveOnly = currentActiveOnly;
     state.libraryRequested = true;
     state.librarySnapshot = null;
     state.libraryPollSequence = 0;

@@ -199,10 +199,14 @@ function createPhotoMapPreviewController(options) {
     els.video.muted = true;
     resetMedia();
     try {
-      var sessionFields = {path: state.path, source: state.source || 'remote', client_id: clientId, start_time_seconds: 0};
-      if (state.backend) sessionFields.backend = state.backend;
-      if (state.pinnedBackend) sessionFields.pinned_backend = state.pinnedBackend;
-      if (state.pinnedVersion) sessionFields.pinned_version = state.pinnedVersion;
+      var sessionFields = {path: state.path, client_id: clientId, start_time_seconds: 0};
+      if (state.backend || state.pinnedBackend) {
+        if (state.backend) sessionFields.backend = state.backend;
+        if (state.pinnedBackend) sessionFields.pinned_backend = state.pinnedBackend;
+        if (state.pinnedVersion) sessionFields.pinned_version = state.pinnedVersion;
+      } else {
+        sessionFields.source = state.source || 'remote';
+      }
       var response = await fetchImpl('/video/endpoints/session', {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'},

@@ -106,8 +106,9 @@ def photo_map_cache_key(path: object, size: object, modified_time: object) -> st
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _cache_file_path(folder: str) -> Path:
-    digest = hashlib.sha256(folder.encode("utf-8")).hexdigest()
+def _cache_file_path(folder: str, *, backend_namespace: str | None = None) -> Path:
+    key_text = f"{backend_namespace}\x00{folder}" if backend_namespace else folder
+    digest = hashlib.sha256(key_text.encode("utf-8")).hexdigest()
     return CACHE_DIR / digest[:2] / f"{digest}.json"
 
 
@@ -184,27 +185,38 @@ def _validate_record(record: object, folder: str) -> dict[str, Any]:
     return normalized
 
 
-def _read_payload(path: Path, folder: str) -> dict[str, Any]:
+def _read_payload(path: Path, folder: str, *, backend_namespace: str | None = None) -> dict[str, Any]:
+    empty = {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+    if backend_namespace:
+        empty["backend_namespace"] = backend_namespace
     if not path.is_file():
-        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+        return empty
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+        return empty
     if not isinstance(payload, dict):
-        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+        return empty
     version = payload.get("schema_version")
     stored_folder = payload.get("folder")
+    stored_namespace = payload.get("backend_namespace")
     entries = payload.get("entries")
     if not isinstance(entries, dict):
-        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+        return empty
+    if backend_namespace:
+        if stored_namespace != backend_namespace:
+            return empty
+    elif stored_namespace is not None:
+        return empty
     if version == PATH_SCHEMA_LEGACY:
+        if backend_namespace:
+            return empty
         try:
             stored_folder = _legacy_cache_path(stored_folder or "")
         except CanonicalPathError:
-            return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+            return empty
         if stored_folder != folder:
-            return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
+            return empty
         migrated: dict[str, Any] = {}
         for record in entries.values():
             if not isinstance(record, dict):
@@ -224,8 +236,11 @@ def _read_payload(path: Path, folder: str) -> dict[str, Any]:
             migrated[migrated_key] = rewritten
         return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": migrated}
     if version != CACHE_SCHEMA_VERSION or stored_folder != folder:
-        return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": {}}
-    return {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": entries}
+        return empty
+    result = {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": entries}
+    if backend_namespace:
+        result["backend_namespace"] = backend_namespace
+    return result
 
 
 def _write_payload(path: Path, payload: dict[str, Any]) -> None:
@@ -243,10 +258,16 @@ def _write_payload(path: Path, payload: dict[str, Any]) -> None:
 
 
 class PhotoMapCache:
-    def read(self, folder_path: object) -> list[dict[str, Any]]:
+    def read(
+        self,
+        folder_path: object,
+        *,
+        backend_namespace: str | None = None,
+    ) -> list[dict[str, Any]]:
         folder = normalize_cache_path(folder_path, allow_empty=True)
+        ns = str(backend_namespace).strip() if backend_namespace else None
         with _CACHE_LOCK:
-            payload = _read_payload(_cache_file_path(folder), folder)
+            payload = _read_payload(_cache_file_path(folder, backend_namespace=ns), folder, backend_namespace=ns)
         records = []
         for key, record in payload["entries"].items():
             try:
@@ -258,16 +279,23 @@ class PhotoMapCache:
         records.sort(key=lambda item: (str(item["path"]).casefold(), item["cache_key"]))
         return records
 
-    def write_batch(self, folder_path: object, records: object) -> int:
+    def write_batch(
+        self,
+        folder_path: object,
+        records: object,
+        *,
+        backend_namespace: str | None = None,
+    ) -> int:
         folder = normalize_cache_path(folder_path, allow_empty=True)
+        ns = str(backend_namespace).strip() if backend_namespace else None
         if not isinstance(records, list) or not records:
             raise _bad("Photo Map cache entries must be a non-empty array.")
         if len(records) > MAX_BATCH_ENTRIES:
             raise _bad(f"Photo Map cache batches are limited to {MAX_BATCH_ENTRIES} entries.")
         normalized_records = [_validate_record(record, folder) for record in records]
         with _CACHE_LOCK:
-            path = _cache_file_path(folder)
-            payload = _read_payload(path, folder)
+            path = _cache_file_path(folder, backend_namespace=ns)
+            payload = _read_payload(path, folder, backend_namespace=ns)
             entries = dict(payload["entries"])
             paths_written = {record["path"] for record in normalized_records}
             for key, old_record in list(entries.items()):
@@ -277,5 +305,12 @@ class PhotoMapCache:
                 entries[record["cache_key"]] = record
             if len(entries) > MAX_CACHED_ENTRIES:
                 raise _bad(f"Photo Map cache is limited to {MAX_CACHED_ENTRIES} entries per folder.")
-            _write_payload(path, {"schema_version": CACHE_SCHEMA_VERSION, "folder": folder, "entries": entries})
+            out_payload: dict[str, Any] = {
+                "schema_version": CACHE_SCHEMA_VERSION,
+                "folder": folder,
+                "entries": entries,
+            }
+            if ns:
+                out_payload["backend_namespace"] = ns
+            _write_payload(path, out_payload)
         return len(normalized_records)

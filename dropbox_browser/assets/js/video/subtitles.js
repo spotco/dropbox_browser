@@ -1116,22 +1116,29 @@ function resyncSubtitleTrackAfterHlsRecovery(reason, data) {
 }
 
 function subtitleTrackUrl(item, subtitleStreamIndex) {
+  var backendParts = typeof ctx.videoBackendQueryParts === 'function'
+    ? ctx.videoBackendQueryParts(item)
+    : ['source=remote'];
   return '/video/endpoints/subtitles?path='
     + encodeURIComponent(item.path || '')
-    + '&source=remote&path_schema=2&track='
+    + '&' + backendParts.join('&')
+    + '&path_schema=2&track='
     + encodeURIComponent(String(subtitleStreamIndex));
 }
 
 function subtitleWindowUrl(item, subtitleStreamIndex, request) {
+  var backendParts = typeof ctx.videoBackendQueryParts === 'function'
+    ? ctx.videoBackendQueryParts(item)
+    : ['source=remote'];
   var parts = [
     'path=' + encodeURIComponent(item.path || ''),
     'path_schema=2',
-    'source=remote',
+  ].concat(backendParts).concat([
     'track=' + encodeURIComponent(String(subtitleStreamIndex)),
     'start=' + encodeURIComponent(String(Math.max(0, Number(request.windowStartSeconds) || 0))),
     'duration=' + encodeURIComponent(String(Math.max(0, Number(request.windowDurationSeconds) || 0))),
     'window_status=' + encodeURIComponent(String(request.windowStatus || 'requested')),
-  ];
+  ]);
   if (request.playbackSyncToken !== undefined && request.playbackSyncToken !== null) {
     parts.push('playback_sync_token=' + encodeURIComponent(String(request.playbackSyncToken)));
   }
@@ -1139,9 +1146,13 @@ function subtitleWindowUrl(item, subtitleStreamIndex, request) {
 }
 
 function allSubtitlesUrl(item) {
+  var backendParts = typeof ctx.videoBackendQueryParts === 'function'
+    ? ctx.videoBackendQueryParts(item)
+    : ['source=remote'];
   return '/video/endpoints/subtitles/all?path='
     + encodeURIComponent(item.path || '')
-    + '&source=remote&path_schema=2';
+    + '&' + backendParts.join('&')
+    + '&path_schema=2';
 }
 
 function buildSubtitleWindowRequestForPlayback(seekSeconds, options) {

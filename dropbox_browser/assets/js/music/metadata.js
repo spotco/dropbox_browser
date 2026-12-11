@@ -369,6 +369,9 @@ export function createMetadataController(ctx) {
   }
 
   function streamUrl(song) {
+    if (ctx && ctx.playbackApi && typeof ctx.playbackApi.streamUrl === 'function') {
+      return ctx.playbackApi.streamUrl(song);
+    }
     return '/file?path=' + encodeURIComponent(song.stream_path) + '&source=remote&path_schema=2';
   }
 

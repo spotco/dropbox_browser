@@ -42,6 +42,10 @@ async function importPlaybackModuleFromWorkspace() {
   ].join("\n");
   const mediaSessionUrl = `data:text/javascript;base64,${Buffer.from(mediaSessionSource, "utf8").toString("base64")}`;
   const audioSessionUrl = `data:text/javascript;base64,${Buffer.from(audioSessionSource, "utf8").toString("base64")}`;
+  const backendPlaybackPath = path.resolve(__dirname, "..", "..", "dropbox_browser/assets/js/media-library/backend-playback.js");
+  const backendPlaybackSource = await fs.readFile(backendPlaybackPath, "utf8");
+  const backendPlaybackUrl = `data:text/javascript;base64,${Buffer.from(backendPlaybackSource, "utf8").toString("base64")}`;
+  source = source.replace("'../media-library/backend-playback.js'", `'${backendPlaybackUrl}'`);
   source = source.replace("'../media-library/media-session.js'", `'${mediaSessionUrl}'`);
   source = source.replace("'../media-library/audio-session.js'", `'${audioSessionUrl}'`);
   const sharedUrl = `data:text/javascript;base64,${Buffer.from(sharedSource, "utf8").toString("base64")}`;
@@ -607,5 +611,120 @@ test("a rejected play() (autoplay block) publishes paused unless a newer request
   finally {
     global.Settings = originalSettings;
     global.window = originalWindow;
+  }
+});
+
+test("Phase 5A H6: pinned audio error re-resolves once via HEAD, restores currentTime, and falls back to normal retries on second error", async () => {
+  const playbackModule = await importPlaybackModuleFromWorkspace();
+  const audio = createFakeAudio();
+  audio.duration = 120;
+  const toastMessages = [];
+  const statusMessages = [];
+  const ctx = createPlaybackContext(
+    audio,
+    [song("music/alpha.mp3"), song("music/bravo.mp3")],
+    toastMessages,
+    statusMessages,
+  );
+  ctx.state.playbackLoadRetryLimit = 1;
+  const timers = createTimerHarness();
+  const originalSettings = global.Settings;
+  const originalWindow = global.window;
+  const originalDocument = global.document;
+  const originalFetch = global.fetch;
+
+  const headCalls = [];
+  let headVersion = "v1";
+  let headStatus = 200;
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+
+  global.Settings = {
+    get(_key, fallback) {
+      return fallback;
+    },
+    set() {},
+  };
+  global.window = timers;
+  global.document = {
+    body: {
+      dataset: {
+        activeBackend: "gdrive",
+        defaultBackend: "dropbox",
+      },
+    },
+  };
+  global.fetch = async (url, init) => {
+    headCalls.push({url, method: init && init.method});
+    return {
+      ok: headStatus >= 200 && headStatus < 300,
+      status: headStatus,
+      headers: {
+        get(name) {
+          const lower = String(name).toLowerCase();
+          if (lower === "x-resolved-backend") return "gdrive";
+          if (lower === "x-source-version") return headVersion;
+          if (lower === "x-source-fallback") return "0";
+          return null;
+        },
+      },
+    };
+  };
+
+  try {
+    playbackModule.initPlayback(ctx);
+    ctx.playbackApi.playPlaylistIndex(0);
+    await flushMicrotasks();
+
+    assert.equal(headCalls.length, 1);
+    assert.match(audio.src, /pinned_version=v1/);
+    assert.equal(audio.playCalls, 1);
+
+    // Simulate playback reaching 42.5s, then hitting a pinned 409 error
+    audio.currentTime = 42.5;
+    headVersion = "v2";
+    audio.dispatch("error");
+    await flushMicrotasks();
+
+    // Re-resolved ONCE via HEAD and reloaded audio with v2
+    assert.equal(headCalls.length, 2);
+    assert.match(audio.src, /pinned_version=v2/);
+    assert.equal(audio.playCalls, 2);
+
+    // loadedmetadata restores currentTime to 42.5s and resets retry state
+    audio.currentTime = 0;
+    audio.dispatch("loadedmetadata");
+    assert.equal(audio.currentTime, 42.5);
+
+    // Trigger a fresh error after loadedmetadata (which reset retries), re-resolving once to v3;
+    // then a second error BEFORE loadedmetadata (re-resolve already spent) falls back to normal retries.
+    audio.currentTime = 50;
+    headVersion = "v3";
+    audio.dispatch("error");
+    await flushMicrotasks();
+    assert.equal(headCalls.length, 3);
+    assert.match(audio.src, /pinned_version=v3/);
+
+    // Second error without loadedmetadata uses normal retry (not another HEAD)
+    audio.dispatch("error");
+    await flushMicrotasks();
+    assert.equal(headCalls.length, 3);
+    assert.match(statusMessages.at(-1), /Retrying "music\/alpha\.mp3" \(1\/1\)\.\.\./);
+
+    // After loadedmetadata resets state, a transient 503 during re-resolve stops with status instead of skipping
+    audio.dispatch("loadedmetadata");
+    headStatus = 503;
+    audio.dispatch("error");
+    await flushMicrotasks();
+    assert.equal(headCalls.length, 4);
+    assert.equal(ctx.state.currentPlaylistIndex, 0);
+    assert.match(statusMessages.at(-1), /temporarily unavailable/i);
+  }
+  finally {
+    global.Settings = originalSettings;
+    global.window = originalWindow;
+    global.document = originalDocument;
+    global.fetch = originalFetch;
   }
 });

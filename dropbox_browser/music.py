@@ -25,10 +25,20 @@ SUPPORTED_AUDIO_EXTENSIONS = (
 
 
 def _library_endpoint(app: Any, params: dict[str, list[str]]) -> tuple[HTTPStatus, dict]:
-    root_rel_path = http_path_param(params, remote=app.remote)
+    raw_backend = params.get("backend", [""])[0].strip() if "backend" in params else ""
+    backend_id = raw_backend or None
+    active_only = params.get("active_only", [""])[0].strip().lower() in {"1", "true", "yes"}
+    path_remote = app.remote
+    registry = getattr(app, "backend_registry", None)
+    if registry is not None:
+        adapter = registry.get(backend_id) if backend_id is not None else registry.default_backend
+        path_remote = None if adapter.is_local else adapter.root
+    root_rel_path = http_path_param(params, remote=path_remote)
     payload = build_recursive_library_payload(
         app,
         rel_path=root_rel_path,
+        backend_id=backend_id,
+        active_only=active_only,
         supported_extensions=SUPPORTED_AUDIO_EXTENSIONS,
         id_prefix="song",
         include_songs_key=True,

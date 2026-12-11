@@ -298,9 +298,11 @@ function mediaKind(item) {
 
 function previewLink(item, content, label) {
   var path = item && (item.photoMapSourcePath || item.path);
+  var backend = String((item && (item.photoMapBackend || item.active_backend_id)) || '').trim();
   var params = new URLSearchParams();
   params.set('path', path || '');
-  params.set('source', 'remote');
+  if (backend) params.set('backend', backend);
+  else params.set('source', 'remote');
   params.set('kind', mediaKind(item));
   params.set('path_schema', '2');
   var href = '/preview?' + params.toString();

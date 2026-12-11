@@ -61,11 +61,13 @@ export function resolvePhotoMapDateBounds(range, nowMs) {
   };
 }
 
-export function buildPhotoMapListingEndpoint(folderPath, refresh) {
-  return buildBrowseListingEndpoint({
+export function buildPhotoMapListingEndpoint(folderPath, refresh, backend) {
+  var opts = {
     path: normalizedPath(folderPath) || '',
     refresh: refresh === true,
-  });
+  };
+  if (backend) opts.backend = String(backend);
+  return buildBrowseListingEndpoint(opts);
 }
 
 export function selectPhotoMapCandidates(rows, folderPath, range, nowMs) {
@@ -73,7 +75,9 @@ export function selectPhotoMapCandidates(rows, folderPath, range, nowMs) {
   var sourceRows = Array.isArray(rows) ? rows : [];
   return sourceRows
     .filter(function (row) {
-      if (!row || row.kind !== 'file' || row.remote !== true) return false;
+      if (!row || row.kind !== 'file') return false;
+      if (row.readable_in_active_view === false) return false;
+      if (row.remote !== true && row.local !== true && !row.original_file_href) return false;
       if (!isDirectChildPath(row.path, folderPath)) return false;
       var recognition = classifyPhotoMapCandidate(row);
       // Keep configured media formats that Photo Map recognizes but cannot

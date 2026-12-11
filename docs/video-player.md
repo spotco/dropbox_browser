@@ -707,3 +707,10 @@ coverage without a shared cross-player suite.
   [HTTP/API contracts](http-api.md)
 - Shared player/library behavior: [Music Player](music-player.md) and
   [Media Caches](media-caches.md)
+
+## Multi-backend parity and playback pinning (Phase 5A)
+
+- `GET /video/endpoints/library`, `GET /video/endpoints/probe`, `GET /video/endpoints/subtitles`, `GET /video/endpoints/subtitles/window`, `GET /video/endpoints/subtitles/all`, and `POST /video/endpoints/session` support `local`, `dropbox`, `gdrive`, and any configured readable backend via the shared read resolver.
+- Local-resolved video inputs feed FFprobe/FFmpeg directly via `file:<path>` with `-protocol_whitelist file`, skip the remote header cache, redact `probe_url` so local filesystem paths are never exposed in public JSON, and stat-bracket `(st_size, st_mtime_ns)` before writing probe/subtitle/thumbnail disk caches.
+- Cloud-resolved video inputs continue through internal loopback `/file` with pinned `(backend, pinned_backend, pinned_version, strict=1)` and leaf-only live revalidation. All probe, header, subtitle, subtitle-window, manifest, inflight, and backfill keys include `backend_scope` `(resolved_backend_id:fingerprint:source_version)`.
+- On the client (`assets/js/video/probe.js`, `playback.js`, `compatibility.js`, `subtitles.js`), the currently playing video pins its resolved `(pinnedBackend, pinnedVersion)` from probe metadata across backend selector changes, seeks, subtitles, alternate audio switches, and HLS restarts. Next/new video selection resolves against the newly selected backend then Local, skipping unavailable items with bounded traversal.

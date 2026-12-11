@@ -2,6 +2,7 @@
  * Bridge shared media-library playlist/library modules to video playback.
  * Keeps state.queue + activeQueueIndex in sync for existing video modules.
  */
+import {activeBrowseBackendId, buildMediaFileUrl} from '../media-library/backend-playback.js';
 import {
   resolveNextPlaylistIndex,
   resolvePreviousPlaylistIndex,
@@ -70,6 +71,7 @@ export function initMediaLibraryBridge(ctx) {
     if (!song) return null;
     var streamPath = song.stream_path || song.rel_path || '';
     var path = streamPath.replace(/^\/+/, '');
+    var activeBackend = activeBrowseBackendId();
     return {
       display_name: song.display_name || song.filename || path.split('/').pop() || '',
       filename: song.filename || song.display_name || '',
@@ -79,7 +81,7 @@ export function initMediaLibraryBridge(ctx) {
       remote_path: song.remote_path || path,
       extension: song.extension || '',
       preview_url: path
-        ? ('/file?path=' + encodeURIComponent(path) + '&source=remote&path_schema=2')
+        ? buildMediaFileUrl({path: path, backend: activeBackend})
         : '',
       compatibility_expected: true,
     };

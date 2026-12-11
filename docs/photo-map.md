@@ -114,3 +114,11 @@ npx playwright test tests/e2e/client-render.photo-map-preview.spec.js --project=
 
 The preview e2e suite uses local fixtures and fake rclone; it does not require
 live Dropbox media.
+
+## Multi-backend parity (Phase 5A)
+
+Photo Map works on every readable backend (`local`, `dropbox`, `gdrive`, and any configured backend):
+
+- Candidate selection accepts any readable file row (`readable_in_active_view !== false`) on the active backend or unambiguous Local fallback rather than requiring `row.remote === true`.
+- `GET` and `POST /photo-map/endpoints/cache` accept optional `backend`. The legacy cache file path is reused only when the original default Dropbox backend is targeted; all other backends (including `local`, `gdrive`, or a changed `DefaultBackend`) use distinct `backend_namespace`-scoped cache files so entries never leak across backends.
+- Range parsing, thumbnails, and preview sessions pass the captured `backend` context and cancel stale runs on `browse-backend-changed`.

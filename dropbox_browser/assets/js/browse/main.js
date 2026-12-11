@@ -399,6 +399,7 @@ function updateBackendControlsAndGuards(state) {
     && activeBackend !== localBackend
   );
   var unsupportedForNonDefault = !isLegacyDefaultRemote && !!(activeBackend || defaultBackend);
+  var previousActiveBackend = body ? String(body.dataset.activeBackend || '') : '';
   if (body) {
     body.dataset.activeBackend = activeBackend;
     body.dataset.defaultBackend = defaultBackend;
@@ -425,26 +426,18 @@ function updateBackendControlsAndGuards(state) {
       btn.disabled = false;
     }
   });
-  var paneModeSelect = document.getElementById('bottom-pane-mode');
-  if (paneModeSelect) {
-    var unsupportedModes = {'file-search': 'File Search', 'music-player': 'Music Player', 'video-player': 'Video Player', 'photo-map': 'Photo Map'};
-    Object.keys(unsupportedModes).forEach(function (mode) {
-      var opt = paneModeSelect.querySelector('option[value="' + mode + '"]');
-      if (!opt) return;
-      if (unsupportedForNonDefault) {
-        opt.disabled = true;
-        opt.setAttribute('data-backend-unsupported', '1');
-        opt.textContent = unsupportedModes[mode] + ' (Default backend only)';
-      } else if (opt.getAttribute('data-backend-unsupported') === '1') {
-        opt.disabled = false;
-        opt.removeAttribute('data-backend-unsupported');
-        opt.textContent = unsupportedModes[mode];
-      }
-    });
-    if (unsupportedForNonDefault && unsupportedModes[paneModeSelect.value]) {
-      paneModeSelect.value = 'server-log';
-      paneModeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-    }
+  // Phase 5A: all bottom panes (File Search, Music Player, Video Player, Photo Map)
+  // are supported on every readable backend without interrupting active playback.
+  if (previousActiveBackend && activeBackend && previousActiveBackend !== activeBackend) {
+    window.dispatchEvent(new CustomEvent('browse-backend-changed', {
+      detail: {
+        previousBackend: previousActiveBackend,
+        backend: activeBackend,
+        defaultBackend: defaultBackend,
+        activeOnly: Boolean(state && state.activeOnly),
+        path: state && state.path ? String(state.path) : '',
+      },
+    }));
   }
 }
 

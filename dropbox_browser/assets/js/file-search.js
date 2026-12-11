@@ -207,9 +207,25 @@ export function parentFolderPathForRow(row) {
   return index >= 0 ? fullPath.slice(0, index) : '';
 }
 
+function rowBackendParam(row) {
+  if (!row || typeof row !== 'object') return '';
+  if (row.active_backend_id) return String(row.active_backend_id).trim();
+  var href = String(row.original_file_href || row.preview_href || row.folder_href || '');
+  var match = /[?&]backend=([^&#]+)/.exec(href);
+  if (match && match[1]) {
+    try { return decodeURIComponent(match[1]); } catch (_err) { return match[1]; }
+  }
+  return '';
+}
+
 export function containingFolderHrefForRow(row) {
   var parentPath = parentFolderPathForRow(row);
-  return parentPath ? '/?path=' + encodeURIComponent(parentPath) + '&path_schema=2' : '/?path_schema=2';
+  var backend = rowBackendParam(row);
+  var parts = [];
+  if (backend) parts.push('backend=' + encodeURIComponent(backend));
+  if (parentPath) parts.push('path=' + encodeURIComponent(parentPath));
+  parts.push('path_schema=2');
+  return '/?' + parts.join('&');
 }
 
 export function dropboxHomeHrefForRow(row) {
@@ -683,6 +699,8 @@ export function initFileSearch(options) {
       query: serverQuery,
       recursive: true,
       limit: state.batchLimit,
+      backend: state.searchBackend || '',
+      activeOnly: Boolean(state.searchActiveOnly),
     };
     if (state.sessionId) endpointState.sessionId = state.sessionId;
     else endpointState.session = true;
@@ -786,6 +804,8 @@ export function initFileSearch(options) {
     abortActiveRequest();
     resetSnapshot();
     state.searchRootPath = currentFolderPath();
+    state.searchBackend = String((doc.body && doc.body.dataset && doc.body.dataset.activeBackend) || '').trim();
+    state.searchActiveOnly = Boolean(doc.body && doc.body.dataset && doc.body.dataset.activeOnly === '1');
     state.searchActive = true;
     updateSearchButton();
     return loadSnapshot();
@@ -848,6 +868,26 @@ export function initFileSearch(options) {
   dateToEl.addEventListener('change', applyFiltersNow);
   win.addEventListener('browse-folder-changed', function () {
     if (!state.searchRootPath) rootPathEl.textContent = formatFolderPath(currentFolderPath());
+  });
+  win.addEventListener('browse-backend-changed', function () {
+    var nextBackend = String((doc.body && doc.body.dataset && doc.body.dataset.activeBackend) || '').trim();
+    if (state.searchBackend && state.searchBackend !== nextBackend) {
+      invalidateRequests();
+      stopSearchRun();
+      abortActiveRequest();
+      resetSnapshot();
+      state.searchBackend = nextBackend;
+      state.searchRootPath = '';
+      rootPathEl.textContent = formatFolderPath(displayedRootPath());
+      if (hasActiveFileSearchCriteria(state.criteria)) {
+        resultCountEl.textContent = resultCountText(0);
+        statusEl.textContent = 'Press Search to run on the selected backend.';
+        resultsEl.innerHTML = emptyHtml('Press Search to run on the selected backend.');
+      } else {
+        showIdle();
+      }
+      updateSearchButton();
+    }
   });
   win.addEventListener('bottom-pane-mode-changed', function (ev) {
     if (!ev.detail || ev.detail.mode !== 'file-search') {

@@ -18,6 +18,7 @@ Phase 1 invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 from http import HTTPStatus
 from pathlib import Path
@@ -80,6 +81,7 @@ class ResolvedReadSource:
     source_version: str
     fallback_used: bool = False
     primary_status: PrimaryStatus = "ok"
+    modified_time: float | None = None
 
     @property
     def is_local(self) -> bool:
@@ -88,6 +90,18 @@ class ResolvedReadSource:
     @property
     def cache_namespace(self) -> str:
         return f"{self.resolved_backend_id}:{self.backend_fingerprint}"
+
+
+def _parse_mod_time_seconds(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _compute_source_version(
@@ -180,19 +194,40 @@ def _resolve_rclone_file(
     parent = ""
     siblings: dict[str, list[dict[str, Any]]] = {}
     for index, name in enumerate(segments):
+        is_leaf = index == len(segments) - 1
+        step_bypass = bool(bypass_cache and is_leaf)
+        step_publish = publish_cache
         try:
             items = _fresh_backend_directory_listing(
                 app,
                 adapter,
                 parent,
-                bypass_cache=bypass_cache,
-                publish_cache=publish_cache,
+                bypass_cache=step_bypass,
+                publish_cache=step_publish,
             )
         except BrowserError as exc:
             if parent or not is_directory_not_found_message(exc.message):
                 raise
             items = []
         siblings = remote_siblings(items, include_ignored=True)
+        # If an ancestor was read from cache during a live revalidation and missed,
+        # retry that ancestor live once before declaring it missing.
+        if bypass_cache and not is_leaf and name not in siblings:
+            key_check = filename_compare_key(name)
+            if not any(filename_compare_key(s) == key_check for s in siblings):
+                try:
+                    items = _fresh_backend_directory_listing(
+                        app,
+                        adapter,
+                        parent,
+                        bypass_cache=True,
+                        publish_cache=publish_cache,
+                    )
+                    siblings = remote_siblings(items, include_ignored=True)
+                except BrowserError as exc:
+                    if parent or not is_directory_not_found_message(exc.message):
+                        raise
+                    siblings = {}
         exact = siblings.get(name)
         if exact is not None:
             if len(exact) > 1:
@@ -269,6 +304,7 @@ def _resolve_rclone_file(
                 source_version=version,
                 fallback_used=False,
                 primary_status="ok",
+                modified_time=_parse_mod_time_seconds(mod_time),
             )
     raise MissingPathError("Remote file not found.")
 
@@ -277,8 +313,28 @@ def _backend_sibling_names_for_parent(
     app: Any,
     adapter: RcloneBackendAdapter,
     parent_rel: str,
+    *,
+    cache_only: bool = False,
 ) -> list[str] | None:
     """Return remote sibling names for exact-first local reservation during fallback."""
+    if cache_only:
+        listing_cache = getattr(app, "listing_cache", None)
+        items: list[dict[str, Any]] | None = None
+        if listing_cache is not None:
+            target = adapter.target(parent_rel)
+            try:
+                items = listing_cache.get(target, namespace=adapter.cache_namespace)
+            except TypeError:
+                items = listing_cache.get(target)
+        if items is None:
+            fc = getattr(app, "folder_cache", None)
+            get_direct = getattr(fc, "get_direct_listing_for_backend", None) if fc is not None else None
+            if callable(get_direct):
+                items = get_direct(adapter.backend_id, parent_rel)
+        if items is None:
+            return None
+        siblings = remote_siblings(items, include_ignored=True)
+        return [name for name, rows in siblings.items() for _ in rows]
     try:
         items = _fresh_backend_directory_listing(app, adapter, parent_rel)
     except BrowserError as exc:
@@ -299,19 +355,36 @@ def _resolve_local_file(
     primary_status: PrimaryStatus = "ok",
     use_legacy_remote_reservation: bool = False,
     primary_rclone_adapter: RcloneBackendAdapter | None = None,
+    cache_only_reservation: bool = False,
 ) -> ResolvedReadSource:
     if not rel_path:
         raise MissingPathError("Local file not found.")
     if use_legacy_remote_reservation and adapter.root_path == app.local_root:
         source = app.resolve_local_for_read(rel_path)
     elif primary_rclone_adapter is not None:
+        cloud_errored = [primary_status == "error"]
+
+        def _sibling_lookup(parent_rel: str) -> list[str] | None:
+            names = _backend_sibling_names_for_parent(
+                app, primary_rclone_adapter, parent_rel, cache_only=cache_only_reservation
+            )
+            if names is None:
+                cloud_errored[0] = True
+            return names
+
         source = resolve_local_source(
             adapter.root_path,
             rel_path,
-            sibling_names_for_parent=lambda parent_rel: _backend_sibling_names_for_parent(
-                app, primary_rclone_adapter, parent_rel
-            ),
+            sibling_names_for_parent=_sibling_lookup,
+            legacy_when_unlisted=(primary_status == "error"),
         )
+        if source.status == ResolutionStatus.MISSING and cloud_errored[0]:
+            source = resolve_local_source(
+                adapter.root_path,
+                rel_path,
+                sibling_names_for_parent=lambda _parent_rel: None,
+                legacy_when_unlisted=True,
+            )
     else:
         source = resolve_local_source(adapter.root_path, rel_path)
     if source.status == ResolutionStatus.AMBIGUOUS:
@@ -351,6 +424,7 @@ def _resolve_local_file(
         source_version=version,
         fallback_used=fallback_used,
         primary_status=primary_status,
+        modified_time=float(st.st_mtime),
     )
 
 
@@ -424,6 +498,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                     and can_use_legacy_remote_reservation
                 ),
                 primary_rclone_adapter=fallback_primary,
+                cache_only_reservation=False,
             )
         elif isinstance(pinned_adapter, RcloneBackendAdapter):
             resolved = _resolve_rclone_file(
@@ -432,7 +507,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 ctx.rel_path,
                 requested_backend_id=requested_id,
                 bypass_cache=revalidate_live,
-                publish_cache=not revalidate_live,
+                publish_cache=True,
             )
         else:
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported backend adapter: {pinned_adapter.backend_id!r}.")
@@ -503,7 +578,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 ctx.rel_path,
                 requested_backend_id=primary_adapter.backend_id,
                 bypass_cache=revalidate_live,
-                publish_cache=not revalidate_live,
+                publish_cache=True,
             )
         except (AmbiguousPathError, UnsupportedPathError):
             raise
@@ -533,6 +608,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                     fallback_used=True,
                     primary_status=primary_status,
                     primary_rclone_adapter=primary_adapter,
+                    cache_only_reservation=(primary_status == "error"),
                 )
             except AmbiguousPathError:
                 raise

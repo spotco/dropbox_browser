@@ -95,19 +95,18 @@ sibling reservation on both direct fallbacks and local fallback pins
 conflicting `source` + `backend`/`pinned_backend` combinations return `400`,
 and legacy `source=local` without a configured local root fails closed (`400`).
 
-Pinned remote reads (`pinned_version=<ver>`) revalidate the remote parent
-directory live (`bypass_cache=True`, `publish_cache=False`) so external remote
-metadata/ID/size/mtime changes reject version drift with `409` before opening
-`rclone cat`, even while `ListingCache` is warm, without clobbering warm cache
-entries used by ordinary unpinned reads. Pinned HLS sessions carry their
+Pinned remote reads (`pinned_version=<ver>`) revalidate the leaf parent
+directory live (`bypass_cache=True`, `publish_cache=True` via the
+generation-guarded cache-publish path; ancestor segments use `ListingCache`
+unless missing) so external remote metadata/ID/size/mtime changes reject version
+drift with `409` before opening `rclone cat`, even while `ListingCache` is warm,
+and refresh the cached leaf listing so subsequent unpinned `HEAD`/probe
+re-resolution immediately sees the new version. Pinned HLS sessions carry their
 resolved `backend`, `pinned_backend`, and `pinned_version` into session state,
 probe cache scope, burn-in extraction URLs, and FFmpeg's internal `/file` input
-URL, and do not bypass live revalidation through the unvalidated tagged fast
-path. With local `fake_rclone` subprocesses on Windows, live pinned
-revalidation adds ~100 ms median per root-level pinned read (1 extra live
-`lsjson` per path segment; warm unpinned median ~130 ms vs live pinned median
-~229 ms); real-provider live-media pinned read performance remains a future
-live-media evaluation item rather than a claimed production guarantee. Honest
+URL; after live revalidation at session creation, FFmpeg's tagged internal
+range reads validate `expected_pinned_version` through the tagged fast path
+(returning `409` on mismatch and avoiding per-range `lsjson`). Honest
 limitations: this reduces but cannot eliminate provider TOCTOU between the live
 `lsjson` check and `rclone cat`, and cannot detect silent in-place overwrites
 where a provider keeps the exact same size, `ModTime`, and `ID` without
@@ -230,3 +229,14 @@ Map and starts a video HLS session only when playback is requested.
 Material Icon Theme and Leaflet/marker-cluster assets are vendored. Static
 assets use one-hour public cache headers by default or no-store headers when
 `CacheStaticAssets` is false.
+
+## Phase 5A multi-backend media and search routes
+
+The following routes now accept optional `backend=<id>` (including `local`, `dropbox`, `gdrive`, and any configured readable backend) and `path_schema=2`, resolving through the single read resolver (`read_resolver.py`) with active-then-unambiguous-Local fallback and strict capability/path checks (`400` unknown/conflicting backend, `403` unreadable backend, `409` pinned version drift):
+
+- `GET /browse/endpoints/search` (`backend`, `active_only`; search sessions bind to their starting backend and reject cross-backend poll/cancel with `409`).
+- `GET` / `HEAD /thumbnail` and `GET` / `HEAD /video/endpoints/thumbnail` (`backend`, `pinned_backend`, `pinned_version`, `strict`).
+- `GET /music/endpoints/library` and `GET /video/endpoints/library` (`backend`, `active_only`).
+- `GET /video/endpoints/probe`, `GET /video/endpoints/subtitles`, `GET /video/endpoints/subtitles/all`, `GET /video/endpoints/subtitles/window`, and `POST /video/endpoints/session` (`backend`, `pinned_backend`, `pinned_version`, `strict`).
+- `GET` / `POST /photo-map/endpoints/cache` (`backend` query param on GET, JSON `backend` field on POST; isolated per backend namespace).
+- Never combine `source=remote|local` with a conflicting `backend` or `pinned_backend` (`400`); legacy `source=remote` without `backend` under `DefaultBackend="local"` continues returning `501`.

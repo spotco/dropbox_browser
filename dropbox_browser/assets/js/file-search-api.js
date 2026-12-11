@@ -21,12 +21,16 @@ export function normalizeFileSearchState(state) {
     sessionId: String(input.sessionId || ''),
     cancel: input.cancel === true,
     limit: Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : null,
+    backend: String(input.backend || '').trim(),
+    activeOnly: input.activeOnly === true,
   };
 }
 
 export function buildFileSearchEndpoint(state) {
   var normalized = normalizeFileSearchState(state);
   var params = new URLSearchParams();
+  if (normalized.backend) params.set('backend', normalized.backend);
+  if (normalized.activeOnly) params.set('active_only', '1');
   if (normalized.path) params.set('path', normalized.path);
   params.set('recursive', normalized.recursive ? '1' : '0');
   if (normalized.query) params.set('query', normalized.query);

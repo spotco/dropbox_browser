@@ -279,3 +279,10 @@ npm run test:e2e:music
 
 The music Playwright fixtures run against an isolated local server and fake
 rclone; they do not require live Dropbox credentials. See [Testing](testing.md).
+
+## Multi-backend parity and playback pinning (Phase 5A)
+
+- `GET /music/endpoints/library` accepts optional `backend` and `active_only`. On `local` or any configured cloud backend, it reads folder-cache records for that backend (plus unambiguous Local fallback when `active_only` is off) without reading inactive cloud backends.
+- When starting a track in multi-backend mode, `assets/js/music/playback.js` runs a `HEAD /file?backend=<active>&path=...&path_schema=2` preflight (`assets/js/media-library/backend-playback.js`) to capture `X-Resolved-Backend` and `X-Source-Version` and pins audio playback, metadata, cover art, and waveform fetches to that exact `(pinned_backend, pinned_version, strict=1)` URL.
+- Switching the browse backend selector never interrupts the currently playing track. Next/previous/new track playback resolves against the newly selected backend then Local, skipping unavailable tracks (`404`/`403`/`409`) with bounded traversal (`MAX_UNAVAILABLE_SKIP_ATTEMPTS = 25`) and stopping cleanly on transient backend errors (`5xx`/network).
+- Waveform cache keys (`assets/js/music/waveform/cache-key.js`) include `(backend, version)` when pinned so identical paths/sizes across backends stay isolated.

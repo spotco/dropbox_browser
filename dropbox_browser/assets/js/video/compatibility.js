@@ -1173,9 +1173,12 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
 }
 
 async function createCompatibilitySession(item, audioStreamIndex, startSeconds, subtitleStreamIndex, options) {
+  var backendParts = typeof ctx.videoBackendQueryParts === 'function'
+    ? ctx.videoBackendQueryParts(item)
+    : ['source=remote'];
   var body = 'path=' + encodeURIComponent(item.path || '')
     + '&path_schema=2'
-    + '&source=remote'
+    + '&' + backendParts.join('&')
     + '&client_id=' + encodeURIComponent(ctx.state.videoClientId || '')
     + '&start_time_seconds=' + encodeURIComponent(String(Math.max(0, Number(startSeconds) || 0)));
   var subtitleStyleOptions = typeof ctx.appliedSubtitleStyleOptions === 'function'

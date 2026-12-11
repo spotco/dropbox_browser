@@ -10,10 +10,14 @@ def display_date(value: float | None) -> str:
     return dt.datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M")
 
 
-def parse_rclone_time(value: str | None) -> float | None:
+def parse_rclone_time(value: str | int | float | None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value else None
     if not value:
         return None
-    normalized = value.replace("Z", "+00:00")
+    normalized = str(value).replace("Z", "+00:00")
     try:
         return dt.datetime.fromisoformat(normalized).timestamp()
     except ValueError:

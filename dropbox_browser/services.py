@@ -240,7 +240,7 @@ class DropboxBrowser:
         Uses the default backend's unified ``cache_namespace`` so browse,
         read-resolution, background workers, and refresh/sync invalidations share
         one authoritative cache entry without cross-instance leakage.
-        ``publish_cache=False`` keeps live pre-write/pinned confirmation reads
+        ``publish_cache=False`` keeps live pre-write sync confirmation reads
         separate from read-cache publication.
         """
         remote = remote_target(self.remote, rel_path)
@@ -569,25 +569,42 @@ class DropboxBrowser:
         *,
         recursive: bool = True,
         limit: int = 100,
+        backend_id: str | None = None,
+        active_only: bool = False,
     ) -> dict[str, Any]:
         return self._search_session_manager.start(
             rel_path,
             query,
             recursive=recursive,
             limit=limit,
+            backend_id=backend_id,
+            active_only=active_only,
         )
 
-    def poll_cached_search_session(self, session_id: str, *, limit: int = 100) -> dict[str, Any]:
-        return self._search_session_manager.poll(session_id, limit=limit)
+    def poll_cached_search_session(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        backend_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._search_session_manager.poll(session_id, limit=limit, backend_id=backend_id)
 
-    def cancel_cached_search_session(self, session_id: str) -> dict[str, Any]:
-        return self._search_session_manager.cancel(session_id)
+    def cancel_cached_search_session(
+        self,
+        session_id: str,
+        *,
+        backend_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._search_session_manager.cancel(session_id, backend_id=backend_id)
 
     def build_cached_recursive_search(
         self,
         rel_path: str,
         query: str,
         *,
+        backend_id: str | None = None,
+        active_only: bool = False,
         recursive: bool = True,
         on_result: Any | None = None,
         on_progress: Any | None = None,
@@ -601,6 +618,8 @@ class DropboxBrowser:
             self,
             rel_path,
             query,
+            backend_id=backend_id,
+            active_only=active_only,
             recursive=recursive,
             on_result=on_result,
             on_progress=on_progress,

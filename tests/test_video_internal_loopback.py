@@ -117,10 +117,19 @@ class VideoEndpointLoopbackTests(unittest.TestCase):
         self.assertEqual(create_session.call_args.kwargs["base_url"], "http://127.0.0.1:8000")
 
     @patch.object(RequestHandler, "_send_video_thumbnail_result")
-    def test_video_thumbnail_on_https_listener_uses_http_port(self, send_mock: Mock) -> None:
+    @patch.object(RequestHandler, "_resolve_media_read_source")
+    def test_video_thumbnail_on_https_listener_uses_http_port(self, resolve_mock: Mock, send_mock: Mock) -> None:
         handler = self._https_handler()
+        resolved = Mock(
+            is_local=False,
+            canonical_path="clip.mov",
+            requested_backend_id="dropbox",
+            resolved_backend_id="dropbox",
+            source_version="v1",
+        )
+        resolve_mock.return_value = (resolved, Mock(is_local=False), True)
         service = Mock()
-        service.descriptor_for_path.return_value = Mock()
+        service.descriptor_for_resolved_source.return_value = Mock()
         service.ensure_thumbnail.return_value = Mock(ok=False, error_message="skip")
         handler.server.app.video_thumbnail_service = service
         handler.serve_video_thumbnail("path=clip.mov&source=remote")
@@ -132,7 +141,10 @@ class VideoEndpointLoopbackTests(unittest.TestCase):
         self.assertEqual(parsed.port, 8000)
         query = parse_qs(parsed.query)
         self.assertEqual(query["path"], ["clip.mov"])
-        self.assertEqual(query["source"], ["remote"])
+        self.assertEqual(query["backend"], ["dropbox"])
+        self.assertEqual(query["pinned_backend"], ["dropbox"])
+        self.assertEqual(query["pinned_version"], ["v1"])
+        self.assertEqual(query["strict"], ["1"])
 
 
 if __name__ == "__main__":

@@ -7,5 +7,5 @@ registerVideoSubtitleSwitchSuite({
   test,
   expect,
   shard: "subtitles",
-  port: 8041 + workerPortOffset,
+  port: 8051 + workerPortOffset,
 });

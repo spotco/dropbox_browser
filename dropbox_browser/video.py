@@ -177,12 +177,14 @@ def _register_subtitle_backfill_context(
     rel_path: str,
     subtitle_stream_index: int,
     playback_sync_token: int | None,
+    backend_scope: str | None = None,
 ) -> None:
     with _subtitle_backfill_context_guard(app):
         setattr(app, "_subtitle_backfill_context", {
             "rel_path": clean_rel_path(rel_path),
             "subtitle_stream_index": int(subtitle_stream_index),
             "playback_sync_token": playback_sync_token,
+            "backend_scope": backend_scope,
         })
 
 
@@ -192,6 +194,7 @@ def _subtitle_backfill_request_is_current(
     rel_path: str,
     subtitle_stream_index: int,
     playback_sync_token: int | None,
+    backend_scope: str | None = None,
 ) -> bool:
     with _subtitle_backfill_context_guard(app):
         context = _subtitle_backfill_context(app)
@@ -201,7 +204,45 @@ def _subtitle_backfill_request_is_current(
             context.get("rel_path") == clean_rel_path(rel_path)
             and int(context.get("subtitle_stream_index") or -1) == int(subtitle_stream_index)
             and context.get("playback_sync_token") == playback_sync_token
+            and context.get("backend_scope") == backend_scope
         )
+
+
+def _video_backend_scope(
+    *,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    backend_fingerprint: str | None = None,
+    pinned_version: str | None = None,
+    source_version: str | None = None,
+    preserve_legacy_key: bool = False,
+) -> str | None:
+    if preserve_legacy_key:
+        return None
+    effective_version = pinned_version or source_version or ""
+    if backend_id or pinned_backend_id or effective_version:
+        return f"{pinned_backend_id or backend_id or ''}:{backend_fingerprint or ''}:{effective_version}"
+    return None
+
+
+def _local_file_input_url(local_path: Path) -> str:
+    return f"file:{local_path}"
+
+
+def _local_protocol_args(input_url: str) -> list[str]:
+    if str(input_url or "").startswith("file:"):
+        return ["-protocol_whitelist", "file"]
+    return []
+
+
+def _local_stat_signature(local_path: Path | None) -> tuple[int, int] | None:
+    if local_path is None:
+        return None
+    try:
+        st = local_path.stat()
+        return (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
 
 
 def log_video_debug(app: Any, event: str, **fields: object) -> None:
@@ -1072,6 +1113,7 @@ def build_ffprobe_command(
         str(ffprobe_exe),
         "-v",
         "error",
+        *_local_protocol_args(input_url),
         "-probesize",
         str(max(32, int(probe_size_bytes))),
         "-analyzeduration",
@@ -1399,11 +1441,13 @@ def read_subtitle_window_manifest(
     subtitle_stream_index: int,
     file_size: int | None = None,
     cache_dir: Path | None = None,
+    backend_scope: str | None = None,
 ) -> dict[str, object]:
     manifest_key = build_subtitle_window_manifest_key(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
+        backend_scope=backend_scope,
     )
     cached_payload = _read_subtitle_cache_json(app, manifest_key, cache_dir=cache_dir)
     return _normalize_subtitle_window_manifest(
@@ -1422,6 +1466,7 @@ def write_subtitle_window_manifest(
     file_size: int | None = None,
     windows: list[dict[str, object]] | None = None,
     cache_dir: Path | None = None,
+    backend_scope: str | None = None,
 ) -> dict[str, object]:
     manifest = _normalize_subtitle_window_manifest(
         {"windows": windows or []},
@@ -1433,6 +1478,7 @@ def write_subtitle_window_manifest(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
+        backend_scope=backend_scope,
     )
     _write_subtitle_cache_json(app, manifest_key, manifest, cache_dir=cache_dir)
     return manifest
@@ -1448,6 +1494,7 @@ def store_subtitle_window_cache_entry(
     window_duration_seconds: float,
     body: bytes,
     cache_dir: Path | None = None,
+    backend_scope: str | None = None,
 ) -> tuple[str, dict[str, object]]:
     window = clamp_subtitle_window(window_start_seconds, window_duration_seconds)
     cache_key = build_subtitle_cache_key(
@@ -1457,6 +1504,7 @@ def store_subtitle_window_cache_entry(
         window_start_seconds=window["window_start_seconds"],
         window_duration_seconds=window["window_duration_seconds"],
         cache_version=SUBTITLE_WINDOW_CACHE_VERSION,
+        backend_scope=backend_scope,
     )
     _write_subtitle_cache(app, cache_key, body, cache_dir=cache_dir)
     manifest = read_subtitle_window_manifest(
@@ -1465,6 +1513,7 @@ def store_subtitle_window_cache_entry(
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
         cache_dir=cache_dir,
+        backend_scope=backend_scope,
     )
     windows = [
         item for item in manifest.get("windows", [])
@@ -1482,6 +1531,7 @@ def store_subtitle_window_cache_entry(
         file_size=file_size,
         windows=windows,
         cache_dir=cache_dir,
+        backend_scope=backend_scope,
     )
     return cache_key, updated_manifest
 
@@ -1596,6 +1646,7 @@ def build_ffmpeg_webvtt_command(
         str(ffmpeg_exe),
         "-v",
         "error",
+        *_local_protocol_args(input_url),
     ]
     _append_ffmpeg_time_bounds(
         command,
@@ -1648,6 +1699,7 @@ def build_ffmpeg_subtitle_copy_command(
         str(ffmpeg_exe),
         "-v",
         "error",
+        *_local_protocol_args(input_url),
     ]
     _append_ffmpeg_time_bounds(
         command,
@@ -1681,6 +1733,7 @@ def build_ffmpeg_batch_subtitle_copy_command(
         str(ffmpeg_exe),
         "-v",
         "error",
+        *_local_protocol_args(input_url),
         "-i",
         input_url,
     ]
@@ -1710,6 +1763,7 @@ def build_ffmpeg_batch_webvtt_command(
         str(ffmpeg_exe),
         "-v",
         "error",
+        *_local_protocol_args(input_url),
         "-i",
         input_url,
     ]
@@ -1752,6 +1806,7 @@ def build_ffmpeg_hls_command(
         "-loglevel",
         "error",
         "-y",
+        *_local_protocol_args(input_url),
     ]
     if start_time_seconds > 0:
         command.extend(["-ss", _format_ffmpeg_seconds(start_time_seconds)])
@@ -1968,6 +2023,9 @@ class VideoHlsSession:
     pinned_backend_id: str | None = None
     pinned_version: str | None = None
     backend_fingerprint: str | None = None
+    fallback_used: bool = False
+    is_local: bool = False
+    rclone_target: str | None = None
 
     def touch(self) -> None:
         self.last_accessed_at = time.time()
@@ -2035,7 +2093,13 @@ class VideoSessionManager:
         backend_id: str | None = None,
         pinned_backend_id: str | None = None,
         pinned_version: str | None = None,
+        source_version: str | None = None,
         backend_fingerprint: str | None = None,
+        local_path: Path | None = None,
+        fallback_used: bool = False,
+        rclone_client: Any = None,
+        rclone_target: str | None = None,
+        preserve_legacy_key: bool = False,
     ) -> dict[str, object]:
         video_config = getattr(self.app, "video_tools_config", None)
         ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
@@ -2097,7 +2161,13 @@ class VideoSessionManager:
                     backend_id=backend_id,
                     pinned_backend_id=pinned_backend_id,
                     pinned_version=pinned_version,
+                    source_version=source_version,
                     backend_fingerprint=backend_fingerprint,
+                    local_path=local_path,
+                    fallback_used=fallback_used,
+                    rclone_client=rclone_client,
+                    rclone_target=rclone_target,
+                    preserve_legacy_key=preserve_legacy_key,
                 )
             except Exception:
                 probe_payload = None
@@ -2113,7 +2183,9 @@ class VideoSessionManager:
                 force_audio_transcode=force_audio_transcode,
             )
             session_id = uuid.uuid4().hex
-            if backend_id or pinned_backend_id or pinned_version:
+            if local_path is not None:
+                input_url = _local_file_input_url(local_path)
+            elif backend_id or pinned_backend_id or pinned_version:
                 input_url = build_internal_file_url(
                     base_url,
                     rel_path,
@@ -2159,7 +2231,9 @@ class VideoSessionManager:
                     # The extraction runs before this session is registered, so
                     # it must NOT use the tagged input URL: tagged requests are
                     # cancelled while their session is unknown to the manager.
-                    if backend_id or pinned_backend_id or pinned_version:
+                    if local_path is not None:
+                        extraction_url = _local_file_input_url(local_path)
+                    elif backend_id or pinned_backend_id or pinned_version:
                         extraction_url = build_internal_file_url(
                             base_url,
                             rel_path,
@@ -2320,6 +2394,9 @@ class VideoSessionManager:
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
                 backend_fingerprint=backend_fingerprint,
+                fallback_used=bool(fallback_used),
+                is_local=(local_path is not None),
+                rclone_target=rclone_target,
             )
             with self._lock:
                 self._cleanup_expired_locked()
@@ -2564,6 +2641,8 @@ class VideoSessionManager:
         self,
         session_id: str | None,
         rel_path: str,
+        *,
+        expected_pinned_version: str | None = None,
     ) -> tuple[TaggedInputFileMetadata | None, str]:
         normalized_session_id = str(session_id or "").strip()
         if not normalized_session_id:
@@ -2593,16 +2672,20 @@ class VideoSessionManager:
                 )
                 metadata = None
                 reason = "path_mismatch"
-            elif session.pinned_version is not None:
+            elif (
+                expected_pinned_version is not None
+                and session.pinned_version is not None
+                and expected_pinned_version != session.pinned_version
+            ):
                 log_video_debug(
                     self.app,
                     "tagged_input_session_miss",
                     session_id=normalized_session_id,
                     rel_path=normalized_rel_path,
-                    reason="pinned_session_requires_live_revalidation",
+                    reason="pinned_version_mismatch",
                 )
                 metadata = None
-                reason = "pinned_session_requires_live_revalidation"
+                reason = "pinned_version_mismatch"
             elif session.file_size is None:
                 log_video_debug(
                     self.app,
@@ -2837,8 +2920,14 @@ class VideoSessionManager:
             payload["backend"] = session.backend_id
         if session.pinned_backend_id:
             payload["pinned_backend"] = session.pinned_backend_id
+            payload["resolved_backend_id"] = session.pinned_backend_id
+        elif session.backend_id:
+            payload["resolved_backend_id"] = session.backend_id
         if session.pinned_version:
             payload["pinned_version"] = session.pinned_version
+            payload["source_version"] = session.pinned_version
+        payload["source"] = "local" if session.is_local else "remote"
+        payload["fallback_used"] = bool(session.fallback_used)
         return payload
 
     def _session_summary_payload(self, session: VideoHlsSession) -> dict[str, object]:
@@ -3189,7 +3278,13 @@ def video_session_manager(app: Any) -> VideoSessionManager:
     return manager
 
 
-def video_library_payload(app: Any, *, rel_path: str) -> dict[str, object]:
+def video_library_payload(
+    app: Any,
+    *,
+    rel_path: str,
+    backend_id: str | None = None,
+    active_only: bool = False,
+) -> dict[str, object]:
     """Recursive folder-cache library for the shared media-library client.
 
     Emits music-compatible ``folders`` / ``songs`` / ``items`` (items aliases
@@ -3200,6 +3295,8 @@ def video_library_payload(app: Any, *, rel_path: str) -> dict[str, object]:
     return build_recursive_library_payload(
         app,
         rel_path=rel_path,
+        backend_id=backend_id,
+        active_only=active_only,
         supported_extensions=SUPPORTED_VIDEO_EXTENSIONS,
         # Shared client treats media rows as song:* ids (music-compatible).
         id_prefix="song",
@@ -3463,24 +3560,33 @@ def ensure_remote_header_cache(
     *,
     rel_path: str,
     file_size: int,
+    backend_scope: str | None = None,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
 ) -> Path | None:
     header_bytes = _header_cache_bytes(app)
     if header_bytes <= 0 or file_size <= 0:
         return None
     fetch_count = min(file_size, header_bytes)
-    cache_key = build_header_cache_key(rel_path, file_size, header_bytes=header_bytes)
+    cache_key = build_header_cache_key(
+        rel_path,
+        file_size,
+        header_bytes=header_bytes,
+        backend_scope=backend_scope,
+    )
     store = _header_cache_store(app)
     cached_path = store.get_path(cache_key, suffix=".bin")
     if cached_path is not None:
         return cached_path
-    target = remote_target(app.remote, rel_path)
-    proc = app.rclone.open_cat(target, offset=0, count=fetch_count)
+    target = rclone_target or remote_target(app.remote, rel_path)
+    client = rclone_client or app.rclone
+    proc = client.open_cat(target, offset=0, count=fetch_count)
     assert proc.stdout is not None
     buffer = io.BytesIO()
     try:
         copy_exact(proc.stdout, buffer, fetch_count)
     finally:
-        app.rclone.finish_cat(proc)
+        client.finish_cat(proc)
     data = buffer.getvalue()
     if not data:
         return None
@@ -3542,20 +3648,34 @@ def resolve_probe_input_url(
     backend_id: str | None = None,
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
+    backend_scope: str | None = None,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    local_path: Path | None = None,
 ) -> str:
-    if backend_id or pinned_backend_id or pinned_version:
-        return build_remote_file_probe_url(
-            base_url,
-            rel_path,
-            backend_id=backend_id,
-            pinned_backend_id=pinned_backend_id,
-            pinned_version=pinned_version,
+    if local_path is not None:
+        return _local_file_input_url(local_path)
+    if file_size is not None and file_size > 0 and (
+        not (backend_id or pinned_backend_id or pinned_version)
+        or (rclone_client is not None and rclone_target is not None)
+    ):
+        header_path = ensure_remote_header_cache(
+            app,
+            rel_path=rel_path,
+            file_size=file_size,
+            backend_scope=backend_scope,
+            rclone_client=rclone_client,
+            rclone_target=rclone_target,
         )
-    if file_size is not None and file_size > 0:
-        header_path = ensure_remote_header_cache(app, rel_path=rel_path, file_size=file_size)
         if header_path is not None and header_path.is_file():
             return str(header_path.resolve())
-    return build_remote_file_probe_url(base_url, rel_path)
+    return build_remote_file_probe_url(
+        base_url,
+        rel_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+    )
 
 
 def _run_ffprobe_json(
@@ -3600,6 +3720,11 @@ def _probe_payload_from_ffprobe_output(
     *,
     input_url: str,
     raw_payload: dict[str, object],
+    source_kind: str = "remote",
+    resolved_backend_id: str | None = None,
+    source_version: str | None = None,
+    fallback_used: bool = False,
+    redact_probe_url: bool = False,
 ) -> dict[str, object]:
     streams = raw_payload.get("streams")
     if not isinstance(streams, list):
@@ -3619,12 +3744,13 @@ def _probe_payload_from_ffprobe_output(
             audio_streams.append(_audio_stream(item))
         elif codec_type == "subtitle":
             subtitle_streams.append(_subtitle_stream(item))
-    return {
+    should_redact_url = bool(redact_probe_url or not str(input_url or "").startswith(("http://", "https://")))
+    payload: dict[str, object] = {
         "status": "ok",
-        "source": "remote",
+        "source": source_kind,
         "path": rel_path,
         "stream_path": rel_path,
-        "probe_url": input_url,
+        "probe_url": "" if should_redact_url else input_url,
         "duration_seconds": _duration_seconds(format_map),
         "video_streams": video_streams,
         "audio_streams": audio_streams,
@@ -3632,7 +3758,13 @@ def _probe_payload_from_ffprobe_output(
         "default_audio_stream_index": _recommended_audio_index(audio_streams),
         "default_subtitle_stream_index": _recommended_subtitle_index(subtitle_streams),
         "subtitle_off_default": _recommended_subtitle_index(subtitle_streams) is None,
+        "fallback_used": bool(fallback_used),
     }
+    if resolved_backend_id:
+        payload["resolved_backend_id"] = resolved_backend_id
+    if source_version:
+        payload["source_version"] = source_version
+    return payload
 
 
 def probe_remote_media(
@@ -3644,18 +3776,30 @@ def probe_remote_media(
     backend_id: str | None = None,
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
+    source_version: str | None = None,
     backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
 ) -> dict[str, object]:
     video_config = getattr(app, "video_tools_config", None)
     ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
     if ffprobe_exe is None:
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
     probe_size_bytes, analyze_duration_us = _probe_limits(app)
-    backend_scope = (
-        f"{pinned_backend_id or backend_id or ''}:{backend_fingerprint or ''}:{pinned_version or ''}"
-        if (backend_id or pinned_backend_id or pinned_version)
-        else None
+    effective_version = pinned_version or source_version
+    backend_scope = _video_backend_scope(
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        backend_fingerprint=backend_fingerprint,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        preserve_legacy_key=preserve_legacy_key,
     )
+    source_kind = "local" if local_path is not None else "remote"
+    resolved_backend_id = pinned_backend_id or backend_id
     cache_key = build_probe_cache_key(
         rel_path,
         file_size=file_size,
@@ -3665,7 +3809,17 @@ def probe_remote_media(
     )
     cached_payload = _read_probe_cache(app, cache_key)
     if cached_payload is not None:
-        return dict(cached_payload)
+        result = dict(cached_payload)
+        result["source"] = source_kind
+        result["fallback_used"] = bool(fallback_used)
+        if resolved_backend_id:
+            result["resolved_backend_id"] = resolved_backend_id
+        if effective_version:
+            result["source_version"] = effective_version
+        if local_path is not None or not str(result.get("probe_url") or "").startswith(("http://", "https://")):
+            result["probe_url"] = ""
+        return result
+    local_stat_before = _local_stat_signature(local_path)
     header_input_url = resolve_probe_input_url(
         app,
         rel_path=rel_path,
@@ -3674,16 +3828,24 @@ def probe_remote_media(
         backend_id=backend_id,
         pinned_backend_id=pinned_backend_id,
         pinned_version=pinned_version,
+        backend_scope=backend_scope,
+        rclone_client=rclone_client,
+        rclone_target=rclone_target,
+        local_path=local_path,
     )
-    file_input_url = build_remote_file_probe_url(
-        base_url,
-        rel_path,
-        backend_id=backend_id,
-        pinned_backend_id=pinned_backend_id,
-        pinned_version=pinned_version,
+    file_input_url = (
+        _local_file_input_url(local_path)
+        if local_path is not None
+        else build_remote_file_probe_url(
+            base_url,
+            rel_path,
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+        )
     )
     header_bytes = _header_cache_bytes(app)
-    used_header_input = header_input_url != file_input_url
+    used_header_input = local_path is None and header_input_url != file_input_url
     try:
         raw_payload = _run_ffprobe_json(
             ffprobe_exe,
@@ -3695,6 +3857,11 @@ def probe_remote_media(
             rel_path,
             input_url=header_input_url,
             raw_payload=raw_payload,
+            source_kind=source_kind,
+            resolved_backend_id=resolved_backend_id,
+            source_version=effective_version,
+            fallback_used=fallback_used,
+            redact_probe_url=(local_path is not None),
         )
     except BrowserError:
         if not used_header_input:
@@ -3709,6 +3876,11 @@ def probe_remote_media(
             rel_path,
             input_url=file_input_url,
             raw_payload=raw_payload,
+            source_kind=source_kind,
+            resolved_backend_id=resolved_backend_id,
+            source_version=effective_version,
+            fallback_used=fallback_used,
+            redact_probe_url=(local_path is not None),
         )
         used_header_input = False
     needs_full_file_probe = used_header_input and (
@@ -3730,9 +3902,37 @@ def probe_remote_media(
             rel_path,
             input_url=file_input_url,
             raw_payload=raw_payload,
+            source_kind=source_kind,
+            resolved_backend_id=resolved_backend_id,
+            source_version=effective_version,
+            fallback_used=fallback_used,
+            redact_probe_url=(local_path is not None),
         )
-    _write_probe_cache(app, cache_key, response_payload)
+    if local_path is None or _local_stat_signature(local_path) == local_stat_before:
+        _write_probe_cache(app, cache_key, response_payload)
     return response_payload
+
+
+def _subtitle_input_url(
+    base_url: str,
+    rel_path: str,
+    *,
+    local_path: Path | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+) -> str:
+    if local_path is not None:
+        return _local_file_input_url(local_path)
+    if backend_id or pinned_backend_id or pinned_version:
+        return build_internal_file_url(
+            base_url,
+            rel_path,
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+        )
+    return base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
 
 
 def extract_remote_subtitles_to_webvtt(
@@ -3742,6 +3942,16 @@ def extract_remote_subtitles_to_webvtt(
     subtitle_stream_index: int,
     base_url: str,
     file_size: int | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    source_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
 ) -> tuple[bytes, str]:
     video_config = getattr(app, "video_tools_config", None)
     ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
@@ -3750,11 +3960,29 @@ def extract_remote_subtitles_to_webvtt(
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffmpeg is not available.")
     if ffprobe_exe is None:
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
+    backend_scope = _video_backend_scope(
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        backend_fingerprint=backend_fingerprint,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        preserve_legacy_key=preserve_legacy_key,
+    )
     probe_payload = probe_remote_media(
         app,
         rel_path=rel_path,
         base_url=base_url,
         file_size=file_size,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        backend_fingerprint=backend_fingerprint,
+        local_path=local_path,
+        fallback_used=fallback_used,
+        rclone_client=rclone_client,
+        rclone_target=rclone_target,
+        preserve_legacy_key=preserve_legacy_key,
     )
     subtitle_streams = probe_payload.get("subtitle_streams") if isinstance(probe_payload, dict) else None
     subtitle_rows = subtitle_streams if isinstance(subtitle_streams, list) else []
@@ -3781,11 +4009,20 @@ def extract_remote_subtitles_to_webvtt(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
+        backend_scope=backend_scope,
     )
     cached_body = _read_subtitle_cache(app, cache_key)
     if cached_body is not None:
         return cached_body, str(track_info.get("language") or "")
-    input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
+    local_stat_before = _local_stat_signature(local_path)
+    input_url = _subtitle_input_url(
+        base_url,
+        rel_path,
+        local_path=local_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+    )
     body = _run_ffmpeg_single_webvtt(
         ffmpeg_exe,
         input_url,
@@ -3796,7 +4033,8 @@ def extract_remote_subtitles_to_webvtt(
     )
     if body is None:
         raise BrowserError(HTTPStatus.BAD_GATEWAY, "ffmpeg failed to convert subtitles to WebVTT.")
-    _write_subtitle_cache(app, cache_key, body)
+    if local_path is None or _local_stat_signature(local_path) == local_stat_before:
+        _write_subtitle_cache(app, cache_key, body)
     return body, str(track_info.get("language") or "")
 
 
@@ -3811,6 +4049,16 @@ def extract_remote_subtitle_window_to_webvtt(
     window_duration_seconds: float = SUBTITLE_WINDOW_DURATION_SECONDS,
     window_status: str = "requested",
     playback_sync_token: int | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    source_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
 ) -> dict[str, object]:
     request_started_at = time.perf_counter()
     requested_window_status = str(window_status or "requested")
@@ -3821,11 +4069,29 @@ def extract_remote_subtitle_window_to_webvtt(
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffmpeg is not available.")
     if ffprobe_exe is None:
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
+    backend_scope = _video_backend_scope(
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        backend_fingerprint=backend_fingerprint,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        preserve_legacy_key=preserve_legacy_key,
+    )
     probe_payload = probe_remote_media(
         app,
         rel_path=rel_path,
         base_url=base_url,
         file_size=file_size,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        backend_fingerprint=backend_fingerprint,
+        local_path=local_path,
+        fallback_used=fallback_used,
+        rclone_client=rclone_client,
+        rclone_target=rclone_target,
+        preserve_legacy_key=preserve_legacy_key,
     )
     media_duration_seconds = (
         float(probe_payload.get("duration_seconds"))
@@ -3874,6 +4140,7 @@ def extract_remote_subtitle_window_to_webvtt(
                 if window_request.get("playback_sync_token") is not None
                 else None
             ),
+            backend_scope=backend_scope,
         )
     extraction_window = expand_subtitle_window_for_extraction(
         float(window_request["window_start_seconds"]),
@@ -3887,6 +4154,7 @@ def extract_remote_subtitle_window_to_webvtt(
         window_start_seconds=float(window_request["window_start_seconds"]),
         window_duration_seconds=float(window_request["window_duration_seconds"]),
         cache_version=SUBTITLE_WINDOW_CACHE_VERSION,
+        backend_scope=backend_scope,
     )
     cached_window_body = _read_subtitle_cache(app, cached_window_key)
     manifest = read_subtitle_window_manifest(
@@ -3894,6 +4162,7 @@ def extract_remote_subtitle_window_to_webvtt(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
+        backend_scope=backend_scope,
     )
     clean_path = clean_rel_path(rel_path)
     if cached_window_body is not None:
@@ -3920,6 +4189,16 @@ def extract_remote_subtitle_window_to_webvtt(
             window_request=window_request,
             response_payload=return_payload,
             window_status=str(window_request.get("window_status") or ""),
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+            backend_fingerprint=backend_fingerprint,
+            local_path=local_path,
+            fallback_used=fallback_used,
+            rclone_client=rclone_client,
+            rclone_target=rclone_target,
+            preserve_legacy_key=preserve_legacy_key,
+            backend_scope=backend_scope,
         )
         _log_subtitle_window_request(
             app,
@@ -3945,6 +4224,7 @@ def extract_remote_subtitle_window_to_webvtt(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
         file_size=file_size,
+        backend_scope=backend_scope,
     )
     if cached_window_body is not None:
         # A concurrent request can observe the cached VTT body before the owner
@@ -3967,6 +4247,7 @@ def extract_remote_subtitle_window_to_webvtt(
                     rel_path=rel_path,
                     subtitle_stream_index=subtitle_stream_index,
                     file_size=file_size,
+                    backend_scope=backend_scope,
                 )
         cached_window_text = cached_window_body.decode("utf-8", "replace")
         coverage_ranges = manifest.get("coverage_ranges", [])
@@ -4009,7 +4290,15 @@ def extract_remote_subtitle_window_to_webvtt(
         if isinstance(error, BaseException):
             raise error
         raise BrowserError(HTTPStatus.BAD_GATEWAY, "Subtitle window extraction did not produce a cache entry.")
-    input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
+    local_stat_before = _local_stat_signature(local_path)
+    input_url = _subtitle_input_url(
+        base_url,
+        rel_path,
+        local_path=local_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+    )
     try:
         extracted_body = _run_ffmpeg_single_webvtt(
             ffmpeg_exe,
@@ -4038,15 +4327,17 @@ def extract_remote_subtitle_window_to_webvtt(
             window_start_seconds=float(window_request["window_start_seconds"]),
             window_end_seconds=float(window_request["window_end_seconds"]),
         )
-        _, manifest = store_subtitle_window_cache_entry(
-            app,
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            file_size=file_size,
-            window_start_seconds=float(window_request["window_start_seconds"]),
-            window_duration_seconds=float(window_request["window_duration_seconds"]),
-            body=windowed_text.encode("utf-8"),
-        )
+        if local_path is None or _local_stat_signature(local_path) == local_stat_before:
+            _, manifest = store_subtitle_window_cache_entry(
+                app,
+                rel_path=rel_path,
+                subtitle_stream_index=subtitle_stream_index,
+                file_size=file_size,
+                window_start_seconds=float(window_request["window_start_seconds"]),
+                window_duration_seconds=float(window_request["window_duration_seconds"]),
+                body=windowed_text.encode("utf-8"),
+                backend_scope=backend_scope,
+            )
         response_payload = _subtitle_window_payload(
             rel_path=clean_path,
             subtitle_stream_index=subtitle_stream_index,
@@ -4068,6 +4359,16 @@ def extract_remote_subtitle_window_to_webvtt(
             window_request=window_request,
             response_payload=response_payload,
             window_status=str(window_request.get("window_status") or ""),
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+            backend_fingerprint=backend_fingerprint,
+            local_path=local_path,
+            fallback_used=fallback_used,
+            rclone_client=rclone_client,
+            rclone_target=rclone_target,
+            preserve_legacy_key=preserve_legacy_key,
+            backend_scope=backend_scope,
         )
         _log_subtitle_window_request(
             app,
@@ -4097,13 +4398,17 @@ def _store_extracted_subtitle_track(
     file_size: int | None,
     row: dict[str, object],
     body: bytes,
+    backend_scope: str | None = None,
+    write_cache: bool = True,
 ) -> dict[str, str]:
-    cache_key = build_subtitle_cache_key(
-        rel_path=rel_path,
-        subtitle_stream_index=subtitle_stream_index,
-        file_size=file_size,
-    )
-    _write_subtitle_cache(app, cache_key, body)
+    if write_cache:
+        cache_key = build_subtitle_cache_key(
+            rel_path=rel_path,
+            subtitle_stream_index=subtitle_stream_index,
+            file_size=file_size,
+            backend_scope=backend_scope,
+        )
+        _write_subtitle_cache(app, cache_key, body)
     return {
         "vtt": body.decode("utf-8", "replace"),
         "language": str(row.get("language") or ""),
@@ -4116,14 +4421,18 @@ def _subtitle_backfill_job_key(
     subtitle_stream_index: int,
     file_size: int | None,
     playback_sync_token: int | None = None,
+    backend_scope: str | None = None,
 ) -> str:
+    payload: dict[str, Any] = {
+        "rel_path": clean_rel_path(rel_path),
+        "subtitle_stream_index": int(subtitle_stream_index),
+        "file_size": None if file_size is None else int(file_size),
+        "playback_sync_token": playback_sync_token,
+    }
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope)
     return json.dumps(
-        {
-            "rel_path": clean_rel_path(rel_path),
-            "subtitle_stream_index": int(subtitle_stream_index),
-            "file_size": None if file_size is None else int(file_size),
-            "playback_sync_token": playback_sync_token,
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -4142,6 +4451,16 @@ def _run_subtitle_window_backfill(
     media_duration_seconds: float | None,
     playback_sync_token: int | None,
     job_key: str,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
+    backend_scope: str | None = None,
 ) -> None:
     try:
         cursor = max(0.0, float(next_window_start_seconds))
@@ -4151,6 +4470,7 @@ def _run_subtitle_window_backfill(
                 rel_path=rel_path,
                 subtitle_stream_index=subtitle_stream_index,
                 playback_sync_token=playback_sync_token,
+                backend_scope=backend_scope,
             ):
                 break
             payload = extract_remote_subtitle_window_to_webvtt(
@@ -4163,6 +4483,15 @@ def _run_subtitle_window_backfill(
                 window_duration_seconds=window_duration_seconds,
                 window_status="backfill",
                 playback_sync_token=playback_sync_token,
+                backend_id=backend_id,
+                pinned_backend_id=pinned_backend_id,
+                pinned_version=pinned_version,
+                backend_fingerprint=backend_fingerprint,
+                local_path=local_path,
+                fallback_used=fallback_used,
+                rclone_client=rclone_client,
+                rclone_target=rclone_target,
+                preserve_legacy_key=preserve_legacy_key,
             )
             window_end_seconds = float(payload.get("window_end_seconds") or cursor)
             if window_end_seconds <= cursor:
@@ -4197,6 +4526,16 @@ def _maybe_schedule_subtitle_window_backfill(
     window_request: dict[str, object],
     response_payload: dict[str, object],
     window_status: str,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
+    backend_scope: str | None = None,
 ) -> bool:
     if str(window_status or "").strip().casefold() != "startup":
         return False
@@ -4222,6 +4561,7 @@ def _maybe_schedule_subtitle_window_backfill(
             if window_request.get("playback_sync_token") is not None
             else None
         ),
+        backend_scope=backend_scope,
     )
     with _subtitle_backfill_guard(app):
         jobs = _subtitle_backfill_jobs(app)
@@ -4245,6 +4585,16 @@ def _maybe_schedule_subtitle_window_backfill(
                     else None
                 ),
                 "job_key": job_key,
+                "backend_id": backend_id,
+                "pinned_backend_id": pinned_backend_id,
+                "pinned_version": pinned_version,
+                "backend_fingerprint": backend_fingerprint,
+                "local_path": local_path,
+                "fallback_used": fallback_used,
+                "rclone_client": rclone_client,
+                "rclone_target": rclone_target,
+                "preserve_legacy_key": preserve_legacy_key,
+                "backend_scope": backend_scope,
             },
             daemon=True,
             name=f"subtitle-window-backfill-{subtitle_stream_index}",
@@ -4556,6 +4906,16 @@ def extract_all_remote_subtitles_to_webvtt(
     rel_path: str,
     base_url: str,
     file_size: int | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    source_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
 ) -> dict[str, object]:
     video_config = getattr(app, "video_tools_config", None)
     ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
@@ -4564,11 +4924,29 @@ def extract_all_remote_subtitles_to_webvtt(
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffmpeg is not available.")
     if ffprobe_exe is None:
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
+    backend_scope = _video_backend_scope(
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        backend_fingerprint=backend_fingerprint,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        preserve_legacy_key=preserve_legacy_key,
+    )
     probe_payload = probe_remote_media(
         app,
         rel_path=rel_path,
         base_url=base_url,
         file_size=file_size,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        backend_fingerprint=backend_fingerprint,
+        local_path=local_path,
+        fallback_used=fallback_used,
+        rclone_client=rclone_client,
+        rclone_target=rclone_target,
+        preserve_legacy_key=preserve_legacy_key,
     )
     subtitle_streams = probe_payload.get("subtitle_streams") if isinstance(probe_payload, dict) else None
     subtitle_rows = subtitle_streams if isinstance(subtitle_streams, list) else []
@@ -4590,6 +4968,7 @@ def extract_all_remote_subtitles_to_webvtt(
             rel_path=rel_path,
             subtitle_stream_index=subtitle_stream_index,
             file_size=file_size,
+            backend_scope=backend_scope,
         )
         cached_body = _read_subtitle_cache(app, cache_key)
         if cached_body is not None:
@@ -4601,7 +4980,15 @@ def extract_all_remote_subtitles_to_webvtt(
         missing_rows.append(row)
 
     if missing_rows:
-        input_url = base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
+        local_stat_before = _local_stat_signature(local_path)
+        input_url = _subtitle_input_url(
+            base_url,
+            rel_path,
+            local_path=local_path,
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+        )
         batch_results = _run_ffmpeg_batch_webvtt(
             ffmpeg_exe,
             input_url,
@@ -4643,8 +5030,11 @@ def extract_all_remote_subtitles_to_webvtt(
                     file_size=file_size,
                     row=row,
                     body=body,
+                    backend_scope=backend_scope,
+                    write_cache=(local_path is None or _local_stat_signature(local_path) == local_stat_before),
                 )
         else:
+            can_cache = local_path is None or _local_stat_signature(local_path) == local_stat_before
             for row in missing_rows:
                 subtitle_stream_index = _stream_index_value(row.get("index"))
                 if subtitle_stream_index is None:
@@ -4659,6 +5049,8 @@ def extract_all_remote_subtitles_to_webvtt(
                     file_size=file_size,
                     row=row,
                     body=body,
+                    backend_scope=backend_scope,
+                    write_cache=can_cache,
                 )
 
     return {"status": "ok", "tracks": tracks}
@@ -4669,8 +5061,21 @@ def handle_video_get(app: Any, path: str, query: str) -> tuple[HTTPStatus, dict]
     params = parse_qs(query, keep_blank_values=True)
 
     if endpoint == "library":
-        rel_path = http_path_param(params, remote=app.remote)
-        return HTTPStatus.OK, video_library_payload(app, rel_path=rel_path)
+        raw_backend = params.get("backend", [""])[0].strip() if "backend" in params else ""
+        backend_id = raw_backend or None
+        active_only = params.get("active_only", [""])[0].strip().lower() in {"1", "true", "yes"}
+        path_remote = app.remote
+        registry = getattr(app, "backend_registry", None)
+        if registry is not None:
+            adapter = registry.get(backend_id) if backend_id is not None else registry.default_backend
+            path_remote = None if adapter.is_local else adapter.root
+        rel_path = http_path_param(params, remote=path_remote)
+        return HTTPStatus.OK, video_library_payload(
+            app,
+            rel_path=rel_path,
+            backend_id=backend_id,
+            active_only=active_only,
+        )
 
     if endpoint == "status":
         video_config = getattr(app, "video_tools_config", None)

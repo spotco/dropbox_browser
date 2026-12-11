@@ -2,7 +2,7 @@ const path = require("node:path");
 const { test, expect } = require("@playwright/test");
 
 const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0") * 100;
-process.env.PLAYWRIGHT_PORT = String(8016 + workerPortOffset);
+process.env.PLAYWRIGHT_PORT = String(8046 + workerPortOffset);
 process.env.DROPBOX_BROWSER_E2E_FIXTURE = path.join(__dirname, "fixtures", "basic-library.json");
 
 const { startIntegrationServer, stopIntegrationServer } = require("./support/integration_server");

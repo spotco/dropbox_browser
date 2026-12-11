@@ -1,3 +1,8 @@
+import {
+  activeBrowseBackendId,
+  createBoundedSkipState,
+} from '../media-library/backend-playback.js';
+
 export function initPlayback(ctx) {
 function exitExpandedLayoutWhenPlaybackIsUnavailable() {
   if (typeof ctx.activeQueueItem !== 'function' || ctx.activeQueueItem()) return;
@@ -37,11 +42,13 @@ function clearVideoSource() {
 
 var SUBTITLE_PREVIEW_MAX_CHARS = 120;
 
-async function syncPlaybackForActiveItem() {
+async function syncPlaybackForActiveItem(options) {
+  var opts = options || {};
   var active = ctx.activeQueueItem();
   ctx.clearCompatibilityRecoveryTimer();
   var syncToken = ++ctx.state.playbackSyncToken;
   if (!active) {
+    ctx.state.activeVideoPin = null;
     var localSessionId = String(ctx.state.compatibilitySessionId || '');
     ctx.state.playbackMode = 'none';
     ctx.state.pendingAutoplay = false;
@@ -58,6 +65,13 @@ async function syncPlaybackForActiveItem() {
   }
 
   var activePath = String(active.path || '');
+  var requestedBackend = activeBrowseBackendId();
+  ctx.state.activeVideoPin = {
+    path: activePath,
+    requestedBackend: requestedBackend,
+    pinnedBackend: '',
+    pinnedVersion: '',
+  };
   var previousSessionId = String(ctx.state.compatibilitySessionId || '');
   var previousSessionPath = String(ctx.state.compatibilitySessionPath || '');
   resetPlaybackSurface();
@@ -107,11 +121,40 @@ async function syncPlaybackForActiveItem() {
   ctx.renderSubtitleTrackSelector(active, probePayload);
   if (syncToken !== ctx.state.playbackSyncToken) return;
   if (!probePayload) {
+    var probeErr = ctx.state.lastProbeError;
+    if (
+      requestedBackend
+      && probeErr
+      && probeErr.path === activePath
+      && probeErr.kind === 'unavailable'
+      && Array.isArray(ctx.state.playlist)
+      && ctx.state.playlist.length > 1
+    ) {
+      var tracker = opts.skipState || createBoundedSkipState(ctx.state.playlist.length);
+      tracker.markTried(ctx.state.currentPlaylistIndex);
+      var nextIdx = (ctx.state.currentPlaylistIndex + 1) % ctx.state.playlist.length;
+      if (tracker.canTry(nextIdx) && ctx.playlistApi && typeof ctx.playlistApi.playPlaylistIndex === 'function') {
+        if (typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+          ctx.playlistApi.showPlaylistErrorToast(
+            '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + requestedBackend + ' or Local. Skipping.'
+          );
+        }
+        ctx.state.currentPlaylistIndex = nextIdx;
+        ctx.state.activeQueueIndex = nextIdx;
+        ctx.state.selectedQueueIndex = nextIdx;
+        if (typeof ctx.playlistApi.renderPlaylist === 'function') ctx.playlistApi.renderPlaylist();
+        void syncPlaybackForActiveItem({skipState: tracker});
+        return;
+      }
+    }
     ctx.state.pendingAutoplay = false;
     ctx.state.transportWantsPlay = false;
     ctx.state.playbackMode = 'compatibility-error';
-    ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), 'Could not inspect video tracks for compatibility playback.');
-    ctx.setStatus('Could not inspect video tracks.');
+    var unavailableMsg = requestedBackend && probeErr && probeErr.kind === 'unavailable'
+      ? 'No playable videos available on ' + requestedBackend + ' or Local.'
+      : 'Could not inspect video tracks for compatibility playback.';
+    ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), unavailableMsg);
+    ctx.setStatus(unavailableMsg);
     ctx.resetPlaybackProgress();
     return;
   }

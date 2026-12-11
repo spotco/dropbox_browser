@@ -80,17 +80,21 @@ export function initPhotoMap(options) {
     return {signal: undefined, abort: function () {}};
   }
 
-  function scheduleCacheWrite(folderPath, entries) {
+  function activeBackendId() {
+    return String((body && body.dataset && body.dataset.activeBackend) || '').trim();
+  }
+
+  function scheduleCacheWrite(folderPath, entries, backend) {
     var operation = cacheWriteTail.then(function () {
       diagnostics.increment('cacheWriteBatches');
       diagnostics.increment('cacheWriteEntries', entries.length);
-      return writePhotoMapCache(fetchImpl, folderPath, entries);
+      return writePhotoMapCache(fetchImpl, folderPath, entries, undefined, backend);
     });
     cacheWriteTail = operation.catch(function () {});
     return operation;
   }
 
-  function createCacheWriter(folderPath, generation) {
+  function createCacheWriter(folderPath, generation, backend) {
     var pending = [];
     var flushTimer = null;
     var writeChain = Promise.resolve();
@@ -108,7 +112,7 @@ export function initPhotoMap(options) {
       if (!pending.length) return;
       var batch = pending.splice(0, PHOTO_MAP_CACHE_BATCH_LIMIT);
       writeChain = writeChain.then(function () {
-        return scheduleCacheWrite(folderPath, batch);
+        return scheduleCacheWrite(folderPath, batch, backend);
       }).catch(function (error) {
         if (!firstError) firstError = error;
         diagnostics.increment('cacheWriteErrors');
@@ -618,7 +622,7 @@ export function initPhotoMap(options) {
             var readySnapshot = browseClient.getCurrentListing();
             if (readySnapshot && readySnapshot.path === expectedPath && !readySnapshot.loading &&
                 Array.isArray(readySnapshot.rows)) return readySnapshot;
-            return fetchImpl(buildPhotoMapListingEndpoint(expectedPath), {signal: signal})
+            return fetchImpl(buildPhotoMapListingEndpoint(expectedPath, false, activeBackendId()), {signal: signal})
               .then(function (response) {
                 if (!response.ok) throw new Error('Could not load Photo Map listing.');
                 return response.json();
@@ -634,7 +638,7 @@ export function initPhotoMap(options) {
         }
       }
     }
-    return fetchImpl(buildPhotoMapListingEndpoint(expectedPath), {signal: signal})
+    return fetchImpl(buildPhotoMapListingEndpoint(expectedPath, false, activeBackendId()), {signal: signal})
       .then(function (response) {
         if (!response.ok) throw new Error('Could not load the current folder listing.');
         return response.json();
@@ -663,7 +667,8 @@ export function initPhotoMap(options) {
 
   async function loadCandidates() {
     cancelGeneration();
-    var generation = {id: runId, controller: newAbortController()};
+    var capturedBackend = activeBackendId();
+    var generation = {id: runId, controller: newAbortController(), backend: capturedBackend};
     thumbnailGenerationId = generation.id;
     abortController = generation.controller;
     generation.signal = generation.controller.signal;
@@ -677,6 +682,9 @@ export function initPhotoMap(options) {
       var snapshot = await readCurrentListing(generation.signal);
       if (!generationIsCurrent(generation)) return [];
       paintCandidates(snapshot);
+      if (capturedBackend) {
+        candidates.forEach(function (item) { item.photoMapBackend = capturedBackend; });
+      }
 
       var cachedEntries = [];
       try {
@@ -686,7 +694,7 @@ export function initPhotoMap(options) {
         await cacheWriteTail;
         if (!generationIsCurrent(generation)) return [];
         diagnostics.increment('cacheReads');
-        cachedEntries = await readPhotoMapCache(fetchImpl, snapshot.path, generation.signal);
+        cachedEntries = await readPhotoMapCache(fetchImpl, snapshot.path, generation.signal, capturedBackend);
         if (!generationIsCurrent(generation)) return [];
         diagnostics.increment('cacheEntries', cachedEntries.length);
       } catch (cacheError) {
@@ -705,13 +713,13 @@ export function initPhotoMap(options) {
       merged.cached.forEach(function (entry) { metadataResults.set(entry.item.path, entry.result); });
       renderMapResults(merged.cached.length > 0 ? 'cached' : 'progressive');
 
-      var cacheWriter = createCacheWriter(snapshot.path, generation);
+      var cacheWriter = createCacheWriter(snapshot.path, generation, capturedBackend);
       activeCacheWriter = cacheWriter;
       diagnostics.increment('metadataQueued', merged.pending.length);
       var queueReport = await runPhotoMapMetadataQueue(
         merged.pending,
         function (item, signal) {
-          return readPhotoMapItemMetadata(item, {fetchImpl: fetchImpl, signal: signal});
+          return readPhotoMapItemMetadata(item, {fetchImpl: fetchImpl, signal: signal, backend: capturedBackend});
         },
         {
           concurrency: PHOTO_MAP_METADATA_CONCURRENCY,
@@ -1053,6 +1061,9 @@ export function initPhotoMap(options) {
     else deactivate();
   });
   win.addEventListener('browse-folder-changed', function () {
+    if (active) loadCandidates();
+  });
+  win.addEventListener('browse-backend-changed', function () {
     if (active) loadCandidates();
   });
 

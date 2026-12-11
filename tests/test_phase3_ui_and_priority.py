@@ -239,7 +239,7 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     self.assertEqual(st_400, HTTPStatus.BAD_REQUEST)
 
                     # Listing on gdrive preserves backend in folder_href/breadcrumbs/refresh_href
-                    # and suppresses legacy thumbnail_href on non-default backend.
+                    # and provides backend-scoped thumbnail_href on readable non-default rows (Phase 5A).
                     st_l, _, list_bytes = _http_request(
                         f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=&path_schema=2"
                     )
@@ -249,7 +249,8 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     self.assertIn("backend=gdrive", payload["breadcrumbs"][0]["href"])
                     rows_by_name = {row["display_name"]: row for row in payload["rows"]}
                     self.assertIn("backend=gdrive", rows_by_name["Sub"]["folder_href"])
-                    self.assertIsNone(rows_by_name["gdrive-pic.jpg"]["thumbnail_href"])
+                    self.assertIsNotNone(rows_by_name["gdrive-pic.jpg"]["thumbnail_href"])
+                    self.assertIn("backend=gdrive", rows_by_name["gdrive-pic.jpg"]["thumbnail_href"])
                     self.assertTrue(rows_by_name["gdrive-pic.jpg"]["readable_in_active_view"])
                     self.assertEqual(rows_by_name["gdrive-pic.jpg"]["read_source"], "gdrive")
                     # Wait for background dropbox comparison so inactive-cloud-only row appears.

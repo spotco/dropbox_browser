@@ -199,6 +199,7 @@ function waveformFetchRequests(requests) {
   return requests.filter((request) => {
     const headers = request.headers();
     return request.resourceType() === "fetch" &&
+      request.method() === "GET" &&
       new URL(request.url()).pathname === "/file" &&
       !headers.range;
   });

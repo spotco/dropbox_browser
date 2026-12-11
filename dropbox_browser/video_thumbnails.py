@@ -43,6 +43,8 @@ class VideoThumbnailDescriptor:
     thumbnailer_version: str
     cache_key: str
     cache_path: Path
+    backend_id: str | None = None
+    backend_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +222,38 @@ class VideoThumbnailService:
             return None
         return self._descriptor("remote", rel_path, None, stat.get("Size"), _modified_time(stat.get("ModTime")))
 
+    def descriptor_for_resolved_source(
+        self,
+        resolved: Any,
+        *,
+        preserve_legacy_key: bool = False,
+    ) -> VideoThumbnailDescriptor | None:
+        normalized = clean_rel_path(resolved.canonical_path)
+        if not is_video_thumbnailable(normalized):
+            workertrace.append(
+                "video_thumbnail_unsupported_format",
+                rel_path=normalized,
+                source="local" if resolved.is_local else "remote",
+                backend_id=resolved.resolved_backend_id,
+            )
+            return None
+        source = "local" if resolved.is_local else "remote"
+        local_path = resolved.physical_path if resolved.is_local and isinstance(resolved.physical_path, Path) else None
+        backend_scope = (
+            None
+            if preserve_legacy_key
+            else f"{resolved.resolved_backend_id}:{resolved.backend_fingerprint}:{resolved.source_version}"
+        )
+        return self._descriptor(
+            source,
+            normalized,
+            local_path,
+            resolved.size,
+            resolved.modified_time,
+            backend_id=resolved.resolved_backend_id,
+            backend_scope=backend_scope,
+        )
+
     def _descriptor(
         self,
         source: str,
@@ -227,6 +261,9 @@ class VideoThumbnailService:
         local_path: Path | None,
         size_bytes: int | None,
         modified_time: float | None,
+        *,
+        backend_id: str | None = None,
+        backend_scope: str | None = None,
     ) -> VideoThumbnailDescriptor:
         size = max(16, int(self.video_tools_config.video_thumbnail_size or 256))
         key = build_video_thumbnail_cache_key(
@@ -235,6 +272,7 @@ class VideoThumbnailService:
             size_bytes=size_bytes,
             modified_time=modified_time,
             thumbnail_size=size,
+            backend_scope=backend_scope,
         )
         return VideoThumbnailDescriptor(
             source=source,
@@ -247,11 +285,23 @@ class VideoThumbnailService:
             thumbnailer_version=VIDEO_THUMBNAILER_VERSION,
             cache_key=key,
             cache_path=self.cache_dir / "video" / key[:2] / key[2:4] / f"{key}.jpg",
+            backend_id=backend_id,
+            backend_scope=backend_scope,
         )
 
     def _generate(self, descriptor: VideoThumbnailDescriptor, *, remote_input_url: str | None) -> VideoThumbnailResult:
+        local_stat_before: tuple[int, int] | None = None
+        extra_input_args: list[str] = []
         if descriptor.source == "local":
-            input_path = str(descriptor.local_path) if descriptor.local_path else ""
+            if not descriptor.local_path or not descriptor.local_path.is_file():
+                return VideoThumbnailResult("failed", descriptor, None, False, "Local video thumbnail input is unavailable.")
+            try:
+                st_before = descriptor.local_path.stat()
+                local_stat_before = (int(st_before.st_size), int(st_before.st_mtime_ns))
+            except OSError:
+                return VideoThumbnailResult("failed", descriptor, None, False, "Local video thumbnail input is unavailable.")
+            input_path = f"file:{descriptor.local_path}"
+            extra_input_args = ["-protocol_whitelist", "file"]
         else:
             input_path = str(remote_input_url or "")
         if not input_path:
@@ -267,6 +317,7 @@ class VideoThumbnailService:
                 return [
                     str(self.video_tools_config.ffmpeg_exe),
                     "-hide_banner", "-loglevel", "error", "-y",
+                    *extra_input_args,
                     *seek_args,
                     "-i", input_path,
                     "-map", "0:v:0",
@@ -317,6 +368,13 @@ class VideoThumbnailService:
                 error = proc.stderr.decode("utf-8", "replace").strip() or "FFmpeg did not produce a video thumbnail."
                 self._trace("video_thumbnail_generation_failure", descriptor, error_message=error)
                 return VideoThumbnailResult("failed", descriptor, None, False, error)
+            if local_stat_before is not None and descriptor.local_path is not None:
+                try:
+                    st_after = descriptor.local_path.stat()
+                    if (int(st_after.st_size), int(st_after.st_mtime_ns)) != local_stat_before:
+                        return VideoThumbnailResult("failed", descriptor, None, False, "Local video source changed during thumbnail generation.")
+                except OSError:
+                    return VideoThumbnailResult("failed", descriptor, None, False, "Local video source became unavailable during thumbnail generation.")
             descriptor.cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_temp: Path | None = None
             try:

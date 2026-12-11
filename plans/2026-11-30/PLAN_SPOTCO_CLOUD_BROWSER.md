@@ -395,16 +395,16 @@ M0a.3 (`search_service.py`). Original metrics are archived in
 
 ### Phase 5 — Feature parity and shared playlists
 
-- [ ] Audit every file search, media library, thumbnail, preview, metadata,
+- [x] Audit every file search, media library, thumbnail, preview, metadata,
   waveform, Photo Map and video endpoint/client for explicit backend context.
-- [ ] Load active hierarchy with local fallback, never implicit inactive-cloud
+- [x] Load active hierarchy with local fallback, never implicit inactive-cloud
   media; canonical dedupe, report missing/unknown correctly.
-- [ ] Make local a fully functional selectable source for video/HLS, audio,
+- [x] Make local a fully functional selectable source for video/HLS, audio,
   thumbnails, search and Photo Map, not just a comparison root.
-- [ ] Pin current playback source and associated requests; switching backend
+- [x] Pin current playback source and associated requests; switching backend
   preserves current track/video, next item uses new backend; skip missing
   items with bounded traversal. Preserve Media Session and existing lifecycle.
-- [ ] Verify direct HTTP range seek, HLS/FFmpeg input, alternate audio,
+- [x] Verify direct HTTP range seek, HLS/FFmpeg input, alternate audio,
   subtitle extraction/windowing/burn-in, backpressure and cleanup.
 - [ ] Version/migrate shared playlist canonical paths and legacy JSON/M3U,
   saved/active stores and Recent; retain per-player independent storage.

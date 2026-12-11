@@ -9,17 +9,30 @@ function identityValue(value) {
 export function waveformIdentityForSong(song) {
   var remotePath;
   var modified;
+  var backendScope;
   if (!song || typeof song !== 'object') return null;
   remotePath = String(song.remote_path || song.stream_path || song.rel_path || '').trim();
   if (!remotePath) return null;
   modified = song.mtime;
   if (modified === undefined) modified = song.mod_time;
   if (modified === undefined) modified = song.modified_time;
-  return {
+  backendScope = String(
+    song.pinned_backend_id
+    || song.resolved_backend_id
+    || song.backend_id
+    || ''
+  ).trim();
+  var versionScope = String(song.pinned_version || song.source_version || '').trim();
+  var identity = {
     path: remotePath,
     size: identityValue(song.size),
     modified: identityValue(modified),
   };
+  if (backendScope || versionScope) {
+    identity.backend = backendScope;
+    identity.version = versionScope;
+  }
+  return identity;
 }
 
 export function waveformCacheKey(songOrIdentity) {
@@ -27,16 +40,23 @@ export function waveformCacheKey(songOrIdentity) {
     ? songOrIdentity
     : waveformIdentityForSong(songOrIdentity);
   if (!identity || !identity.path) return null;
-  return 'music-waveform-v' + CACHE_KEY_VERSION + ':' + JSON.stringify([
+  var tuple = [
     identity.path,
     identityValue(identity.size),
     identityValue(identity.modified),
-  ]);
+  ];
+  if (identity.backend || identity.version) {
+    tuple.push(identityValue(identity.backend));
+    tuple.push(identityValue(identity.version));
+  }
+  return 'music-waveform-v' + CACHE_KEY_VERSION + ':' + JSON.stringify(tuple);
 }
 
 export function sameWaveformIdentity(left, right) {
   if (!left || !right) return left === right;
   return left.path === right.path &&
     identityValue(left.size) === identityValue(right.size) &&
-    identityValue(left.modified) === identityValue(right.modified);
+    identityValue(left.modified) === identityValue(right.modified) &&
+    identityValue(left.backend) === identityValue(right.backend) &&
+    identityValue(left.version) === identityValue(right.version);
 }

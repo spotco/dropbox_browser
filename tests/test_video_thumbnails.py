@@ -93,7 +93,7 @@ class VideoThumbnailServiceTests(IsolatedPathsTestCase):
         self.assertIn("-ss", calls[0])
         self.assertIn("-pix_fmt", calls[0])
         self.assertIn("yuvj420p", calls[0])
-        self.assertIn(str(local_root / "Camera Uploads" / "clip.mov"), calls[0])
+        self.assertIn("file:" + str(local_root / "Camera Uploads" / "clip.mov"), calls[0])
         self.assertEqual(result.path.read_bytes(), b"jpeg-thumb")
 
     def test_short_video_retries_near_end_when_one_second_seek_has_no_frame(self) -> None:

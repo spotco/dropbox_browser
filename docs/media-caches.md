@@ -12,12 +12,9 @@ for these image extensions:
 `.apng`, `.avif`, `.bmp`, `.gif`, `.ico`, `.jpeg`, `.jpg`, `.png`, `.svg`, and
 `.webp`.
 
-`GET /thumbnail?path=&source=remote|local` resolves a source, validates the
-configured local root when needed, and returns a cached PNG. A `Has Diffs` row
-with both sides uses the local source; remote-only and local-only rows use the
-side that exists. Cache identity includes source, normalized path, size,
-modification time, output size, output format, and thumbnailer version, so a
-changed source produces a new file.
+`GET /thumbnail?path=&source=remote|local` (and `GET/HEAD /thumbnail?backend=<id>&path=&path_schema=2`) resolves a source through the shared read resolver, validates backend readability and any `pinned_backend`/`pinned_version` constraints, and returns a cached PNG. Multi-backend requests scope cache keys by `(resolved_backend_id, backend_fingerprint, source_version)` so identical paths or same-size edits across backends never collide (no Phase 6 cross-backend artifact reuse). Legacy default-Dropbox and `source=local` requests preserve legacy cache keys.
+
+`GET/HEAD /video/endpoints/thumbnail?backend=<id>&path=&path_schema=2` resolves identically: local-resolved sources invoke FFmpeg directly with `file:<path>` and `-protocol_whitelist file` (stat-bracketed before cache writes), while cloud-resolved sources read through loopback `/file` pinned to `(backend, pinned_backend, pinned_version, strict=1)`.
 
 The cache is under `ThumbnailCache/<hash-prefix>/<hash-prefix>/`. Generation
 uses a temporary input/output file under `Temp/`, writes atomically, coalesces

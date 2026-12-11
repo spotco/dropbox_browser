@@ -340,21 +340,25 @@ function parseContentRange(value) {
   return {start: Number(match[1]), end: Number(match[2]), size: match[3] === '*' ? null : Number(match[3])};
 }
 
-export function buildPhotoMapFileUrl(sourcePath) {
+export function buildPhotoMapFileUrl(sourcePath, backend) {
   var params = new URLSearchParams();
   params.set('path', String(sourcePath || ''));
-  params.set('source', 'remote');
+  if (backend) params.set('backend', String(backend));
+  else params.set('source', 'remote');
   params.set('path_schema', '2');
   return '/file?' + params.toString();
 }
 
-export async function readPhotoMapRange(fetchImpl, sourcePath, range, signal) {
+export async function readPhotoMapRange(fetchImpl, sourcePath, range, signal, backend) {
   var start = Number.isInteger(range && range.start) ? range.start : 0;
   var count = Number.isInteger(range && range.count) ? range.count : 0;
   if (count <= 0 || start < 0) throw new Error('Invalid Photo Map byte range.');
   var end = start + count - 1;
   var rangeHeader = range && range.suffix ? 'bytes=-' + String(count) : 'bytes=' + String(start) + '-' + String(end);
-  var response = await fetchImpl(buildPhotoMapFileUrl(sourcePath), {
+  var url = (typeof sourcePath === 'string' && sourcePath.indexOf('/file?') === 0)
+    ? sourcePath
+    : buildPhotoMapFileUrl(sourcePath, backend);
+  var response = await fetchImpl(url, {
     headers: {Range: rangeHeader},
     signal: signal,
   });
@@ -401,12 +405,14 @@ export async function readPhotoMapItemMetadata(item, options) {
   }
   try {
     var parsed;
+    var itemBackend = String(config.backend || (item && item.photoMapBackend) || '').trim();
     if (recognition.parser === 'jpeg-exif-gps') {
       var jpegRange = await readPhotoMapRange(
         config.fetchImpl,
         base.sourcePath,
         {start: 0, count: PHOTO_MAP_JPEG_HEAD_RANGE_BYTES},
         config.signal,
+        itemBackend,
       );
       parsed = parseJpegExifGps(jpegRange.bytes);
     } else if (recognition.parser === 'quicktime-location') {
@@ -414,11 +420,11 @@ export async function readPhotoMapItemMetadata(item, options) {
         readPhotoMapRange(config.fetchImpl, base.sourcePath, {
           start: 0,
           count: PHOTO_MAP_QUICKTIME_HEAD_RANGE_BYTES,
-        }, config.signal),
+        }, config.signal, itemBackend),
         readPhotoMapRange(config.fetchImpl, base.sourcePath, {
           count: PHOTO_MAP_QUICKTIME_TAIL_RANGE_BYTES,
           suffix: true,
-        }, config.signal),
+        }, config.signal, itemBackend),
       ]);
       parsed = parseQuickTimeLocation({ranges: ranges});
     } else {

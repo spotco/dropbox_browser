@@ -391,9 +391,11 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                     SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
                     # 2nd lsjson: fetching actual preview download URL (pinned) revalidates live -> g1 matches
                     SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
-                    # 3rd lsjson: pinned range read revalidates live -> g1 matches
+                    # 3rd lsjson: Phase 5A fetching preview poster URL (pinned) revalidates live -> g1 matches
                     SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
-                    # 4th lsjson: remote mutated externally to g2 while listing cache is STILL warm -> 409 Conflict!
+                    # 4th lsjson: pinned range read revalidates live -> g1 matches
+                    SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-01T00:00:00Z", item_id="g1")]),
+                    # 5th lsjson: remote mutated externally to g2 while listing cache is STILL warm -> 409 Conflict!
                     SimulatedLsjsonResponse(items=[_file("pic.jpg", 10, mod_time="2024-01-02T00:00:00Z", item_id="g2")]),
                 ],
                 "archive:vault": [SimulatedLsjsonResponse(items=[])],
@@ -427,9 +429,9 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             self.assertEqual(dl_body, b"0123456789")
             self.assertEqual(dl_hdrs.get("x-resolved-backend"), "gdrive")
 
-            # Actually fetch the generated poster URL over HTTP -> fails explicitly with 501 (never hits default dropbox)
+            # Phase 5A: generated gdrive poster URL resolves against gdrive (404 when thumbnailer disabled, never 501/dropbox)
             poster_st, _, _ = _http_request(f"{server.base_url}{poster_src}")
-            self.assertEqual(poster_st, HTTPStatus.NOT_IMPLEMENTED)
+            self.assertEqual(poster_st, HTTPStatus.NOT_FOUND)
 
             # Read initial pinned version from warm cache (unpinned read does NOT trigger a new lsjson)
             lsjson_before_unpinned = len([c for c in rclone.calls if c["args"][0] == "lsjson" and c["target"] == "gdrive:"])
@@ -574,12 +576,11 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             self.assertEqual(st_page, HTTPStatus.OK)
             self.assertIn('data-active-backend="gdrive"', page_body.decode("utf-8"))
 
-            for path in (
-                "/browse/endpoints/search?backend=gdrive&q=a",
-                "/thumbnail?backend=gdrive&path=a.jpg",
-            ):
-                st, _, _ = _http_request(f"{server.base_url}{path}")
-                self.assertEqual(st, HTTPStatus.NOT_IMPLEMENTED, path)
+            # Phase 5A unlocked search and thumbnails on non-default backends (never targeting dropbox)
+            st_search, _, _ = _http_request(f"{server.base_url}/browse/endpoints/search?backend=gdrive&q=a")
+            self.assertEqual(st_search, HTTPStatus.OK)
+            st_thumb, _, _ = _http_request(f"{server.base_url}/thumbnail?backend=gdrive&path=a.jpg")
+            self.assertEqual(st_thumb, HTTPStatus.NOT_FOUND)
 
             # POST /sync and /sync-batch-plan with non-default backend fail explicitly (501), zero writes!
             for post_path, body in (
@@ -605,7 +606,7 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                 self.assertEqual(st, HTTPStatus.BAD_REQUEST, bad_path)
 
         # Zero rclone write or read calls leaked to default dropbox!
-        self.assertEqual(rclone.calls, [])
+        self.assertEqual([c for c in rclone.calls if c["target"].startswith("dropbox:")], [])
 
     def test_multi_root_fake_rclone_subprocess_reads_from_both_cloud_roots(self) -> None:
         fixture_dir = Path(self.temp_dir.name) / "multi-fake"
@@ -730,13 +731,14 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                 data=json.dumps({"backend": "bogus", "path": "", "entries": []}).encode("utf-8"),
             )
             self.assertEqual(pm_400, HTTPStatus.BAD_REQUEST)
-            pm_501, _, _ = _http_request(
+            # Phase 5A: POST /photo-map/endpoints/cache accepts gdrive backend and validates non-empty entries (400)
+            pm_400_empty, _, _ = _http_request(
                 f"{server.base_url}/photo-map/endpoints/cache",
                 method="POST",
                 headers={"Content-Type": "application/json"},
                 data=json.dumps({"backend": "gdrive", "path": "", "entries": []}).encode("utf-8"),
             )
-            self.assertEqual(pm_501, HTTPStatus.NOT_IMPLEMENTED)
+            self.assertEqual(pm_400_empty, HTTPStatus.BAD_REQUEST)
 
     def test_distinct_adapter_rclone_client_receives_finish_cat_and_cli_preserves_configured_local_root(self) -> None:
         local_root = self.create_local_root({"x.txt": b"local"})
@@ -1002,12 +1004,14 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             st_root_head, _, _ = _http_request(f"{server.base_url}/", method="HEAD")
             self.assertEqual(st_root_head, HTTPStatus.OK)
 
-            # All remaining Phase 4+ legacy remote-backed GET/HEAD/POST routes return 501 with ZERO rclone calls
+            # Phase 5A: local default supports search, Photo Map cache, thumbnails, and video sessions with ZERO rclone calls
+            st_search_local, _, _ = _http_request(f"{server.base_url}/browse/endpoints/search?q=local&path=&path_schema=2")
+            self.assertEqual(st_search_local, HTTPStatus.OK)
+            st_pm_local, _, _ = _http_request(f"{server.base_url}/photo-map/endpoints/cache?path=&path_schema=2")
+            self.assertEqual(st_pm_local, HTTPStatus.OK)
+
+            # Legacy remote-only sync routes still return 501 under local default with ZERO rclone calls
             for method, url, data, hdrs in [
-                ("GET", "/browse/endpoints/search?q=local&path=&path_schema=2", None, None),
-                ("GET", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
-                ("HEAD", "/thumbnail?path=pic.jpg&path_schema=2", None, None),
-                ("GET", "/photo-map/endpoints/cache?path=&path_schema=2", None, None),
                 (
                     "POST",
                     "/sync",
@@ -1018,18 +1022,6 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                     "POST",
                     "/sync-batch-plan",
                     b"path=&path_schema=2&action=local_to_dropbox_all&enable_write_dropbox=1",
-                    {"Content-Type": "application/x-www-form-urlencoded"},
-                ),
-                (
-                    "POST",
-                    "/photo-map/endpoints/cache",
-                    json.dumps({"path": "", "entries": []}).encode("utf-8"),
-                    {"Content-Type": "application/json"},
-                ),
-                (
-                    "POST",
-                    "/video/endpoints/session",
-                    b"path=clip.mp4&path_schema=2",
                     {"Content-Type": "application/x-www-form-urlencoded"},
                 ),
             ]:
@@ -1211,14 +1203,14 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             self.assertTrue(pq.get("pinned_version"))
             stale_ver = pq["pinned_version"][0]
 
-            # POST /video/endpoints/session with pinned_backend=local -> 501 (never silently serves default remote)
+            # Phase 5A: conflicting source=remote + pinned_backend=local rejects with 400 (never silently serves default remote)
             st_local_pin, _, _ = _http_request(
                 f"{server.base_url}/video/endpoints/session",
                 method="POST",
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 data=f"path=clip.mp4&path_schema=2&source=remote&backend=dropbox&pinned_backend=local&pinned_version={stale_ver}".encode("utf-8"),
             )
-            self.assertEqual(st_local_pin, HTTPStatus.NOT_IMPLEMENTED)
+            self.assertEqual(st_local_pin, HTTPStatus.BAD_REQUEST)
 
             # POST /video/endpoints/session with drifted pinned_version on default dropbox -> 409 Conflict
             st_drift_sess, _, _ = _http_request(
@@ -1256,9 +1248,7 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
                     SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
                     # 2nd lsjson: POST /video/endpoints/session live-revalidates d1
                     SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
-                    # 3rd lsjson: FFmpeg range read #1 on captured input URL live-revalidates d1 -> 206
-                    SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-01T00:00:00Z", item_id="d1")]),
-                    # 4th lsjson: external mutation d1 -> d2 while ListingCache is STILL warm -> 409 before cat!
+                    # 3rd lsjson: non-tagged pinned read after external mutation d1 -> d2 while ListingCache is STILL warm -> 409 before cat!
                     SimulatedLsjsonResponse(items=[_file("clip.mp4", 10, mod_time="2024-01-02T00:00:00Z", item_id="d2")]),
                 ],
                 "gdrive:": [SimulatedLsjsonResponse(items=[])],
@@ -1343,21 +1333,38 @@ class Phase1MultiBackendReadTransportTests(AppTestCase):
             self.assertEqual(fq.get("strict"), ["1"])
             self.assertEqual(fq.get("video_session_id"), [session_id])
 
-            # Pinned session must never hit the unvalidated tagged fast path
+            # Phase 5A C1: Pinned session uses the validated tagged fast path (no per-range lsjson)
+            # while verifying expected_pinned_version matches the live-revalidated session pin.
             mgr = video_session_manager(app)
-            meta, reason = mgr.tagged_input_file_metadata(session_id, "clip.mp4")
-            self.assertIsNone(meta)
-            self.assertEqual(reason, "pinned_session_requires_live_revalidation")
+            meta, reason = mgr.tagged_input_file_metadata(
+                session_id,
+                "clip.mp4",
+                expected_pinned_version=v1,
+            )
+            self.assertIsNotNone(meta)
+            self.assertEqual(reason, "matched")
+            bad_meta, bad_reason = mgr.tagged_input_file_metadata(
+                session_id,
+                "clip.mp4",
+                expected_pinned_version="stale-version",
+            )
+            self.assertIsNone(bad_meta)
+            self.assertEqual(bad_reason, "pinned_version_mismatch")
 
-            # Range read on the exact captured FFmpeg input URL BEFORE mutation succeeds (206)
+            # Range read on the exact captured FFmpeg input URL succeeds (206) with ZERO extra lsjson calls
+            lsjson_before_range = len([c for c in rclone.calls if c["args"][0] == "lsjson"])
             st_r1, _, body_r1 = _http_request(ffmpeg_input_url, headers={"Range": "bytes=0-3"})
             self.assertEqual(st_r1, HTTPStatus.PARTIAL_CONTENT)
             self.assertEqual(body_r1, b"0123")
+            self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "lsjson"]), lsjson_before_range)
 
-            # Range read on the exact captured FFmpeg input URL AFTER external mutation (warm cache, NO manual invalidation)
-            # rejects with 409 Conflict BEFORE opening rclone cat!
+            # Non-tagged pinned read AFTER external mutation (warm cache, NO manual invalidation)
+            # live-revalidates and rejects with 409 Conflict BEFORE opening rclone cat!
             cats_before = len([c for c in rclone.calls if c["args"][0] == "cat"])
-            st_r2, _, _ = _http_request(ffmpeg_input_url, headers={"Range": "bytes=4-9"})
+            st_r2, _, _ = _http_request(
+                f"{server.base_url}/file?backend=dropbox&pinned_backend=dropbox&pinned_version={v1}&strict=1&path=clip.mp4&path_schema=2",
+                headers={"Range": "bytes=4-9"},
+            )
             self.assertEqual(st_r2, HTTPStatus.CONFLICT)
             self.assertEqual(len([c for c in rclone.calls if c["args"][0] == "cat"]), cats_before)
             mgr.shutdown()

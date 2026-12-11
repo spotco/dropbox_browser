@@ -3,8 +3,9 @@ import {
   PHOTO_MAP_QUICKTIME_PARSER_VERSION,
 } from './config.js';
 
-export function buildPhotoMapCacheEndpoint(folderPath) {
+export function buildPhotoMapCacheEndpoint(folderPath, backend) {
   var params = new URLSearchParams();
+  if (backend) params.set('backend', String(backend));
   params.set('path', String(folderPath || ''));
   params.set('path_schema', '2');
   return '/photo-map/endpoints/cache?' + params.toString();
@@ -17,22 +18,24 @@ async function readJsonResponse(response, fallbackMessage) {
   return payload;
 }
 
-export async function readPhotoMapCache(fetchImpl, folderPath, signal) {
-  var response = await fetchImpl(buildPhotoMapCacheEndpoint(folderPath), {signal: signal});
+export async function readPhotoMapCache(fetchImpl, folderPath, signal, backend) {
+  var response = await fetchImpl(buildPhotoMapCacheEndpoint(folderPath, backend), {signal: signal});
   var payload = await readJsonResponse(response, 'Could not read Photo Map cache.');
   if (!Array.isArray(payload.entries)) throw new Error('Photo Map cache response is invalid.');
   return payload.entries.slice();
 }
 
-export async function writePhotoMapCache(fetchImpl, folderPath, entries, signal) {
+export async function writePhotoMapCache(fetchImpl, folderPath, entries, signal, backend) {
   if (!Array.isArray(entries) || entries.length === 0) return {status: 'ok', written: 0};
   if (entries.length > PHOTO_MAP_CACHE_BATCH_LIMIT) {
     throw new Error('Photo Map cache batch is too large.');
   }
+  var bodyPayload = {path: String(folderPath || ''), path_schema: 2, entries: entries};
+  if (backend) bodyPayload.backend = String(backend);
   var response = await fetchImpl('/photo-map/endpoints/cache', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({path: String(folderPath || ''), path_schema: 2, entries: entries}),
+    body: JSON.stringify(bodyPayload),
     signal: signal,
   });
   return readJsonResponse(response, 'Could not write Photo Map cache.');

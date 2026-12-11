@@ -1,10 +1,11 @@
 import {PHOTO_MAP_THUMBNAIL_CONCURRENCY} from './config.js';
 import {runPhotoMapMetadataQueue} from './queue.js';
 
-export function buildPhotoMapThumbnailUrl(sourcePath, mediaKind) {
+export function buildPhotoMapThumbnailUrl(sourcePath, mediaKind, backend) {
   var params = new URLSearchParams();
   params.set('path', String(sourcePath || ''));
-  params.set('source', 'remote');
+  if (backend) params.set('backend', String(backend));
+  else params.set('source', 'remote');
   params.set('path_schema', '2');
   if (String(mediaKind || 'photo') === 'video') {
     return '/video/endpoints/thumbnail?' + params.toString();
@@ -40,16 +41,16 @@ export function selectPhotoMapThumbnailItems(items, options) {
     if (mediaKind !== 'photo' && mediaKind !== 'video') return;
     seen.add(path);
     results.push(Object.assign({}, item, {
-      photoMapThumbnailUrl: buildPhotoMapThumbnailUrl(path, mediaKind),
+      photoMapThumbnailUrl: buildPhotoMapThumbnailUrl(path, mediaKind, item && item.photoMapBackend),
       photoMapThumbnailKind: mediaKind,
     }));
   });
   return results;
 }
 
-export function loadPhotoMapThumbnail(imageFactory, sourcePath, signal, mediaKind) {
+export function loadPhotoMapThumbnail(imageFactory, sourcePath, signal, mediaKind, backend) {
   var image = imageFactory();
-  var url = buildPhotoMapThumbnailUrl(sourcePath, mediaKind);
+  var url = buildPhotoMapThumbnailUrl(sourcePath, mediaKind, backend);
   return new Promise(function (resolve, reject) {
     var settled = false;
     function finish(callback, value) {
@@ -298,7 +299,7 @@ export function createPhotoMapThumbnailScheduler(options) {
       var candidate = {
         path: path,
         item: Object.assign({}, item, {
-          photoMapThumbnailUrl: buildPhotoMapThumbnailUrl(path, item.mediaKind || item.photoMapMediaKind),
+          photoMapThumbnailUrl: buildPhotoMapThumbnailUrl(path, item.mediaKind || item.photoMapMediaKind, item && item.photoMapBackend),
           photoMapThumbnailKind: item.mediaKind || item.photoMapMediaKind || 'photo',
         }),
         priority: priorityFor(item, selectedPath, index),

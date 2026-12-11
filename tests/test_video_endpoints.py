@@ -618,7 +618,7 @@ class VideoEndpointTests(AppTestCase):
             ],
         )
 
-    def test_probe_endpoint_rejects_local_source(self) -> None:
+    def test_probe_endpoint_supports_local_source_and_reports_missing_ffprobe(self) -> None:
         rclone = self._remote_media_rclone()
         local_root = self.create_local_root({"movie.mp4": b"0123456789"})
         app = self._build_app(rclone, local_root=local_root)
@@ -627,7 +627,8 @@ class VideoEndpointTests(AppTestCase):
             with self.assertRaises(HTTPError) as ctx:
                 urlopen(server.base_url + "/video/endpoints/probe?path=movie.mp4&source=local", timeout=5)
 
-        self.assertEqual(ctx.exception.code, 400)
+        # Phase 5A: local video probe is supported; without ffprobe installed it returns 503.
+        self.assertEqual(ctx.exception.code, 503)
         ctx.exception.close()
 
     def test_probe_endpoint_requires_ffprobe(self) -> None:
