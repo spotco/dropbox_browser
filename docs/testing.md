@@ -429,3 +429,15 @@ verify the root URL returns HTTP 200:
 ```powershell
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/ -TimeoutSec 30
 ```
+
+## Multi-cloud test topology (Phases 3–7)
+
+Local + Dropbox + Google Drive simultaneously configured is the normal integration/E2E topology (using simulated `fake_rclone` remotes and disposable temp roots, never production data):
+
+- `tests/test_phase3_ui_and_priority.py` — multi-backend browse shell, tier-1/tier-2 preemption, GDrive web folder links, and inactive-cloud cached lookup.
+- `tests/test_phase4_generalized_sync.py` — all 6 sync directions (`Local`/`Dropbox`/`GDrive`), write gates, `confirm_token` revalidation, batch ancestor caching, and no-delete guarantees.
+- `tests/test_phase5a_media_search_parity.py` — backend-aware search, media libraries, thumbnails, Photo Map, pinned playback, and real-media HLS/range streaming.
+- `tests/test_phase5b_playlists.py` & `tests/e2e/music-phase5b-shared-playlists.integration.spec.js` — portable v2 playlists, Recent v2 backend attribution, independent `PlaylistSyncBackend`, validated Local pull fallback, explicit local-only offline save, and same-size reorder-only `force_overwrite=1` Push.
+- `tests/test_phase6_artifact_caches.py` — strong typed content identity, unlike-hash isolation, copy provenance, invalidation, `X-Content-Identity`, and cross-backend thumbnail/video/Photo Map/waveform caches.
+- `tests/test_phase7_engineering_readiness.py` — fourth fictional backend (`s3archive`) extensibility, access control, traversal rejection, and no upload/server-delete enforcement.
+- See [Phase 7 Human Testing Guide](phase7-human-testing.md) for live real-provider human test steps.

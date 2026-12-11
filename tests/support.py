@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from dropbox_browser.errors import BrowserError
 from dropbox_browser.handlers import RequestHandler
+import dropbox_browser.artifact_identity as artifact_identity_module
 import dropbox_browser.config as config_module
 import dropbox_browser.foldercache as foldercache_module
 import dropbox_browser.listingcache as listingcache_module
@@ -351,12 +352,14 @@ class IsolatedPathsTestCase(unittest.TestCase):
         self.folder_cache_dir = self.root / "Cache" / "FolderInfo"
         self.listing_cache_dir = self.root / "Cache" / "ListingCache"
         self.photo_map_cache_dir = self.root / "Cache" / "PhotoMap"
+        self.artifact_identity_cache_dir = self.root / "Cache"
         self.temp_dir = self.root / "Temp"
         self.trace_log_path = self.temp_dir / "foldercache_threads.jsonl"
         self._patchers = [
             patch.object(foldercache_module, "CACHE_DIR", self.folder_cache_dir),
             patch.object(listingcache_module, "CACHE_DIR", self.listing_cache_dir),
             patch.object(photo_map_cache_module, "CACHE_DIR", self.photo_map_cache_dir),
+            patch.object(artifact_identity_module, "CACHE_DIR", self.artifact_identity_cache_dir),
             patch.object(config_module, "TEMP_DIR", self.temp_dir),
             patch.object(video_module, "TEMP_DIR", self.temp_dir),
             patch.object(workertrace_module, "TEMP_DIR", self.temp_dir),

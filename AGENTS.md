@@ -80,7 +80,14 @@ contracts.
 - `dropbox_browser/streaming.py` — byte-range parsing and exact-byte copy.
 - `dropbox_browser/paths.py`, `windows_names.py`, `namekeys.py`, and
   `ignored.py` — path safety, Windows-compatible matching, and ignored names.
-- `dropbox_browser/syncjobs.py` and `syncstate.py` — browser-triggered copy
+- `dropbox_browser/backends.py` and `read_resolver.py` — immutable multi-backend
+  registry (`local`, `dropbox`, `gdrive`, arbitrary `rclone` remotes),
+  `PlaylistSyncBackend`, capability model, and pinned read resolution.
+- `dropbox_browser/artifact_identity.py` — strong typed content identity,
+  backend version aliases, copy provenance, and invalidation for shared derived
+  artifact caches.
+- `dropbox_browser/sync_generalized.py`, `syncjobs.py`, and `syncstate.py` —
+  generalized any-to-any copy-only sync planner/executor, browser-triggered copy
   queue, throttling retries, and in-memory operation status.
 - `dropbox_browser/thumbnails.py` and `video_thumbnails.py` — image and video
   poster generation and cache keys.

@@ -32,6 +32,7 @@ from .config import PROJECT_ROOT
 from .paths import clean_rel_path, parent_canonical_path
 
 ARTIFACT_IDENTITY_SCHEMA_VERSION = 1
+CACHE_DIR = PROJECT_ROOT / "Cache"
 DEFAULT_ARTIFACT_IDENTITY_MAX_ENTRIES = 50_000
 DEFAULT_ARTIFACT_IDENTITY_FILENAME = "artifact_identity_v1.json"
 
@@ -174,7 +175,7 @@ class ArtifactIdentityStore:
 
     @classmethod
     def default_store(cls, cache_dir: Path | None = None) -> "ArtifactIdentityStore":
-        root = (PROJECT_ROOT / "Cache") if cache_dir is None else cache_dir
+        root = CACHE_DIR if cache_dir is None else cache_dir
         return cls(persist_path=root / DEFAULT_ARTIFACT_IDENTITY_FILENAME)
 
     def resolve_content_id(

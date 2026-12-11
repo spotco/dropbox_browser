@@ -16,6 +16,10 @@ the supported regression workflow.
   HTTP server.
 - `handlers.py` owns HTTP routing, path validation, request-size/range
   handling, and translation of application errors into responses.
+- `backends.py` — immutable `BackendRegistry`, `LocalBackendAdapter`, generic `RcloneBackendAdapter`, capability model, `PlaylistSyncBackend` configuration, and provider web-UI URL hooks.
+- `read_resolver.py` — immutable `ReadRequestContext`, single multi-backend read resolver (active primary + explicit local fallback only, strict/pinned source enforcement), and `content_id` attachment.
+- `artifact_identity.py` — thread-safe bounded `ArtifactIdentityStore` separating logical path, exact `BackendVersionRef`, strong typed hash / verified copy provenance `content_id`, and invalidation.
+- `sync_generalized.py` — generalized any-to-any copy-only single-file and multi-target recursive sync planner/executor with per-destination write gates, bound `confirm_token` revalidation, batch ancestor caching, and copy provenance recording.
 - `services.py` is the composition and orchestration facade (`DropboxBrowser`),
   owning shared listing/path-resolution helpers and delegating domain logic to
   three focused modules without circular imports:

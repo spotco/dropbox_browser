@@ -2590,21 +2590,24 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if not folder_dir.is_dir():
                     return {}
                 for child in folder_dir.iterdir():
-                    if not child.is_file():
+                    try:
+                        if child.is_symlink() or not child.is_file():
+                            continue
+                        child_rel = child_canonical_path(folder_path, child.name)
+                        st = child.stat()
+                        ver = _compute_source_version(
+                            active_adapter.backend_id,
+                            active_adapter.fingerprint,
+                            child.resolve(),
+                            int(st.st_size),
+                            str(st.st_mtime_ns),
+                        )
+                        ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
+                        cid = identity_store.resolve_content_id(ref)
+                        if cid:
+                            results[child_rel] = (cid, int(st.st_size), float(st.st_mtime))
+                    except Exception:
                         continue
-                    child_rel = f"{folder_path}/{child.name}" if folder_path else child.name
-                    st = child.stat()
-                    ver = _compute_source_version(
-                        active_adapter.backend_id,
-                        active_adapter.fingerprint,
-                        child.resolve(),
-                        int(st.st_size),
-                        str(st.st_mtime_ns),
-                    )
-                    ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
-                    cid = identity_store.resolve_content_id(ref)
-                    if cid:
-                        results[child_rel] = (cid, int(st.st_size), float(st.st_mtime))
             except Exception:
                 return results
             return results
@@ -2639,20 +2642,23 @@ class RequestHandler(BaseHTTPRequestHandler):
             size_val = raw_item.get("Size")
             if not name or size_val is None:
                 continue
-            child_rel = f"{folder_path}/{name}" if folder_path else name
-            mod_time = str(raw_item.get("ModTime") or "")
-            item_id = str(raw_item.get("ID") or "")
-            ver = _compute_source_version(
-                active_adapter.backend_id,
-                active_adapter.fingerprint,
-                active_adapter.target(child_rel),
-                int(size_val),
-                f"{item_id}|{mod_time}",
-            )
-            ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
-            cid = identity_store.resolve_content_id(ref, hashes=raw_item.get("Hashes"))
-            if cid:
-                results[child_rel] = (cid, int(size_val), _parse_mod_time_seconds(mod_time))
+            try:
+                child_rel = child_canonical_path(folder_path, name)
+                mod_time = str(raw_item.get("ModTime") or "")
+                item_id = str(raw_item.get("ID") or "")
+                ver = _compute_source_version(
+                    active_adapter.backend_id,
+                    active_adapter.fingerprint,
+                    active_adapter.target(child_rel),
+                    int(size_val),
+                    f"{item_id}|{mod_time}",
+                )
+                ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
+                cid = identity_store.resolve_content_id(ref, hashes=raw_item.get("Hashes"))
+                if cid:
+                    results[child_rel] = (cid, int(size_val), _parse_mod_time_seconds(mod_time))
+            except Exception:
+                continue
         return results
 
     def serve_photo_map_endpoint(self, path: str, query: str) -> None:
@@ -2718,9 +2724,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(entry, dict):
                     continue
                 entry_path = str(entry.get("path") or entry.get("source_path") or "")
-                cid = str(entry.get("content_id") or "").strip()
-                if not cid and entry_path in folder_cids:
-                    cid = folder_cids[entry_path][0]
+                # Trust ONLY server-resolved content_id; never accept untrusted client-supplied content_id.
+                cid = folder_cids[entry_path][0] if entry_path in folder_cids else ""
                 if cid:
                     try:
                         self.app.photo_map_cache.write_by_content_id(cid, entry)

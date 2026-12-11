@@ -1,13 +1,10 @@
-# Dropbox Browser
+# SpotcoCloudBrowser (Dropbox Browser)
 
-Dropbox Browser is a dependency-free Python web application for browsing
-an `rclone` remote, streaming previews and downloads, and optionally comparing
-the remote with a local folder. The runtime server uses Python's standard
-library HTTP server; `rclone` supplies Dropbox access.
+SpotcoCloudBrowser (preserving the `dropbox_browser` repository, package, and entry points) is a dependency-free Python web application for browsing, streaming, comparing, and copy-only syncing across configurable storage backends — including **Local**, **Dropbox** (default), **Google Drive (GDrive)**, and additional `rclone` remotes. The runtime server uses Python's standard library HTTP server; `rclone` supplies cloud access.
 
 The supported browse shell is client-rendered by default. The page also
 contains optional bottom panes for recursive file search, music playback, video
-playback, and a GPS Photo Map.
+playback, and a GPS Photo Map, plus portable v2 playlists and shared content-addressed media caches. See [Phase 7 Human Testing Guide](docs/phase7-human-testing.md) for live multi-cloud verification instructions.
 
 ## Distributed E2E worker synchronization
 
