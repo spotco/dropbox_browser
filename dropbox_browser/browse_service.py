@@ -1,11 +1,13 @@
 """Browse snapshot construction, pure row comparison/sorting, and common listing/identity helpers."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 import inspect
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -44,9 +46,11 @@ from .paths import (
     PhysicalSource,
     ResolutionStatus,
     UnsupportedPathError,
+    canonical_basename,
     canonical_path,
     child_canonical_path,
     logical_segments,
+    parent_canonical_path,
     remote_target,
 )
 from .rclone import is_directory_not_found_message
@@ -975,6 +979,26 @@ def _validate_rclone_directory_ancestors(
     return ("ok", parent, None)
 
 
+_PARSED_LISTING_CACHE_LOCK = threading.Lock()
+_PARSED_LISTING_CACHE: OrderedDict[tuple[int, str, str], tuple[list[dict[str, Any]], Any]] = OrderedDict()
+
+
+def _parse_direct_listing_cached(items: list[dict[str, Any]], target: str, *, rel_path: str) -> Any:
+    key = (id(items), target, rel_path)
+    with _PARSED_LISTING_CACHE_LOCK:
+        hit = _PARSED_LISTING_CACHE.get(key)
+        if hit is not None and hit[0] is items:
+            _PARSED_LISTING_CACHE.move_to_end(key)
+            return hit[1]
+    parsed = parse_direct_listing(items, target, rel_path=rel_path)
+    with _PARSED_LISTING_CACHE_LOCK:
+        _PARSED_LISTING_CACHE[key] = (items, parsed)
+        _PARSED_LISTING_CACHE.move_to_end(key)
+        while len(_PARSED_LISTING_CACHE) > 32:
+            _PARSED_LISTING_CACHE.popitem(last=False)
+    return parsed
+
+
 def list_backend_directory(
     app: Any,
     adapter: BaseBackendAdapter,
@@ -1292,7 +1316,7 @@ def list_backend_directory(
                     expected_generation=folder_gen,
                 )
 
-    parsed = parse_direct_listing(items, target, rel_path=rel_path)
+    parsed = _parse_direct_listing_cached(items, target, rel_path=rel_path)
     return BackendDirectorySnapshot(
         backend_id=adapter.backend_id,
         presence=PRESENCE_PRESENT,
@@ -1640,6 +1664,60 @@ def build_multi_backend_browse_snapshot(
     )
 
 
+def _known_missing_from_cached_parent(
+    app: Any,
+    cache: Any,
+    adapter: BackendAdapter,
+    rel_path: str,
+) -> bool:
+    """Return True when an already-cached parent directory listing on ``adapter``
+    proves ``rel_path`` does not exist on that backend (zero network I/O)."""
+    if not rel_path:
+        return False
+    bid = adapter.backend_id
+    parent_rel = parent_canonical_path(rel_path)
+    child_name = canonical_basename(rel_path)
+    if not child_name:
+        return False
+    child_key = filename_compare_key(child_name)
+
+    parent_data = cache.get_for_backend(bid, parent_rel) if cache is not None else None
+    if isinstance(parent_data, dict):
+        p_pres = str(parent_data.get("presence") or PRESENCE_PRESENT)
+        if p_pres == PRESENCE_MISSING:
+            return True
+        if p_pres == PRESENCE_PRESENT:
+            norm_entries = parent_data.get("normalized_entries")
+            if isinstance(norm_entries, list):
+                for entry in norm_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    ename = str(entry.get("canonical_name") or entry.get("exact_name") or entry.get("name") or "")
+                    if ename == child_name or filename_compare_key(ename) == child_key:
+                        return False
+                return True
+
+    if isinstance(adapter, RcloneBackendAdapter) and getattr(app, "listing_cache", None) is not None:
+        try:
+            items = _get_namespaced_listing_cache(
+                app.listing_cache,
+                adapter.target(parent_rel),
+                namespace=adapter.cache_namespace,
+                allow_legacy_fallback=False,
+            )
+        except Exception:
+            items = None
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                ename = str(item.get("Name") or item.get("Path") or "")
+                if ename == child_name or filename_compare_key(ename) == child_key:
+                    return False
+            return True
+    return False
+
+
 def poll_folder_info_for_backend(
     app: Any,
     rel_paths: list[str],
@@ -1750,6 +1828,9 @@ def poll_folder_info_for_backend(
                     pres = PRESENCE_AMBIGUOUS
                 elif is_comp:
                     complete_backends.append(bid)
+                elif raw_comp and st == "complete" and pres == PRESENCE_PRESENT and not digest:
+                    pres = PRESENCE_UNSUPPORTED
+                    unsupported_backends.append(bid)
                 else:
                     pending_backends.append(bid)
                 replicas[bid] = {
@@ -1796,6 +1877,20 @@ def poll_folder_info_for_backend(
                         "error": rec_err,
                     }
                     continue
+                if _known_missing_from_cached_parent(app, cache, adapter, rel_path):
+                    missing_backends.append(bid)
+                    complete_backends.append(bid)
+                    replicas[bid] = {
+                        "backend_id": bid,
+                        "state": PRESENCE_MISSING,
+                        "status": "complete",
+                        "complete": True,
+                        "size": None,
+                        "file_count": None,
+                        "newest_mtime": None,
+                        "subtree_digest": "missing",
+                    }
+                    continue
                 pending_backends.append(bid)
                 direct_pending_backends.append(bid)
                 if not stale_nav:
@@ -1836,11 +1931,13 @@ def poll_folder_info_for_backend(
         ambiguous_backends = [bid for bid, rep in replicas.items() if rep.get("state") == PRESENCE_AMBIGUOUS]
 
         active_rep = replicas[active_id]
-        sz = active_rep.get("size")
-        fc = active_rep.get("file_count")
-        mtime = active_rep.get("newest_mtime")
+        active_missing = active_rep.get("state") == PRESENCE_MISSING
+        sz = None if active_missing else active_rep.get("size")
+        fc = None if active_missing else active_rep.get("file_count")
+        mtime = None if active_missing else active_rep.get("newest_mtime")
         active_data = cache.get_for_backend(active_id, rel_path) or {}
         all_complete = not pending_backends and not error_backends and not ambiguous_backends and not unsupported_backends
+        active_metadata_complete = active_id not in pending_backends
         overall_status = (
             "complete"
             if all_complete
@@ -1852,15 +1949,16 @@ def poll_folder_info_for_backend(
             "backend_id": active_id,
             "active_status": active_rep["status"],
             "active_complete": active_rep["complete"],
+            "active_metadata_complete": active_metadata_complete,
             "diff_status": active_data.get("diff_status"),
             "diff_complete": bool(active_data.get("diff_complete", all_complete)),
             "first_diff_path": active_data.get("first_diff_path"),
             "file_statuses": active_data.get("file_statuses", {}),
-            "size_display": human_size(sz) if sz is not None else "—",
-            "size_sort_value": sz or 0,
-            "count_display": f"{fc:,} files" if fc is not None else "",
-            "date_display": display_date(mtime),
-            "date_sort_value": mtime or 0,
+            "size_display": "—" if active_missing else (human_size(sz) if sz is not None else "—"),
+            "size_sort_value": 0 if active_missing else (sz or 0),
+            "count_display": "" if active_missing else (f"{fc:,} files" if fc is not None else ""),
+            "date_display": "—" if active_missing else display_date(mtime),
+            "date_sort_value": 0 if active_missing else (mtime or 0),
             "replicas": replicas,
             "comparison": {
                 "policy": COMPARISON_POLICY,

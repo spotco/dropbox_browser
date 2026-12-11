@@ -274,3 +274,62 @@ test("renderBrowseRowsBody suppresses Preview/Download and file links for inacti
   assert.match(ambHtml, /Ambiguous duplicate on GDrive/);
   assert.doesNotMatch(ambHtml, /switch backend to open/);
 });
+
+test("folder-info stops polling when pending_backends is empty and shows no spinner for active-missing folders", async () => {
+  const folderInfo = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/folder-info.js");
+  const infoAmbigInactive = {
+    status: "partial",
+    complete: false,
+    backend_id: "dropbox",
+    active_complete: true,
+    active_metadata_complete: true,
+    size_display: "\u2014",
+    count_display: "",
+    date_display: "\u2014",
+    comparison: {
+      complete: false,
+      pending_backends: [],
+      ambiguous_backends: ["gdrive"],
+      missing_backends: ["local", "dropbox"],
+    },
+  };
+  assert.equal(folderInfo.isFolderInfoPollingPending(infoAmbigInactive), false);
+  assert.equal(folderInfo.isActiveFolderMetadataPending(infoAmbigInactive), false);
+
+  const infoInversePendingOther = {
+    status: "partial",
+    complete: false,
+    backend_id: "gdrive",
+    active_complete: true,
+    active_metadata_complete: true,
+    size_display: "\u2014",
+    count_display: "",
+    date_display: "\u2014",
+    comparison: {
+      complete: false,
+      pending_backends: ["dropbox"],
+      missing_backends: ["local", "gdrive"],
+    },
+  };
+  // Still polls for status chip update while dropbox is pending, but NO spinner on active size/date!
+  assert.equal(folderInfo.isFolderInfoPollingPending(infoInversePendingOther), true);
+  assert.equal(folderInfo.isActiveFolderMetadataPending(infoInversePendingOther), false);
+
+  const infoActivePending = {
+    status: "partial",
+    complete: false,
+    backend_id: "gdrive",
+    active_complete: false,
+    active_metadata_complete: false,
+    size_display: "\u2014",
+    count_display: "",
+    date_display: "",
+    comparison: {
+      complete: false,
+      pending_backends: ["gdrive"],
+      missing_backends: ["local", "dropbox"],
+    },
+  };
+  assert.equal(folderInfo.isFolderInfoPollingPending(infoActivePending), true);
+  assert.equal(folderInfo.isActiveFolderMetadataPending(infoActivePending), true);
+});

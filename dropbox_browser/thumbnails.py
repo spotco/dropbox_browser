@@ -74,15 +74,25 @@ class ThumbnailResult:
         return self.path is not None and self.status in {"ready", "generated"}
 
 
+def _suffix_lower(name: str) -> str:
+    idx = name.rfind(".")
+    if idx <= 0 or idx == len(name) - 1:
+        return ""
+    if name[:idx].lstrip(".") == "":
+        return ""
+    return name[idx:].lower()
+
+
 def thumbnailable_image_extension(path: str) -> str:
     name = path or ""
-    try:
-        decoded = canonical_basename(name)
-        if decoded:
-            name = decoded
-    except CanonicalPathError:
-        name = PurePosixPath(name).name
-    return PurePosixPath(name).suffix.lower()
+    if "/" in name or "\\" in name or "%" in name:
+        try:
+            decoded = canonical_basename(name)
+            if decoded:
+                name = decoded
+        except CanonicalPathError:
+            name = PurePosixPath(name).name
+    return _suffix_lower(name)
 
 
 def is_thumbnailable_image(path: str, is_dir: bool) -> bool:

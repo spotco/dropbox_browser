@@ -75,6 +75,28 @@ function patchMountedFileStatusRow(row, relPath, label, stateRow, state) {
   }
 }
 
+export function isFolderInfoPollingPending(info) {
+  if (!info) return false;
+  if (info.comparison && Array.isArray(info.comparison.pending_backends)) {
+    return info.comparison.pending_backends.length > 0;
+  }
+  return !info.complete;
+}
+
+export function isActiveFolderMetadataPending(info) {
+  if (!info) return false;
+  if (typeof info.active_metadata_complete === 'boolean') {
+    return !info.active_metadata_complete;
+  }
+  if (info.comparison && Array.isArray(info.comparison.pending_backends)) {
+    if (info.backend_id) {
+      return info.comparison.pending_backends.indexOf(info.backend_id) !== -1;
+    }
+    return info.active_complete === false && info.comparison.pending_backends.length > 0;
+  }
+  return !info.complete;
+}
+
 function applyFolderResult(relPath, info, state) {
   var stateRow = findStateRow(state.rows, relPath);
   var row = findMountedRow('tr[data-folder-path="', relPath);
@@ -83,7 +105,8 @@ function applyFolderResult(relPath, info, state) {
   var dateCell = row ? row.querySelector('.col-date') : null;
   var statusCell = row ? row.querySelector('.status') : null;
   var statusTd = row ? row.querySelector('.col-status') : null;
-  var prefix = info.complete ? '' : '<span class="spinner"></span> ';
+  var activePending = isActiveFolderMetadataPending(info);
+  var prefix = activePending ? '<span class="spinner"></span> ' : '';
   var affected = {};
   if (stateRow && info.replicas && typeof info.replicas === 'object') {
     stateRow.replicas = info.replicas;
@@ -119,7 +142,7 @@ function applyFolderResult(relPath, info, state) {
     stateRow.size_display = info.size_display || '—';
     stateRow.count_display = info.count_display || '';
     stateRow.date_display = info.date_display || '';
-    stateRow.metadata_complete = !!info.complete;
+    stateRow.metadata_complete = !activePending;
     stateRow.sort_date = Number(info.date_sort_value || 0);
     stateRow.sort_size = Number(info.size_sort_value || 0);
     affected.date = true;
@@ -202,13 +225,13 @@ export function startFolderInfoPolling(state, options) {
         pending.forEach(function (relPath) {
           var info = results[relPath];
           if (!info || info.status === 'unavailable') return;
-          if (info.status === 'calculating') {
+          if (info.status === 'calculating' && isFolderInfoPollingPending(info)) {
             nextPending.push(relPath);
             return;
           }
           var folderAffected = applyFolderResult(relPath, info, state) || {};
           Object.keys(folderAffected).forEach(function (key) { affected[key] = true; });
-          if (!info.complete) nextPending.push(relPath);
+          if (isFolderInfoPollingPending(info)) nextPending.push(relPath);
         });
         pending = nextPending;
         var progressedBackends = [];

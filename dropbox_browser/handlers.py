@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json as _json
 import ipaddress
 import mimetypes
@@ -10,11 +11,12 @@ import time
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlparse
 
 from . import logoutput, logstore, syncstate, workertrace
 from .backends import BackendConfigError, RcloneBackendAdapter
 from .clientlog import append_client_log
+from .comparison import PRESENCE_MISSING
 from .errors import BrowserError
 from .formatting import display_date, file_type, human_size, status_class
 from .music import MUSIC_ENDPOINT_PREFIX, handle_music_get
@@ -201,7 +203,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._send_no_store_headers()
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, object]) -> None:
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -216,7 +218,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         }
         if details:
             payload.update(details)
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -591,7 +593,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 for key, value in exc.details.items():
                     if key != "json_error":
                         payload[key] = value
-                body = _json.dumps(payload).encode("utf-8")
+                body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 self.send_response(exc.status)
                 self.send_header("Content-Type", "application/json")
                 self._send_no_store_headers()
@@ -964,7 +966,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
             )
-            resolved = self.app.resolve_read_source(ctx)
+            resolve_ctx = self._pause_background_io("file_resolve") if not head_only else nullcontext()
+            with resolve_ctx:
+                resolved = self.app.resolve_read_source(ctx)
             if resolved.is_local:
                 local_file = resolved.physical_path
                 assert isinstance(local_file, Path)
@@ -1061,12 +1065,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
             return
 
-        open_cat_started = time.monotonic()
-        proc = rclone_client.open_cat(
-            rclone_target,
-            offset=plan.start if plan.is_partial else None,
-            count=plan.length if plan.is_partial else None,
+        pause_bg_fn = (
+            getattr(self.app.folder_cache, "pause_background_for_foreground_io", None)
+            if self.app.folder_cache is not None
+            else None
         )
+        pause_bg_ctx = pause_bg_fn(reason="file_stream") if callable(pause_bg_fn) else None
+        if pause_bg_ctx is not None:
+            pause_bg_ctx.__enter__()
+        pause_bg_exited = False
+        try:
+            open_cat_started = time.monotonic()
+            proc = rclone_client.open_cat(
+                rclone_target,
+                offset=plan.start if plan.is_partial else None,
+                count=plan.length if plan.is_partial else None,
+            )
+        except BaseException:
+            if pause_bg_ctx is not None:
+                pause_bg_exited = True
+                pause_bg_ctx.__exit__(None, None, None)
+            raise
         open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
         assert proc.stdout is not None
         timed_stdout = _FirstByteTimingReader(proc.stdout, started_at=open_cat_started)
@@ -1126,6 +1145,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 outcome = "wait_error"
             finally:
                 rclone_client.finish_cat(proc, stream_error or wait_error)
+                if pause_bg_ctx is not None and not pause_bg_exited:
+                    pause_bg_exited = True
+                    pause_bg_ctx.__exit__(None, None, None)
             if tagged_request:
                 bytes_copied = (
                     stream_stats.bytes_copied
@@ -1329,7 +1351,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             if isinstance(resolved_adapter, RcloneBackendAdapter)
             else self.app.rclone
         )
-        result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
+        pause_bg = (
+            getattr(self.app.folder_cache, "pause_background_for_thumbnails", None)
+            if self.app.folder_cache is not None and descriptor is not None and not descriptor.cache_path.exists()
+            else None
+        )
+        if callable(pause_bg):
+            with pause_bg():
+                result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
+        else:
+            result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
         self._send_thumbnail_result(result, head_only=head_only)
 
     def _send_thumbnail_result(self, result: ThumbnailResult, *, head_only: bool = False) -> None:
@@ -1382,8 +1413,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "loopback_pin": pin_token,
             }
             input_url = self._internal_http_base_url() + "/file?" + urlencode(input_params)
+        pause_bg = (
+            getattr(self.app.folder_cache, "pause_background_for_thumbnails", None)
+            if self.app.folder_cache is not None and descriptor is not None and not descriptor.cache_path.exists()
+            else None
+        )
         try:
-            result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
+            if callable(pause_bg):
+                with pause_bg():
+                    result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
+            else:
+                result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         finally:
             if pin_token:
                 _unregister_ephemeral_read_pin(self.app, pin_token)
@@ -1478,19 +1518,31 @@ class RequestHandler(BaseHTTPRequestHandler):
             backend_id=str(active_backend_id) if active_backend_id else None,
             active_only=active_only,
         )
-        preview_query = urlencode({"path": child_path, "source": source, "path_schema": PATH_SCHEMA_CANONICAL})
-        original_file_href = None if is_dir else "/file?" + preview_query
-        download_href = None if is_dir else "/download?" + preview_query
-        folder_params: dict[str, object] = {"path": child_path, "path_schema": PATH_SCHEMA_CANONICAL}
-        folder_params.update(route_extras)
-        folder_href = "/?" + urlencode(folder_params) if is_dir else None
+        encoded_child_path = quote_plus(child_path)
         thumbnailable = is_thumbnailable_image(name, is_dir)
         video_thumbnailable = is_video_thumbnailable(name, is_dir)
-        preview_href = (
-            "/preview?" + preview_query
-            if not is_dir and video_thumbnailable and source == "remote"
-            else original_file_href
-        )
+        if is_dir:
+            original_file_href = None
+            download_href = None
+            preview_href = None
+            folder_params: dict[str, object] = {"path": child_path, "path_schema": PATH_SCHEMA_CANONICAL}
+            folder_params.update(route_extras)
+            folder_href = "/?" + urlencode(folder_params)
+        else:
+            folder_href = None
+            if is_multi_row or active_backend_id:
+                original_file_href = None
+                download_href = None
+                preview_href = None
+            else:
+                preview_query = f"path={encoded_child_path}&source={source}&path_schema={PATH_SCHEMA_CANONICAL}"
+                original_file_href = "/file?" + preview_query
+                download_href = "/download?" + preview_query
+                preview_href = (
+                    "/preview?" + preview_query
+                    if video_thumbnailable and source == "remote"
+                    else original_file_href
+                )
         local_copy_path = None
         if self.app.local_root and row.get("local"):
             local_copy_path = row.get("local_path")
@@ -1502,16 +1554,32 @@ class RequestHandler(BaseHTTPRequestHandler):
             cached_folder = (folder_cache_map or {}).get(name) if (row.get("remote") or is_multi_row) else None
             count_display = ""
             if is_multi_row:
-                size_value = row.get("display_size") if row.get("display_size") is not None else row.get("cached_size")
-                date_value = row.get("display_mtime") if row.get("display_mtime") is not None else row.get("cached_mtime")
-                size_display = human_size(int(size_value)) if size_value is not None else "—"
-                date_display = display_date(float(date_value) if isinstance(date_value, (int, float)) else None)
+                active_backend_id = row.get("active_backend_id")
+                replicas_map = row.get("replicas") if isinstance(row.get("replicas"), dict) else {}
+                active_rep = replicas_map.get(active_backend_id) if active_backend_id else None
+                active_missing = isinstance(active_rep, dict) and active_rep.get("state") == PRESENCE_MISSING
                 comp = row.get("comparison") if isinstance(row.get("comparison"), dict) else {}
-                metadata_complete = bool(comp.get("complete", False))
-                if isinstance(cached_folder, dict):
-                    file_count = cached_folder.get("file_count")
-                    if file_count is not None:
-                        count_display = f"{int(file_count):,} files"
+                pending_backends = comp.get("pending_backends")
+                if active_missing:
+                    size_value = None
+                    date_value = None
+                    size_display = "—"
+                    date_display = "—"
+                    count_display = ""
+                    metadata_complete = True
+                else:
+                    size_value = row.get("display_size") if row.get("display_size") is not None else row.get("cached_size")
+                    date_value = row.get("display_mtime") if row.get("display_mtime") is not None else row.get("cached_mtime")
+                    size_display = human_size(int(size_value)) if size_value is not None else "—"
+                    date_display = display_date(float(date_value) if isinstance(date_value, (int, float)) else None)
+                    if isinstance(pending_backends, list) and active_backend_id:
+                        metadata_complete = active_backend_id not in pending_backends
+                    else:
+                        metadata_complete = bool(comp.get("complete", False))
+                    if isinstance(cached_folder, dict):
+                        file_count = cached_folder.get("file_count")
+                        if file_count is not None:
+                            count_display = f"{int(file_count):,} files"
             elif row.get("remote"):
                 size_value = row.get("cached_size")
                 date_value = row.get("cached_mtime")
@@ -1569,33 +1637,27 @@ class RequestHandler(BaseHTTPRequestHandler):
         thumbnail_href: str | None = None
         video_thumbnail_source: str | None = None
         video_thumbnail_href: str | None = None
+        multi_query: str | None = None
         if readable_in_active_view and not is_dir:
             if use_backend_thumbnail_params and active_backend_id:
-                thumb_params: dict[str, object] = {
-                    "backend": str(active_backend_id),
-                    "path": child_path,
-                    "path_schema": PATH_SCHEMA_CANONICAL,
-                }
-                if local_id and read_source_id == local_id and str(active_backend_id) != local_id:
-                    thumb_params["pinned_backend"] = local_id
-                resolved_thumb_source = "local" if (local_id and (read_source_id == local_id or str(active_backend_id) == local_id)) else "remote"
+                active_id_str = str(active_backend_id)
+                multi_query = f"backend={quote_plus(active_id_str)}&path={encoded_child_path}&path_schema={PATH_SCHEMA_CANONICAL}"
+                if local_id and read_source_id == local_id and active_id_str != local_id:
+                    multi_query += f"&pinned_backend={quote_plus(local_id)}"
+                resolved_thumb_source = "local" if (local_id and (read_source_id == local_id or active_id_str == local_id)) else "remote"
                 if thumbnailable:
                     thumbnail_source = resolved_thumb_source
-                    thumbnail_href = "/thumbnail?" + urlencode(thumb_params)
+                    thumbnail_href = "/thumbnail?" + multi_query
                 if video_thumbnailable:
                     video_thumbnail_source = resolved_thumb_source
-                    video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode(thumb_params)
+                    video_thumbnail_href = "/video/endpoints/thumbnail?" + multi_query
             else:
                 thumbnail_source = thumbnail_source_for_row(row, status_label=status) if thumbnailable else None
                 if thumbnail_source is not None:
-                    thumbnail_href = "/thumbnail?" + urlencode({"path": child_path, "source": thumbnail_source, "path_schema": PATH_SCHEMA_CANONICAL})
+                    thumbnail_href = f"/thumbnail?path={encoded_child_path}&source={thumbnail_source}&path_schema={PATH_SCHEMA_CANONICAL}"
                 video_thumbnail_source = video_thumbnail_source_for_row(row, status_label=status) if video_thumbnailable else None
                 if video_thumbnail_source is not None:
-                    video_thumbnail_href = "/video/endpoints/thumbnail?" + urlencode({
-                        "path": child_path,
-                        "source": video_thumbnail_source,
-                        "path_schema": PATH_SCHEMA_CANONICAL,
-                    })
+                    video_thumbnail_href = f"/video/endpoints/thumbnail?path={encoded_child_path}&source={video_thumbnail_source}&path_schema={PATH_SCHEMA_CANONICAL}"
 
         sort_date_value = (
             date_value
@@ -1626,14 +1688,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 preview_href = None
                 source = None
             elif not is_dir and active_backend_id:
-                multi_params: dict[str, object] = {
-                    "backend": str(active_backend_id),
-                    "path": child_path,
-                    "path_schema": PATH_SCHEMA_CANONICAL,
-                }
-                if local_id and read_source_id == local_id and str(active_backend_id) != local_id:
-                    multi_params["pinned_backend"] = local_id
-                multi_query = urlencode(multi_params)
+                if multi_query is None:
+                    active_id_str = str(active_backend_id)
+                    multi_query = f"backend={quote_plus(active_id_str)}&path={encoded_child_path}&path_schema={PATH_SCHEMA_CANONICAL}"
+                    if local_id and read_source_id == local_id and active_id_str != local_id:
+                        multi_query += f"&pinned_backend={quote_plus(local_id)}"
                 original_file_href = "/file?" + multi_query
                 download_href = "/download?" + multi_query
                 preview_href = "/preview?" + multi_query if video_thumbnailable else original_file_href
@@ -1647,7 +1706,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             "is_dir": is_dir,
             "type_label": type_label,
             "icon_name": icon_name,
-            "icon_href": "/assets/icons/material-icon-theme/" + quote(icon_name, safe=""),
+            "icon_href": "/assets/icons/material-icon-theme/" + icon_name,
             "thumbnailable": thumbnailable,
             "thumbnail_source": thumbnail_source,
             "thumbnail_href": thumbnail_href,
@@ -1753,7 +1812,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             if (
                 bool(entry["is_dir"])
                 and (
-                    (snapshot.multi_backend and not bool((entry.get("comparison") or {}).get("complete")))
+                    (
+                        snapshot.multi_backend
+                        and (
+                            len((entry.get("comparison") or {}).get("pending_backends")) > 0
+                            if isinstance((entry.get("comparison") or {}).get("pending_backends"), list)
+                            else not bool((entry.get("comparison") or {}).get("complete"))
+                        )
+                    )
                     or (
                         not snapshot.multi_backend
                         and bool(entry["remote"])
@@ -1907,7 +1973,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             sort_elapsed_ms=snapshot.timings_ms["sort"],
             total_elapsed_ms=json_elapsed_ms,
         )
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -1966,7 +2032,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             client_render=bool(getattr(self.app, "client_render", False)),
             total_elapsed_ms=elapsed_ms,
         )
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -2145,7 +2211,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             client_render=bool(getattr(self.app, "client_render", False)),
             total_elapsed_ms=elapsed_ms,
         )
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -2358,7 +2424,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 client_poll_refresh=params.get("poll_refresh", [""])[0],
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
             )
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -2411,6 +2477,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             "preserve_legacy_key": preserve_legacy_key,
         }
 
+    def _pause_background_io(self, reason: str):
+        fc = getattr(self.app, "folder_cache", None)
+        pause_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
+        return pause_fn(reason=reason) if callable(pause_fn) else nullcontext()
+
     def serve_video_endpoint(self, path: str, query: str) -> None:
         endpoint = path.removeprefix(VIDEO_ENDPOINT_PREFIX)
         if endpoint == "thumbnail":
@@ -2420,22 +2491,24 @@ class RequestHandler(BaseHTTPRequestHandler):
             params = parse_qs(query, keep_blank_values=True)
             vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/probe")
             base_url = self._internal_http_base_url()
-            payload = probe_remote_media(
-                self.app,
-                base_url=base_url,
-                **vkw,
-            )
+            with self._pause_background_io("video_probe"):
+                payload = probe_remote_media(
+                    self.app,
+                    base_url=base_url,
+                    **vkw,
+                )
             status = HTTPStatus.OK
         elif endpoint == "subtitles/all":
             params = parse_qs(query, keep_blank_values=True)
             vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles/all")
             base_url = self._internal_http_base_url()
-            payload = extract_all_remote_subtitles_to_webvtt(
-                self.app,
-                base_url=base_url,
-                **vkw,
-            )
-            body = _json.dumps(payload).encode("utf-8")
+            with self._pause_background_io("video_subtitles"):
+                payload = extract_all_remote_subtitles_to_webvtt(
+                    self.app,
+                    base_url=base_url,
+                    **vkw,
+                )
+            body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self._send_no_store_headers()
@@ -2454,12 +2527,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track must be an integer stream index.") from exc
             base_url = self._internal_http_base_url()
-            body, language = extract_remote_subtitles_to_webvtt(
-                self.app,
-                subtitle_stream_index=subtitle_stream_index,
-                base_url=base_url,
-                **vkw,
-            )
+            with self._pause_background_io("video_subtitles"):
+                body, language = extract_remote_subtitles_to_webvtt(
+                    self.app,
+                    subtitle_stream_index=subtitle_stream_index,
+                    base_url=base_url,
+                    **vkw,
+                )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/vtt; charset=utf-8")
             self._send_no_store_headers()
@@ -2484,17 +2558,18 @@ class RequestHandler(BaseHTTPRequestHandler):
             window_status = params.get("window_status", ["requested"])[0].strip() or "requested"
             playback_sync_token = parse_playback_sync_token(params.get("playback_sync_token", [""])[0])
             base_url = self._internal_http_base_url()
-            payload = extract_remote_subtitle_window_to_webvtt(
-                self.app,
-                subtitle_stream_index=subtitle_stream_index,
-                base_url=base_url,
-                window_start_seconds=window_start_seconds,
-                window_duration_seconds=window_duration_seconds,
-                window_status=window_status,
-                playback_sync_token=playback_sync_token,
-                **vkw,
-            )
-            body = _json.dumps(payload).encode("utf-8")
+            with self._pause_background_io("video_subtitles"):
+                payload = extract_remote_subtitle_window_to_webvtt(
+                    self.app,
+                    subtitle_stream_index=subtitle_stream_index,
+                    base_url=base_url,
+                    window_start_seconds=window_start_seconds,
+                    window_duration_seconds=window_duration_seconds,
+                    window_status=window_status,
+                    playback_sync_token=playback_sync_token,
+                    **vkw,
+                )
+            body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self._send_no_store_headers()
@@ -2536,7 +2611,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         else:
             status, payload = handle_video_get(self.app, path, query)
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -2628,7 +2703,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         except BrowserError as exc:
             self._send_json_error(exc.status, exc.message, exc.details)
             return
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
@@ -3105,7 +3180,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         return source_adapter.backend_id, tuple(d.backend_id for d in dest_adapters)
 
     def _send_json_response(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-        body = _json.dumps(payload).encode("utf-8")
+        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()

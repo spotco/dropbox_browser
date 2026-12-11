@@ -981,8 +981,12 @@ class SyncService:
         )
 
         def run_plan() -> None:
+            fc = getattr(self.app, "folder_cache", None)
+            pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
+            pause_bg = pause_bg_fn(reason="sync_plan") if callable(pause_bg_fn) else nullcontext()
             try:
-                snapshot = self.build_batch_plan_snapshot(rel_path, action, recursive, status_id=op_id)
+                with pause_bg:
+                    snapshot = self.build_batch_plan_snapshot(rel_path, action, recursive, status_id=op_id)
                 token = self.store_batch_plan(rel_path, action, recursive, snapshot)
                 public_plan = snapshot.to_public_dict()
                 syncstate.update(op_id, plan=public_plan, plan_token=token, total=snapshot.total, command="")
@@ -1573,15 +1577,19 @@ class SyncService:
         )
 
         def run_plan() -> None:
+            fc = getattr(self.app, "folder_cache", None)
+            pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
+            pause_bg = pause_bg_fn(reason="sync_plan") if callable(pause_bg_fn) else nullcontext()
             try:
-                snapshot = self.generalized.build_batch_plan_snapshot(
-                    rel_path,
-                    source_backend_id,
-                    dest_list,
-                    recursive=recursive,
-                    kind=kind,
-                    status_id=op_id,
-                )
+                with pause_bg:
+                    snapshot = self.generalized.build_batch_plan_snapshot(
+                        rel_path,
+                        source_backend_id,
+                        dest_list,
+                        recursive=recursive,
+                        kind=kind,
+                        status_id=op_id,
+                    )
                 token = self.generalized.store_plan(snapshot)
                 public_plan = snapshot.to_public_dict(self.app.backend_registry)
                 syncstate.update(op_id, plan=public_plan, plan_token=token, total=snapshot.total, command="")

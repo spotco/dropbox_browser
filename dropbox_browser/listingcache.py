@@ -65,6 +65,9 @@ class ListingCacheManager:
         self._last_good_lock = threading.Lock()
         # (namespace, remote_path) -> (items, cached_at); most recently used last.
         self._last_good: OrderedDict[ScopedListingKey, tuple[list[dict], float]] = OrderedDict()
+        self._mem_cache_lock = threading.Lock()
+        # (namespace, remote_path) -> (items, cached_at, mtime_ns, size_bytes); bounded LRU.
+        self._mem_cache: OrderedDict[ScopedListingKey, tuple[list[dict], float, int, int]] = OrderedDict()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -186,28 +189,81 @@ class ListingCacheManager:
         key = hashlib.sha256(payload).hexdigest()
         return CACHE_DIR / f"{key}.json"
 
+    def _remember_mem_cache(
+        self,
+        key: ScopedListingKey,
+        items: list[dict],
+        cached_at: float,
+        mtime_ns: int,
+        size_bytes: int,
+    ) -> None:
+        with self._mem_cache_lock:
+            self._mem_cache[key] = (items, cached_at, mtime_ns, size_bytes)
+            self._mem_cache.move_to_end(key)
+            while len(self._mem_cache) > 32:
+                self._mem_cache.popitem(last=False)
+
+    def _evict_mem_cache(self, remote_path: str | None = None, *, namespace: str | None = None, tree: bool = False) -> None:
+        with self._mem_cache_lock:
+            if remote_path is None:
+                self._mem_cache.clear()
+                return
+            if not tree:
+                if namespace is None:
+                    for key in [k for k in self._mem_cache if k[1] == remote_path]:
+                        self._mem_cache.pop(key, None)
+                else:
+                    self._mem_cache.pop((_normalize_namespace(namespace), remote_path), None)
+                return
+            ns = _normalize_namespace(namespace) if namespace is not None else None
+            for key in [
+                k for k in self._mem_cache
+                if (ns is None or k[0] == ns) and _same_or_child_path(k[1], remote_path)
+            ]:
+                self._mem_cache.pop(key, None)
+
     def get(self, remote_path: str, *, namespace: str | None = None) -> list[dict] | None:
         """Return cached lsjson items, or None if missing or expired."""
         started = time.perf_counter()
         ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
         p = self._cache_path(remote_path, namespace=ns)
-        if not p.exists():
+        try:
+            st = p.stat()
+        except OSError:
+            self._evict_mem_cache(remote_path, namespace=ns)
             return None
         result: list[dict] | None = None
         try:
+            with self._mem_cache_lock:
+                mem_entry = self._mem_cache.get(key)
+                if mem_entry is not None:
+                    self._mem_cache.move_to_end(key)
+            if mem_entry is not None:
+                mem_items, mem_cached_at, mem_mtime_ns, mem_size = mem_entry
+                if mem_mtime_ns == st.st_mtime_ns and mem_size == st.st_size:
+                    invalidated_at = self._invalidated_at(remote_path, namespace=ns)
+                    if invalidated_at is not None and mem_cached_at <= invalidated_at:
+                        return None
+                    if time.time() - mem_cached_at > self.ttl_seconds:
+                        return None
+                    result = mem_items
+                    return result
             data = json.loads(p.read_text(encoding="utf-8"))
             if not self._matches_envelope(data, remote_path, ns):
                 return None
+            cached_at = float(data.get("cached_at", 0) or 0)
             invalidated_at = self._invalidated_at(remote_path, namespace=ns)
-            if invalidated_at is not None and data.get("cached_at", 0) <= invalidated_at:
+            if invalidated_at is not None and cached_at <= invalidated_at:
                 return None
-            if time.time() - data.get("cached_at", 0) > self.ttl_seconds:
+            if time.time() - cached_at > self.ttl_seconds:
                 return None
             result = data["items"]
+            self._remember_mem_cache(key, result, cached_at, st.st_mtime_ns, st.st_size)
             self._remember_last_good(
                 remote_path,
                 result,
-                float(data.get("cached_at", 0) or 0),
+                cached_at,
                 namespace=ns,
             )
             return result
@@ -260,9 +316,13 @@ class ListingCacheManager:
                 "items": items,
                 "cached_at": cached_at,
             }
+            cache_path = self._cache_path(remote_path, namespace=ns)
             try:
-                write_json_atomic(self._cache_path(remote_path, namespace=ns), data)
+                write_json_atomic(cache_path, data)
+                st = cache_path.stat()
+                self._remember_mem_cache((ns, remote_path), items, cached_at, st.st_mtime_ns, st.st_size)
             except OSError as exc:
+                self._evict_mem_cache(remote_path, namespace=ns)
                 workertrace.append(
                     "listing_cache_write_failed",
                     remote_path=remote_path,
@@ -274,6 +334,7 @@ class ListingCacheManager:
 
     def invalidate(self, remote_path: str, *, namespace: str | None = None) -> None:
         """Delete the cached listing after an operation changes a folder."""
+        self._evict_mem_cache(remote_path, namespace=namespace)
         ns = _normalize_namespace(namespace)
         key = (ns, remote_path)
         now = time.time()
@@ -305,6 +366,7 @@ class ListingCacheManager:
 
     def invalidate_tree(self, remote_path: str, *, namespace: str | None = None) -> list[str]:
         """Invalidate cached listings for a folder and known descendants in ``namespace``."""
+        self._evict_mem_cache(remote_path, namespace=namespace, tree=True)
         ns = _normalize_namespace(namespace)
         invalidated_at = time.time()
         root_key = (ns, remote_path.rstrip("/"))

@@ -522,9 +522,16 @@ def compare_folder_replicas(
                 elif c_presence == PRESENCE_UNSUPPORTED:
                     r_state = PRESENCE_UNSUPPORTED
                     reason = child_rec.get("last_error") or "unsupported_folder"
-                elif c_presence == PRESENCE_AMBIGUOUS:
+                elif c_presence == PRESENCE_AMBIGUOUS or (
+                    bool(child_rec.get("complete")) and bool(child_rec.get("has_internal_ambiguity"))
+                ):
                     r_state = PRESENCE_AMBIGUOUS
                     reason = child_rec.get("last_error") or "ambiguous_folder"
+                    rec_size = child_rec.get("size")
+                    rec_count = child_rec.get("file_count")
+                    if child_rec.get("newest_mtime") is not None:
+                        rec_mtime = child_rec.get("newest_mtime")
+                    rec_has_compat = bool(child_rec.get("has_compat_names", False))
                 else:
                     rec_size = child_rec.get("size")
                     rec_count = child_rec.get("file_count")
@@ -538,6 +545,11 @@ def compare_folder_replicas(
                     ):
                         rec_complete = True
                         rec_digest = str(child_rec["subtree_digest"])
+                    elif bool(child_rec.get("complete")):
+                        # Walk finished cleanly, but subtree cannot be digested (e.g. unsupported/unknown-size child).
+                        # Terminal non-comparable state: never leave in pending_backends.
+                        r_state = PRESENCE_UNSUPPORTED
+                        reason = child_rec.get("last_error") or "non_comparable_subtree"
                     else:
                         rec_partial = True
 
@@ -620,29 +632,42 @@ def compare_folder_replicas(
             rep["equality_group"] = matched_group
             equality_groups[matched_group].append(bid)
 
-        pending_backends = tuple(
-            cfg.backend_id
-            for cfg in backends
-            if replicas[cfg.backend_id]["state"] == PRESENCE_UNKNOWN
-            or (
-                replicas[cfg.backend_id]["state"] == PRESENCE_PRESENT
-                and bool(replicas[cfg.backend_id]["is_dir"])
-                and not replicas[cfg.backend_id]["complete"]
-            )
-        )
-        error_backends = tuple(cfg.backend_id for cfg in backends if replicas[cfg.backend_id]["state"] == PRESENCE_ERROR)
-        missing_backends = tuple(cfg.backend_id for cfg in backends if replicas[cfg.backend_id]["state"] == PRESENCE_MISSING)
-        unsupported_backends = tuple(cfg.backend_id for cfg in backends if replicas[cfg.backend_id]["state"] == PRESENCE_UNSUPPORTED)
-        ambiguous_backends = tuple(cfg.backend_id for cfg in backends if replicas[cfg.backend_id]["state"] == PRESENCE_AMBIGUOUS)
-        stale_backends = tuple(cfg.backend_id for cfg in backends if replicas[cfg.backend_id]["state"] == PRESENCE_STALE)
+        pending_backends: list[str] = []
+        error_backends: list[str] = []
+        missing_backends: list[str] = []
+        unsupported_backends: list[str] = []
+        ambiguous_backends: list[str] = []
+        stale_backends: list[str] = []
+        present_backends: list[str] = []
+        has_any_partial = False
+        for cfg in backends:
+            bid = cfg.backend_id
+            rep = replicas[bid]
+            rstate = rep["state"]
+            if rep["partial"]:
+                has_any_partial = True
+            if rstate == PRESENCE_PRESENT:
+                present_backends.append(bid)
+                if rep["is_dir"] and not rep["complete"]:
+                    pending_backends.append(bid)
+            elif rstate == PRESENCE_MISSING:
+                missing_backends.append(bid)
+            elif rstate == PRESENCE_UNKNOWN:
+                pending_backends.append(bid)
+            elif rstate == PRESENCE_ERROR:
+                error_backends.append(bid)
+            elif rstate == PRESENCE_UNSUPPORTED:
+                unsupported_backends.append(bid)
+            elif rstate == PRESENCE_AMBIGUOUS:
+                ambiguous_backends.append(bid)
+            elif rstate == PRESENCE_STALE:
+                stale_backends.append(bid)
 
-        has_any_partial = any(replicas[cfg.backend_id]["partial"] for cfg in backends)
         comp_complete = (
             not pending_backends
             and not error_backends
             and not stale_backends
         )
-        present_backends = [cfg.backend_id for cfg in backends if replicas[cfg.backend_id]["state"] == PRESENCE_PRESENT]
 
         # Early known difference detection even while some backends are still loading/partial.
         known_diff = bool(
@@ -674,23 +699,23 @@ def compare_folder_replicas(
             and len(next(iter(equality_groups.values()), ())) == len(backends)
         )
 
-        summary = ComparisonSummary(
-            policy=COMPARISON_POLICY,
-            content_identity=False,
-            complete=comp_complete,
-            partial=has_any_partial or (not comp_complete and bool(equality_groups or known_diff)),
-            all_equal=all_equal,
-            known_diff=known_diff,
-            type_conflict=type_conflict,
-            ambiguous=bool(ambiguous_backends),
-            equality_groups=equality_groups,
-            pending_backends=pending_backends,
-            error_backends=error_backends,
-            missing_backends=missing_backends,
-            unsupported_backends=unsupported_backends,
-            ambiguous_backends=ambiguous_backends,
-            stale_backends=stale_backends,
-        )
+        comparison_dict = {
+            "policy": COMPARISON_POLICY,
+            "content_identity": False,
+            "complete": comp_complete,
+            "partial": has_any_partial or (not comp_complete and bool(equality_groups or known_diff)),
+            "all_equal": all_equal,
+            "known_diff": known_diff,
+            "type_conflict": type_conflict,
+            "ambiguous": bool(ambiguous_backends),
+            "equality_groups": equality_groups,
+            "pending_backends": pending_backends,
+            "error_backends": error_backends,
+            "missing_backends": missing_backends,
+            "unsupported_backends": unsupported_backends,
+            "ambiguous_backends": ambiguous_backends,
+            "stale_backends": stale_backends,
+        }
 
         # Metadata attribution: active backend -> local fallback -> first present/stale in registry order.
         metadata_source: str | None = None
@@ -745,11 +770,11 @@ def compare_folder_replicas(
         )
         row_mtime = meta_rep["mtime"] if meta_rep is not None else None
 
-        # Strip private helper keys from replicas before returning.
-        clean_replicas = {
-            bid: {k: v for k, v in rep.items() if not k.startswith("_")}
-            for bid, rep in replicas.items()
-        }
+        # Strip private helper keys from replicas in-place before returning.
+        for rep in replicas.values():
+            rep.pop("_subtree_digest", None)
+            rep.pop("_has_compat", None)
+            rep.pop("_child_rec", None)
 
         merged_rows.append({
             "name": cname,
@@ -762,8 +787,8 @@ def compare_folder_replicas(
             "metadata_source": metadata_source,
             "readable_in_active_view": readable_in_active_view,
             "read_source": read_source,
-            "replicas": clean_replicas,
-            "comparison": summary.to_dict(),
+            "replicas": replicas,
+            "comparison": comparison_dict,
         })
 
     return merged_rows

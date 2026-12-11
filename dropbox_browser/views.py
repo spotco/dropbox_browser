@@ -155,7 +155,11 @@ def _render_static_template(name: str) -> str:
 def icon_for_entry(name: str, is_dir: bool) -> str:
     if is_dir:
         return FOLDER_ICON
-    return FILE_ICON_BY_EXTENSION.get(Path(name).suffix.casefold(), DEFAULT_FILE_ICON)
+    base = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    idx = base.rfind(".")
+    if idx <= 0 or idx == len(base) - 1 or base[:idx].lstrip(".") == "":
+        return DEFAULT_FILE_ICON
+    return FILE_ICON_BY_EXTENSION.get(base[idx:].casefold(), DEFAULT_FILE_ICON)
 
 
 def entry_name_link(href: str, name: str, is_dir: bool) -> str:

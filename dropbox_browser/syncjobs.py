@@ -407,7 +407,10 @@ class SyncJobManager:
                 if context_factory is not None
                 else nullcontext()
             )
-            with context:
+            fc = getattr(self.app, "folder_cache", None)
+            pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
+            pause_bg = pause_bg_fn(reason="sync") if callable(pause_bg_fn) else nullcontext()
+            with pause_bg, context:
                 self._execute_job_operation(job, cancel_token=cancel_token)
         except RcloneCancelled:
             was_cancelled = True

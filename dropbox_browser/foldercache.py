@@ -325,6 +325,11 @@ class FolderCacheManager:
         self._in_flight_io_count: int = 0
         self._peak_in_flight_io_count: int = 0
         self._running_background_jobs: dict[int, ActiveFolderJob] = {}
+        # Foreground thumbnail priority gate: active cache-miss thumbnail
+        # generations immediately preempt running background jobs and pause
+        # new background I/O (with a short grace window for bursts).
+        self._active_thumbnail_count: int = 0
+        self._thumbnail_pause_until: float = 0.0
         # Consumer demand ownership (strictly separate from record validity).
         self._demand = DemandTracker(max_consumers=256, idle_ttl_seconds=_BROWSE_CLIENT_IDLE_TTL_SECONDS)
         # Per-client browse state: client_key -> (page_key, nav_seq, page_epoch, last_seen_monotonic)
@@ -376,6 +381,8 @@ class FolderCacheManager:
                     record.active_job.cancel_token.cancel()
         if timer is not None:
             timer.cancel()
+        with self._io_cond:
+            self._io_cond.notify_all()
         for _ in self._workers:
             self._queue.put(FolderShutdownJob())
         per_thread_timeout = timeout / max(1, len(self._workers))
@@ -491,6 +498,49 @@ class FolderCacheManager:
             )
             return True
 
+    def _preempt_all_background_jobs(self, *, reason: str = "thumbnail") -> int:
+        """Preempt all running background jobs so foreground thumbnail generation gets full priority."""
+        preempted_count = 0
+        with self._lock:
+            for job in list(self._running_background_jobs.values()):
+                if not job.preempted and not job.cancel_token.cancelled:
+                    job.preempted = True
+                    job.cancel_token.cancel()
+                    preempted_count += 1
+                    self._trace_locked(
+                        "job_preempt_requested",
+                        job.remote_path,
+                        backend_id=job.record_key[0],
+                        priority_tier=job.priority_tier,
+                        reason=reason,
+                    )
+        return preempted_count
+
+    @contextmanager
+    def pause_background_for_foreground_io(self, *, reason: str = "foreground_io", grace_seconds: float = 0.35):
+        """Immediately preempt running background jobs and pause new background I/O during foreground media/file I/O."""
+        with self._io_cond:
+            self._active_thumbnail_count += 1
+            self._thumbnail_pause_until = 0.0
+        self._preempt_all_background_jobs(reason=reason)
+        try:
+            yield
+        finally:
+            with self._io_cond:
+                self._active_thumbnail_count = max(0, self._active_thumbnail_count - 1)
+                if self._active_thumbnail_count == 0 and grace_seconds > 0:
+                    self._thumbnail_pause_until = max(
+                        self._thumbnail_pause_until,
+                        time.monotonic() + float(grace_seconds),
+                    )
+                self._io_cond.notify_all()
+
+    @contextmanager
+    def pause_background_for_thumbnails(self, *, grace_seconds: float = 0.35):
+        """Immediately preempt running background jobs and pause new background I/O while thumbnails generate."""
+        with self.pause_background_for_foreground_io(reason="thumbnail", grace_seconds=grace_seconds):
+            yield
+
     @contextmanager
     def track_io(self, *, priority: int = PRIORITY_TIER_ACTIVE_DIRECT, allow_preempt: bool = True):
         """Acquire one global priority-aware I/O slot shared by foreground and background listings."""
@@ -502,10 +552,19 @@ class FolderCacheManager:
             self._io_waiters[tier] = self._io_waiters.get(tier, 0) + 1
             try:
                 while True:
+                    if self._shutdown and tier > PRIORITY_TIER_ACTIVE_DIRECT:
+                        raise RcloneCancelled()
+                    paused_for_thumbnails = (
+                        tier > PRIORITY_TIER_ACTIVE_DIRECT
+                        and (
+                            self._active_thumbnail_count > 0
+                            or (self._thumbnail_pause_until > 0.0 and time.monotonic() < self._thumbnail_pause_until)
+                        )
+                    )
                     higher_waiting = any(
                         self._io_waiters.get(p, 0) > 0 for p in range(tier)
                     )
-                    if self._in_flight_io_count < self._io_limit and not higher_waiting:
+                    if not paused_for_thumbnails and self._in_flight_io_count < self._io_limit and not higher_waiting:
                         self._in_flight_io_count += 1
                         if self._in_flight_io_count > self._peak_in_flight_io_count:
                             self._peak_in_flight_io_count = self._in_flight_io_count
@@ -521,7 +580,7 @@ class FolderCacheManager:
                             continue
                         self._io_cond.wait(timeout=0.05 if preempted else 0.1)
                     else:
-                        self._io_cond.wait(timeout=0.1)
+                        self._io_cond.wait(timeout=0.05 if paused_for_thumbnails else 0.1)
             finally:
                 self._io_waiters[tier] = max(0, self._io_waiters.get(tier, 0) - 1)
                 self._io_cond.notify_all()

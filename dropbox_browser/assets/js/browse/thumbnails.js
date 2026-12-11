@@ -1,5 +1,5 @@
 export const DEFAULT_THUMBNAIL_ROOT_MARGIN = "88px 0px";
-export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 4;
+export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 6;
 
 function readThumbnailHref(element) {
   if (!element || typeof element.getAttribute !== "function") return "";

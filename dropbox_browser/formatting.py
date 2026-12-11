@@ -27,8 +27,11 @@ def parse_rclone_time(value: str | int | float | None) -> float | None:
 def file_type(name: str, is_dir: bool) -> str:
     if is_dir:
         return "folder"
-    suffix = Path(name).suffix.lower().lstrip(".")
-    return suffix or "file"
+    base = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    idx = base.rfind(".")
+    if idx <= 0 or idx == len(base) - 1 or base[:idx].lstrip(".") == "":
+        return "file"
+    return base[idx + 1:].lower() or "file"
 
 
 def human_size(size: int) -> str:

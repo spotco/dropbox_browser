@@ -57,8 +57,10 @@ constrained asset handler. Pins can be grouped by distance. The choices are Off,
 50 m, 100 m, 500 m, 1000 m, and 10 km; the default is 100 m. Group markers use
 the newest/most useful member thumbnail and open a popup grid for members.
 Thumbnails for visible markers and visible members of an open group are
-demand-driven, with a concurrency of two. Hidden group members are not eagerly
-downloaded.
+demand-driven, with a concurrency of six (matching the browser's per-origin
+HTTP/1.1 connection pool), and cache-miss thumbnail generation immediately
+pauses/preempts lower-priority background folder-cache workers. Hidden group
+members are not eagerly downloaded.
 
 The map fits to the initial located results once. Later progressive results do
 not repeatedly override a user's pan/zoom. Resizing the pane or entering the

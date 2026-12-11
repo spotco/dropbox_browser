@@ -75,7 +75,7 @@ test("Photo Map config exposes bounded range and queue defaults", async () => {
   assert.equal(config.PHOTO_MAP_QUICKTIME_HEAD_RANGE_BYTES, 1024 * 1024);
   assert.equal(config.PHOTO_MAP_QUICKTIME_TAIL_RANGE_BYTES, 1024 * 1024);
   assert.equal(config.PHOTO_MAP_METADATA_CONCURRENCY, 3);
-  assert.equal(config.PHOTO_MAP_THUMBNAIL_CONCURRENCY, 2);
+  assert.equal(config.PHOTO_MAP_THUMBNAIL_CONCURRENCY, 6);
 });
 
 test("selectPhotoMapCandidates applies preset and custom date ranges", async () => {

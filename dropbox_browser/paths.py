@@ -9,8 +9,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 from .errors import BrowserError
@@ -85,11 +87,12 @@ class PhysicalSource:
     status: ResolutionStatus
 
 
+_BAD_SCALARS_RE = re.compile(r"[\x00\x7f\ud800-\udfff]")
+
+
 def _reject_bad_scalars(text: str) -> None:
-    for char in text:
-        code = ord(char)
-        if code in {0, 0x7F} or 0xD800 <= code <= 0xDFFF:
-            raise CanonicalPathError("Path contains NUL, DEL, or a UTF-16 surrogate.")
+    if _BAD_SCALARS_RE.search(text) is not None:
+        raise CanonicalPathError("Path contains NUL, DEL, or a UTF-16 surrogate.")
 
 
 def _is_drive_prefix(segment: str) -> bool:
@@ -115,7 +118,9 @@ def encode_segment(logical: str) -> str:
     if logical in {"", ".", ".."}:
         raise CanonicalPathError("Segment is empty or a traversal dot.")
     _reject_bad_scalars(logical)
-    return "".join(_LOGICAL_TO_ESCAPE.get(char, char) for char in logical)
+    if "%" not in logical and "/" not in logical and "\\" not in logical:
+        return logical
+    return logical.replace("%", "%25").replace("/", "%2F").replace("\\", "%5C")
 
 
 def decode_segment(encoded: str) -> str:
@@ -127,6 +132,10 @@ def decode_segment(encoded: str) -> str:
     if encoded in {"", ".", ".."}:
         raise CanonicalPathError("Segment is empty or a traversal dot.")
     _reject_bad_scalars(encoded)
+    if "%" not in encoded:
+        if "/" in encoded or "\\" in encoded:
+            raise CanonicalPathError("Canonical escape did not round-trip.")
+        return encoded
     decoded: list[str] = []
     index = 0
     while index < len(encoded):
@@ -449,15 +458,21 @@ def resolve_remote_source(remote: str, canonical_rel_path: str) -> PhysicalSourc
     )
 
 
+@lru_cache(maxsize=4096)
+def _validate_canonical_parent(parent: str) -> None:
+    logical_segments(parent)
+
+
 def child_canonical_path(parent_canonical: str, logical_name: str) -> str:
     """Append one logical listing name to a canonical parent path."""
     parent = parent_canonical or ""
     if parent:
-        logical_segments(parent)
-    encoded = encode_segment(logical_name)
-    joined = encoded if not parent else f"{parent}/{encoded}"
-    logical_segments(joined)
-    return joined
+        _validate_canonical_parent(parent)
+        encoded = encode_segment(logical_name)
+        return f"{parent}/{encoded}"
+    if _is_drive_prefix(logical_name):
+        raise CanonicalPathError("Drive prefix is not a canonical path.")
+    return encode_segment(logical_name)
 
 
 def child_remote_path(rel_path: str, name: str) -> str:

@@ -64,13 +64,17 @@ def is_video_thumbnailable(path: str, is_dir: bool = False) -> bool:
     if is_dir:
         return False
     name = path or ""
-    try:
-        decoded = canonical_basename(name)
-        if decoded:
-            name = decoded
-    except CanonicalPathError:
-        name = PurePosixPath(name).name
-    return PurePosixPath(name).suffix.casefold() in VIDEO_THUMBNAIL_EXTENSIONS
+    if "/" in name or "\\" in name or "%" in name:
+        try:
+            decoded = canonical_basename(name)
+            if decoded:
+                name = decoded
+        except CanonicalPathError:
+            name = PurePosixPath(name).name
+    idx = name.rfind(".")
+    if idx <= 0 or idx == len(name) - 1 or name[:idx].lstrip(".") == "":
+        return False
+    return name[idx:].casefold() in VIDEO_THUMBNAIL_EXTENSIONS
 
 
 def video_thumbnail_source_for_row(row: dict[str, Any], status_label: str | None = None) -> str | None:

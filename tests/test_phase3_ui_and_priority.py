@@ -597,6 +597,354 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
             finally:
                 app.folder_cache.shutdown()
 
+    def test_thumbnail_generation_immediately_preempts_and_pauses_background_workers_then_resumes(self) -> None:
+        """Cache-miss thumbnail generation must immediately preempt running background jobs and pause
+        new background I/O until thumbnails finish, then cleanly resume; cache hits must not preempt."""
+        from dropbox_browser.thumbnails import ThumbnailDescriptor, ThumbnailResult
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            rclone = _PreemptableSimulatedRclone(
+                hold_target="dropbox:slow_bg_crawl",
+                lsjson_responses={
+                    "dropbox:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "photo.jpg", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "slow_bg_crawl", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "dropbox:slow_bg_crawl": [SimulatedLsjsonResponse(items=[
+                        {"Name": "file.bin", "Size": 50, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                },
+                cat_data={},
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
+            assert app.folder_cache is not None
+
+            thumb_cache_file = tmp / "thumb_cache" / "photo.png"
+            thumb_cache_file.parent.mkdir(parents=True, exist_ok=True)
+            thumb_entered = threading.Event()
+            release_thumb = threading.Event()
+            fake_png = b"\x89PNG\r\n\x1a\nfake-png"
+
+            class _FakeThumbnailService:
+                def descriptor_for_resolved_source(self, resolved, *, preserve_legacy_key: bool = False):
+                    return ThumbnailDescriptor(
+                        source="remote",
+                        rel_path=resolved.canonical_path,
+                        local_path=None,
+                        size_bytes=resolved.size,
+                        modified_time=None,
+                        thumbnail_size=64,
+                        output_format="png",
+                        thumbnailer_version="v1",
+                        cache_key="test-photo-key",
+                        cache_path=thumb_cache_file,
+                        rclone_target=str(resolved.physical_path),
+                        backend_id=resolved.resolved_backend_id,
+                    )
+
+                def ensure_thumbnail(self, descriptor, *, rclone_client=None):
+                    if descriptor.cache_path.exists():
+                        return ThumbnailResult("ready", descriptor, descriptor.cache_path, cache_hit=True)
+                    thumb_entered.set()
+                    release_thumb.wait(timeout=3.0)
+                    descriptor.cache_path.write_bytes(fake_png)
+                    return ThumbnailResult("ready", descriptor, descriptor.cache_path, cache_hit=False)
+
+            app.thumbnail_config = object()  # type: ignore[assignment]
+            app._thumbnail_service = _FakeThumbnailService()  # type: ignore[assignment]
+            try:
+                # 1. Start a held background folder-cache job on dropbox:slow_bg_crawl.
+                consumer = app.folder_cache.browse_consumer("", "tab-bg", backend_id="dropbox")
+                app.folder_cache.request_for_backend(
+                    "dropbox",
+                    "slow_bg_crawl",
+                    time.time(),
+                    priority_tier=PRIORITY_TIER_ACTIVE_RECURSIVE,
+                    consumer=consumer,
+                )
+                self.assertTrue(rclone.hold_entered.wait(timeout=3.0), "Background job did not start")
+
+                with TestServer(app) as server:
+                    # 2. Request a cache-miss thumbnail in a background thread so we can inspect preemption while active.
+                    resp_holder: list[tuple[int, bytes]] = []
+
+                    def _fetch_thumb() -> None:
+                        st, _, body = _http_request(
+                            f"{server.base_url}/thumbnail?backend=dropbox&path=photo.jpg&path_schema=2"
+                        )
+                        resp_holder.append((st, body))
+
+                    t = threading.Thread(target=_fetch_thumb)
+                    t.start()
+                    self.assertTrue(thumb_entered.wait(timeout=3.0), "Thumbnail generation did not enter")
+
+                    # Background job MUST have been immediately preempted!
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and rclone.preempt_count < 1:
+                        time.sleep(0.02)
+                    self.assertGreaterEqual(rclone.preempt_count, 1)
+
+                    # While thumbnail generation is still running, background job must stay paused (not complete!).
+                    rclone.release_hold.set()
+                    time.sleep(0.15)
+                    self.assertNotEqual(app.folder_cache.status_for_backend("dropbox", "slow_bg_crawl"), "complete")
+
+                    # Finish thumbnail generation -> response succeeds AND background job resumes & completes!
+                    release_thumb.set()
+                    t.join(timeout=5.0)
+                    self.assertEqual(len(resp_holder), 1)
+                    self.assertEqual(resp_holder[0][0], HTTPStatus.OK)
+                    self.assertEqual(resp_holder[0][1], fake_png)
+
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if app.folder_cache.status_for_backend("dropbox", "slow_bg_crawl") == "complete":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(app.folder_cache.status_for_backend("dropbox", "slow_bg_crawl"), "complete")
+
+                    # 3. Cache-hit thumbnail request returns 200 OK without pausing/preempting anything.
+                    st_hit, _, body_hit = _http_request(
+                        f"{server.base_url}/thumbnail?backend=dropbox&path=photo.jpg&path_schema=2"
+                    )
+                    self.assertEqual(st_hit, HTTPStatus.OK)
+                    self.assertEqual(body_hit, fake_png)
+            finally:
+                release_thumb.set()
+                rclone.release_hold.set()
+                app.folder_cache.shutdown()
+
+    def test_remote_file_stream_immediately_preempts_and_pauses_background_workers_then_resumes(self) -> None:
+        """Remote GET /file (full images, video loads, file gets, Photo Map GPS reads) must immediately
+        preempt running background folder-cache workers, keep them paused while streaming, and resume."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            stream_entered = threading.Event()
+            release_stream = threading.Event()
+            file_bytes = b"full-image-or-video-payload-bytes"
+
+            class _HeldCatRclone(_PreemptableSimulatedRclone):
+                def open_cat(self, target: str, *, offset: int | None = None, count: int | None = None):
+                    stream_entered.set()
+                    release_stream.wait(timeout=3.0)
+                    return super().open_cat(target, offset=offset, count=count)
+
+            rclone = _HeldCatRclone(
+                hold_target="dropbox:slow_bg_crawl",
+                lsjson_responses={
+                    "dropbox:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "full_photo.jpg", "Size": len(file_bytes), "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "slow_bg_crawl", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "dropbox:slow_bg_crawl": [SimulatedLsjsonResponse(items=[
+                        {"Name": "file.bin", "Size": 50, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                },
+                cat_data={"dropbox:full_photo.jpg": file_bytes},
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
+            assert app.folder_cache is not None
+            try:
+                consumer = app.folder_cache.browse_consumer("", "tab-bg", backend_id="dropbox")
+                app.folder_cache.request_for_backend(
+                    "dropbox",
+                    "slow_bg_crawl",
+                    time.time(),
+                    priority_tier=PRIORITY_TIER_ACTIVE_RECURSIVE,
+                    consumer=consumer,
+                )
+                self.assertTrue(rclone.hold_entered.wait(timeout=3.0), "Background job did not start")
+
+                with TestServer(app) as server:
+                    resp_holder: list[tuple[int, bytes]] = []
+
+                    def _fetch_file() -> None:
+                        st, _, body = _http_request(
+                            f"{server.base_url}/file?backend=dropbox&path=full_photo.jpg&path_schema=2"
+                        )
+                        resp_holder.append((st, body))
+
+                    t = threading.Thread(target=_fetch_file)
+                    t.start()
+                    self.assertTrue(stream_entered.wait(timeout=3.0), "Remote /file stream did not start")
+
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and rclone.preempt_count < 1:
+                        time.sleep(0.02)
+                    self.assertGreaterEqual(rclone.preempt_count, 1)
+
+                    rclone.release_hold.set()
+                    time.sleep(0.15)
+                    self.assertNotEqual(app.folder_cache.status_for_backend("dropbox", "slow_bg_crawl"), "complete")
+
+                    release_stream.set()
+                    t.join(timeout=5.0)
+                    self.assertEqual(len(resp_holder), 1)
+                    self.assertEqual(resp_holder[0][0], HTTPStatus.OK)
+                    self.assertEqual(resp_holder[0][1], file_bytes)
+
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if app.folder_cache.status_for_backend("dropbox", "slow_bg_crawl") == "complete":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(app.folder_cache.status_for_backend("dropbox", "slow_bg_crawl"), "complete")
+            finally:
+                release_stream.set()
+                rclone.release_hold.set()
+                app.folder_cache.shutdown()
+
+    def test_inactive_only_folder_shows_no_info_and_never_hangs_in_either_direction(self) -> None:
+        """A folder missing on the active backend must show '—' (no info) for size/date
+        with no infinite spinner or polling loop, symmetrically for both:
+        - active=dropbox with gdrive-only folders (including ambiguous gdrive subtrees)
+        - active=gdrive with dropbox-only folders (not yet in cache)."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            rclone = SimulatedRclone(
+                lsjson_responses={
+                    "dropbox:": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "dropbox_only_dir", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                        ])
+                    ],
+                    "dropbox:dropbox_only_dir": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "track.mp3", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        ])
+                    ],
+                    "dropbox:gdrive_only_ambig": [
+                        SimulatedLsjsonResponse(returncode=3, stderr=b"directory not found"),
+                    ],
+                    "dropbox:gdrive_only_normal": [
+                        SimulatedLsjsonResponse(returncode=3, stderr=b"directory not found"),
+                    ],
+                    "gdrive:": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "gdrive_only_ambig", "Size": 0, "IsDir": True, "ModTime": "2026-01-02T00:00:00Z"},
+                            {"Name": "gdrive_only_normal", "Size": 0, "IsDir": True, "ModTime": "2026-01-02T00:00:00Z"},
+                        ])
+                    ],
+                    "gdrive:dropbox_only_dir": [
+                        SimulatedLsjsonResponse(returncode=3, stderr=b"directory not found"),
+                    ],
+                    "gdrive:gdrive_only_ambig": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "dup.txt", "Size": 10, "IsDir": False, "ModTime": "2026-01-02T00:00:00Z"},
+                            {"Name": "dup.txt", "Size": 12, "IsDir": False, "ModTime": "2026-01-02T00:00:00Z"},
+                        ])
+                    ],
+                    "gdrive:gdrive_only_normal": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "note.txt", "Size": 50, "IsDir": False, "ModTime": "2026-01-02T00:00:00Z"},
+                        ])
+                    ],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=2)
+            try:
+                with TestServer(app) as server:
+                    # Direction 1: Active = dropbox, gdrive-only folders (both normal & internally ambiguous)
+                    deadline = time.monotonic() + 5.0
+                    rows_db = {}
+                    while time.monotonic() < deadline:
+                        st, _, body = _http_request(f"{server.base_url}/browse/endpoints/listing?path=&path_schema=2")
+                        self.assertEqual(st, HTTPStatus.OK)
+                        payload = json.loads(body.decode("utf-8"))
+                        rows_db = {r["display_name"]: r for r in payload["rows"]}
+                        if "gdrive_only_ambig" in rows_db and "gdrive_only_normal" in rows_db:
+                            break
+                        time.sleep(0.05)
+                    self.assertIn("gdrive_only_ambig", rows_db)
+                    self.assertIn("gdrive_only_normal", rows_db)
+
+                    for fname in ("gdrive_only_ambig", "gdrive_only_normal"):
+                        row = rows_db[fname]
+                        self.assertEqual(row["size_display"], "—")
+                        self.assertEqual(row["count_display"], "")
+                        self.assertEqual(row["date_display"], "—")
+                        self.assertTrue(row["metadata_complete"], f"{fname} should not show active size/date spinner")
+
+                    # Poll /folder-info until pending_backends settles to [] for both (including ambiguous!)
+                    deadline = time.monotonic() + 5.0
+                    settled_db = None
+                    while time.monotonic() < deadline:
+                        st, _, body = _http_request(
+                            f"{server.base_url}/folder-info?paths=gdrive_only_ambig&paths=gdrive_only_normal&current=&path_schema=2"
+                        )
+                        self.assertEqual(st, HTTPStatus.OK)
+                        info = json.loads(body.decode("utf-8"))["results"]
+                        amb = info["gdrive_only_ambig"]
+                        norm = info["gdrive_only_normal"]
+                        if (
+                            amb["comparison"]["pending_backends"] == []
+                            and norm["comparison"]["pending_backends"] == []
+                        ):
+                            settled_db = info
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(settled_db, "gdrive-only folders never settled pending_backends to []")
+                    for fname in ("gdrive_only_ambig", "gdrive_only_normal"):
+                        entry = settled_db[fname]
+                        self.assertEqual(entry["size_display"], "—")
+                        self.assertEqual(entry["count_display"], "")
+                        self.assertEqual(entry["date_display"], "—")
+                        self.assertTrue(entry["active_metadata_complete"])
+                        self.assertEqual(entry["comparison"]["pending_backends"], [])
+                    # Ambiguous subtree must still keep comparison.complete False (Phase 2 invariant)
+                    self.assertFalse(settled_db["gdrive_only_ambig"]["comparison"]["complete"])
+                    self.assertIn("gdrive", settled_db["gdrive_only_ambig"]["comparison"]["ambiguous_backends"])
+
+                    # Subsequent listing must NOT re-queue settled terminal folders in pending_metadata_paths
+                    st, _, body = _http_request(f"{server.base_url}/browse/endpoints/listing?path=&path_schema=2")
+                    self.assertEqual(st, HTTPStatus.OK)
+                    payload_after = json.loads(body.decode("utf-8"))
+                    self.assertNotIn("gdrive_only_ambig", payload_after["pending_metadata_paths"])
+                    self.assertNotIn("gdrive_only_normal", payload_after["pending_metadata_paths"])
+
+                    # Direction 2 (Inverse): Active = gdrive, dropbox-only folder (clear cache first)
+                    app.folder_cache.invalidate_for_backend("dropbox", "dropbox_only_dir")
+                    deadline = time.monotonic() + 5.0
+                    rows_gd = {}
+                    while time.monotonic() < deadline:
+                        st, _, body = _http_request(
+                            f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path=&path_schema=2"
+                        )
+                        self.assertEqual(st, HTTPStatus.OK)
+                        payload_gd = json.loads(body.decode("utf-8"))
+                        rows_gd = {r["display_name"]: r for r in payload_gd["rows"]}
+                        if "dropbox_only_dir" in rows_gd:
+                            break
+                        time.sleep(0.05)
+                    self.assertIn("dropbox_only_dir", rows_gd)
+                    db_row = rows_gd["dropbox_only_dir"]
+                    self.assertEqual(db_row["size_display"], "—")
+                    self.assertEqual(db_row["count_display"], "")
+                    self.assertEqual(db_row["date_display"], "—")
+                    self.assertTrue(db_row["metadata_complete"])
+
+                    # Poll /folder-info for backend=gdrive on dropbox_only_dir -> must show '—' and settle
+                    deadline = time.monotonic() + 5.0
+                    settled_gd = None
+                    while time.monotonic() < deadline:
+                        st, _, body = _http_request(
+                            f"{server.base_url}/folder-info?backend=gdrive&paths=dropbox_only_dir&current=&path_schema=2"
+                        )
+                        self.assertEqual(st, HTTPStatus.OK)
+                        entry = json.loads(body.decode("utf-8"))["results"]["dropbox_only_dir"]
+                        self.assertEqual(entry["size_display"], "—")
+                        self.assertEqual(entry["count_display"], "")
+                        self.assertEqual(entry["date_display"], "—")
+                        self.assertTrue(entry["active_metadata_complete"])
+                        if entry["comparison"]["pending_backends"] == []:
+                            settled_gd = entry
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(settled_gd, "dropbox-only folder never settled pending_backends to [] under gdrive")
+            finally:
+                app.folder_cache.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
