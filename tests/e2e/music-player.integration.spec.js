@@ -878,7 +878,8 @@ test("playlist m3u import and json export", async ({ page }) => {
   const downloadPath = await download.path();
   expect(downloadPath).toBeTruthy();
   const exported = JSON.parse(fs.readFileSync(downloadPath, "utf8"));
-  expect(exported.version).toBe(1);
+  expect(exported.version).toBe(2);
+  expect(exported.path_schema).toBe(2);
   expect(Array.isArray(exported.playlists)).toBe(true);
   expect(exported.playlists.length).toBeGreaterThanOrEqual(2);
   const names = exported.playlists.map((playlist) => playlist.name);

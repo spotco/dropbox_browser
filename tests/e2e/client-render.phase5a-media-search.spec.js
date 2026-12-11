@@ -99,8 +99,10 @@ function buildPhase5AFixture(tempDir) {
     { path: "Music/only-local.wav", base64: localOnlySong },
   );
 
+  if (!baseFixture.remotes["dropbox:"].entries.some((e) => e.path === "Music")) {
+    baseFixture.remotes["dropbox:"].entries.push({ path: "Music", type: "dir" });
+  }
   baseFixture.remotes["dropbox:"].entries.push(
-    { path: "Music", type: "dir" },
     { path: "Music/song1.wav", type: "file", base64: dbSong1 },
     { path: "Music/song2.wav", type: "file", base64: dbSong2 },
   );
