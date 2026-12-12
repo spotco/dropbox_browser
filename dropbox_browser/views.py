@@ -513,26 +513,18 @@ def _render_sync_toggles_html(app: Any, public_backends: dict[str, Any]) -> str:
             "</label>"
         )
 
-    inline_items = writable[:2]
-    overflow_items = writable[2:]
     parts = [
-        '<div class="sync-toggles" role="group" aria-label="Sync permissions">',
-        '<span class="sync-toggles-caption" aria-hidden="true">Sync</span>',
+        '<div class="sync-toggles" role="group" aria-label="Allow Sync">',
+        '<div class="sync-gates-overflow" data-sync-gates-overflow>',
+        '<button type="button" id="sync-gates-overflow-toggle" class="sync-gates-overflow-toggle" '
+        'aria-expanded="false" aria-controls="sync-gates-overflow-menu" '
+        'title="Allow sync destinations">Allow Sync &#9662;</button>',
+        '<div id="sync-gates-overflow-menu" class="sync-gates-overflow-menu hidden" role="group" '
+        'aria-label="Allow sync destinations" hidden>'
+        + "".join(gate_label_html(item) for item in writable)
+        + "</div></div>",
+        "</div>",
     ]
-    for item in inline_items:
-        parts.append(gate_label_html(item))
-    if overflow_items:
-        parts.append(
-            '<div class="sync-gates-overflow" data-sync-gates-overflow>'
-            '<button type="button" id="sync-gates-overflow-toggle" class="sync-gates-overflow-toggle" '
-            'aria-expanded="false" aria-controls="sync-gates-overflow-menu" '
-            f'title="More sync write gates">+{len(overflow_items)} Sync</button>'
-            '<div id="sync-gates-overflow-menu" class="sync-gates-overflow-menu hidden" role="group" '
-            'aria-label="Additional sync write gates" hidden>'
-            + "".join(gate_label_html(item) for item in overflow_items)
-            + "</div></div>"
-        )
-    parts.append("</div>")
     return "".join(parts)
 
 

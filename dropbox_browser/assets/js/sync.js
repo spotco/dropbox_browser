@@ -364,11 +364,16 @@
   function applyToggle() {
     var toLocal = !!(enableToLocal && enableToLocal.checked);
     var writeDropbox = !!(enableWriteDropbox && enableWriteDropbox.checked);
-    var anyWriteEnabled = toLocal || writeDropbox;
-    if (!anyWriteEnabled) {
-      document.querySelectorAll('input[type="checkbox"][data-write-gate-backend]').forEach(function (cb) {
-        if (cb.checked) anyWriteEnabled = true;
-      });
+    var enabledCount = 0;
+    document.querySelectorAll('input[type="checkbox"][data-write-gate-backend]').forEach(function (cb) {
+      if (cb.checked) enabledCount += 1;
+    });
+    var anyWriteEnabled = toLocal || writeDropbox || enabledCount > 0;
+    if (overflowToggle) {
+      overflowToggle.textContent = enabledCount > 0
+        ? ('Allow Sync (' + enabledCount + ') \u25BE')
+        : 'Allow Sync \u25BE';
+      overflowToggle.classList.toggle('is-active', enabledCount > 0);
     }
     document.body.classList.toggle('sync-to-local-enabled', toLocal);
     document.body.classList.toggle('sync-to-dropbox-enabled', writeDropbox);
@@ -416,6 +421,18 @@
     overflowToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     overflowMenu.hidden = !open;
     overflowMenu.classList.toggle('hidden', !open);
+    if (open && typeof overflowToggle.getBoundingClientRect === 'function') {
+      var rect = overflowToggle.getBoundingClientRect();
+      var menuWidth = overflowMenu.offsetWidth || 180;
+      var menuHeight = overflowMenu.offsetHeight || 120;
+      var left = Math.max(8, Math.min(rect.right - menuWidth, (window.innerWidth || 1280) - menuWidth - 8));
+      var top = rect.bottom + 4;
+      if (top + menuHeight > (window.innerHeight || 800) - 8) {
+        top = Math.max(8, rect.top - menuHeight - 4);
+      }
+      overflowMenu.style.left = Math.round(left) + 'px';
+      overflowMenu.style.top = Math.round(top) + 'px';
+    }
   }
   if (overflowToggle && overflowMenu) {
     overflowToggle.addEventListener('click', function (event) {

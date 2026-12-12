@@ -68,14 +68,18 @@ header.browse-topbar {
   box-sizing: border-box;
   display: flex;
   flex: 0 0 45px;
-  gap: 24px;
+  flex-wrap: nowrap;
+  gap: 16px;
   min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
   padding: 0 16px 0 10px;
+  scrollbar-width: thin;
 }
 .browse-topbar-path {
   align-items: center;
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 0 auto;
   gap: 2px;
   min-width: 0;
 }
@@ -105,16 +109,16 @@ header.browse-topbar {
    so the current folder name stays visible; the inner .meta is dir="ltr". */
 .browse-topbar-breadcrumb {
   color: #8593a1;
-  direction: rtl;
-  flex: 1 1 auto;
+  direction: ltr;
+  flex: 1 0 auto;
   font-size: 17px;
   font-weight: 600;
   letter-spacing: -0.005em;
   line-height: 24px;
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
   text-align: left;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   white-space: nowrap;
 }
 .browse-topbar-breadcrumb .meta {
@@ -251,13 +255,28 @@ body.bottom-panel-full-window-mode #log-resizer {
 }
 .topbar {
   display: flex;
-  gap: 16px;
+  flex-wrap: nowrap;
+  gap: 10px;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 16px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
 }
 .breadcrumbs {
+  flex: 0 0 auto;
   font-size: 15px;
+  white-space: nowrap;
+}
+.browse-topbar-controls {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 10px;
+  min-width: 0;
 }
 .sync-toggles {
   align-items: center;
@@ -341,28 +360,33 @@ body.bottom-panel-full-window-mode #log-resizer {
     gap: 12px;
   }
 }
-/* Applied when the folder path would be clipped beside the sync toggles,
-   at any viewport width. */
+/* Keep the title row single-line and horizontally scrollable even when tight. */
 header.browse-topbar.is-tight {
-  flex-basis: auto;
-  height: auto;
+  flex-basis: 85px;
+  height: 85px;
 }
 .browse-topbar-title-row.is-tight {
-  align-items: stretch;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  height: auto;
+  align-items: center;
+  flex: 0 0 45px;
+  flex-wrap: nowrap;
+  height: 45px;
   min-height: 0;
-  padding-bottom: 6px;
-  padding-top: 6px;
-  row-gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 0;
+  padding-top: 0;
+  scrollbar-width: thin;
 }
 .browse-topbar-title-row.is-tight .browse-topbar-path {
-  flex: 1 1 100%;
+  flex: 1 0 auto;
+}
+.browse-topbar-title-row.is-tight .browse-topbar-controls {
+  flex: 0 0 auto;
+  justify-content: flex-end;
 }
 .browse-topbar-title-row.is-tight .sync-toggles {
-  flex: 1 1 100%;
-  justify-content: flex-start;
+  flex: 0 0 auto;
+  justify-content: flex-end;
 }
 header.browse-topbar.is-tight .browse-topbar-columns {
   flex: 0 0 40px;
@@ -370,16 +394,20 @@ header.browse-topbar.is-tight .browse-topbar-columns {
 }
 .browse-topbar-title-row.is-tight .browse-topbar-breadcrumb {
   direction: ltr;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: thin;
+  overflow: visible;
   text-overflow: clip;
 }
 .topbar-actions {
   align-items: center;
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
   gap: 10px;
+  white-space: nowrap;
+}
+.topbar-actions > * {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .browse-column-reset {
   min-width: 0;
@@ -1289,6 +1317,11 @@ body.has-log-panel .browse-horizontal-scrollbar {
   background: #f7f9fb;
   border-color: #b9c4cf;
 }
+.sync-gates-overflow-toggle.is-active {
+  background: #e6f0fa;
+  border-color: #174a7c;
+  color: #174a7c;
+}
 .sync-gates-overflow-menu {
   background: #ffffff;
   border: 1px solid #cbd2d9;
@@ -1299,10 +1332,8 @@ body.has-log-panel .browse-horizontal-scrollbar {
   gap: 6px;
   min-width: 170px;
   padding: 8px;
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 40;
+  position: fixed;
+  z-index: 60;
 }
 .sync-gates-overflow-menu.hidden {
   display: none;
