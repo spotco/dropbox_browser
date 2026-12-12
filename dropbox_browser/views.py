@@ -558,9 +558,145 @@ def _render_generalized_batch_sync_html(public_backends: dict[str, Any], active_
         f'{dest_checks}'
         '<div class="gen-batch-dests-empty hidden" data-gen-dests-empty hidden>'
         'Enable sync to a destination in the top bar.</div></fieldset>'
+        '<label class="gen-batch-recursive"><input type="checkbox" id="batch-recursive"> Recursive</label>'
         '<div class="gen-batch-actions">'
         '<button type="button" id="gen-batch-sync-plan-btn" class="batch-sync-gen">Plan Folder Sync</button>'
         '</div></div></div>'
+    )
+
+
+def _open_local_folder_label() -> str:
+    import sys
+
+    if sys.platform == "win32":
+        return "Open in Explorer"
+    if sys.platform == "darwin":
+        return "Reveal in Finder"
+    return "Open Local Folder"
+
+
+def backend_folder_links_for_page(
+    app: Any,
+    rel_path: str,
+    current_local_folder: str = "",
+) -> list[dict[str, str]]:
+    """Build dropdown action entries for every configured backend on the current folder."""
+    links: list[dict[str, str]] = []
+    registry = getattr(app, "backend_registry", None)
+    listing_cache = getattr(app, "listing_cache", None)
+    folder_cache = getattr(app, "folder_cache", None)
+    backends = list(getattr(registry, "backends", ())) if registry is not None else []
+
+    local_added = False
+    for adapter in backends:
+        if getattr(adapter, "is_local", False):
+            if getattr(app, "local_root", None) and current_local_folder:
+                links.append(
+                    {
+                        "kind": "copy_local",
+                        "backend_id": adapter.backend_id,
+                        "label": "Copy Folder Path",
+                        "path": current_local_folder,
+                    }
+                )
+                links.append(
+                    {
+                        "kind": "open_local",
+                        "backend_id": adapter.backend_id,
+                        "label": _open_local_folder_label(),
+                        "rel_path": rel_path,
+                        "path": current_local_folder,
+                    }
+                )
+                local_added = True
+            continue
+        if callable(getattr(adapter, "web_folder_url", None)):
+            url = adapter.web_folder_url(rel_path, listing_cache=listing_cache, folder_cache=folder_cache)
+            if url:
+                # If Google Drive's folder ID isn't cached yet for a non-root path, route via
+                # /open-remote so clicking resolves the exact folder ID live and redirects there.
+                if (
+                    rel_path
+                    and getattr(adapter, "provider_kind", None) == "gdrive"
+                    and url == "https://drive.google.com/drive/my-drive"
+                ):
+                    url = "/open-remote?" + urlencode(
+                        {"backend": adapter.backend_id, "path": rel_path, "path_schema": "2"}
+                    )
+                label_fn = getattr(adapter, "web_link_label", None)
+                label = label_fn() if callable(label_fn) else f"Go to {getattr(adapter, 'label', None) or adapter.backend_id}"
+                links.append(
+                    {
+                        "kind": "remote_web",
+                        "backend_id": adapter.backend_id,
+                        "label": label,
+                        "url": url,
+                    }
+                )
+
+    if not local_added and getattr(app, "local_root", None) and current_local_folder:
+        links.insert(
+            0,
+            {
+                "kind": "open_local",
+                "backend_id": "local",
+                "label": _open_local_folder_label(),
+                "rel_path": rel_path,
+                "path": current_local_folder,
+            },
+        )
+        links.insert(
+            0,
+            {
+                "kind": "copy_local",
+                "backend_id": "local",
+                "label": "Copy Folder Path",
+                "path": current_local_folder,
+            },
+        )
+    return links
+
+
+def _render_folder_open_dropdown_html(links: list[dict[str, str]]) -> str:
+    items_html: list[str] = []
+    for entry in links:
+        kind = entry.get("kind") or ""
+        backend_id = entry.get("backend_id") or ""
+        label = entry.get("label") or ""
+        if kind == "copy_local":
+            path_val = entry.get("path") or ""
+            items_html.append(
+                f'<button type="button" class="folder-open-item copy-path" role="menuitem" '
+                f'data-backend-id="{html.escape(backend_id, quote=True)}" '
+                f'data-copy-path="{html.escape(path_val, quote=True)}">{html.escape(label)}</button>'
+            )
+        elif kind == "open_local":
+            rel_val = entry.get("rel_path") or ""
+            path_val = entry.get("path") or ""
+            items_html.append(
+                f'<button type="button" class="folder-open-item open-local-explorer" role="menuitem" '
+                f'data-backend-id="{html.escape(backend_id, quote=True)}" '
+                f'data-open-local-rel="{html.escape(rel_val, quote=True)}" '
+                f'title="{html.escape(path_val, quote=True)}">{html.escape(label)}</button>'
+            )
+        elif kind == "remote_web":
+            url_val = entry.get("url") or ""
+            extra_cls = " dropbox-link" if backend_id == "dropbox" else ""
+            items_html.append(
+                f'<a class="folder-open-item{extra_cls}" role="menuitem" '
+                f'data-backend-id="{html.escape(backend_id, quote=True)}" '
+                f'href="{html.escape(url_val, quote=True)}" '
+                f'target="_blank" rel="noopener noreferrer">{html.escape(label)}</a>'
+            )
+    hidden_attr = "" if items_html else " hidden"
+    return (
+        f'<div class="folder-open-menu-wrap" data-folder-open-menu{hidden_attr}>'
+        '<button type="button" id="folder-open-toggle" class="folder-open-toggle" '
+        'aria-expanded="false" aria-controls="folder-open-menu">Open &#9662;</button>'
+        '<div id="folder-open-menu" class="folder-open-menu hidden" role="menu" '
+        'aria-label="Open or copy folder location" hidden>'
+        f'{"".join(items_html)}'
+        '</div></div>'
     )
 
 
@@ -634,22 +770,15 @@ def page_html(
     )
     sync_toggles = _render_sync_toggles_html(app, public_backends)
     gen_batch_html = _render_generalized_batch_sync_html(public_backends, effective_backend_id)
-    active_adapter = app.backend_registry.get(effective_backend_id)
-    remote_web_url, remote_web_label = remote_web_link_for_backend(app, active_adapter, rel_path)
-    remote_link_html = (
-        f'<a class="dropbox-link" href="{html.escape(remote_web_url, quote=True)}" target="_blank" rel="noopener noreferrer">{html.escape(remote_web_label or "Go to Dropbox")}</a>'
-        if remote_web_url
-        else '<a class="dropbox-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Go to Dropbox</a>'
-    )
+    backend_folder_links = backend_folder_links_for_page(app, rel_path, current_local_folder)
+    folder_open_html = _render_folder_open_dropdown_html(backend_folder_links)
     has_legacy_pair = bool(app.local_root) and default_backend_id == "dropbox"
     if has_legacy_pair:
         topbar_actions = (
             '<div class="topbar-actions">'
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
             '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
-            f'<button type="button" class="copy-path" data-copy-path="{html.escape(current_local_folder)}">Copy Folder Path</button>'
-            f'{remote_link_html}'
-            '<label class="recursive-toggle"><input type="checkbox" id="batch-recursive"> Recursive</label>'
+            f'{folder_open_html}'
             '<button type="button" class="batch-sync batch-to-dropbox" data-batch-action="local_to_dropbox_all">Sync All Local to Dropbox</button>'
             '<button type="button" class="batch-sync batch-to-local batch-delete-command" data-batch-action="download_local_only_delete_bat">DL .bat file to delete all local-only files</button>'
             '<button type="button" class="batch-sync batch-to-local" data-batch-action="dropbox_only_to_local_all">Copy all Dropbox-Only Files to Local</button>'
@@ -657,19 +786,11 @@ def page_html(
             '</div>'
         )
     elif gen_batch_html or client_render:
-        recursive_html = '<label class="recursive-toggle"><input type="checkbox" id="batch-recursive"> Recursive</label>' if gen_batch_html else ''
-        copy_html = (
-            f'<button type="button" class="copy-path" data-copy-path="{html.escape(current_local_folder)}">Copy Folder Path</button>'
-            if app.local_root
-            else ''
-        )
         topbar_actions = (
             '<div class="topbar-actions">'
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
             '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
-            f'{copy_html}'
-            f'{remote_link_html}'
-            f'{recursive_html}'
+            f'{folder_open_html}'
             f'{gen_batch_html}'
             '</div>'
         )

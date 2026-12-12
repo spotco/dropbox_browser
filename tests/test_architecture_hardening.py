@@ -618,6 +618,250 @@ class ArchitectureHardeningTests(IsolatedPathsTestCase):
         self.assertEqual(by_name["added.mp3"]["replicas"]["gdrive"]["state"], "present")
         self.assertGreater(len(rclone.calls), calls_before)
 
+    def test_recursive_sync_plan_and_revalidate_use_bulk_lsjson_r_on_large_realistic_music_tree(self) -> None:
+        """Simulate a large realistic Dropbox -> GDrive recursive music sync (120+ folders,
+        multi-disc albums, empty dirs, ignored files, shared/diff/missing albums, realistic
+        Dropbox placeholder dir mtimes and GDrive IDs). Verify:
+        1. Planning uses O(1) `lsjson -R` calls (not 120+ per-folder calls) and produces
+           exact dir_copy, create, overwrite, and skipped_matches counts.
+        2. Revalidation also uses O(1) `lsjson -R` calls (not 120+ sequential calls).
+        3. External mutation deep in the tree between plan and revalidate still fails
+           closed with 409 Conflict.
+        4. If `-R` fails on a remote, planning falls back cleanly and yields the exact same plan.
+        """
+        from dropbox_browser.errors import BrowserError
+        from dropbox_browser.sync_generalized import GeneralizedSyncEngine
+        from tests.fake_rclone import FakeRemoteState
+
+        dropbox_entries: list[dict[str, object]] = [
+            {"path": "music", "type": "dir"},
+            {"path": "music/.DS_Store", "type": "file", "content": "ignored"},
+        ]
+        gdrive_entries: list[dict[str, object]] = [
+            {"path": "music", "type": "dir"},
+        ]
+
+        # Build 40 multi-disc albums (each with Disc 1, Disc 2, Scans => 120+ folders total):
+        # - Albums 0..4: already on GDrive with identical files (skipped_matches)
+        # - Albums 5..9: on GDrive with 1 differing-size file (overwrite) + 1 missing file (create)
+        # - Albums 10..39: completely missing on GDrive (dir_copy + file_copy create)
+        # - Plus 1 empty folder on Dropbox (dir_copy)
+        expected_skipped = 0
+        expected_overwrites = 0
+        expected_creates = 0
+        expected_dirs = 0
+
+        for idx in range(40):
+            album = f"music/Album_{idx:03d}"
+            dropbox_entries.append({"path": album, "type": "dir"})
+            if idx < 10:
+                gdrive_entries.append({"path": album, "type": "dir"})
+            else:
+                expected_dirs += 1
+            for sub in ("Disc 1", "Disc 2", "Scans"):
+                sub_path = f"{album}/{sub}"
+                dropbox_entries.append({"path": sub_path, "type": "dir"})
+                if idx < 10:
+                    gdrive_entries.append({"path": sub_path, "type": "dir"})
+                else:
+                    expected_dirs += 1
+                f1 = f"{sub_path}/track_01.mp3"
+                f2 = f"{sub_path}/track_02.mp3"
+                dropbox_entries.append({"path": f1, "type": "file", "content": f"src-1-{idx}-{sub}"})
+                dropbox_entries.append({"path": f2, "type": "file", "content": f"src-2-{idx}-{sub}"})
+                if idx < 5:
+                    gdrive_entries.append({"path": f1, "type": "file", "content": f"src-1-{idx}-{sub}"})
+                    gdrive_entries.append({"path": f2, "type": "file", "content": f"src-2-{idx}-{sub}"})
+                    expected_skipped += 2
+                elif idx < 10:
+                    # f1 differs in size -> overwrite; f2 missing -> create
+                    gdrive_entries.append({"path": f1, "type": "file", "content": "short"})
+                    expected_overwrites += 1
+                    expected_creates += 1
+                else:
+                    expected_creates += 2
+
+        dropbox_entries.append({"path": "music/EmptyAlbum", "type": "dir"})
+        expected_dirs += 1
+
+        fixture = {
+            "remotes": {
+                "dropbox:": {"entries": dropbox_entries},
+                "gdrive:": {"entries": gdrive_entries},
+            }
+        }
+        fake_state = FakeRemoteState(fixture)
+
+        class _RealisticTreeRclone:
+            supports_recursive_lsjson = True
+
+            def __init__(self, state: FakeRemoteState, *, fail_recursive: bool = False) -> None:
+                self.state = state
+                self.fail_recursive = fail_recursive
+                self.lsjson_calls: list[tuple[str, bool]] = []
+                self._lock = threading.Lock()
+
+            def lsjson(
+                self,
+                target: str,
+                *,
+                bypass_singleflight: bool = False,
+                extra_args: tuple[str, ...] | list[str] = (),
+                recursive: bool = False,
+                include_hash: bool = False,
+            ) -> list[dict[str, object]]:
+                is_rec = bool(recursive) or ("-R" in extra_args) or ("--recursive" in extra_args)
+                with self._lock:
+                    self.lsjson_calls.append((target, is_rec))
+                if is_rec and self.fail_recursive:
+                    raise BrowserError(HTTPStatus.BAD_GATEWAY, "recursive flag unsupported")
+                try:
+                    return self.state.list_dir(
+                        target,
+                        include_hash=include_hash or ("--hash" in extra_args),
+                        skip_gdocs=("--drive-skip-gdocs" in extra_args),
+                        recursive=is_rec,
+                    )
+                except FileNotFoundError as exc:
+                    raise BrowserError(HTTPStatus.BAD_GATEWAY, str(exc)) from exc
+
+        local_root = self.create_local_root({})
+        rclone = _RealisticTreeRclone(fake_state)
+        reg = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root), "Label": "Local", "ShortLabel": "L"},
+                    "dropbox": {"Type": "rclone", "Root": "dropbox:", "Label": "Dropbox", "ShortLabel": "D"},
+                    "gdrive": {
+                        "Type": "rclone",
+                        "Root": "gdrive:",
+                        "Label": "GDrive",
+                        "ShortLabel": "G",
+                        "Capabilities": {"SkipNativeDocs": True, "CaseSensitive": True},
+                    },
+                },
+            },
+            rclone=rclone,
+        )
+        app = DropboxBrowser(rclone, "dropbox:", local_root, backend_registry=reg)  # type: ignore[arg-type]
+        self.addCleanup(app.shutdown)
+        engine = GeneralizedSyncEngine(app)
+
+        # 1. Recursive planning over 160+ folders must use O(1) lsjson calls!
+        plan = engine.build_batch_plan_snapshot("music", "dropbox", ["gdrive"], recursive=True)
+        plan_calls = list(rclone.lsjson_calls)
+        self.assertLessEqual(len(plan_calls), 4, f"Expected O(1) lsjson calls for planning, got {len(plan_calls)}: {plan_calls[:10]}")
+        self.assertIn(("dropbox:music", True), plan_calls)
+        self.assertIn(("gdrive:music", True), plan_calls)
+        self.assertEqual(plan.dir_count, expected_dirs)
+        self.assertEqual(plan.create_count, expected_creates)
+        self.assertEqual(plan.overwrite_count, expected_overwrites)
+        self.assertEqual(plan.skipped_matches, expected_skipped)
+
+        # 2. Revalidation of the 300+ operations must ALSO use O(1) lsjson calls!
+        rclone.lsjson_calls.clear()
+        revalidated = engine.revalidate_plan(plan)
+        reval_calls = list(rclone.lsjson_calls)
+        self.assertEqual(len(revalidated), plan.total)
+        self.assertLessEqual(len(reval_calls), 4, f"Expected O(1) lsjson calls for revalidation, got {len(reval_calls)}: {reval_calls[:10]}")
+        self.assertIn(("dropbox:music", True), reval_calls)
+        self.assertIn(("gdrive:music", True), reval_calls)
+
+        # 3. External mutation deep in the tree between plan and revalidate MUST still fail with 409 Conflict!
+        fake_state.remotes["dropbox:"]["music/Album_015/Disc 2/track_01.mp3"]["content"] = b"mutated-content-different-size!!"
+        with self.assertRaises(BrowserError) as ctx:
+            engine.revalidate_plan(plan)
+        self.assertEqual(ctx.exception.status, HTTPStatus.CONFLICT)
+
+        # 4. Graceful fallback when `-R` fails produces the exact same plan counts!
+        fake_state_fb = FakeRemoteState(fixture)
+        rclone_fb = _RealisticTreeRclone(fake_state_fb, fail_recursive=True)
+        reg_fb = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "local": {"Type": "local", "Root": str(local_root), "Label": "Local", "ShortLabel": "L"},
+                    "dropbox": {"Type": "rclone", "Root": "dropbox:", "Label": "Dropbox", "ShortLabel": "D"},
+                    "gdrive": {
+                        "Type": "rclone",
+                        "Root": "gdrive:",
+                        "Label": "GDrive",
+                        "ShortLabel": "G",
+                        "Capabilities": {"SkipNativeDocs": True, "CaseSensitive": True},
+                    },
+                },
+            },
+            rclone=rclone_fb,
+        )
+        app_fb = DropboxBrowser(rclone_fb, "dropbox:", local_root, backend_registry=reg_fb)  # type: ignore[arg-type]
+        self.addCleanup(app_fb.shutdown)
+        plan_fb = GeneralizedSyncEngine(app_fb).build_batch_plan_snapshot("music", "dropbox", ["gdrive"], recursive=True)
+        self.assertEqual(plan_fb.dir_count, expected_dirs)
+        self.assertEqual(plan_fb.create_count, expected_creates)
+        self.assertEqual(plan_fb.overwrite_count, expected_overwrites)
+        self.assertEqual(plan_fb.skipped_matches, expected_skipped)
+
+    def test_open_local_folder_and_combined_backend_links_dropdown(self) -> None:
+        """Verify POST /open-local-folder launches native explorer safely confined to local_root,
+        and /browse/endpoints/listing returns backend_links for Local, Dropbox, and GDrive."""
+        app, _, local_root = self._build_dual_cloud_app(
+            local_files={"music/Album1/song.mp3": b"abc"},
+            rclone_responses={
+                "dropbox:": [SimulatedLsjsonResponse(items=[{"Name": "music", "Path": "music", "IsDir": True, "Size": 0}])],
+                "dropbox:music": [SimulatedLsjsonResponse(items=[{"Name": "Album1", "Path": "Album1", "IsDir": True, "Size": 0}])],
+                "gdrive:": [SimulatedLsjsonResponse(items=[{"Name": "music", "Path": "music", "IsDir": True, "Size": 0, "ID": "gd-music-id"}])],
+                "gdrive:music": [SimulatedLsjsonResponse(items=[{"Name": "Album1", "Path": "Album1", "IsDir": True, "Size": 0, "ID": "gd-album-id"}])],
+            },
+        )
+        launched: list[list[str]] = []
+        with TestServer(app) as server:
+            # 1. Listing payload includes backend_links for local (copy + open), dropbox, and gdrive.
+            listing = server.get_json("/browse/endpoints/listing?path=music&path_schema=2")
+            links = listing["page"]["backend_links"]
+            kinds_by_backend = [(item["backend_id"], item["kind"]) for item in links]
+            self.assertIn(("local", "copy_local"), kinds_by_backend)
+            self.assertIn(("local", "open_local"), kinds_by_backend)
+            self.assertIn(("dropbox", "remote_web"), kinds_by_backend)
+            self.assertIn(("gdrive", "remote_web"), kinds_by_backend)
+
+            # 2. HTML shell places #batch-recursive inside #gen-batch-sync-menu and renders #folder-open-menu.
+            html = server.get_text("/?path=music&path_schema=2")
+            self.assertIn('id="folder-open-toggle"', html)
+            self.assertIn('id="folder-open-menu"', html)
+            menu_start = html.index('id="gen-batch-sync-menu"')
+            menu_end = html.index('id="gen-batch-sync-plan-btn"')
+            self.assertIn('id="batch-recursive"', html[menu_start:menu_end])
+
+            # 3. POST /open-local-folder launches explorer for existing local folder and falls back
+            #    to nearest existing ancestor when subfolder doesn't exist locally yet.
+            with patch("dropbox_browser.handlers.subprocess.Popen", side_effect=lambda cmd: launched.append(list(cmd))):
+                res = server.post_json("/open-local-folder", {"path": "music/Album1", "path_schema": "2"})
+                self.assertTrue(res["ok"])
+                self.assertEqual(Path(res["path"]).resolve(), (local_root / "music" / "Album1").resolve())
+                self.assertEqual(len(launched), 1)
+                self.assertEqual(Path(launched[0][-1]).resolve(), (local_root / "music" / "Album1").resolve())
+
+                res_missing = server.post_json("/open-local-folder", {"path": "music/NotYetLocal/Deep", "path_schema": "2"})
+                self.assertTrue(res_missing["ok"])
+                self.assertEqual(Path(res_missing["path"]).resolve(), (local_root / "music").resolve())
+
+            # 4. GET /open-remote resolves uncached Google Drive folder ID live via rclone.stat and redirects.
+            app.rclone.stat = lambda target, **kwargs: {"Name": "music", "IsDir": True, "ID": "live-gd-music-123"}  # type: ignore[attr-defined]
+            from urllib.request import HTTPRedirectHandler, build_opener
+
+            class _NoRedirect(HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = build_opener(_NoRedirect)
+            try:
+                opener.open(f"{server.base_url}/open-remote?backend=gdrive&path=music&path_schema=2")
+                self.fail("Expected 302 redirect")
+            except Exception as exc:
+                self.assertEqual(getattr(exc, "code", None), 302)
+                self.assertEqual(exc.headers.get("Location"), "https://drive.google.com/drive/folders/live-gd-music-123")
+
 
 if __name__ == "__main__":
     unittest.main()

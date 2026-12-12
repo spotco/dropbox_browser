@@ -1645,6 +1645,59 @@ body.has-log-panel .browse-horizontal-scrollbar {
   display: inline-flex;
   gap: 6px;
 }
+.folder-open-menu-wrap {
+  position: relative;
+  display: inline-block;
+}
+.folder-open-menu {
+  position: fixed;
+  z-index: 220;
+  min-width: 185px;
+  background: #ffffff;
+  border: 1px solid #cbd2d9;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.folder-open-menu.hidden,
+.folder-open-menu[hidden] {
+  display: none;
+}
+.folder-open-item,
+.folder-open-menu a.folder-open-item,
+.folder-open-menu button.folder-open-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: none;
+  box-sizing: border-box;
+  text-align: left;
+  background: transparent;
+  color: #1f2933;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 8px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.folder-open-menu a.folder-open-item:hover,
+.folder-open-menu button.folder-open-item:hover {
+  background: #eef2f6;
+}
+.gen-batch-recursive {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1f2933;
+  cursor: pointer;
+  user-select: none;
+}
 .gen-batch-sync {
   position: relative;
   display: inline-block;

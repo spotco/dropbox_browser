@@ -154,9 +154,23 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await expect(pageA.locator("body")).toHaveAttribute("data-active-backend", "gdrive");
       expect(await pageA.title()).toContain("SDB: Projects (gdrive:Projects)");
       await expect(pageA.locator('tr[data-row-path="Projects/gdrive-nested.txt"]')).toBeVisible();
-      await expect(pageA.locator(".topbar-actions .dropbox-link")).toBeVisible();
-      await expect(pageA.locator(".topbar-actions .dropbox-link")).toHaveText("Go to GDrive");
-      await expect(pageA.locator(".topbar-actions .dropbox-link")).toHaveAttribute("href", /^https:\/\/drive\.google\.com\/drive\//);
+      // Combined Open dropdown includes Local (Copy + Open in Explorer), Dropbox, and GDrive links.
+      await expect(pageA.locator("#folder-open-toggle")).toBeVisible();
+      await pageA.locator("#folder-open-toggle").click();
+      await expect(pageA.locator("#folder-open-menu")).toBeVisible();
+      await expect(pageA.locator('#folder-open-menu [data-backend-id="local"].copy-path')).toHaveText("Copy Folder Path");
+      await expect(pageA.locator('#folder-open-menu [data-backend-id="local"].open-local-explorer')).toBeVisible();
+      await expect(pageA.locator('#folder-open-menu [data-backend-id="dropbox"]')).toHaveText("Go to Dropbox");
+      await expect(pageA.locator('#folder-open-menu [data-backend-id="gdrive"]')).toHaveText("Go to GDrive");
+      await expect(pageA.locator('#folder-open-menu [data-backend-id="gdrive"]')).toHaveAttribute("href", /^https:\/\/drive\.google\.com\/drive\//);
+      await pageA.keyboard.press("Escape");
+      await expect(pageA.locator("#folder-open-menu")).toBeHidden();
+
+      // Recursive checkbox lives inside the Sync Folder popup (not a standalone topbar toggle).
+      await expect(pageA.locator("#batch-recursive")).toBeHidden();
+      await pageA.locator("#gen-batch-sync-toggle").click();
+      await expect(pageA.locator("#gen-batch-sync-menu #batch-recursive")).toBeVisible();
+      await pageA.keyboard.press("Escape");
 
       // Native Google Doc entry is skipped by --drive-skip-gdocs and never shown in the listing.
       await expect(pageA.locator('tr[data-row-path="Projects/Native Notes.docx"]')).toHaveCount(0);

@@ -390,6 +390,7 @@ class RcloneClient:
                 self._progress_context.fn = previous
 
     LSJSON_TIMEOUT_SECONDS = 30.0
+    LSJSON_RECURSIVE_TIMEOUT_SECONDS = 300.0
     STAT_TIMEOUT_SECONDS = 20.0
     STREAM_IDLE_TIMEOUT_SECONDS = 30.0
 
@@ -562,6 +563,8 @@ class RcloneClient:
         if effective_timeout is None and lsjson_target is not None:
             if "--stat" in args:
                 effective_timeout = min(self.STAT_TIMEOUT_SECONDS, self.LSJSON_TIMEOUT_SECONDS)
+            elif "-R" in args or "--recursive" in args:
+                effective_timeout = max(self.LSJSON_TIMEOUT_SECONDS, self.LSJSON_RECURSIVE_TIMEOUT_SECONDS)
             else:
                 effective_timeout = self.LSJSON_TIMEOUT_SECONDS
         inflight_key: tuple[Any, ...] | None = None
@@ -694,8 +697,12 @@ class RcloneClient:
         bypass_singleflight: bool = False,
         extra_args: tuple[str, ...] | list[str] = (),
         include_hash: bool = False,
+        recursive: bool = False,
+        timeout_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
         args_list = list(extra_args)
+        if recursive and "-R" not in args_list and "--recursive" not in args_list:
+            args_list.append("-R")
         if include_hash and "--hash" not in args_list:
             args_list.append("--hash")
         proc = self.run(
@@ -705,6 +712,7 @@ class RcloneClient:
             target,
             flight_key=flight_key,
             bypass_singleflight=bypass_singleflight,
+            timeout=timeout_seconds,
         )
         if proc.returncode != 0:
             message = proc.stderr.decode("utf-8", "replace").strip() or "Could not list Dropbox folder."

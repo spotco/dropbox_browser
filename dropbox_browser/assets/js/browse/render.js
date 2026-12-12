@@ -16,14 +16,6 @@ function backendLabel(context, backendId) {
   return String(backendId);
 }
 
-function renderCopyButton(row) {
-  if (!row.local_copy_path) return '';
-  var label = row.kind === 'folder' ? 'Copy Folder Path' : 'Copy Filepath';
-  return '<button type="button" class="copy-path" data-copy-path="' + esc(row.local_copy_path) + '">' +
-    label +
-    '</button>';
-}
-
 function renderSyncCell(row, context) {
   var attrs = ' data-sync-path="' + esc(row.path) + '" data-sync-kind="' + esc(row.kind) + '"';
   var html = '';
@@ -86,14 +78,13 @@ function renderNameCell(row, context) {
 }
 
 function renderViewCell(row, context) {
-  var copyButton = renderCopyButton(row);
   if (row.kind === 'folder') {
-    return '<td class="view-actions">' + copyButton + '</td>';
+    return '<td class="view-actions"></td>';
   }
   if (row.readable_in_active_view === false || !row.preview_href || !row.download_href) {
     var noteText = unreadableFileReason(row, context);
     return '<td class="view-actions"><span class="view-inactive-note" data-inactive-read-guard="1">'
-      + esc(noteText) + '</span>' + copyButton + '</td>';
+      + esc(noteText) + '</span></td>';
   }
   var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
   var readSource = row.read_source ? String(row.read_source) : '';
@@ -105,7 +96,7 @@ function renderViewCell(row, context) {
   }
   var preview = '<a href="' + esc(row.preview_href) + '"' + readTitle + '>Preview</a>';
   var download = '<a href="' + esc(row.download_href) + '"' + readTitle + '>Download</a>';
-  return '<td class="view-actions">' + preview + ' ' + download + readBadge + copyButton + '</td>';
+  return '<td class="view-actions">' + preview + ' ' + download + readBadge + '</td>';
 }
 
 function metadataSourceAttr(row, context) {

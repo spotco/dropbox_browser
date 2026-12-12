@@ -15,6 +15,8 @@
   var batchRecursive = document.getElementById('batch-recursive');
   var genBatchToggle = document.getElementById('gen-batch-sync-toggle');
   var genBatchMenu = document.getElementById('gen-batch-sync-menu');
+  var folderOpenToggle = document.getElementById('folder-open-toggle');
+  var folderOpenMenu = document.getElementById('folder-open-menu');
   var genBatchSource = document.getElementById('gen-batch-source');
   var genBatchPlanBtn = document.getElementById('gen-batch-sync-plan-btn');
   var pageState = document.body ? document.body.dataset : {};
@@ -495,6 +497,47 @@
     });
   }
 
+  function setFolderOpenMenuOpen(open) {
+    if (!folderOpenToggle || !folderOpenMenu) return;
+    folderOpenMenu.hidden = !open;
+    folderOpenMenu.classList.toggle('hidden', !open);
+    folderOpenToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && typeof folderOpenToggle.getBoundingClientRect === 'function') {
+      var rect = folderOpenToggle.getBoundingClientRect();
+      var menuWidth = folderOpenMenu.offsetWidth || 190;
+      var left = Math.max(8, Math.min(rect.left, (window.innerWidth || 1280) - menuWidth - 8));
+      folderOpenMenu.style.left = Math.round(left) + 'px';
+      folderOpenMenu.style.top = Math.round(rect.bottom + 4) + 'px';
+    }
+  }
+
+  if (folderOpenToggle && folderOpenMenu) {
+    folderOpenToggle.addEventListener('click', function (event) {
+      event.stopPropagation();
+      var opening = folderOpenMenu.hidden;
+      closeAllRowSyncMenus();
+      setOverflowMenuOpen(false);
+      setGenBatchMenuOpen(false);
+      setFolderOpenMenuOpen(opening);
+    });
+    folderOpenMenu.addEventListener('click', function (event) {
+      var linkEl = event.target && event.target.closest ? event.target.closest('a.folder-open-item') : null;
+      if (linkEl) {
+        setFolderOpenMenuOpen(false);
+        return;
+      }
+      var openBtn = event.target && event.target.closest ? event.target.closest('button.open-local-explorer') : null;
+      if (openBtn) {
+        var rel = openBtn.getAttribute('data-open-local-rel') || '';
+        setFolderOpenMenuOpen(false);
+        fetch('/open-local-folder', {
+          method: 'POST',
+          body: formBody({ path: rel, path_schema: '2' }),
+        }).catch(function () {});
+      }
+    });
+  }
+
   document.addEventListener('click', function (event) {
     var trigger = event.target && event.target.closest ? event.target.closest('.row-sync-menu-trigger') : null;
     if (trigger) {
@@ -534,6 +577,9 @@
     if (genBatchMenu && !genBatchMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-gen-batch-sync]'))) {
       setGenBatchMenuOpen(false);
     }
+    if (folderOpenMenu && !folderOpenMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-folder-open-menu]'))) {
+      setFolderOpenMenuOpen(false);
+    }
   });
 
   document.addEventListener('keydown', function (event) {
@@ -541,6 +587,7 @@
       closeAllRowSyncMenus();
       setOverflowMenuOpen(false);
       setGenBatchMenuOpen(false);
+      setFolderOpenMenuOpen(false);
     }
   });
 

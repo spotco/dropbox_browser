@@ -174,8 +174,8 @@ function updatePageShell(payload) {
   var meta = document.querySelector('header .meta');
   var breadcrumbNav = document.querySelector('.breadcrumbs');
   var refreshLink = document.getElementById('refresh-cache');
-  var topbarCopyButton = document.querySelector('.topbar-actions .copy-path');
-  var dropboxLink = document.querySelector('.topbar-actions .dropbox-link');
+  var folderOpenWrap = document.querySelector('[data-folder-open-menu]');
+  var folderOpenMenu = document.getElementById('folder-open-menu');
   if (page.title) {
     document.title = page.title;
   }
@@ -192,21 +192,51 @@ function updatePageShell(payload) {
     breadcrumbNav.textContent = '';
     breadcrumbNav.appendChild(refreshLink);
   }
-  if (topbarCopyButton && page.current_local_folder) {
-    topbarCopyButton.setAttribute('data-copy-path', page.current_local_folder);
-  }
-  if (dropboxLink) {
-    var hasExplicitWebUrl = Object.prototype.hasOwnProperty.call(page, 'remote_web_url');
-    var webUrl = hasExplicitWebUrl ? page.remote_web_url : page.dropbox_home_url;
-    var webLabel = page.remote_web_label || 'Go to Dropbox';
-    if (webUrl) {
-      dropboxLink.setAttribute('href', webUrl);
-      dropboxLink.setAttribute('target', '_blank');
-      dropboxLink.setAttribute('rel', 'noopener noreferrer');
-      dropboxLink.textContent = webLabel;
-      dropboxLink.hidden = false;
+  if (folderOpenMenu) {
+    var links = Array.isArray(page.backend_links) ? page.backend_links : null;
+    if (links) {
+      folderOpenMenu.textContent = '';
+      for (var li = 0; li < links.length; li++) {
+        var entry = links[li] || {};
+        if (entry.kind === 'copy_local') {
+          var copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'folder-open-item copy-path';
+          copyBtn.setAttribute('role', 'menuitem');
+          copyBtn.setAttribute('data-backend-id', entry.backend_id || 'local');
+          copyBtn.setAttribute('data-copy-path', entry.path || '');
+          copyBtn.textContent = entry.label || 'Copy Folder Path';
+          folderOpenMenu.appendChild(copyBtn);
+        } else if (entry.kind === 'open_local') {
+          var openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'folder-open-item open-local-explorer';
+          openBtn.setAttribute('role', 'menuitem');
+          openBtn.setAttribute('data-backend-id', entry.backend_id || 'local');
+          openBtn.setAttribute('data-open-local-rel', entry.rel_path || '');
+          if (entry.path) openBtn.title = entry.path;
+          openBtn.textContent = entry.label || 'Open in Explorer';
+          folderOpenMenu.appendChild(openBtn);
+        } else if (entry.kind === 'remote_web' && entry.url) {
+          var linkEl = document.createElement('a');
+          linkEl.className = 'folder-open-item' + (entry.backend_id === 'dropbox' ? ' dropbox-link' : '');
+          linkEl.setAttribute('role', 'menuitem');
+          linkEl.setAttribute('data-backend-id', entry.backend_id || '');
+          linkEl.setAttribute('href', entry.url);
+          linkEl.setAttribute('target', '_blank');
+          linkEl.setAttribute('rel', 'noopener noreferrer');
+          linkEl.textContent = entry.label || 'Go to Remote';
+          folderOpenMenu.appendChild(linkEl);
+        }
+      }
+      if (folderOpenWrap) {
+        folderOpenWrap.hidden = folderOpenMenu.children.length === 0;
+      }
     } else {
-      dropboxLink.hidden = true;
+      var fallbackCopy = folderOpenMenu.querySelector('.copy-path');
+      if (fallbackCopy && page.current_local_folder) {
+        fallbackCopy.setAttribute('data-copy-path', page.current_local_folder);
+      }
     }
   }
   updateListingWarning(payload);

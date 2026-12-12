@@ -464,6 +464,16 @@ def _lookup_cached_rclone_dir_id(
             except Exception:
                 raw_items = None
 
+    if raw_items is None and listing_cache is not None:
+        get_last_good = getattr(listing_cache, "get_last_good", None)
+        if callable(get_last_good):
+            try:
+                last_good = get_last_good(adapter.target(parent_rel), namespace=adapter.cache_namespace)
+                if isinstance(last_good, tuple) and last_good and isinstance(last_good[0], list):
+                    raw_items = [item for item in last_good[0] if isinstance(item, dict)]
+            except Exception:
+                raw_items = None
+
     if not raw_items:
         return None
 

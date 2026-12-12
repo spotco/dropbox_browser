@@ -79,7 +79,8 @@ test("renderBrowseRowsBody renders canonical folder and file row markup", async 
   assert.match(html, /class="file-icon file-icon-thumbnail"/);
   assert.match(html, /data-thumbnail-href="\/thumbnail\?path=remote-only\.txt&amp;source=remote"/);
   assert.match(html, /data-thumbnail-state="idle"/);
-  assert.match(html, /Copy Folder Path/);
+  assert.doesNotMatch(html, /Copy Folder Path/);
+  assert.doesNotMatch(html, /Copy Filepath/);
   assert.match(html, /calculating…/);
 });
 

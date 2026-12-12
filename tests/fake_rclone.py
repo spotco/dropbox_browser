@@ -208,7 +208,14 @@ class FakeRemoteState:
             parent = "/".join(parts[:count])
             bucket.setdefault(parent, {"type": "dir", "mod_time": default_dir_mtime})
 
-    def list_dir(self, remote_path: str, *, include_hash: bool = False, skip_gdocs: bool = False) -> list[dict[str, Any]]:
+    def list_dir(
+        self,
+        remote_path: str,
+        *,
+        include_hash: bool = False,
+        skip_gdocs: bool = False,
+        recursive: bool = False,
+    ) -> list[dict[str, Any]]:
         remote_key, rel_dir = self._split_target(remote_path)
         full_key = f"{remote_key}{rel_dir}"
         path_delay = self.path_delays_ms.get(full_key, 0)
@@ -243,9 +250,15 @@ class FakeRemoteState:
                 remainder = rel_path
             if not remainder:
                 continue
-            child_name = remainder.split("/", 1)[0]
-            child_rel = child_name if not rel_dir else prefix + child_name
-            if child_name in children:
+            if recursive:
+                entry_key = remainder
+                leaf_name = remainder.rsplit("/", 1)[-1]
+                child_rel = rel_path
+            else:
+                entry_key = remainder.split("/", 1)[0]
+                leaf_name = entry_key
+                child_rel = entry_key if not rel_dir else prefix + entry_key
+            if entry_key in children:
                 continue
             if child_rel in dups:
                 records = dups[child_rel]
@@ -257,8 +270,8 @@ class FakeRemoteState:
                 if is_gdoc and skip_gdocs:
                     continue
                 row: dict[str, Any] = {
-                    "Name": child_name,
-                    "Path": child_name,
+                    "Name": leaf_name,
+                    "Path": entry_key,
                     "IsDir": rec["type"] == "dir",
                     "Size": -1 if is_gdoc else (0 if rec["type"] == "dir" else len(rec["content"])),
                     "ModTime": rec.get("mod_time", DEFAULT_MOD_TIME),
@@ -275,7 +288,7 @@ class FakeRemoteState:
                     }
                 rows.append(row)
             if rows:
-                children[child_name] = rows
+                children[entry_key] = rows
         flattened: list[dict[str, Any]] = []
         for child_name in sorted(children.keys(), key=str.casefold):
             flattened.extend(children[child_name])
@@ -527,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
         target = rest[-1]
         include_hash = "--hash" in rest
         skip_gdocs = "--drive-skip-gdocs" in rest
+        recursive = ("-R" in rest) or ("--recursive" in rest)
         if "--stat" in rest:
             try:
                 sys.stdout.write(json.dumps(state.stat_entry(target, include_hash=include_hash)))
@@ -542,7 +556,16 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(fault + "\n")
             return 1
         try:
-            sys.stdout.write(json.dumps(state.list_dir(target, include_hash=include_hash, skip_gdocs=skip_gdocs)))
+            sys.stdout.write(
+                json.dumps(
+                    state.list_dir(
+                        target,
+                        include_hash=include_hash,
+                        skip_gdocs=skip_gdocs,
+                        recursive=recursive,
+                    )
+                )
+            )
         except FileNotFoundError as exc:
             sys.stderr.write(str(exc) + "\n")
             return 3

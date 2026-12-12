@@ -5,6 +5,8 @@ import json as _json
 import ipaddress
 import mimetypes
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +16,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlparse
 
 from . import logoutput, logstore, syncstate, workertrace
-from .backends import BackendConfigError, RcloneBackendAdapter, rclone_flags_for_adapter
+from .backends import BackendConfigError, RcloneBackendAdapter, rclone_flags_for_adapter, rclone_lsjson_flags_for_adapter
 from .cacheio import replace_file_atomic
 from .rclone import _kill_process_tree
 from .clientlog import append_client_log
@@ -80,6 +82,7 @@ from .video import (
 )
 from .views import (
     PHOTO_MAP_VENDOR_ASSETS,
+    backend_folder_links_for_page,
     dropbox_home_url,
     error_html,
     folder_page_title,
@@ -417,7 +420,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     if query_params:
                         self._reject_unsupported_nondefault_backend(query_params, operation=parsed.path)
                 elif (
-                    parsed.path in {"/", "/browse/endpoints/listing", "/browse/endpoints/search", "/folder-info", "/thumbnail"}
+                    parsed.path in {"/", "/browse/endpoints/listing", "/browse/endpoints/search", "/folder-info", "/thumbnail", "/open-remote"}
                     or parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX)
                     or parsed.path.startswith(MUSIC_ENDPOINT_PREFIX)
                     or parsed.path.startswith(VIDEO_ENDPOINT_PREFIX)
@@ -439,6 +442,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.serve_sync_status(parsed.query)
                 elif parsed.path == "/folder-info":
                     self.serve_folder_info(parsed.query)
+                elif parsed.path == "/open-remote":
+                    self.serve_open_remote(parsed.query)
                 elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX):
                     self.serve_photo_map_endpoint(parsed.path, parsed.query)
                 elif parsed.path.startswith(MUSIC_ENDPOINT_PREFIX):
@@ -535,7 +540,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/refresh-cache":
                 if query_params:
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
-            elif parsed.path in {"/sync", "/sync-batch-plan", "/sync-batch", "/sync-cancel"}:
+            elif parsed.path in {"/sync", "/sync-batch-plan", "/sync-batch", "/sync-cancel", "/open-local-folder"}:
                 pass
             elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX) or parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
                 if query_params:
@@ -558,6 +563,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.handle_refresh_cache()
             elif parsed.path == "/client-log":
                 self.handle_client_log()
+            elif parsed.path == "/open-local-folder":
+                self.handle_open_local_folder()
             elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX):
                 self.handle_photo_map_endpoint(parsed.path)
             elif parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
@@ -1930,6 +1937,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "dropbox_home_url": dropbox_home_url(snapshot.rel_path),
                 "remote_web_url": remote_web_url,
                 "remote_web_label": remote_web_label,
+                "backend_links": backend_folder_links_for_page(
+                    self.app,
+                    snapshot.rel_path,
+                    current_local_folder,
+                ),
                 "refresh_href": refresh_href,
             },
             "selection": selection_payload,
@@ -2801,6 +2813,114 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def serve_open_remote(self, query: str) -> None:
+        params = parse_qs(query, keep_blank_values=True)
+        backend_id = (params.get("backend") or [""])[0].strip()
+        rel_path = http_path_param(params, remote=self.app.remote)
+        registry = getattr(self.app, "backend_registry", None)
+        if registry is None:
+            raise BrowserError(HTTPStatus.NOT_FOUND, "Backend registry unavailable.")
+        effective_id = backend_id or registry.default_backend_id
+        try:
+            adapter = registry.get(effective_id)
+        except Exception as exc:
+            raise BrowserError(HTTPStatus.NOT_FOUND, f"Unknown backend: {effective_id}") from exc
+        if getattr(adapter, "is_local", False) or not callable(getattr(adapter, "web_folder_url", None)):
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Backend does not have a web folder URL.")
+        url = adapter.web_folder_url(
+            rel_path,
+            listing_cache=getattr(self.app, "listing_cache", None),
+            folder_cache=getattr(self.app, "folder_cache", None),
+        )
+        if (
+            rel_path
+            and getattr(adapter, "provider_kind", None) == "gdrive"
+            and (not url or url == "https://drive.google.com/drive/my-drive")
+        ):
+            rclone = getattr(adapter, "rclone", None) or getattr(self.app, "rclone", None)
+            stat_fn = getattr(rclone, "stat", None)
+            if callable(stat_fn):
+                try:
+                    info = stat_fn(
+                        adapter.target(rel_path),
+                        extra_args=rclone_lsjson_flags_for_adapter(adapter),
+                    )
+                    if isinstance(info, dict) and bool(info.get("IsDir")):
+                        folder_id = str(info.get("ID") or "").strip()
+                        if folder_id:
+                            url = f"https://drive.google.com/drive/folders/{quote(folder_id, safe='')}"
+                except Exception:
+                    pass
+            if not url:
+                url = "https://drive.google.com/drive/my-drive"
+        if not url:
+            raise BrowserError(HTTPStatus.NOT_FOUND, "No web URL available for this backend.")
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", url)
+        self._send_no_store_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def handle_open_local_folder(self) -> None:
+        client_host = str(self.client_address[0] or "") if self.client_address else ""
+        try:
+            is_loopback = ipaddress.ip_address(client_host).is_loopback
+        except ValueError:
+            is_loopback = client_host in {"localhost", "127.0.0.1", "::1"}
+        if not is_loopback:
+            raise BrowserError(
+                HTTPStatus.FORBIDDEN,
+                "Opening a local folder is only allowed from localhost.",
+                {"json_error": True},
+            )
+        local_root = getattr(self.app, "local_root", None)
+        if local_root is None:
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                "Local folder comparison is not configured.",
+                {"json_error": True},
+            )
+        params = self._read_form(skip_backend_guard=True)
+        rel_path = http_path_param(params, remote=self.app.remote)
+        root_resolved = Path(local_root).resolve()
+        if not root_resolved.is_dir():
+            raise BrowserError(
+                HTTPStatus.NOT_FOUND,
+                "Local root folder does not exist.",
+                {"json_error": True},
+            )
+        target_dir: Path | None = None
+        try:
+            display_path = self.app.local_display_path(rel_path, cache_only=True)
+        except TypeError:
+            display_path = self.app.local_display_path(rel_path)
+        if display_path is not None:
+            candidate = Path(display_path).resolve()
+            try:
+                candidate.relative_to(root_resolved)
+            except ValueError:
+                candidate = root_resolved
+            while not candidate.is_dir() and candidate != root_resolved and candidate.parent != candidate:
+                candidate = candidate.parent
+            if candidate.is_dir():
+                target_dir = candidate
+        if target_dir is None:
+            target_dir = root_resolved
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer.exe", str(target_dir)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target_dir)])
+            else:
+                subprocess.Popen(["xdg-open", str(target_dir)])
+        except OSError as exc:
+            raise BrowserError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                f"Could not open local folder: {exc}",
+                {"json_error": True},
+            ) from exc
+        self._send_json_response(HTTPStatus.OK, {"ok": True, "path": str(target_dir)})
 
     def handle_client_log(self) -> None:
         params = self._read_form(allow_local_default=True)
