@@ -323,28 +323,9 @@ def main() -> int:
     thumbnail_config = load_thumbnail_config(app_config)
     video_tools_config = load_video_tools_config(app_config)
     local_root = Path(args.local_root).resolve() if args.local_root else find_dropbox_folder(app_config)
-    if local_root.exists() and not local_root.is_dir():
+    if args.local_root and local_root.exists() and not local_root.is_dir():
         print(f"DropboxFolder is not a directory: {local_root}", file=sys.stderr)
         return 2
-    local_root.mkdir(parents=True, exist_ok=True)
-    trace_run_dir = workertrace.configure_server_run(
-        started_at=started_at,
-        metadata={
-            "host": args.host,
-            "port": http_port,
-            "https_port": https_port,
-            "remote": args.remote,
-            "local_root": str(local_root),
-            "client_render": bool(getattr(args, "client_render", False)),
-            "thumbnail_enabled": thumbnail_config.enabled,
-            "thumbnail_size": thumbnail_config.size,
-            "thumbnail_magick_path": str(thumbnail_config.magick_exe) if thumbnail_config.magick_exe else None,
-            "video_ffmpeg_path": str(video_tools_config.ffmpeg_exe) if video_tools_config.ffmpeg_exe else None,
-            "video_ffprobe_path": str(video_tools_config.ffprobe_exe) if video_tools_config.ffprobe_exe else None,
-            "video_compatibility_available": video_tools_config.compatibility_available,
-        },
-    )
-
     rclone = RcloneClient(args.rclone, args.rclone_config, log_commands=bool(app_config["LogRcloneCommands"]))
     rclone.write_retry_policy = write_retry_policy_from_config(app_config)
     try:
@@ -374,6 +355,23 @@ def main() -> int:
         backend_registry.default_backend.root
         if not backend_registry.default_backend.is_local
         else ""
+    )
+    trace_run_dir = workertrace.configure_server_run(
+        started_at=started_at,
+        metadata={
+            "host": args.host,
+            "port": http_port,
+            "https_port": https_port,
+            "remote": effective_remote or args.remote,
+            "local_root": str(effective_local_root) if effective_local_root is not None else None,
+            "client_render": bool(getattr(args, "client_render", False)),
+            "thumbnail_enabled": thumbnail_config.enabled,
+            "thumbnail_size": thumbnail_config.size,
+            "thumbnail_magick_path": str(thumbnail_config.magick_exe) if thumbnail_config.magick_exe else None,
+            "video_ffmpeg_path": str(video_tools_config.ffmpeg_exe) if video_tools_config.ffmpeg_exe else None,
+            "video_ffprobe_path": str(video_tools_config.ffprobe_exe) if video_tools_config.ffprobe_exe else None,
+            "video_compatibility_available": video_tools_config.compatibility_available,
+        },
     )
     listing_cache = ListingCacheManager(ttl_seconds=float(app_config["ListingCacheTTLSeconds"]))
     folder_cache = FolderCacheManager(
@@ -542,10 +540,13 @@ def main() -> int:
         host=args.host,
         http_port=http_port,
         https_port=https_port if https_servers else None,
-        remote=args.remote,
+        remote=effective_remote or args.remote,
         self_signed_https=self_signed_https and bool(https_servers),
     )
-    print(f"Comparing with local folder: {local_root}")
+    if effective_local_root is not None:
+        print(f"Comparing with local folder: {effective_local_root}")
+    else:
+        print("Local folder comparison disabled.")
     if thumbnail_config.enabled:
         print(
             "Thumbnails enabled: "

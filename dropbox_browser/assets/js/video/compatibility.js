@@ -523,6 +523,15 @@ function scheduleCompatibilityRecovery(reason, targetSeconds, data, options) {
   if (!active || !ctx.state.compatibilityAvailable) return false;
   if (ctx.state.compatibilityRecoveryTimer || ctx.state.compatibilityRecoveryScheduled) return false;
   if (ctx.state.seekRestartInProgress) return false;
+  var maxRecoveryAttempts = 5;
+  if (ctx.state.compatibilityRecoveryAttempts >= maxRecoveryAttempts) {
+    failCompatibilityPlayback(
+      active,
+      'Compatibility playback could not be recovered after repeated attempts.',
+      'Compatibility playback failed after repeated recovery attempts.'
+    );
+    return false;
+  }
 
   ctx.state.compatibilityRecoveryAttempts += 1;
   ctx.state.compatibilityRecoveryScheduled = true;
@@ -1275,10 +1284,17 @@ async function createCompatibilitySession(item, audioStreamIndex, startSeconds, 
     catch (_error) {
       errorText = '';
     }
-    var message = errorPayload && errorPayload.message
-      ? String(errorPayload.message)
+    var message = errorPayload && (errorPayload.message || errorPayload.error)
+      ? String(errorPayload.message || errorPayload.error)
       : (errorText || 'Failed to start compatibility playback.');
     var error = new Error(message);
+    error.httpStatus = Number(response.status) || 0;
+    error.nonRetryable = (
+      error.httpStatus === 400
+      || error.httpStatus === 403
+      || error.httpStatus === 404
+      || error.httpStatus === 409
+    );
     if (errorPayload && errorPayload.error_code) {
       error.videoErrorCode = String(errorPayload.error_code);
     }
@@ -1605,15 +1621,16 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     ctx.state.seekRestartInProgress = false;
     ctx.state.requestedSeekSeconds = null;
     ctx.state.playbackMode = 'compatibility';
-    if (error && error.videoErrorCode === 'session_cap_reached') {
+    if (error && (error.videoErrorCode === 'session_cap_reached' || error.nonRetryable)) {
       var errorMessage = error && error.message
         ? String(error.message)
-        : 'Video session limit reached.';
+        : (error.videoErrorCode === 'session_cap_reached' ? 'Video session limit reached.' : 'Failed to start compatibility playback.');
       ctx.reportVideoDiagnostic({
         level: 'warn',
-        message: 'Compatibility seek restart rejected by server capacity limit',
+        message: 'Compatibility seek restart rejected without recovery',
         seek_reason: reason || '',
         requested_time: clampedTarget,
+        http_status: Number(error.httpStatus) || 0,
         error_message: errorMessage,
         error_code: error.videoErrorCode || '',
         session_error_reason: error.videoSessionErrorReason || '',

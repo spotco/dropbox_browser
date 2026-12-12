@@ -264,13 +264,16 @@ async function loadProbeMetadata(item) {
   }
   catch (error) {
     if (isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+      var errKind = (error && error.errorKind) || 'transient';
       ctx.state.lastProbeError = {
         path: path,
         status: Number(error && error.httpStatus) || 0,
-        kind: (error && error.errorKind) || 'transient',
+        kind: errKind,
       };
-      ctx.state.probeFailures[storageKey] = true;
-      ctx.state.probeFailures[path] = true;
+      if (errKind !== 'transient') {
+        ctx.state.probeFailures[storageKey] = true;
+        ctx.state.probeFailures[path] = true;
+      }
     }
     return null;
   }
@@ -293,13 +296,16 @@ async function reloadProbeMetadata(item) {
   }
   catch (error) {
     if (isPinStillCurrent(expectedPin, path, expectedSyncToken)) {
+      var reloadErrKind = (error && error.errorKind) || 'transient';
       ctx.state.lastProbeError = {
         path: path,
         status: Number(error && error.httpStatus) || 0,
-        kind: (error && error.errorKind) || 'transient',
+        kind: reloadErrKind,
       };
-      ctx.state.probeFailures[storageKey] = true;
-      ctx.state.probeFailures[path] = true;
+      if (reloadErrKind !== 'transient') {
+        ctx.state.probeFailures[storageKey] = true;
+        ctx.state.probeFailures[path] = true;
+      }
     }
     return null;
   }

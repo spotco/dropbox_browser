@@ -37,7 +37,7 @@ from .foldercache_compute import (
     enumerate_local_directory,
     parse_direct_listing,
 )
-from .formatting import display_date, file_type, human_size, parse_rclone_time
+from .formatting import display_date, file_type, human_size, parse_rclone_time, status_class
 from .ignored import is_ignored_name
 from .namekeys import filename_compare_key
 from .paths import (
@@ -56,6 +56,7 @@ from .paths import (
 from .rclone import is_directory_not_found_message
 from .windows_names import (
     decode_rclone_literal_escapes,
+    dropbox_local_name_equal,
     match_sibling_names,
     resolve_local_source,
 )
@@ -280,10 +281,12 @@ def status_label_for_entry(
     has_local_root: bool,
     folder_cache_map: dict | None = None,
     current_folder_cache: dict | None = None,
+    remote_label: str = "Dropbox",
 ) -> str:
     if row.get("ambiguous"):
         return "Ambiguous"
-    status = "Both" if row["remote"] and row["local"] else "Dropbox Only" if row["remote"] else "Local Only"
+    remote_only_label = f"{remote_label} Only"
+    status = "Both" if row["remote"] and row["local"] else remote_only_label if row["remote"] else "Local Only"
     if not has_local_root:
         return status
 
@@ -292,18 +295,20 @@ def status_label_for_entry(
         if not row["remote"]:
             return "Local Only"
         if not row["local"]:
-            return "Dropbox Only"
+            return remote_only_label
         cached = (folder_cache_map or {}).get(name)
         if cached is not None and cached.get("diff_complete"):
-            return diff_label(cached.get("diff_status"))
+            label = diff_label(cached.get("diff_status"))
+            return remote_only_label if label == "Dropbox Only" else label
         return "Loading"
 
     if not row["remote"]:
         return "Local Only"
     if not row["local"]:
-        return "Dropbox Only"
+        return remote_only_label
     file_status = ((current_folder_cache or {}).get("file_statuses") or {}).get(name, {})
-    return diff_label(file_status.get("diff_status"))
+    label = diff_label(file_status.get("diff_status"))
+    return remote_only_label if label == "Dropbox Only" else label
 
 
 def file_statuses_for_entries(entries: list[dict[str, Any]], *, has_local_root: bool) -> dict[str, dict[str, str]]:
@@ -523,6 +528,11 @@ def list_entries_with_state(
             else None
         )
         try:
+            lsjson_flags = (
+                rclone_lsjson_flags_for_adapter(default_adapter)
+                if isinstance(default_adapter, RcloneBackendAdapter)
+                else ()
+            )
             remote_items = live_lsjson_with_retry(
                 app.rclone,
                 remote,
@@ -530,6 +540,7 @@ def list_entries_with_state(
                 retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
                 flight_key=(default_ns, listing_gen) if default_ns else listing_gen,
                 bypass_singleflight=force_refresh,
+                extra_args=lsjson_flags,
             )
         except BrowserError as exc:
             local_available = bool(local_folder and local_folder.exists() and local_folder.is_dir())
@@ -957,6 +968,8 @@ def _validate_rclone_directory_ancestors(
                 return ("ambiguous", None, f"Remote path is ambiguous: more than one sibling is named {name!r}.")
             actual_name = name
             item = exact[0]
+        elif adapter.capabilities.case_sensitive is True:
+            return ("missing", None, None)
         else:
             key = filename_compare_key(name)
             matches = [
@@ -1357,7 +1370,7 @@ def _legacy_status_label_from_comparison(
         return "Has Diffs"
     if not comp.get("complete"):
         return "Loading"
-    return "Synced"
+    return "Synced" if comp.get("all_equal") else UNKNOWN_STATUS_LABEL
 
 
 def build_multi_backend_browse_snapshot(
@@ -1470,7 +1483,7 @@ def build_multi_backend_browse_snapshot(
             cache_only=use_cache_only,
         )
         directory_states[bid] = dstate
-        if dstate.presence == PRESENCE_UNKNOWN and adapter.capabilities.readable:
+        if dstate.presence == PRESENCE_UNKNOWN and adapter.capabilities.readable and not (active_only and is_inactive_cloud):
             pending_comparison_backends.append(bid)
 
     active_dir_state = directory_states[active_id]
@@ -1596,6 +1609,8 @@ def build_multi_backend_browse_snapshot(
             for adapter in registry.backends:
                 if not adapter.capabilities.readable:
                     continue
+                if active_only and adapter.backend_id != active_id and not adapter.is_local:
+                    continue
                 dstate = directory_states[adapter.backend_id]
                 if dstate.presence not in {PRESENCE_PRESENT, PRESENCE_STALE, PRESENCE_UNKNOWN}:
                     continue
@@ -1698,6 +1713,8 @@ def _known_missing_from_cached_parent(
                     ename = str(entry.get("canonical_name") or entry.get("exact_name") or entry.get("name") or "")
                     if ename == child_name or filename_compare_key(ename) == child_key:
                         return False
+                    if adapter.is_local and dropbox_local_name_equal(child_name, ename):
+                        return False
                 return True
 
     if isinstance(adapter, RcloneBackendAdapter) and getattr(app, "listing_cache", None) is not None:
@@ -1721,12 +1738,80 @@ def _known_missing_from_cached_parent(
     return False
 
 
+def _resolve_local_cached_rel_path(
+    cache: Any,
+    registry: Any,
+    local_bid: str,
+    active_id: str,
+    rel_path: str,
+) -> tuple[str | None, bool]:
+    """Resolve a cloud canonical folder path to a Windows-compat local cached folder path."""
+    parent_rel = parent_canonical_path(rel_path)
+    child_name = canonical_basename(rel_path)
+    if not child_name or cache is None:
+        return None, False
+    local_parent = cache.get_for_backend(local_bid, parent_rel)
+    if not isinstance(local_parent, dict):
+        return None, False
+    if str(local_parent.get("presence") or PRESENCE_PRESENT) != PRESENCE_PRESENT:
+        return None, False
+    norm_entries = local_parent.get("normalized_entries")
+    if not isinstance(norm_entries, list) or not norm_entries:
+        return None, False
+    local_by_name: dict[str, dict[str, Any]] = {}
+    for entry in norm_entries:
+        if not isinstance(entry, dict):
+            continue
+        ename = str(entry.get("canonical_name") or entry.get("exact_name") or entry.get("name") or "")
+        if ename:
+            local_by_name[ename] = entry
+    if not local_by_name:
+        return None, False
+
+    remote_names: list[str] = []
+    seen_remote: set[str] = set()
+    # Include cached sibling names from the active/cloud backends so exact siblings reserve their local matches.
+    candidate_cloud_ids = [active_id] + [
+        a.backend_id for a in registry.backends if not a.is_local and a.backend_id != active_id
+    ]
+    for cbid in candidate_cloud_ids:
+        if cbid == local_bid:
+            continue
+        c_parent = cache.get_for_backend(cbid, parent_rel)
+        if isinstance(c_parent, dict) and str(c_parent.get("presence") or PRESENCE_PRESENT) == PRESENCE_PRESENT:
+            c_entries = c_parent.get("normalized_entries")
+            if isinstance(c_entries, list):
+                for ce in c_entries:
+                    if not isinstance(ce, dict):
+                        continue
+                    cname = str(ce.get("canonical_name") or ce.get("exact_name") or ce.get("name") or "")
+                    if cname and cname not in seen_remote:
+                        seen_remote.add(cname)
+                        remote_names.append(cname)
+                if remote_names:
+                    break
+    if child_name not in seen_remote:
+        remote_names.append(child_name)
+
+    pairing = match_sibling_names(remote_names, local_by_name)
+    ambiguous_remote = {n for conflict in pairing.ambiguous for n in conflict.remote_names}
+    if child_name in ambiguous_remote:
+        return None, True
+    matched_local_name = pairing.matched_names().get(child_name)
+    if matched_local_name is not None:
+        entry = local_by_name[matched_local_name]
+        resolved_rel = str(entry.get("rel_path") or child_canonical_path(parent_rel, matched_local_name))
+        return resolved_rel, False
+    return None, False
+
+
 def poll_folder_info_for_backend(
     app: Any,
     rel_paths: list[str],
     *,
     current_rel: str | None = None,
     backend_id: str | None = None,
+    active_only: bool = False,
     client_id: str | None = None,
     nav_seq: int | None = None,
 ) -> dict[str, Any]:
@@ -1791,19 +1876,53 @@ def poll_folder_info_for_backend(
                 unsupported_backends.append(bid)
                 replicas[bid] = {
                     "backend_id": bid,
+                    "label": adapter.label,
+                    "short_label": adapter.short_label,
                     "state": PRESENCE_UNSUPPORTED,
                     "status": "unsupported",
+                    "is_dir": None,
                     "complete": False,
+                    "partial": False,
                     "size": None,
+                    "recursive_size": None,
                     "file_count": None,
                     "newest_mtime": None,
                     "subtree_digest": None,
+                    "error": None,
                     "reason": "backend_not_readable",
                 }
                 continue
 
-            st = cache.status_for_backend(bid, rel_path)
-            data = cache.get_for_backend(bid, rel_path)
+            lookup_rel = rel_path
+            st = cache.status_for_backend(bid, lookup_rel)
+            data = cache.get_for_backend(bid, lookup_rel)
+            if adapter.is_local and data is None:
+                mapped_rel, is_local_ambig = _resolve_local_cached_rel_path(
+                    cache, registry, bid, active_id, rel_path
+                )
+                if is_local_ambig:
+                    replicas[bid] = {
+                        "backend_id": bid,
+                        "label": adapter.label,
+                        "short_label": adapter.short_label,
+                        "state": PRESENCE_AMBIGUOUS,
+                        "status": "ambiguous",
+                        "is_dir": True,
+                        "complete": False,
+                        "partial": False,
+                        "size": None,
+                        "recursive_size": None,
+                        "file_count": None,
+                        "newest_mtime": None,
+                        "subtree_digest": None,
+                        "error": None,
+                        "reason": "ambiguous_name_collision",
+                    }
+                    continue
+                if mapped_rel is not None:
+                    lookup_rel = mapped_rel
+                    st = cache.status_for_backend(bid, lookup_rel)
+                    data = cache.get_for_backend(bid, lookup_rel)
             if data is not None and st in ("complete", "partial"):
                 pres = str(data.get("presence") or PRESENCE_PRESENT)
                 has_ambig = bool(data.get("has_internal_ambiguity", False))
@@ -1838,22 +1957,37 @@ def poll_folder_info_for_backend(
                     pending_backends.append(bid)
                 replicas[bid] = {
                     "backend_id": bid,
+                    "label": adapter.label,
+                    "short_label": adapter.short_label,
                     "state": pres,
                     "status": st,
+                    "is_dir": True if pres != PRESENCE_MISSING else None,
                     "complete": is_comp,
+                    "partial": (st == "partial"),
                     "size": data.get("size"),
-                    "file_count": data.get("file_count"),
-                    "newest_mtime": data.get("newest_mtime"),
+                    "recursive_size": None if pres == PRESENCE_MISSING else data.get("size"),
+                    "file_count": None if pres == PRESENCE_MISSING else data.get("file_count"),
+                    "newest_mtime": None if pres == PRESENCE_MISSING else data.get("newest_mtime"),
                     "subtree_digest": digest,
                     "has_compat_names": bool(data.get("has_compat_names", False)),
                     "has_internal_ambiguity": has_ambig,
                     "error": data.get("last_error"),
+                    "reason": (
+                        "ambiguous_folder"
+                        if pres == PRESENCE_AMBIGUOUS
+                        else (
+                            (data.get("last_error") or "non_comparable_subtree")
+                            if pres == PRESENCE_UNSUPPORTED
+                            else (data.get("last_error") if pres == PRESENCE_ERROR else None)
+                        )
+                    ),
+                    "_entry_rel": lookup_rel,
                 }
-                if st == "partial" and not stale_nav:
+                if st == "partial" and not stale_nav and not (active_only and bid != active_id and not adapter.is_local):
                     tier = 0 if bid == active_id else 2
                     if cache.request_for_backend(
                         bid,
-                        rel_path,
+                        lookup_rel,
                         request_page_time,
                         priority_tier=tier,
                         consumer=browse_consumer,
@@ -1864,20 +1998,26 @@ def poll_folder_info_for_backend(
             else:
                 rec_pres_fn = getattr(cache, "record_presence_for_backend", None)
                 rec_pres, rec_err, in_cooldown = (
-                    rec_pres_fn(bid, rel_path) if callable(rec_pres_fn) else (PRESENCE_UNKNOWN, None, False)
+                    rec_pres_fn(bid, lookup_rel) if callable(rec_pres_fn) else (PRESENCE_UNKNOWN, None, False)
                 )
                 if rec_pres == PRESENCE_ERROR and in_cooldown:
                     error_backends.append(bid)
                     replicas[bid] = {
                         "backend_id": bid,
+                        "label": adapter.label,
+                        "short_label": adapter.short_label,
                         "state": PRESENCE_ERROR,
                         "status": "error",
+                        "is_dir": True,
                         "complete": False,
+                        "partial": False,
                         "size": None,
+                        "recursive_size": None,
                         "file_count": None,
                         "newest_mtime": None,
                         "subtree_digest": None,
                         "error": rec_err,
+                        "reason": rec_err or "folder_listing_failed",
                     }
                     continue
                 if _known_missing_from_cached_parent(app, cache, adapter, rel_path):
@@ -1885,13 +2025,39 @@ def poll_folder_info_for_backend(
                     complete_backends.append(bid)
                     replicas[bid] = {
                         "backend_id": bid,
+                        "label": adapter.label,
+                        "short_label": adapter.short_label,
                         "state": PRESENCE_MISSING,
                         "status": "complete",
+                        "is_dir": None,
                         "complete": True,
+                        "partial": False,
                         "size": None,
+                        "recursive_size": None,
                         "file_count": None,
                         "newest_mtime": None,
                         "subtree_digest": "missing",
+                        "error": None,
+                        "reason": None,
+                    }
+                    continue
+                if active_only and bid != active_id and not adapter.is_local:
+                    replicas[bid] = {
+                        "backend_id": bid,
+                        "label": adapter.label,
+                        "short_label": adapter.short_label,
+                        "state": PRESENCE_UNKNOWN,
+                        "status": "unknown",
+                        "is_dir": None,
+                        "complete": False,
+                        "partial": False,
+                        "size": None,
+                        "recursive_size": None,
+                        "file_count": None,
+                        "newest_mtime": None,
+                        "subtree_digest": None,
+                        "error": None,
+                        "reason": None,
                     }
                     continue
                 pending_backends.append(bid)
@@ -1900,7 +2066,7 @@ def poll_folder_info_for_backend(
                     tier = 0 if bid == active_id else 2
                     if cache.request_for_backend(
                         bid,
-                        rel_path,
+                        lookup_rel,
                         request_page_time,
                         priority_tier=tier,
                         consumer=browse_consumer,
@@ -1910,13 +2076,20 @@ def poll_folder_info_for_backend(
                         requested_count += 1
                 replicas[bid] = {
                     "backend_id": bid,
+                    "label": adapter.label,
+                    "short_label": adapter.short_label,
                     "state": PRESENCE_UNKNOWN,
                     "status": "calculating",
+                    "is_dir": True,
                     "complete": False,
+                    "partial": False,
                     "size": None,
+                    "recursive_size": None,
                     "file_count": None,
                     "newest_mtime": None,
                     "subtree_digest": None,
+                    "error": None,
+                    "reason": None,
                 }
 
         # Assign recursive equality groups using the SAME shared helper as browse
@@ -1931,7 +2104,12 @@ def poll_folder_info_for_backend(
             local_backend_id=local_id,
             record_reader=cache.get_for_backend,
         )
+        for rep in replicas.values():
+            rep.pop("_entry_rel", None)
         ambiguous_backends = [bid for bid, rep in replicas.items() if rep.get("state") == PRESENCE_AMBIGUOUS]
+        stale_backends = [bid for bid, rep in replicas.items() if rep.get("state") == PRESENCE_STALE]
+        present_backends = [bid for bid, rep in replicas.items() if rep.get("state") == PRESENCE_PRESENT]
+        unknown_backends = [bid for bid, rep in replicas.items() if rep.get("state") == PRESENCE_UNKNOWN]
 
         active_rep = replicas[active_id]
         active_missing = active_rep.get("state") == PRESENCE_MISSING
@@ -1939,8 +2117,50 @@ def poll_folder_info_for_backend(
         fc = None if active_missing else active_rep.get("file_count")
         mtime = None if active_missing else active_rep.get("newest_mtime")
         active_data = cache.get_for_backend(active_id, rel_path) or {}
-        all_complete = not pending_backends and not error_backends and not ambiguous_backends and not unsupported_backends
+        all_complete = (
+            not pending_backends
+            and not unknown_backends
+            and not error_backends
+            and not ambiguous_backends
+            and not unsupported_backends
+            and not stale_backends
+        )
         active_metadata_complete = active_id not in pending_backends
+        all_equal = bool(
+            all_complete
+            and not missing_backends
+            and len(equality_groups) == 1
+            and len(next(iter(equality_groups.values()))) == len(registry.backends)
+        )
+        known_diff = bool(
+            len(equality_groups) > 1
+            or (bool(missing_backends) and bool(present_backends))
+        )
+        has_partial = bool(any(r.get("partial") for r in replicas.values()))
+        comparison_payload = {
+            "policy": COMPARISON_POLICY,
+            "content_identity": False,
+            "complete": all_complete,
+            "partial": has_partial,
+            "all_equal": all_equal,
+            "known_diff": known_diff,
+            "type_conflict": False,
+            "ambiguous": bool(ambiguous_backends),
+            "equality_groups": equality_groups,
+            "pending_backends": pending_backends,
+            "direct_pending_backends": direct_pending_backends,
+            "complete_backends": complete_backends,
+            "error_backends": error_backends,
+            "missing_backends": missing_backends,
+            "unsupported_backends": unsupported_backends,
+            "ambiguous_backends": ambiguous_backends,
+            "stale_backends": stale_backends,
+        }
+        row_status_label = _legacy_status_label_from_comparison(
+            {"replicas": replicas, "comparison": comparison_payload},
+            active_backend_id=active_id,
+            local_backend_id=local_id,
+        )
         overall_status = (
             "complete"
             if all_complete
@@ -1953,6 +2173,8 @@ def poll_folder_info_for_backend(
             "active_status": active_rep["status"],
             "active_complete": active_rep["complete"],
             "active_metadata_complete": active_metadata_complete,
+            "status_label": row_status_label,
+            "status_class": status_class(row_status_label),
             "diff_status": active_data.get("diff_status"),
             "diff_complete": bool(active_data.get("diff_complete", all_complete)),
             "first_diff_path": active_data.get("first_diff_path"),
@@ -1963,19 +2185,7 @@ def poll_folder_info_for_backend(
             "date_display": "—" if active_missing else display_date(mtime),
             "date_sort_value": 0 if active_missing else (mtime or 0),
             "replicas": replicas,
-            "comparison": {
-                "policy": COMPARISON_POLICY,
-                "content_identity": False,
-                "complete": all_complete,
-                "equality_groups": equality_groups,
-                "pending_backends": pending_backends,
-                "direct_pending_backends": direct_pending_backends,
-                "complete_backends": complete_backends,
-                "error_backends": error_backends,
-                "missing_backends": missing_backends,
-                "unsupported_backends": unsupported_backends,
-                "ambiguous_backends": ambiguous_backends,
-            },
+            "comparison": comparison_payload,
         }
 
     return {

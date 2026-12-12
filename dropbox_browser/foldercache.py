@@ -79,6 +79,7 @@ from .paths import (
     AmbiguousPathError,
     CanonicalPathError,
     ResolutionStatus,
+    child_canonical_path,
     clean_rel_path,
     canonical_from_remote_path,
     remote_target,
@@ -255,6 +256,7 @@ class FolderCacheManager:
         backend_registry: BackendRegistry | None = None,
         listing_retry_delays: tuple[float, ...] | list[float] | None = None,
         listing_failure_cooldown_seconds: float | None = None,
+        max_listing_failures: int | None = None,
     ):
         self.rclone = rclone
         self.ttl_seconds = ttl_seconds
@@ -269,6 +271,10 @@ class FolderCacheManager:
                 if listing_failure_cooldown_seconds is None
                 else listing_failure_cooldown_seconds
             ),
+        )
+        self.max_listing_failures = max(
+            1,
+            int(3 if max_listing_failures is None else max_listing_failures),
         )
         self.listing_cache = listing_cache
         self.local_root = local_root.resolve() if local_root else None
@@ -617,6 +623,21 @@ class FolderCacheManager:
                         names.append(name)
         return list(dict.fromkeys(names)) if found_any else None
 
+    @staticmethod
+    def _is_permanent_listing_error(message: str | None) -> bool:
+        text = (message or "").casefold()
+        if not text:
+            return False
+        return any(
+            marker in text
+            for marker in ("permission denied", "access denied", "forbidden", "insufficient permissions")
+        )
+
+    def _is_failure_blocked_locked(self, record: DirectoryRecord, now_mono: float) -> bool:
+        if record.consecutive_failures >= self.max_listing_failures:
+            return True
+        return bool(record.failure_cooldown_until is not None and now_mono < record.failure_cooldown_until)
+
     def record_presence_for_backend(self, backend_id: str, rel_path: str) -> tuple[str, str | None, bool]:
         """Return ``(presence, last_error, in_cooldown)`` for one backend path without disk I/O."""
         key, _, _ = self._key_for_backend(backend_id, rel_path)
@@ -625,7 +646,7 @@ class FolderCacheManager:
             record = self._records.get(key)
             if record is None:
                 return ("unknown", None, False)
-            in_cooldown = bool(record.failure_cooldown_until is not None and now_mono < record.failure_cooldown_until)
+            in_cooldown = self._is_failure_blocked_locked(record, now_mono)
             return (record.presence, record.last_error, in_cooldown)
 
     def _set_record_state_locked(self, record: DirectoryRecord, new_state: str) -> None:
@@ -1845,9 +1866,9 @@ class FolderCacheManager:
                     child.abandoned = False
                     queue.append((child_key, child_depth))
                     continue
+                if self._is_failure_blocked_locked(child, now_mono):
+                    continue
                 if child.failure_cooldown_until is not None:
-                    if now_mono < child.failure_cooldown_until:
-                        continue
                     child.failure_cooldown_until = None
                 if child.state == STATE_RUNNING and child.active_job is not None:
                     if child.active_job.cancel_token.cancelled or child.active_job.generation != child.generation:
@@ -1923,11 +1944,12 @@ class FolderCacheManager:
 
             self._retain_locked(key, consumer_id)
 
+            now_mono_req = time.monotonic()
+            if self._is_failure_blocked_locked(record, now_mono_req):
+                if trace_dedup:
+                    self._trace_locked("request_deferred_listing_failure", remote_path, backend_id=key[0], page_epoch=page_time)
+                return False
             if record.failure_cooldown_until is not None:
-                if time.monotonic() < record.failure_cooldown_until:
-                    if trace_dedup:
-                        self._trace_locked("request_deferred_listing_failure", remote_path, backend_id=key[0], page_epoch=page_time)
-                    return False
                 record.failure_cooldown_until = None
 
             if record.direct_done:
@@ -2240,7 +2262,7 @@ class FolderCacheManager:
                     continue
                 try:
                     child_rel = child_canonical_path(current_rel, child_name)
-                except Exception:
+                except CanonicalPathError:
                     continue
                 queue.append((child_rel, child_depth))
 
@@ -2413,6 +2435,7 @@ class FolderCacheManager:
                             self._set_record_state_locked(record, STATE_FAILED)
                             record.presence = PRESENCE_ERROR if not record.has_data else record.presence
                             record.last_error = "Background folder job failed"
+                            record.consecutive_failures += 1
                             record.failure_cooldown_until = time.monotonic() + self.listing_failure_cooldown_seconds
                         self._demand.release_path_consumer(key, "scheduler")
                         self._record_completed(effective_page_time)
@@ -2570,6 +2593,7 @@ class FolderCacheManager:
                         if record is None or record.generation != generation:
                             return None, "superseded", None
                         record.failure_cooldown_until = None
+                        record.consecutive_failures = 0
                     if self.listing_cache is not None:
                         if listing_gen is not None:
                             stored = self.listing_cache.set(
@@ -2590,6 +2614,7 @@ class FolderCacheManager:
                     record = self._records.get(key)
                     if record is not None:
                         record.failure_cooldown_until = None
+                        record.consecutive_failures = 0
                 return [], "rclone_not_found", None
             else:
                 last_error = stderr or f"rclone lsjson exited with code {proc.returncode}"
@@ -2606,6 +2631,9 @@ class FolderCacheManager:
         with self._lock:
             record = self._records.get(key)
             if record is not None and record.generation == generation:
+                record.consecutive_failures += attempts
+                if self._is_permanent_listing_error(last_error):
+                    record.consecutive_failures = max(record.consecutive_failures, self.max_listing_failures)
                 record.failure_cooldown_until = time.monotonic() + self.listing_failure_cooldown_seconds
                 record.last_error = last_error[:500]
                 if not record.has_data:
@@ -2699,6 +2727,9 @@ class FolderCacheManager:
                 with self._lock:
                     record = self._records.get(key)
                     if record is not None and record.generation == generation:
+                        record.consecutive_failures += 1
+                        if self._is_permanent_listing_error(last_error):
+                            record.consecutive_failures = max(record.consecutive_failures, self.max_listing_failures)
                         record.failure_cooldown_until = time.monotonic() + self.listing_failure_cooldown_seconds
                         record.last_error = last_error
                         if not record.has_data:
@@ -2912,8 +2943,7 @@ class FolderCacheManager:
                                     )
                                 )
                     elif child.state in {STATE_IDLE, STATE_FAILED, STATE_CANCELLED}:
-                        cooldown = child.failure_cooldown_until
-                        if cooldown is None or now_mono >= cooldown:
+                        if not self._is_failure_blocked_locked(child, now_mono):
                             child_tier = max(PRIORITY_TIER_ACTIVE_RECURSIVE, effective_tier)
                             child.failure_cooldown_until = None
                             self._set_record_state_locked(child, STATE_QUEUED)

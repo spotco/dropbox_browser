@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlparse
 
 from . import logoutput, logstore, syncstate, workertrace
-from .backends import BackendConfigError, RcloneBackendAdapter
+from .backends import BackendConfigError, RcloneBackendAdapter, rclone_flags_for_adapter
 from .clientlog import append_client_log
 from .comparison import PRESENCE_MISSING
 from .errors import BrowserError
@@ -124,14 +124,20 @@ STATIC_ASSET_CACHE_MAX_AGE_SECONDS = 60 * 60
 
 
 class _FirstByteTimingReader:
-    def __init__(self, handle, *, started_at: float) -> None:
+    def __init__(self, handle, *, started_at: float, on_first_read=None) -> None:
         self._handle = handle
         self._started_at = float(started_at)
+        self._on_first_read = on_first_read
+        self._first_read_notified = False
         self.first_byte_elapsed_ms: float | None = None
         self.bytes_read = 0
 
     def read(self, size: int = -1):
         chunk = self._handle.read(size)
+        if not self._first_read_notified:
+            self._first_read_notified = True
+            if self._on_first_read is not None:
+                self._on_first_read()
         if chunk:
             self.bytes_read += len(chunk)
             if self.first_byte_elapsed_ms is None:
@@ -640,6 +646,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         render_started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
         backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/")
+        active_only = params.get("active_only", [""])[0] == "1"
         path_remote = active_adapter.root if not active_adapter.is_local else None
         rel_path = http_path_param(params, remote=path_remote)
         reveal = http_path_param(params, remote=path_remote, key="reveal")
@@ -649,6 +656,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         direction = "asc"
         use_shell_only = bool(getattr(self.app, "client_render", False)) and (
             active_adapter.is_local
+            or active_only
             or (backend_id is not None and backend_id != self.app.backend_registry.default_backend.backend_id)
         )
         if use_shell_only:
@@ -662,6 +670,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 None,
                 None,
                 active_backend_id=active_adapter.backend_id,
+                active_only=active_only,
             )
             self.send_html(
                 HTTPStatus.OK,
@@ -683,6 +692,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             client_id=client_id,
             nav_seq=nav_seq,
             backend_id=backend_id,
+            active_only=active_only,
         )
 
         html_started = time.perf_counter()
@@ -696,6 +706,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             snapshot.folder_cache_map or None,
             snapshot.current_folder_cache,
             active_backend_id=active_adapter.backend_id,
+            active_only=active_only,
         )
         html_elapsed_ms = round((time.perf_counter() - html_started) * 1000, 3)
         total_elapsed_ms = round((time.perf_counter() - render_started) * 1000, 3)
@@ -897,6 +908,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         tagged_input_metadata = None
         tagged_video_session_manager = video_session_manager(self.app)
         resolved: ResolvedReadSource | None = None
+        stream_adapter: RcloneBackendAdapter | None = None
 
         if tagged_request:
             log_video_debug(
@@ -929,6 +941,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 file_size = tagged_input_metadata.file_size
                 remote_resolution_ms = 0.0
                 rclone_target = session_obj.rclone_target or session_adapter.target(remote_rel_path)
+                if isinstance(session_adapter, RcloneBackendAdapter):
+                    stream_adapter = session_adapter
                 rclone_client = (
                     session_adapter.rclone or self.app.rclone
                     if isinstance(session_adapter, RcloneBackendAdapter)
@@ -955,6 +969,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     remote_rel_path = ephemeral_pin.canonical_path
                     file_size = ephemeral_pin.size
                     rclone_target = str(ephemeral_pin.physical_path)
+                    stream_adapter = pin_adapter
                     rclone_client = pin_adapter.rclone or self.app.rclone
 
         if tagged_input_metadata is None and resolved is None:
@@ -999,6 +1014,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             file_size = resolved.size
             rclone_target = str(resolved.physical_path)
             resolved_adapter = self.app.backend_registry.get(resolved.resolved_backend_id)
+            if isinstance(resolved_adapter, RcloneBackendAdapter):
+                stream_adapter = resolved_adapter
             rclone_client = (
                 resolved_adapter.rclone or self.app.rclone
                 if isinstance(resolved_adapter, RcloneBackendAdapter)
@@ -1074,18 +1091,34 @@ class RequestHandler(BaseHTTPRequestHandler):
         if pause_bg_ctx is not None:
             pause_bg_ctx.__enter__()
         pause_bg_exited = False
-        try:
-            open_cat_started = time.monotonic()
-            proc = rclone_client.open_cat(
-                rclone_target,
-                offset=plan.start if plan.is_partial else None,
-                count=plan.length if plan.is_partial else None,
-            )
-        except BaseException:
-            if pause_bg_ctx is not None:
+
+        def _release_pause_bg() -> None:
+            nonlocal pause_bg_exited
+            if pause_bg_ctx is not None and not pause_bg_exited:
                 pause_bg_exited = True
                 pause_bg_ctx.__exit__(None, None, None)
-            raise
+
+        try:
+            open_cat_started = time.monotonic()
+            cat_flags = rclone_flags_for_adapter(stream_adapter) if stream_adapter is not None else ()
+            try:
+                proc = rclone_client.open_cat(
+                    rclone_target,
+                    offset=plan.start if plan.is_partial else None,
+                    count=plan.length if plan.is_partial else None,
+                    extra_args=cat_flags,
+                )
+            except TypeError:
+                proc = rclone_client.open_cat(
+                    rclone_target,
+                    offset=plan.start if plan.is_partial else None,
+                    count=plan.length if plan.is_partial else None,
+                )
+        finally:
+            # Foreground preemption protects source resolution and open_cat launch;
+            # release immediately once the stream process is open so long/slow remote
+            # streams never starve tier 1/2 folder metadata or comparison workers.
+            _release_pause_bg()
         open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
         assert proc.stdout is not None
         timed_stdout = _FirstByteTimingReader(proc.stdout, started_at=open_cat_started)
@@ -1547,11 +1580,22 @@ class RequestHandler(BaseHTTPRequestHandler):
         if self.app.local_root and row.get("local"):
             local_copy_path = row.get("local_path")
             if not local_copy_path:
-                display_path = self.app.local_display_path(child_path)
+                try:
+                    display_path = self.app.local_display_path(
+                        child_path,
+                        backend_id=active_backend_id,
+                        cache_only=True,
+                    )
+                except TypeError:
+                    display_path = self.app.local_display_path(child_path)
                 local_copy_path = str(display_path) if display_path is not None else None
 
         if is_dir:
-            cached_folder = (folder_cache_map or {}).get(name) if (row.get("remote") or is_multi_row) else None
+            cached_folder = (
+                (folder_cache_map or {}).get(name)
+                if (row.get("remote") or is_multi_row or row.get("cached_size") is not None)
+                else None
+            )
             count_display = ""
             if is_multi_row:
                 active_backend_id = row.get("active_backend_id")
@@ -1592,11 +1636,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                     if file_count is not None:
                         count_display = f"{int(file_count):,} files"
             else:
-                size_value = None
-                date_value = row.get("local_mtime")
-                size_display = "—"
+                size_value = row.get("cached_size")
+                date_value = row.get("cached_mtime") if row.get("cached_mtime") is not None else row.get("local_mtime")
+                size_display = human_size(int(size_value)) if size_value is not None else "—"
                 date_display = display_date(date_value if isinstance(date_value, (int, float)) else None)
                 metadata_complete = True
+                if isinstance(cached_folder, dict):
+                    metadata_complete = bool(cached_folder.get("complete", True))
+                    file_count = cached_folder.get("file_count")
+                    if file_count is not None:
+                        count_display = f"{int(file_count):,} files"
             sync_directions: list[str] = []
         else:
             if is_multi_row and row.get("display_size") is not None:
@@ -1610,7 +1659,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             size_display = human_size(int(size_value)) if size_value is not None else "—"
             date_display = display_date(float(date_value) if date_value else None)
             if (
-                not row.get("ambiguous")
+                not is_multi_row
+                and not row.get("ambiguous")
                 and self.app.local_root
                 and row.get("remote")
                 and row.get("local")
@@ -1781,7 +1831,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         local_root_prefix = None
         local_root_name = None
         if self.app.local_root:
-            display_path = self.app.local_display_path(snapshot.rel_path)
+            try:
+                display_path = self.app.local_display_path(
+                    snapshot.rel_path,
+                    backend_id=active_adapter.backend_id,
+                    cache_only=True,
+                )
+            except TypeError:
+                display_path = self.app.local_display_path(snapshot.rel_path)
             current_local_folder = str(display_path) if display_path is not None else None
             local_note = f"Comparing with {self.app.local_root}"
             parent = str(self.app.local_root.parent)
@@ -1850,20 +1907,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             active_adapter,
             snapshot.rel_path,
         )
-        default_id = self.app.backend_registry.default_backend_id
-        if active_adapter.backend_id != default_id:
-            page_title = folder_page_title(
-                self.app.remote,
-                snapshot.rel_path,
-                backend_label=active_adapter.label or active_adapter.backend_id,
-                backend_root=(active_adapter.backend_id if active_adapter.is_local else active_adapter.root),
-            )
-        else:
-            page_title = folder_page_title(self.app.remote, snapshot.rel_path)
+        page_title = folder_page_title(
+            self.app.remote,
+            snapshot.rel_path,
+            backend_label=active_adapter.label or active_adapter.backend_id,
+            backend_root=(active_adapter.backend_id if active_adapter.is_local else active_adapter.root),
+        )
         payload = {
             "page": {
                 "title": page_title,
-                "remote": self.app.remote,
+                "remote": active_adapter.backend_id if active_adapter.is_local else active_adapter.root,
                 "backend": snapshot.active_backend_id or active_adapter.backend_id,
                 "path": snapshot.rel_path,
                 "local_note": local_note,
@@ -2251,16 +2304,18 @@ class RequestHandler(BaseHTTPRequestHandler):
         if current_rel is not None and current_rel not in seen_paths:
             rel_paths.append(current_rel)
         client_id, nav_seq = self._browse_client_context(params)
+        active_only = params.get("active_only", [""])[0] == "1"
         use_multi = (
             backend_id is not None
-            or len(self.app.backend_registry.backends) > 2
-            or self.app.backend_registry.default_backend.is_local
+            or active_only
+            or not self.app.backend_registry.is_legacy_browse_topology()
         )
         if use_multi:
             poll = self.app.poll_folder_info(
                 rel_paths,
                 current_rel=current_rel,
                 backend_id=active_adapter.backend_id,
+                active_only=active_only,
                 client_id=client_id,
                 nav_seq=nav_seq,
             )
@@ -2480,7 +2535,11 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _pause_background_io(self, reason: str):
         fc = getattr(self.app, "folder_cache", None)
         pause_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
-        return pause_fn(reason=reason) if callable(pause_fn) else nullcontext()
+        if callable(pause_fn):
+            ctx = pause_fn(reason=reason)
+            if hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__"):
+                return ctx
+        return nullcontext()
 
     def serve_video_endpoint(self, path: str, query: str) -> None:
         endpoint = path.removeprefix(VIDEO_ENDPOINT_PREFIX)
@@ -2761,7 +2820,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 from .browse_service import _merged_cached_cloud_siblings
                 from .windows_names import (
                     decode_rclone_literal_escapes,
-                    match_dropbox_names_to_local_names,
+                    match_sibling_names,
                     resolve_local_source,
                 )
 
@@ -2790,10 +2849,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 local_to_canonical: dict[str, list[str]] = {}
                 cloud_siblings = _merged_cached_cloud_siblings(self.app, folder_path)
                 if cloud_siblings and local_files:
-                    match_res = match_dropbox_names_to_local_names(
+                    match_res = match_sibling_names(
                         cloud_siblings,
                         [p.name for p in local_files],
-                    )
+                    ).matched_names()
                     for cloud_name, local_name in match_res.items():
                         local_to_canonical.setdefault(local_name, []).append(cloud_name)
                 for local_file in local_files:
@@ -2965,6 +3024,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         if isinstance(entries, list):
             for entry in entries:
                 if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("status") or "").strip() == "error":
                     continue
                 entry_path = str(entry.get("path") or entry.get("source_path") or "")
                 # Trust ONLY server-resolved content_id; never accept untrusted client-supplied content_id.
@@ -3479,18 +3540,33 @@ class RequestHandler(BaseHTTPRequestHandler):
         path_remote = active_adapter.root if not active_adapter.is_local else None
         rel_path = http_path_param(params, remote=path_remote)
         recursive = params.get("recursive", [""])[0] == "1"
+        all_backends = params.get("all_backends", [""])[0] == "1"
         client_id, nav_seq = self._browse_client_context(params)
         full_target = (
             remote_target(active_adapter.root, rel_path)
             if not active_adapter.is_local
             else f"{active_adapter.backend_id}:{rel_path}"
         )
-        invalidated = self.app.invalidate_backend_cache(
-            active_adapter.backend_id,
-            rel_path,
-            recursive=recursive,
-            include_ancestors=bool(backend_id is not None),
-        )
+        if recursive and all_backends:
+            invalidated = []
+            for adapter in self.app.backend_registry.backends:
+                if not adapter.capabilities.readable:
+                    continue
+                invalidated.extend(
+                    self.app.invalidate_backend_cache(
+                        adapter.backend_id,
+                        rel_path,
+                        recursive=True,
+                        include_ancestors=True,
+                    )
+                )
+        else:
+            invalidated = self.app.invalidate_backend_cache(
+                active_adapter.backend_id,
+                rel_path,
+                recursive=recursive,
+                include_ancestors=bool(backend_id is not None),
+            )
         cache = self.app.folder_cache
         page_time = time.time()
         if cache:

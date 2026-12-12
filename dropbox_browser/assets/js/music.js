@@ -334,6 +334,10 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
     ctx.libraryApi.resetLibraryForCurrentFolder();
   });
 
+  window.addEventListener('browse-backend-changed', function () {
+    ctx.libraryApi.resetLibraryForCurrentFolder();
+  });
+
   if (ctx.els.coverArtEl) {
     ctx.els.coverArtEl.addEventListener('click', function () {
       if (!ctx.state.currentArtObjectUrl) return;

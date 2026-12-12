@@ -98,6 +98,9 @@
       path: pageState.currentFolderPath || '',
       recursive: recursive ? '1' : '0'
     };
+    if (recursive) {
+      refreshFields.all_backends = '1';
+    }
     if (activeBackend) {
       refreshFields.backend = activeBackend;
     }

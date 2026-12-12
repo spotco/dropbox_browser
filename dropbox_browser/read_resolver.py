@@ -223,9 +223,13 @@ def _resolve_rclone_file(
                 publish_cache=step_publish,
             )
         except BrowserError as exc:
-            if parent or not is_directory_not_found_message(exc.message):
+            if is_directory_not_found_message(exc.message):
+                if not parent:
+                    items = []
+                else:
+                    raise MissingPathError(f"Remote folder {parent!r} not found.") from exc
+            else:
                 raise
-            items = []
         siblings = remote_siblings(items, include_ignored=True)
         # If an ancestor was read from cache during a live revalidation and missed,
         # retry that ancestor live once before declaring it missing.
@@ -242,15 +246,23 @@ def _resolve_rclone_file(
                     )
                     siblings = remote_siblings(items, include_ignored=True)
                 except BrowserError as exc:
-                    if parent or not is_directory_not_found_message(exc.message):
+                    if is_directory_not_found_message(exc.message):
+                        if not parent:
+                            siblings = {}
+                        else:
+                            raise MissingPathError(f"Remote folder {parent!r} not found.") from exc
+                    else:
                         raise
-                    siblings = {}
         exact = siblings.get(name)
         if exact is not None:
             if len(exact) > 1:
                 raise AmbiguousPathError(f"Remote path is ambiguous: more than one sibling is named {name!r}.")
             actual_name = name
             item = exact[0]
+        elif adapter.capabilities.case_sensitive is True:
+            if index < len(segments) - 1:
+                raise MissingPathError(f"Remote folder {name!r} not found.")
+            raise MissingPathError("Remote file not found.")
         else:
             key = filename_compare_key(name)
             matches = [
@@ -283,6 +295,14 @@ def _resolve_rclone_file(
             if size_val is None:
                 rclone = adapter.rclone or app.rclone
                 try:
+                    stat_flags = rclone_lsjson_flags_for_adapter(adapter)
+                    stat_item = rclone.stat(
+                        remote_path,
+                        include_hash=bool(adapter.capabilities.hash_algorithms),
+                        include_modtime=True,
+                        extra_args=stat_flags,
+                    )
+                except TypeError:
                     stat_item = rclone.stat(remote_path)
                 except BrowserError as exc:
                     if exc.status != HTTPStatus.BAD_GATEWAY:
@@ -400,7 +420,7 @@ def _resolve_local_file(
             sibling_names_for_parent=_sibling_lookup,
             legacy_when_unlisted=(primary_status == "error"),
         )
-        if source.status == ResolutionStatus.MISSING and cloud_errored[0]:
+        if source.status in {ResolutionStatus.MISSING, ResolutionStatus.UNSUPPORTED} and cloud_errored[0]:
             source = resolve_local_source(
                 adapter.root_path,
                 rel_path,

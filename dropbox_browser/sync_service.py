@@ -1437,13 +1437,18 @@ class SyncService:
         *,
         size_bytes: int | None,
         before_attempt: Any,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> None:
         copy_fn = self.app.rclone.copy_file_overwrite
+        kwargs: dict[str, Any] = {"size_bytes": size_bytes}
+        if cancel_token is not None and self._accepts_kwarg(copy_fn, "cancel_token"):
+            kwargs["cancel_token"] = cancel_token
         if self._accepts_kwarg(copy_fn, "before_attempt"):
-            copy_fn(source, destination, size_bytes=size_bytes, before_attempt=before_attempt)
+            kwargs["before_attempt"] = before_attempt
+            copy_fn(source, destination, **kwargs)
             return
         before_attempt()
-        copy_fn(source, destination, size_bytes=size_bytes)
+        copy_fn(source, destination, **kwargs)
 
     def execute_sync_operation(
         self,
@@ -1494,13 +1499,20 @@ class SyncService:
                 remote_path,
                 size_bytes=size_bytes,
                 before_attempt=_guard_upload,
+                cancel_token=cancel_token,
             )
         elif kind == "local_dir_to_dropbox":
             if local_path.is_symlink() or not local_path.is_dir():
                 raise BrowserError(HTTPStatus.NOT_FOUND, "Local folder not found.")
             segments = logical_segments(rel_path) if rel_path else []
+            mkdir_fn = self.app.rclone.mkdir
+            mkdir_accepts_cancel = self._accepts_kwarg(mkdir_fn, "cancel_token")
             for index in range(1, len(segments) + 1):
-                self.app.rclone.mkdir(remote_target(self.app.remote, canonical_path(segments[:index])))
+                target = remote_target(self.app.remote, canonical_path(segments[:index]))
+                if cancel_token is not None and mkdir_accepts_cancel:
+                    mkdir_fn(target, cancel_token=cancel_token)
+                else:
+                    mkdir_fn(target)
         elif kind == "dropbox_to_local":
             local_must_be_absent = item.get("local_exists") is False
 
@@ -1530,6 +1542,7 @@ class SyncService:
                 local_path,
                 size_bytes=size_bytes,
                 before_attempt=_guard_download,
+                cancel_token=cancel_token,
             )
         elif kind == "dropbox_dir_to_local":
             if local_path.is_symlink():

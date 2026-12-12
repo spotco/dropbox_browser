@@ -136,8 +136,25 @@ function syncSubtitleOverlayDisplay() {
   ctx.els.subtitleOverlayEl.classList.remove('hidden');
 }
 
+function subtitleCacheScopeKey(path) {
+  var rawPath = String(path || '');
+  if (!rawPath) return '';
+  var pin = ctx.state.activeVideoPin;
+  if (pin && pin.path === rawPath) {
+    if (pin.pinnedBackend && pin.pinnedVersion) {
+      return String(pin.pinnedBackend) + '|' + String(pin.pinnedVersion) + '|' + rawPath;
+    }
+    if (pin.requestedBackend) {
+      return String(pin.requestedBackend) + '|unpinned|' + rawPath;
+    }
+  }
+  var activeBackend = typeof ctx.activeBrowseBackendId === 'function' ? ctx.activeBrowseBackendId() : '';
+  if (activeBackend) return String(activeBackend) + '|unpinned|' + rawPath;
+  return rawPath;
+}
+
 function subtitleFullVttCacheForPath(path) {
-  var key = String(path || '');
+  var key = subtitleCacheScopeKey(path);
   if (!key) return null;
   if (!ctx.state.subtitleFullVttCacheByPath[key]) {
     ctx.state.subtitleFullVttCacheByPath[key] = Object.create(null);
@@ -189,7 +206,7 @@ function maybeUpgradeMountedWindowToFullCache(path, subtitleStreamIndex) {
 }
 
 function subtitleWindowCacheForPath(path) {
-  var key = String(path || '');
+  var key = subtitleCacheScopeKey(path);
   if (!key) return null;
   if (!ctx.state.subtitleWindowCacheByPath[key]) {
     ctx.state.subtitleWindowCacheByPath[key] = Object.create(null);
@@ -198,7 +215,7 @@ function subtitleWindowCacheForPath(path) {
 }
 
 function subtitleWindowInFlightForPath(path) {
-  var key = String(path || '');
+  var key = subtitleCacheScopeKey(path);
   if (!key) return null;
   if (!ctx.state.subtitleWindowInFlightByPath[key]) {
     ctx.state.subtitleWindowInFlightByPath[key] = Object.create(null);
@@ -207,7 +224,7 @@ function subtitleWindowInFlightForPath(path) {
 }
 
 function subtitleCoverageForPath(path) {
-  var key = String(path || '');
+  var key = subtitleCacheScopeKey(path);
   if (!key) return null;
   if (!ctx.state.subtitleCoverageByPath[key]) {
     ctx.state.subtitleCoverageByPath[key] = Object.create(null);
@@ -216,7 +233,7 @@ function subtitleCoverageForPath(path) {
 }
 
 function subtitleBackgroundCoverageForPath(path) {
-  var key = String(path || '');
+  var key = subtitleCacheScopeKey(path);
   if (!key) return null;
   if (!ctx.state.subtitleBackgroundCoverageByPath[key]) {
     ctx.state.subtitleBackgroundCoverageByPath[key] = Object.create(null);
@@ -225,7 +242,7 @@ function subtitleBackgroundCoverageForPath(path) {
 }
 
 function subtitleMountedWindowForPath(path) {
-  var key = String(path || '');
+  var key = subtitleCacheScopeKey(path);
   if (!key) return null;
   if (!ctx.state.subtitleMountedWindowByPath[key]) {
     ctx.state.subtitleMountedWindowByPath[key] = Object.create(null);
@@ -1211,6 +1228,9 @@ function allSubtitleTracksCachedForItem(item, probePayload) {
 }
 
 async function preloadSubtitleVttForStream(item, subtitleStreamIndex) {
+  var path = (item && item.path) || '';
+  var expectedScopeKey = subtitleCacheScopeKey(path);
+  var expectedSyncToken = ctx.state.playbackSyncToken;
   var response = await fetch(subtitleTrackUrl(item, subtitleStreamIndex));
   if (!response.ok) {
     throw new Error('Subtitle extraction failed for track ' + String(subtitleStreamIndex) + '.');
@@ -1219,7 +1239,10 @@ async function preloadSubtitleVttForStream(item, subtitleStreamIndex) {
   if (!body || body.indexOf('WEBVTT') !== 0) {
     throw new Error('Invalid WebVTT for track ' + String(subtitleStreamIndex) + '.');
   }
-  storeFullSubtitleVtt(item.path || '', subtitleStreamIndex, body);
+  if (subtitleCacheScopeKey(path) !== expectedScopeKey || ctx.state.playbackSyncToken !== expectedSyncToken) {
+    return;
+  }
+  storeFullSubtitleVtt(path, subtitleStreamIndex, body);
 }
 
 async function preloadSubtitleWindowForStream(item, subtitleStreamIndex, seekSeconds, options) {
@@ -1274,6 +1297,8 @@ async function preloadSubtitleWindowForStream(item, subtitleStreamIndex, seekSec
     });
     return inflight[inflightKey];
   }
+  var expectedScopeKey = subtitleCacheScopeKey(path);
+  var expectedSyncToken = ctx.state.playbackSyncToken;
   var work = (async function () {
     ctx.reportSubtitleSyncDiagnostic({
       level: 'info',
@@ -1292,6 +1317,9 @@ async function preloadSubtitleWindowForStream(item, subtitleStreamIndex, seekSec
     var payload = await response.json();
     if (!payload || typeof payload !== 'object' || payload.status !== 'ok' || typeof payload.vtt !== 'string') {
       throw new Error('Invalid subtitle window payload for track ' + String(subtitleStreamIndex) + '.');
+    }
+    if (subtitleCacheScopeKey(path) !== expectedScopeKey || ctx.state.playbackSyncToken !== expectedSyncToken) {
+      return null;
     }
     storeSubtitleWindowPayload(path, subtitleStreamIndex, payload, {
       background: true,
@@ -1326,13 +1354,18 @@ async function preloadAllSubtitleVttsForItem(item, probePayload) {
   var subtitleStreams = webvttCompatibleSubtitleStreams(payload);
   if (!subtitleStreams.length) return;
   if (allSubtitleTracksCachedForItem(item, payload)) return;
-  if (ctx.state.subtitleWarmInFlightByPath[path]) {
-    return ctx.state.subtitleWarmInFlightByPath[path];
+  var warmScopeKey = subtitleCacheScopeKey(path);
+  var expectedSyncToken = ctx.state.playbackSyncToken;
+  if (ctx.state.subtitleWarmInFlightByPath[warmScopeKey]) {
+    return ctx.state.subtitleWarmInFlightByPath[warmScopeKey];
   }
   var warmWork = (async function () {
     var batchFailed = false;
     try {
       var response = await fetch(allSubtitlesUrl(item));
+      if (subtitleCacheScopeKey(path) !== warmScopeKey || ctx.state.playbackSyncToken !== expectedSyncToken) {
+        return;
+      }
       if (!response.ok) {
         batchFailed = true;
         ctx.reportSubtitleSyncDiagnostic({
@@ -1343,6 +1376,9 @@ async function preloadAllSubtitleVttsForItem(item, probePayload) {
       }
       else {
         var body = await response.json();
+        if (subtitleCacheScopeKey(path) !== warmScopeKey || ctx.state.playbackSyncToken !== expectedSyncToken) {
+          return;
+        }
         var tracks = body && body.tracks && typeof body.tracks === 'object' ? body.tracks : {};
         Object.keys(tracks).forEach(function (key) {
           var entry = tracks[key];
@@ -1375,6 +1411,9 @@ async function preloadAllSubtitleVttsForItem(item, probePayload) {
       });
     }
     if (batchFailed) {
+      if (subtitleCacheScopeKey(path) !== warmScopeKey || ctx.state.playbackSyncToken !== expectedSyncToken) {
+        return;
+      }
       var missingStreams = subtitleStreams.filter(function (stream) {
         return !isSubtitleVttCachedForStream(path, stream.index);
       });
@@ -1390,11 +1429,11 @@ async function preloadAllSubtitleVttsForItem(item, probePayload) {
       }));
     }
   })().finally(function () {
-    if (ctx.state.subtitleWarmInFlightByPath[path] === warmWork) {
-      delete ctx.state.subtitleWarmInFlightByPath[path];
+    if (ctx.state.subtitleWarmInFlightByPath[warmScopeKey] === warmWork) {
+      delete ctx.state.subtitleWarmInFlightByPath[warmScopeKey];
     }
   });
-  ctx.state.subtitleWarmInFlightByPath[path] = warmWork;
+  ctx.state.subtitleWarmInFlightByPath[warmScopeKey] = warmWork;
   return warmWork;
 }
 

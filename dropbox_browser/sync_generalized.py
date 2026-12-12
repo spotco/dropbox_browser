@@ -63,7 +63,13 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     file_attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     if file_attrs and (file_attrs & reparse_flag):
-        return True
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        # Name-surrogate reparse points (bit 0x20000000: symlinks 0xA000000C,
+        # junctions/mount points 0xA0000003) are links; non-surrogate reparse
+        # tags (e.g. Windows Cloud Files placeholders 0x9000xxxx, WOF 0x80000017)
+        # represent normal local entries.
+        if reparse_tag == 0 or bool(reparse_tag & 0x20000000):
+            return True
     is_junction = getattr(os.path, "isjunction", None)
     if callable(is_junction):
         try:
@@ -215,6 +221,7 @@ class GeneralizedSyncPlanSnapshot:
     dest_fingerprints: tuple[tuple[str, str], ...]
     operations: tuple[GeneralizedSyncOp, ...]
     skipped_matches: int = 0
+    requested_rel_path: str | None = None
 
     @property
     def total(self) -> int:
@@ -991,11 +998,13 @@ class GeneralizedSyncEngine:
 
         assert isinstance(dest_adapter, RcloneBackendAdapter)
         parent_rel = ""
+        source_parent_rel = ""
         parent_exists = True
         for idx, seg in enumerate(segments):
             is_leaf = idx == len(segments) - 1
             if not parent_exists:
                 parent_rel = child_canonical_path(parent_rel, seg)
+                source_parent_rel = child_canonical_path(source_parent_rel, seg)
                 if not is_leaf or is_dir:
                     missing_prefixes.append(parent_rel)
                 if is_leaf:
@@ -1012,12 +1021,34 @@ class GeneralizedSyncEngine:
             if not exists:
                 parent_exists = False
                 parent_rel = child_canonical_path(parent_rel, seg)
+                source_parent_rel = child_canonical_path(source_parent_rel, seg)
                 if not is_leaf or is_dir:
                     missing_prefixes.append(parent_rel)
                 if is_leaf:
                     return remote_target(dest_adapter.root, parent_rel), None, False, tuple(missing_prefixes)
                 continue
             matched = self._match_remote_segment(dest_adapter, seg, entries)
+            if matched is None and isinstance(source_adapter, LocalBackendAdapter) and entries:
+                all_local_siblings = self._source_sibling_names_at(
+                    source_adapter,
+                    source_parent_rel,
+                    fallback_seg=seg,
+                    remote_cache=remote_cache,
+                    local_cache=local_cache,
+                )
+                pairing = match_sibling_names(list(entries.keys()), all_local_siblings)
+                ambiguous_local = {name for conflict in pairing.ambiguous for name in conflict.local_names}
+                if seg in ambiguous_local:
+                    raise AmbiguousPathError(
+                        f"Destination sibling name match is ambiguous for {rel_path!r} on {dest_adapter.label}."
+                    )
+                matched_by_local = {
+                    local_name: remote_name
+                    for remote_name, local_name in pairing.matched_names().items()
+                }
+                matched_remote_name = matched_by_local.get(seg)
+                if matched_remote_name is not None:
+                    matched = entries[matched_remote_name]
             if matched is not None:
                 if matched.duplicate:
                     raise AmbiguousPathError(
@@ -1028,6 +1059,7 @@ class GeneralizedSyncEngine:
                         matched.unsupported_reason or f"Unsupported destination entry {rel_path!r} on {dest_adapter.label}."
                     )
                 parent_rel = child_canonical_path(parent_rel, matched.canonical_name)
+                source_parent_rel = child_canonical_path(source_parent_rel, seg)
                 if not is_leaf:
                     if not matched.is_dir:
                         raise AmbiguousPathError(
@@ -1041,6 +1073,7 @@ class GeneralizedSyncEngine:
                     return remote_target(dest_adapter.root, parent_rel), matched, True, tuple(missing_prefixes)
             else:
                 parent_rel = child_canonical_path(parent_rel, seg)
+                source_parent_rel = child_canonical_path(source_parent_rel, seg)
                 if not is_leaf or is_dir:
                     missing_prefixes.append(parent_rel)
                 if not is_leaf:
@@ -1150,6 +1183,7 @@ class GeneralizedSyncEngine:
             dest_fingerprints=tuple((d.backend_id, d.fingerprint) for d in dest_adapters),
             operations=tuple(operations),
             skipped_matches=skipped_matches,
+            requested_rel_path=rel_path,
         )
 
     def build_batch_plan_snapshot(
@@ -1330,6 +1364,7 @@ class GeneralizedSyncEngine:
             dest_fingerprints=tuple((d.backend_id, d.fingerprint) for d in dest_adapters),
             operations=tuple(dir_ops + file_ops),
             skipped_matches=skipped_matches,
+            requested_rel_path=rel_path,
         )
 
     # ------------------------------------------------------------------
@@ -1376,8 +1411,11 @@ class GeneralizedSyncEngine:
                 "Sync plan is missing, expired, or already used. Please replan and confirm again.",
             )
         snap = record.snapshot
+        allowed_paths = {snap.rel_path}
+        if snap.requested_rel_path is not None:
+            allowed_paths.add(snap.requested_rel_path)
         if (
-            snap.rel_path != rel_path
+            rel_path not in allowed_paths
             or snap.action != action
             or snap.recursive != bool(recursive)
             or snap.source_backend_id != source_backend_id

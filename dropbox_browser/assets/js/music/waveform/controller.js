@@ -733,6 +733,9 @@ export function initWaveformController(ctx, options) {
   }
 
   function currentSong() {
+    if (ctx.playbackApi && typeof ctx.playbackApi.currentSongWithPin === 'function') {
+      return ctx.playbackApi.currentSongWithPin();
+    }
     return ctx.playbackApi && typeof ctx.playbackApi.currentSong === 'function'
       ? ctx.playbackApi.currentSong()
       : null;

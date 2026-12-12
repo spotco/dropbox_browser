@@ -387,13 +387,20 @@ def build_recursive_library_payload(
                 trace_dedup=False,
             )
             if use_local_fallback and local_adapter is not None:
-                folder_cache.ensure_known_subtree_for_backend(
+                local_ensure_result = folder_cache.ensure_known_subtree_for_backend(
                     local_adapter.backend_id,
                     root_rel_path,
                     page_epoch,
                     record_lookup=local_record_lookup,
                     trace_dedup=False,
                 )
+                if isinstance(local_ensure_result, dict):
+                    ensure_result = dict(ensure_result)
+                    for count_key in ("queued_folder_count", "pending_folder_count", "missing_folder_count"):
+                        ensure_result[count_key] = (
+                            int(ensure_result.get(count_key, 0) or 0)
+                            + int(local_ensure_result.get(count_key, 0) or 0)
+                        )
         elif hasattr(folder_cache, "ensure_known_subtree"):
             page_epoch = folder_cache.page_epoch_for(root_rel_path)
             ensure_method = folder_cache.ensure_known_subtree
@@ -643,6 +650,8 @@ def build_recursive_library_payload(
             seen_folder_keys.add(item_stream_path)
             if child_data and not child_data.get("complete"):
                 incomplete_folder_count += 1
+            elif use_local_fallback and child_local_data and not child_local_data.get("complete"):
+                incomplete_folder_count += 1
             folders.append(
                 folder_node(
                     parent_id,
@@ -686,6 +695,8 @@ def build_recursive_library_payload(
                     seen_folder_keys.add(item_stream_path)
                     item_rel_path = _library_relative_path(item_stream_path, root_rel_path, lname)
                     child_local_data = local_record_lookup(item_stream_path)
+                    if not (child_local_data and child_local_data.get("complete")):
+                        incomplete_folder_count += 1
                     child_folder_mtime = child_folder.get("mtime")
                     folders.append(
                         folder_node(
@@ -703,6 +714,8 @@ def build_recursive_library_payload(
                         visit_folder(folder_id(exact_remote), item_stream_path, {}, child_local_data)
 
     if root_data and not root_data.get("complete"):
+        incomplete_folder_count += 1
+    if use_local_fallback and root_local_data and not root_local_data.get("complete"):
         incomplete_folder_count += 1
     visit_folder(root_id, root_rel_path, root_data, root_local_data or None)
     pending = pending_folder_count > 0

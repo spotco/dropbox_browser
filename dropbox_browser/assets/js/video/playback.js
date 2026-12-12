@@ -85,6 +85,12 @@ async function syncPlaybackForActiveItem(options) {
     }
     if (ctx.state.probeFailures && activePath) {
       delete ctx.state.probeFailures[activePath];
+      var failureSuffix = '|' + activePath;
+      Object.keys(ctx.state.probeFailures).forEach(function (failureKey) {
+        if (failureKey === activePath || failureKey.endsWith(failureSuffix)) {
+          delete ctx.state.probeFailures[failureKey];
+        }
+      });
     }
   }
   var activePin = ctx.state.activeVideoPin;
@@ -212,8 +218,8 @@ async function syncPlaybackForActiveItem(options) {
       var tracker = opts.skipState || createBoundedSkipState(ctx.state.playlist.length);
       tracker.markTried(ctx.state.currentPlaylistIndex);
       var nextIdx = (ctx.state.currentPlaylistIndex + 1) % ctx.state.playlist.length;
-      if (tracker.canTry(nextIdx) && ctx.playlistApi && typeof ctx.playlistApi.playPlaylistIndex === 'function') {
-        if (typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+      if (tracker.canTry(nextIdx)) {
+        if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
           ctx.playlistApi.showPlaylistErrorToast(
             '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + effectiveRequestedBackend + ' or Local. Skipping.'
           );
@@ -221,7 +227,7 @@ async function syncPlaybackForActiveItem(options) {
         ctx.state.currentPlaylistIndex = nextIdx;
         ctx.state.activeQueueIndex = nextIdx;
         ctx.state.selectedQueueIndex = nextIdx;
-        if (typeof ctx.playlistApi.renderPlaylist === 'function') ctx.playlistApi.renderPlaylist();
+        if (ctx.playlistApi && typeof ctx.playlistApi.renderPlaylist === 'function') ctx.playlistApi.renderPlaylist();
         void syncPlaybackForActiveItem({skipState: tracker});
         return;
       }
@@ -294,11 +300,25 @@ async function syncPlaybackForActiveItem(options) {
       'initial-playback'
     );
   }
-  catch (_error) {
+  catch (error) {
     if (syncToken !== ctx.state.playbackSyncToken) return;
     ctx.state.compatibilitySessionId = '';
     ctx.state.compatibilitySubtitleStreamIndex = null;
     ctx.state.playbackMode = 'compatibility';
+    if (error && (error.videoErrorCode === 'session_cap_reached' || error.nonRetryable)) {
+      var errMsg = error && error.message ? String(error.message) : 'Failed to start compatibility playback.';
+      ctx.reportVideoDiagnostic({
+        level: 'warn',
+        message: 'Compatibility playback start rejected without recovery',
+        http_status: Number(error.httpStatus) || 0,
+        error_code: error.videoErrorCode || '',
+        error_message: errMsg,
+      });
+      if (typeof ctx.failCompatibilityPlayback === 'function') {
+        ctx.failCompatibilityPlayback(active, errMsg, 'Compatibility playback could not start: ' + errMsg);
+      }
+      return;
+    }
     ctx.reportVideoDiagnostic({
       level: 'warn',
       message: 'Compatibility playback start failed; scheduling recovery',

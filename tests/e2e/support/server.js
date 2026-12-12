@@ -71,6 +71,7 @@ async function startServer(options = {}) {
       cwd: repoRoot,
       env: {
         ...process.env,
+        ...(options.env || {}),
         PYTHONUNBUFFERED: "1",
         PLAYWRIGHT_PORT: port,
         DROPBOX_BROWSER_E2E_FIXTURE: fixturePath,

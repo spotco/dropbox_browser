@@ -45,6 +45,7 @@ class DirectoryRecord:
     reschedule_priority: float | None = None
     reschedule_tier: int | None = None
     failure_cooldown_until: float | None = None
+    consecutive_failures: int = 0
     abandoned: bool = False
 
     # Explicit backend directory presence / error semantics
@@ -150,6 +151,7 @@ class DirectoryRecord:
         self.reschedule_priority = None
         self.reschedule_tier = None
         self.failure_cooldown_until = None
+        self.consecutive_failures = 0
         self.abandoned = False
         self.presence = PRESENCE_UNKNOWN
         self.last_error = None

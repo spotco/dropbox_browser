@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import syncstate
 from .errors import BrowserError
-from .paths import canonical_path, logical_segments, parent_canonical_path, remote_target
+from .paths import canonical_from_remote_path, canonical_path, logical_segments, parent_canonical_path, remote_target
 from .priorityqueue import PriorityQueue
 from .rclone import (
     RcloneCancelToken,
@@ -446,6 +446,34 @@ class SyncJobManager:
                 group.touched_parents.add(job.parent_rel)
                 if dest_bid:
                     group.touched_targets.add((dest_bid, job.parent_rel))
+            # Also record the bound destination parent/dir path when destination casing or
+            # Windows-compat translation differs from source item['path'] (e.g. local 'notes' -> remote 'Notes',
+            # or remote 'Show: 1' -> local 'Show_ 1').
+            if dest_bid:
+                dest_target_str = str(job.item.get("dest_target") or "")
+                registry = getattr(self.app, "backend_registry", None)
+                dest_rel: str | None = None
+                if dest_target_str and registry is not None:
+                    try:
+                        dest_adapter = registry.get(dest_bid)
+                        if dest_adapter.is_local:
+                            rel_parts = Path(dest_target_str).resolve().relative_to(dest_adapter.root_path.resolve()).parts
+                            dest_rel = canonical_path(rel_parts) if rel_parts else ""
+                        else:
+                            dest_rel = canonical_from_remote_path(dest_adapter.root, dest_target_str)
+                    except Exception:
+                        dest_rel = None
+                if dest_rel:
+                    try:
+                        dest_parent = parent_canonical_path(dest_rel)
+                    except Exception:
+                        dest_parent = None
+                    if dest_parent is not None:
+                        group.touched_parents.add(dest_parent)
+                        group.touched_targets.add((dest_bid, dest_parent))
+                        if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
+                            group.touched_parents.add(dest_rel)
+                            group.touched_targets.add((dest_bid, dest_rel))
             if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
                 dir_path = str(job.item.get("path") or "")
                 group.touched_parents.add(dir_path)

@@ -591,6 +591,7 @@ def build_cached_recursive_search(
                         has_local_root=include_local_fallback,
                         folder_cache_map=folder_cache_map,
                         current_folder_cache=current_folder_cache,
+                        remote_label=(active_adapter.label or "Dropbox"),
                     )
                 if backend_id is not None or active_is_local:
                     entry["active_backend_id"] = active_backend_id

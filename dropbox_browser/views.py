@@ -433,6 +433,7 @@ def _render_backend_controls_html(
     active_backend_id: str,
     *,
     client_render: bool,
+    active_only: bool = False,
 ) -> str:
     if not client_render:
         return ""
@@ -446,6 +447,7 @@ def _render_backend_controls_html(
         and default_id == "dropbox"
         and local_id == "local"
         and active_backend_id == default_id
+        and not active_only
     ):
         return ""
     options: list[str] = []
@@ -462,6 +464,7 @@ def _render_backend_controls_html(
             f'<option value="{html.escape(bid, quote=True)}"{selected}{disabled}>'
             f'{html.escape(display)}</option>'
         )
+    checked_attr = " checked" if active_only else ""
     return (
         '<div class="browse-backend-controls" role="group" aria-label="Active backend selection">'
         '<label class="browse-backend-picker" title="Select active read backend">'
@@ -471,7 +474,7 @@ def _render_backend_controls_html(
         + "</select>"
         "</label>"
         '<label class="browse-active-only-toggle" title="Show only items confirmed present on the active backend (excludes local fallback and inactive-only items)">'
-        '<input type="checkbox" id="browse-active-only" aria-label="Active backend only">'
+        f'<input type="checkbox" id="browse-active-only" aria-label="Active backend only"{checked_attr}>'
         '<span class="browse-active-only-text" aria-hidden="true">Active only</span>'
         "</label>"
         "</div>"
@@ -580,6 +583,7 @@ def page_html(
     current_folder_cache: dict | None = None,
     *,
     active_backend_id: str | None = None,
+    active_only: bool = False,
 ) -> str:
     client_render = bool(getattr(app, "client_render", False))
     public_backends = _public_backends_for_page(app)
@@ -601,7 +605,7 @@ def page_html(
             title_adapter = registry.get(effective_backend_id)
         except Exception:
             title_adapter = None
-    if title_adapter is not None and effective_backend_id != default_backend_id:
+    if title_adapter is not None:
         page_title = folder_page_title(
             app.remote,
             rel_path,
@@ -625,12 +629,16 @@ def page_html(
     msg_html = f'<p class="notice">{html.escape(msg)}</p>' if msg else ""
     current_local_folder = ""
     if app.local_root:
-        display_path = app.local_display_path(rel_path)
+        try:
+            display_path = app.local_display_path(rel_path, backend_id=effective_backend_id, cache_only=True)
+        except TypeError:
+            display_path = app.local_display_path(rel_path)
         current_local_folder = str(display_path) if display_path is not None else ""
     backend_controls = _render_backend_controls_html(
         public_backends,
         effective_backend_id,
         client_render=client_render,
+        active_only=active_only,
     )
     sync_toggles = _render_sync_toggles_html(app, public_backends)
     gen_batch_html = _render_generalized_batch_sync_html(public_backends, effective_backend_id)
@@ -762,9 +770,7 @@ def preview_html(
         if pinned_version:
             query_params["pinned_version"] = pinned_version
         query = urlencode(query_params)
-        poster_params: dict[str, Any] = dict(query_params)
-        poster_params["source"] = source
-        poster_query = urlencode(poster_params)
+        poster_query = query
     return _render_template(
         "preview.html",
         title=html.escape(title),

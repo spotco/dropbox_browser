@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import config as config_module
+from .backends import RcloneBackendAdapter, rclone_flags_for_adapter
 from .config import TEMP_DIR
 from .artifact_identity import BackendVersionRef
 from .errors import BrowserError
@@ -3653,7 +3654,24 @@ def ensure_remote_header_cache(
         return cached_path
     target = rclone_target or remote_target(app.remote, rel_path)
     client = rclone_client or app.rclone
-    proc = client.open_cat(target, offset=0, count=fetch_count)
+    cat_flags: tuple[str, ...] = ()
+    registry = getattr(app, "backend_registry", None)
+    if registry is not None:
+        candidate_adapter = None
+        if backend_scope:
+            bid = str(backend_scope).split(":", 1)[0]
+            try:
+                candidate_adapter = registry.get(bid)
+            except Exception:
+                candidate_adapter = None
+        if candidate_adapter is None and not registry.default_backend.is_local:
+            candidate_adapter = registry.default_backend
+        if isinstance(candidate_adapter, RcloneBackendAdapter):
+            cat_flags = rclone_flags_for_adapter(candidate_adapter)
+    try:
+        proc = client.open_cat(target, offset=0, count=fetch_count, extra_args=cat_flags)
+    except TypeError:
+        proc = client.open_cat(target, offset=0, count=fetch_count)
     assert proc.stdout is not None
     buffer = io.BytesIO()
     try:

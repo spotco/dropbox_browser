@@ -43,6 +43,16 @@ export function initPlayback(ctx) {
     return state.playlist[state.currentPlaylistIndex] || null;
   }
 
+  function currentSongWithPin() {
+    var song = currentSong();
+    if (!song) return null;
+    var path = String(song.stream_path || song.rel_path || '');
+    if (state.activePlaybackPin && path && path === state.activePlaybackPin.path) {
+      return songWithPinMetadata(song, state.activePlaybackPin);
+    }
+    return song;
+  }
+
   function currentSongFailureLabel(song) {
     if (!song) return 'Unknown file';
     return song.remote_path || song.stream_path || song.rel_path || song.filename || song.display_name || 'Unknown file';
@@ -365,6 +375,7 @@ export function initPlayback(ctx) {
 
   function clearCurrentSong() {
     abortActivePinResolve();
+    musicPlayRequestToken += 1;
     state.activePlaybackPin = null;
     markMusicStopped();
     resetPlaybackLoadRetries(null);
@@ -430,15 +441,16 @@ export function initPlayback(ctx) {
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(function (err) {
         var song;
-        setPlayPauseVisualState(false);
-        setPlaybackStatus((err && err.message) || 'Browser blocked playback until user interaction.');
-        // The card went to "playing" optimistically; a rejected play()
-        // (autoplay block) puts it back to "paused" unless a newer play
-        // request or song has taken over since.
+        // Ignore rejections from superseded play requests or cleared/changed
+        // tracks (e.g. AbortError when clearCurrentSong() or a track switch
+        // interrupts a pending play()) so stale promises cannot clobber the
+        // current playback state or drift/unavailable status message.
         if (playRequestToken !== musicPlayRequestToken) return;
         song = currentSong();
         if (!song || song.remote_path !== requestedRemotePath) return;
         if (audioIsPlaying()) return;
+        setPlayPauseVisualState(false);
+        setPlaybackStatus((err && err.message) || 'Browser blocked playback until user interaction.');
         // A blocked play() is not permission to start later without a gesture.
         markMusicPaused();
         publishMusicMediaSession('paused', true);
@@ -791,6 +803,7 @@ export function initPlayback(ctx) {
     applyVolumeFromSlider: applyVolumeFromSlider,
     clearCurrentSong: clearCurrentSong,
     currentSong: currentSong,
+    currentSongWithPin: currentSongWithPin,
     metadata: metadata,
     nextPlaylistIndex: nextPlaylistIndex,
     paintPlaybackDisplay: paintPlaybackDisplay,

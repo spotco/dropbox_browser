@@ -1725,10 +1725,13 @@ export function initPlaylist(ctx) {
       return;
     }
     index = playlistIndexByRemotePath(remotePath);
+    var focusRemotePath = (index !== -1 && state.playlist[index])
+      ? state.playlist[index].remote_path
+      : remotePath;
     if (playlistVirtual.enabled && index !== -1) scrollPlaylistIndexIntoView(index);
     rows = els.playlistListEl.querySelectorAll('.music-playlist-entry');
     Array.prototype.forEach.call(rows, function (row) {
-      if (!target && row.dataset.remotePath === remotePath) target = row;
+      if (!target && row.dataset.remotePath === focusRemotePath) target = row;
     });
     if (!target) return;
     if (typeof target.scrollIntoView === 'function') {
@@ -1793,12 +1796,24 @@ export function initPlaylist(ctx) {
   function addSongToPlaylistAndPlay(song) {
     if (!song || !song.remote_path) return;
     addSongsToPlaylist([song]);
+    var matchedIndex = playlistIndexByAbsolutePath(song);
+    var targetRemotePath = (matchedIndex !== -1 && state.playlist[matchedIndex])
+      ? state.playlist[matchedIndex].remote_path
+      : song.remote_path;
     clearObject(state.selectedPlaylistRemotePaths);
-    state.selectedPlaylistRemotePaths[song.remote_path] = true;
-    state.playlistSelectionAnchor = song.remote_path;
+    state.selectedPlaylistRemotePaths[targetRemotePath] = true;
+    state.playlistSelectionAnchor = targetRemotePath;
     renderPlaylistSelection();
-    focusPlaylistRemotePath(song.remote_path);
-    ctx.playbackApi.playPlaylistRemotePath(song.remote_path);
+    if (targetRemotePath !== song.remote_path) {
+      focusPlaylistRemotePath(targetRemotePath);
+    } else {
+      focusPlaylistRemotePath(song.remote_path);
+    }
+    if (matchedIndex !== -1 && typeof ctx.playbackApi.playPlaylistIndex === 'function') {
+      ctx.playbackApi.playPlaylistIndex(matchedIndex);
+      return;
+    }
+    ctx.playbackApi.playPlaylistRemotePath(targetRemotePath);
   }
 
   function selectPlaylistRemotePath(remotePath, ev) {

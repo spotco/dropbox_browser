@@ -4,7 +4,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .backends import BackendRegistry, build_legacy_backend_registry
+from .backends import (
+    BackendRegistry,
+    RcloneBackendAdapter,
+    build_legacy_backend_registry,
+    rclone_lsjson_flags_for_adapter,
+)
 from .browse_service import (
     BrowseSnapshot,
     DirectListingResult,
@@ -276,10 +281,16 @@ class DropboxBrowser:
                     legacy_gen = self.listing_cache.generation(remote, namespace=None)
                 except TypeError:
                     legacy_gen = None
-        default_fp = (
-            self.backend_registry.default_backend.fingerprint
+        default_adapter = (
+            self.backend_registry.default_backend
             if getattr(self, "backend_registry", None) is not None and not self.backend_registry.default_backend.is_local
             else None
+        )
+        default_fp = default_adapter.fingerprint if default_adapter is not None else None
+        lsjson_flags = (
+            rclone_lsjson_flags_for_adapter(default_adapter)
+            if isinstance(default_adapter, RcloneBackendAdapter)
+            else ()
         )
         items = _live_lsjson_with_retry(
             self.rclone,
@@ -288,6 +299,7 @@ class DropboxBrowser:
             retry_delay_seconds=self.listing_retry_delay_seconds,
             flight_key=(default_fp, listing_gen) if default_fp is not None else listing_gen,
             bypass_singleflight=bypass_cache,
+            extra_args=lsjson_flags,
         )
         self.live_identity_listings += 1
         if publish_cache and self.listing_cache is not None:
@@ -320,11 +332,37 @@ class DropboxBrowser:
         return items
 
     def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
+        if not self.remote:
+            return None
         try:
             items = self.fresh_directory_listing(parent_rel)
         except BrowserError as exc:
             if is_directory_not_found_message(exc.message):
                 return []
+            return None
+        return list(_remote_siblings(items, include_ignored=True))
+
+    def _cached_sibling_names_for_backend(self, backend_id: str | None, parent_rel: str) -> list[str] | None:
+        if not backend_id or getattr(self, "backend_registry", None) is None:
+            return None
+        try:
+            adapter = self.backend_registry.get(backend_id)
+        except Exception:
+            return None
+        if adapter.is_local:
+            return None
+        items: list[dict[str, Any]] | None = None
+        if self.listing_cache is not None:
+            target = adapter.target(parent_rel)
+            try:
+                items = self.listing_cache.get(target, namespace=adapter.cache_namespace)
+            except TypeError:
+                items = self.listing_cache.get(target)
+        if items is None and self.folder_cache is not None:
+            get_direct = getattr(self.folder_cache, "get_direct_listing_for_backend", None)
+            if callable(get_direct):
+                items = get_direct(adapter.backend_id, parent_rel)
+        if items is None:
             return None
         return list(_remote_siblings(items, include_ignored=True))
 
@@ -356,9 +394,41 @@ class DropboxBrowser:
             publish_cache=publish_cache,
         )
 
-    def local_display_path(self, rel_path: str) -> Path | None:
+    def local_display_path(
+        self,
+        rel_path: str,
+        *,
+        backend_id: str | None = None,
+        cache_only: bool = False,
+    ) -> Path | None:
         if self.local_root is None:
             return None
+        if cache_only or (
+            backend_id is not None
+            and (
+                not self.remote
+                or (
+                    getattr(self, "backend_registry", None) is not None
+                    and backend_id != self.backend_registry.default_backend_id
+                )
+            )
+        ):
+            try:
+                source = resolve_local_source(
+                    self.local_root,
+                    rel_path,
+                    sibling_names_for_parent=(
+                        (lambda p: self._cached_sibling_names_for_backend(backend_id, p))
+                        if backend_id is not None
+                        else None
+                    ),
+                    legacy_when_unlisted=True,
+                )
+            except AmbiguousPathError:
+                return None
+            if source.status == ResolutionStatus.UNSUPPORTED or not isinstance(source.physical_path, Path):
+                return None
+            return source.physical_path
         return _local_directory(self, rel_path)
 
     def invalidate_folder_metadata(self, rel_path: str, *, backend_id: str | None = None) -> None:
@@ -499,8 +569,7 @@ class DropboxBrowser:
         use_multi = (
             backend_id is not None
             or active_only
-            or len(self.backend_registry.backends) > 2
-            or self.backend_registry.default_backend.is_local
+            or not self.backend_registry.is_legacy_browse_topology()
         )
         if use_multi:
             return _build_multi_backend_browse_snapshot(
@@ -536,6 +605,7 @@ class DropboxBrowser:
         *,
         current_rel: str | None = None,
         backend_id: str | None = None,
+        active_only: bool = False,
         client_id: str | None = None,
         nav_seq: int | None = None,
     ) -> dict[str, Any]:
@@ -544,6 +614,7 @@ class DropboxBrowser:
             rel_paths,
             current_rel=current_rel,
             backend_id=backend_id,
+            active_only=active_only,
             client_id=client_id,
             nav_seq=nav_seq,
         )

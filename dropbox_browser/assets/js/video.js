@@ -537,6 +537,12 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
     }
   });
 
+  window.addEventListener('browse-backend-changed', function () {
+    if (ctx.libraryApi && typeof ctx.libraryApi.resetLibraryForCurrentFolder === 'function') {
+      ctx.libraryApi.resetLibraryForCurrentFolder();
+    }
+  });
+
   function stopVideoSessionOnUnload() {
     ctx.clearCompatibilityRecoveryTimer();
     var unloadSessionId = String(ctx.state.compatibilitySessionId || '');

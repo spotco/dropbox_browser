@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sys
 import threading
 import tempfile
 import time
@@ -25,6 +26,27 @@ class RcloneTimeoutError(BrowserError):
     def __init__(self, message: str, attempts: int):
         super().__init__(HTTPStatus.GATEWAY_TIMEOUT, message)
         self.attempts = attempts
+
+
+def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
+    if sys.platform == "win32" and isinstance(process, subprocess.Popen):
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+    try:
+        if process.poll() is None:
+            process.kill()
+    except OSError:
+        pass
 
 
 class RcloneCancelToken:
@@ -58,10 +80,7 @@ class RcloneCancelToken:
             self._cancel_event.set()
             process = self._process
         if process is not None and process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
+            _kill_process_tree(process)
 
 
 @dataclass(frozen=True)
@@ -452,10 +471,7 @@ class RcloneClient:
                 )
                 self._track_process(process)
                 if cancel_token is not None and not cancel_token.attach(process):
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(process)
                 try:
                     stdout, stderr = process.communicate(timeout=timeout)
                     if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
@@ -780,8 +796,11 @@ class RcloneClient:
         offset: int | None = None,
         count: int | None = None,
         remote_form: Literal["files-from", "direct"] = "files-from",
+        extra_args: tuple[str, ...] | list[str] = (),
     ) -> tuple[list[str], Path | None]:
         args = ["cat"]
+        if extra_args:
+            args.extend(extra_args)
         temp_list_path: Path | None = None
         if _is_remote_target(target):
             if remote_form == "direct":
@@ -828,12 +847,14 @@ class RcloneClient:
         count: int | None = None,
         *,
         remote_form: Literal["files-from", "direct"] = "files-from",
+        extra_args: tuple[str, ...] | list[str] = (),
     ) -> subprocess.Popen[bytes]:
         cmd, temp_list_path = self._cat_command_for_target(
             target,
             offset=offset,
             count=count,
             remote_form=remote_form,
+            extra_args=extra_args,
         )
         logstore_id, logoutput_id = self._log_start(cmd)
         started_at = time.monotonic()

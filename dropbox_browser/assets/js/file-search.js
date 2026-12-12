@@ -258,7 +258,11 @@ function renderFileSearchResult(row) {
   }
   if (row.path) {
     actions.push('<a href="' + esc(containingFolderHrefForRow(row)) + '">Show Folder</a>');
-    actions.push('<a href="' + esc(dropboxHomeHrefForRow(row)) + '" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>');
+    var rowBackend = rowBackendParam(row)
+      || (typeof document !== 'undefined' && document.body && document.body.dataset ? String(document.body.dataset.activeBackend || '') : '');
+    if (!rowBackend || rowBackend === 'dropbox') {
+      actions.push('<a href="' + esc(dropboxHomeHrefForRow(row)) + '" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>');
+    }
   }
   if (row.local_copy_path) {
     actions.push(

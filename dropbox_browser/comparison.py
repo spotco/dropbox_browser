@@ -132,21 +132,29 @@ def _cached_subtrees_compat_equal(
     rel_path: str,
     record_reader: Callable[[str, str], dict[str, Any] | None],
     *,
-    _seen: set[tuple[str, str]] | None = None,
+    rel_path_b: str | None = None,
+    local_backend_id: str | None = None,
+    _seen: set[tuple[str, str, str]] | None = None,
 ) -> bool:
     """Compare two complete cached subtrees using exact-first Windows compatibility matching.
 
     Uses only cached ``DirectoryRecord`` snapshots — zero network I/O.
     Returns False if either side is missing/incomplete/ambiguous/unsupported or differs.
     """
+    path_a = rel_path
+    path_b = rel_path if rel_path_b is None else rel_path_b
+    # Always pass the cloud/remote side first and the local side second to match_sibling_names.
+    if local_backend_id is not None and backend_a == local_backend_id and backend_b != local_backend_id:
+        backend_a, backend_b = backend_b, backend_a
+        path_a, path_b = path_b, path_a
     seen = _seen if _seen is not None else set()
-    visit_key = (rel_path, f"{backend_a}\x00{backend_b}")
+    visit_key = (path_a, path_b, f"{backend_a}\x00{backend_b}")
     if visit_key in seen:
         return True
     seen.add(visit_key)
 
-    rec_a = record_reader(backend_a, rel_path)
-    rec_b = record_reader(backend_b, rel_path)
+    rec_a = record_reader(backend_a, path_a)
+    rec_b = record_reader(backend_b, path_b)
     if rec_a is None or rec_b is None:
         return False
     if not rec_a.get("complete") or not rec_b.get("complete"):
@@ -184,19 +192,18 @@ def _cached_subtrees_compat_equal(
         if bool(ea.get("is_dir")) != bool(eb.get("is_dir")):
             return False
         if bool(ea.get("is_dir")):
-            child_rel_a = str(ea.get("rel_path") or child_canonical_path(rel_path, name_a))
-            child_rel_b = str(eb.get("rel_path") or child_canonical_path(rel_path, name_b))
-            if child_rel_a == child_rel_b:
-                if not _cached_subtrees_compat_equal(backend_a, backend_b, child_rel_a, record_reader, _seen=seen):
-                    return False
-            else:
-                # Different canonical child paths (e.g. Windows compatibility folder rename)
-                sub_a = record_reader(backend_a, child_rel_a)
-                sub_b = record_reader(backend_b, child_rel_b)
-                if sub_a is None or sub_b is None or not sub_a.get("complete") or not sub_b.get("complete"):
-                    return False
-                if sub_a.get("subtree_digest") != sub_b.get("subtree_digest"):
-                    return False
+            child_rel_a = str(ea.get("rel_path") or child_canonical_path(path_a, name_a))
+            child_rel_b = str(eb.get("rel_path") or child_canonical_path(path_b, name_b))
+            if not _cached_subtrees_compat_equal(
+                backend_a,
+                backend_b,
+                child_rel_a,
+                record_reader,
+                rel_path_b=child_rel_b,
+                local_backend_id=local_backend_id,
+                _seen=seen,
+            ):
+                return False
         else:
             if ea.get("size") is None or eb.get("size") is None or int(ea["size"]) != int(eb["size"]):
                 return False
@@ -274,14 +281,35 @@ def assign_recursive_equality_groups(
                 if "_has_compat" in rep_exemplar
                 else rep_exemplar.get("has_compat_names", False)
             )
-            if digest == ex_digest:
+            group_digests = {
+                (
+                    replicas[m].get("_subtree_digest")
+                    if "_subtree_digest" in replicas[m]
+                    else replicas[m].get("subtree_digest")
+                )
+                for m in equality_groups.get(grp_label, ())
+                if m in replicas
+            }
+            group_digests.discard(None)
+            if digest == ex_digest or digest in group_digests:
                 matched_group = grp_label
                 break
-            if (
+            non_local_in_group = [m for m in equality_groups.get(grp_label, ()) if m != local_backend_id]
+            can_compat_join = (
                 (rep_bid == local_backend_id or bid == local_backend_id)
-                and (has_compat or ex_compat)
+                and (bid == local_backend_id or not non_local_in_group)
+            )
+            if (
+                can_compat_join
                 and record_reader is not None
-                and _cached_subtrees_compat_equal(rep_bid, bid, rel_path, record_reader)
+                and _cached_subtrees_compat_equal(
+                    rep_bid,
+                    bid,
+                    str(rep_exemplar.get("_entry_rel") or rel_path),
+                    record_reader,
+                    rel_path_b=str(rep.get("_entry_rel") or rel_path),
+                    local_backend_id=local_backend_id,
+                )
             ):
                 matched_group = grp_label
                 break
@@ -449,6 +477,28 @@ def compare_folder_replicas(
 
             # Directory itself was listed (present or stale).
             if entry is None:
+                if bid in compat_ambiguous.get(cname, set()):
+                    replicas[bid] = {
+                        "backend_id": bid,
+                        "label": cfg.label,
+                        "short_label": cfg.short_label,
+                        "state": PRESENCE_AMBIGUOUS,
+                        "is_dir": None,
+                        "exact_name": None,
+                        "size": None,
+                        "mtime": None,
+                        "provider_id": None,
+                        "hashes": {},
+                        "equality_group": None,
+                        "complete": False,
+                        "partial": False,
+                        "error": None,
+                        "reason": "ambiguous_name_collision",
+                        "cached_at": dstate.cached_at if dstate is not None else None,
+                        "file_count": None,
+                        "recursive_size": None,
+                    }
+                    continue
                 is_stale_dir = dir_presence == PRESENCE_STALE or (dstate is not None and dstate.stale)
                 replicas[bid] = {
                     "backend_id": bid,
@@ -493,12 +543,9 @@ def compare_folder_replicas(
                 r_state = PRESENCE_PRESENT
                 reason = None
 
-            if r_state in {PRESENCE_PRESENT, PRESENCE_STALE}:
-                present_dir_flags.add(is_dir)
-
+            entry_rel = str(entry.get("rel_path") or child_rel)
             child_rec: dict[str, Any] | None = None
             if is_dir and r_state == PRESENCE_PRESENT:
-                entry_rel = str(entry.get("rel_path") or child_rel)
                 child_rec = (folder_records_map.get(bid) or {}).get(entry_rel)
                 if child_rec is None and entry_rel != child_rel:
                     child_rec = (folder_records_map.get(bid) or {}).get(child_rel)
@@ -516,7 +563,15 @@ def compare_folder_replicas(
                 rec_complete = r_state == PRESENCE_PRESENT and entry.get("size") is not None
             elif child_rec is not None:
                 c_presence = child_rec.get("presence", PRESENCE_PRESENT)
-                if c_presence == PRESENCE_ERROR:
+                if c_presence == PRESENCE_MISSING:
+                    r_state = PRESENCE_MISSING
+                    rec_complete = True
+                    rec_size = None
+                    rec_count = None
+                    rec_mtime = None
+                    rec_digest = None
+                    reason = None
+                elif c_presence == PRESENCE_ERROR:
                     r_state = PRESENCE_ERROR
                     rec_error = child_rec.get("last_error") or "folder_listing_failed"
                 elif c_presence == PRESENCE_UNSUPPORTED:
@@ -553,6 +608,9 @@ def compare_folder_replicas(
                     else:
                         rec_partial = True
 
+            if r_state in {PRESENCE_PRESENT, PRESENCE_STALE}:
+                present_dir_flags.add(is_dir)
+
             replicas[bid] = {
                 "backend_id": bid,
                 "label": cfg.label,
@@ -576,6 +634,7 @@ def compare_folder_replicas(
                 ),
                 "file_count": rec_count,
                 "recursive_size": rec_size,
+                "_entry_rel": entry_rel,
                 "_subtree_digest": rec_digest,
                 "_has_compat": rec_has_compat,
                 "_child_rec": child_rec,
@@ -614,14 +673,31 @@ def compare_folder_replicas(
                 else:
                     d1 = rep.get("_subtree_digest")
                     d2 = rep_exemplar.get("_subtree_digest")
-                    if d1 and d2 and d1 == d2:
+                    group_digests = {
+                        replicas[m].get("_subtree_digest")
+                        for m in equality_groups.get(grp_label, ())
+                        if m in replicas
+                    }
+                    group_digests.discard(None)
+                    if d1 and ((d2 and d1 == d2) or d1 in group_digests):
                         matched_group = grp_label
                         break
-                    if (
+                    non_local_in_group = [m for m in equality_groups.get(grp_label, ()) if m != local_backend_id]
+                    can_compat_join = (
                         (rep_bid == local_backend_id or bid == local_backend_id)
-                        and (rep.get("_has_compat") or rep_exemplar.get("_has_compat"))
+                        and (bid == local_backend_id or not non_local_in_group)
+                    )
+                    if (
+                        can_compat_join
                         and record_reader is not None
-                        and _cached_subtrees_compat_equal(rep_bid, bid, child_rel, record_reader)
+                        and _cached_subtrees_compat_equal(
+                            rep_bid,
+                            bid,
+                            str(rep_exemplar.get("_entry_rel") or child_rel),
+                            record_reader,
+                            rel_path_b=str(rep.get("_entry_rel") or child_rel),
+                            local_backend_id=local_backend_id,
+                        )
                     ):
                         matched_group = grp_label
                         break

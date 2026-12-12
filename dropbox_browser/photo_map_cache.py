@@ -366,7 +366,9 @@ class PhotoMapCache:
         if not cid or not isinstance(record, dict):
             return False
         status = str(record.get("status") or "").strip()
-        if status not in {"located", "no-location", "unsupported", "error"}:
+        if status == "error":
+            return False
+        if status not in {"located", "no-location", "unsupported"}:
             raise _bad("Photo Map content cache status is invalid.")
         media_kind = record.get("media_kind")
         if media_kind is not None:

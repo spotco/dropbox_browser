@@ -1,11 +1,7 @@
 import Hls from './vendor/hls.js';
 
-function previewUrl(path, source) {
-  var params = new URLSearchParams();
-  params.set('path', path || '');
-  params.set('source', source || 'remote');
-  params.set('path_schema', '2');
-  return '/preview?' + params.toString();
+function previewUrl(path, source, backend, pinnedBackend, pinnedVersion) {
+  return '/preview?' + buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion).toString();
 }
 
 function buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion) {
@@ -26,17 +22,7 @@ function buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion) {
 }
 
 function posterUrl(path, source, backend, pinnedBackend, pinnedVersion) {
-  var params = new URLSearchParams();
-  params.set('path', path || '');
-  params.set('source', source || 'remote');
-  params.set('path_schema', '2');
-  if (backend) params.set('backend', backend);
-  if (pinnedBackend) {
-    params.set('pinned_backend', pinnedBackend);
-    params.set('strict', '1');
-  }
-  if (pinnedVersion) params.set('pinned_version', pinnedVersion);
-  return '/video/endpoints/thumbnail?' + params.toString();
+  return '/video/endpoints/thumbnail?' + buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion).toString();
 }
 
 function createClientId(win) {
@@ -199,7 +185,7 @@ function createPhotoMapPreviewController(options) {
     els.video.muted = true;
     resetMedia();
     try {
-      var sessionFields = {path: state.path, client_id: clientId, start_time_seconds: 0};
+      var sessionFields = {path: state.path, path_schema: '2', client_id: clientId, start_time_seconds: 0};
       if (state.backend || state.pinnedBackend) {
         if (state.backend) sessionFields.backend = state.backend;
         if (state.pinnedBackend) sessionFields.pinned_backend = state.pinnedBackend;
@@ -439,8 +425,15 @@ function createPhotoMapPreviewController(options) {
     if (els.download) els.download.href = '/download?' + buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion).toString();
     setStatus(mediaKind === 'video' ? 'Click Play to prepare compatible playback.' : '');
     if (!standalone && win.history && typeof win.history.pushState === 'function') {
-      var canonical = previewUrl(path, source) + '&kind=' + encodeURIComponent(mediaKind);
-      win.history.pushState({photoMapPreview: true, path: path, mediaKind: mediaKind}, '', canonical);
+      var canonical = previewUrl(path, source, backend, pinnedBackend, pinnedVersion) + '&kind=' + encodeURIComponent(mediaKind);
+      win.history.pushState({
+        photoMapPreview: true,
+        path: path,
+        mediaKind: mediaKind,
+        backend: backend || '',
+        pinnedBackend: pinnedBackend || '',
+        pinnedVersion: pinnedVersion || '',
+      }, '', canonical);
       state.pushed = true;
     }
     return true;
@@ -488,6 +481,9 @@ function createPhotoMapPreviewController(options) {
           open({
             path: trigger.getAttribute('data-photo-map-preview-path') || '',
             source: trigger.getAttribute('data-photo-map-preview-source') || 'remote',
+            backend: trigger.getAttribute('data-photo-map-preview-backend') || '',
+            pinnedBackend: trigger.getAttribute('data-photo-map-preview-pinned-backend') || '',
+            pinnedVersion: trigger.getAttribute('data-photo-map-preview-pinned-version') || '',
             mediaKind: trigger.getAttribute('data-photo-map-preview-kind') || 'video',
           });
           return;
@@ -496,7 +492,15 @@ function createPhotoMapPreviewController(options) {
         var mediaPath = parsed.searchParams.get('path') || '';
         var mediaKind = /\.(?:avi|m2ts|m4v|mkv|mov|mp4|ts|webm|wmv)$/i.test(mediaPath) ? 'video' : 'photo';
         log('preview-link-click', {linkPath: mediaPath, linkKind: mediaKind});
-        open({path: mediaPath, source: parsed.searchParams.get('source') || 'remote', mediaKind: mediaKind, posterUrl: link.querySelector('img') && link.querySelector('img').src});
+        open({
+          path: mediaPath,
+          source: parsed.searchParams.get('source') || 'remote',
+          backend: parsed.searchParams.get('backend') || '',
+          pinnedBackend: parsed.searchParams.get('pinned_backend') || '',
+          pinnedVersion: parsed.searchParams.get('pinned_version') || '',
+          mediaKind: mediaKind,
+          posterUrl: link.querySelector('img') && link.querySelector('img').src,
+        });
       });
       win.addEventListener('popstate', function () { if (state.active && (!win.history.state || !win.history.state.photoMapPreview)) void close({restoreHistory: false}); });
       win.addEventListener('beforeunload', function () { if (state.sessionId) void stopSession(state.sessionId, true); });

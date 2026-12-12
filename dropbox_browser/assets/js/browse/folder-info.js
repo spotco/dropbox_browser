@@ -9,6 +9,7 @@ export function buildFolderInfoQuery(paths, currentPath, options) {
   params.set('current', currentPath || '');
   params.set('path_schema', '2');
   if (options && options.backend) params.set('backend', String(options.backend));
+  if (options && options.activeOnly) params.set('active_only', '1');
   if (options && options.clientId) params.set('client_id', String(options.clientId));
   if (options && typeof options.navSeq === 'number' && isFinite(options.navSeq)) {
     params.set('nav_seq', String(Math.max(0, Math.floor(options.navSeq))));
@@ -19,6 +20,7 @@ export function buildFolderInfoQuery(paths, currentPath, options) {
 function statusClassFromLabel(label) {
   if (label === 'Synced') return 'both';
   if (label === 'Has Diffs') return 'diff';
+  if (label === 'Ambiguous') return 'ambiguous';
   if (label === 'Dropbox Only') return 'remote';
   if (label === 'Local Only') return 'local';
   return 'loading';
@@ -63,15 +65,22 @@ function patchMountedFileStatusRow(row, relPath, label, stateRow, state) {
   if (!row) return;
   var statusCell = row.querySelector('.status');
   var syncCell = findSyncCell(relPath);
-  if (statusCell) applyStatusCell(statusCell, label);
+  if (statusCell && statusCell.textContent !== label) {
+    applyStatusCell(statusCell, label);
+  }
   if (syncCell && window.SyncControls) {
+    // Never clobber an open row sync menu popover during background polling.
+    if (syncCell.querySelector('.row-sync-menu-popover:not(.hidden)')) return;
     var context = state ? {
       backends: state.backends || [],
       activeBackend: state.backend || '',
       defaultBackend: state.defaultBackend || '',
       localBackend: state.localBackend || '',
     } : undefined;
-    syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'file', label, stateRow, context);
+    var nextHtml = window.SyncControls.renderCell(relPath, 'file', label, stateRow, context);
+    if (syncCell.innerHTML !== nextHtml) {
+      syncCell.innerHTML = nextHtml;
+    }
   }
 }
 
@@ -109,22 +118,49 @@ function applyFolderResult(relPath, info, state) {
   var prefix = activePending ? '<span class="spinner"></span> ' : '';
   var affected = {};
   if (stateRow && info.replicas && typeof info.replicas === 'object') {
-    stateRow.replicas = info.replicas;
+    var mergedReplicas = {};
+    var prevReplicas = stateRow.replicas && typeof stateRow.replicas === 'object' ? stateRow.replicas : {};
+    Object.keys(prevReplicas).forEach(function (bid) {
+      if (prevReplicas[bid] && typeof prevReplicas[bid] === 'object') {
+        mergedReplicas[bid] = Object.assign({}, prevReplicas[bid]);
+      }
+    });
+    Object.keys(info.replicas).forEach(function (bid) {
+      var nextRep = info.replicas[bid];
+      if (!nextRep || typeof nextRep !== 'object') return;
+      mergedReplicas[bid] = Object.assign({}, mergedReplicas[bid] || {}, nextRep);
+    });
+    stateRow.replicas = mergedReplicas;
     if (info.comparison && typeof info.comparison === 'object') {
-      stateRow.comparison = info.comparison;
+      stateRow.comparison = Object.assign({}, stateRow.comparison || {}, info.comparison);
+      if (typeof info.comparison.ambiguous === 'boolean') {
+        stateRow.ambiguous = info.comparison.ambiguous;
+      }
+    }
+    if (typeof info.status_label === 'string' && info.status_label) {
+      stateRow.status_label = info.status_label;
+      stateRow.status_class = (typeof info.status_class === 'string' && info.status_class)
+        ? info.status_class
+        : statusClassFromLabel(info.status_label);
+      stateRow.sort_status = info.status_label;
     }
     if (statusTd) {
       statusTd.innerHTML = renderStatusCellHtml(stateRow, state.backends || [], state.backend || '');
     }
     affected.status = true;
-  } else if (statusCell && info.diff_complete) {
+  } else if (info.diff_complete) {
     var label = labelForDiff(info.diff_status);
-    applyStatusCell(statusCell, label);
-    var syncCell = findSyncCell(relPath);
-    if (syncCell && window.SyncControls) syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'folder', label);
+    if (statusCell) {
+      applyStatusCell(statusCell, label);
+      var syncCell = findSyncCell(relPath);
+      if (syncCell && window.SyncControls && !syncCell.querySelector('.row-sync-menu-popover:not(.hidden)')) {
+        syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'folder', label);
+      }
+    }
     if (stateRow) {
       stateRow.status_label = label;
       stateRow.status_class = statusClassFromLabel(label);
+      stateRow.sort_status = label;
       stateRow.sync = { allowed: false, directions: [] };
       affected.status = true;
     }
@@ -163,16 +199,19 @@ function applyCurrentResult(info, state) {
   var waiting = currentFolderPollWaiting(info);
   var affected = {};
   (state.rows || []).forEach(function (stateRow) {
+    if (stateRow.replicas && typeof stateRow.replicas === 'object') return;
     if (!(stateRow.kind === 'file' && stateRow.remote && stateRow.local)) return;
     var relPath = stateRow.path || '';
     var name = logicalBasename(relPath);
     var statusInfo = info.file_statuses[name];
     if (!statusInfo) return;
     var label = labelForDiff(statusInfo.diff_status);
-    patchMountedFileStatusRow(findMountedRow('tr[data-file-status-path="', relPath), relPath, label, stateRow, state);
     if (statusInfo.diff_status === 'loading') waiting = true;
+    if (stateRow.status_label === label) return;
+    patchMountedFileStatusRow(findMountedRow('tr[data-file-status-path="', relPath), relPath, label, stateRow, state);
     stateRow.status_label = label;
     stateRow.status_class = statusClassFromLabel(label);
+    stateRow.sort_status = label;
     affected.status = true;
   });
   return {waiting: waiting, affected: affected};
@@ -213,6 +252,7 @@ export function startFolderInfoPolling(state, options) {
     if (pending.length === 0 && !pollCurrent) return;
     fetch(buildFolderInfoQuery(pending, expectedPath, {
       backend: (expectedBackend && expectedBackend !== state.defaultBackend) ? expectedBackend : null,
+      activeOnly: !!state.activeOnly,
       clientId: (options && options.clientId) || state.clientId || null,
       navSeq: (options && typeof options.navSeq === 'number') ? options.navSeq : expectedNavSeq,
     }))

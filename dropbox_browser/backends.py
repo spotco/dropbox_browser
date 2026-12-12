@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from http import HTTPStatus
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Literal, Mapping
@@ -95,7 +96,8 @@ def validate_local_root(raw: str | Path, *, base_dir: Path | None = None) -> Pat
         raise BackendConfigError("Local backend Root must be a path string.")
     if not text or "\x00" in text:
         raise BackendConfigError("Local backend Root must be a non-empty path.")
-    candidate = Path(text).expanduser()
+    expanded = os.path.expandvars(text)
+    candidate = Path(expanded).expanduser()
     if not candidate.is_absolute() and base_dir is not None:
         candidate = base_dir / candidate
     return candidate.resolve()
@@ -575,6 +577,16 @@ class BackendRegistry:
         if adapter is None:
             raise UnknownBackendError(validated)
         return adapter
+
+    def is_legacy_browse_topology(self) -> bool:
+        """Return True only for single-cloud Dropbox or the legacy {dropbox, local} pair."""
+        if self.default_backend.is_local or self.default_backend_id != "dropbox":
+            return False
+        if len(self._adapters) == 1:
+            return True
+        if len(self._adapters) == 2 and self.local_backend is not None:
+            return True
+        return False
 
     def public_metadata(self) -> dict[str, Any]:
         """Return safe public registry metadata for frontend/API responses (no secrets or paths)."""

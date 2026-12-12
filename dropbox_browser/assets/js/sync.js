@@ -280,11 +280,13 @@
     var busy = syncBusyCount > 0;
     document.querySelectorAll('.sync-form button, .batch-sync, #batch-confirm-run, #batch-confirm-cancel').forEach(function (button) {
       var baseDisabled = button.getAttribute('data-base-disabled') === '1';
-      button.disabled = busy || baseDisabled;
+      var backendUnsupported = button.getAttribute('data-backend-unsupported') === '1';
+      button.disabled = busy || baseDisabled || backendUnsupported;
     });
     document.querySelectorAll('.batch-sync-gen').forEach(function (button) {
       var baseDisabled = button.getAttribute('data-base-disabled') === '1';
-      button.disabled = busy || baseDisabled;
+      var backendUnsupported = button.getAttribute('data-backend-unsupported') === '1';
+      button.disabled = busy || baseDisabled || backendUnsupported;
     });
   }
 
@@ -305,13 +307,18 @@
     activeSyncForm = null;
   }
 
+  var cancellingOpId = '';
+
   function setActiveOpId(opId) {
     activeOpId = opId ? String(opId) : '';
+    if (!activeOpId) {
+      cancellingOpId = '';
+    }
     if (!cancelBtn) return;
     if (activeOpId) {
       cancelBtn.hidden = false;
       cancelBtn.classList.remove('hidden');
-      cancelBtn.disabled = false;
+      cancelBtn.disabled = (cancellingOpId === activeOpId);
     } else {
       cancelBtn.hidden = true;
       cancelBtn.classList.add('hidden');
@@ -544,9 +551,23 @@
 
   if (cancelBtn) {
     cancelBtn.addEventListener('click', function () {
-      if (!activeOpId) return;
+      var opToCancel = activeOpId;
+      if (!opToCancel || cancellingOpId === opToCancel) return;
+      cancellingOpId = opToCancel;
       cancelBtn.disabled = true;
-      fetch('/sync-cancel', { method: 'POST', body: formBody({ id: activeOpId }) }).catch(function () {});
+      fetch('/sync-cancel', { method: 'POST', body: formBody({ id: opToCancel }) })
+        .then(function (r) {
+          if (!r.ok && activeOpId === opToCancel) {
+            cancellingOpId = '';
+            cancelBtn.disabled = false;
+          }
+        })
+        .catch(function () {
+          if (activeOpId === opToCancel) {
+            cancellingOpId = '';
+            cancelBtn.disabled = false;
+          }
+        });
     });
   }
 
@@ -1029,6 +1050,7 @@
     var button = event.target;
     if (!button || !button.classList || !button.classList.contains('batch-sync')) return;
     if (syncBusyCount > 0) return;
+    if (button.disabled || button.getAttribute('data-backend-unsupported') === '1' || pageState.nonDefaultBackend === '1') return;
     var action = button.getAttribute('data-batch-action') || '';
     if (action === 'local_to_dropbox_all' && (!enableWriteDropbox || !enableWriteDropbox.checked)) return;
     if (action === 'dropbox_only_to_local_all' && (!enableToLocal || !enableToLocal.checked)) return;

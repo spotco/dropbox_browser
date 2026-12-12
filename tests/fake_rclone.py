@@ -47,6 +47,22 @@ class FakeRemoteState:
         self.remotes: dict[str, dict[str, dict[str, Any]]] = {}
         self.remote_errors: dict[str, str] = {}
         self.remote_delays_ms: dict[str, int] = {}
+        self.path_delays_ms: dict[str, int] = {
+            str(k): max(0, int(v))
+            for k, v in (fixture.get("path_delays_ms") or {}).items()
+        }
+        self.path_errors: dict[str, str] = {
+            str(k): str(v)
+            for k, v in (fixture.get("path_errors") or {}).items()
+        }
+        self.cat_delays_ms: dict[str, int] = {
+            str(k): max(0, int(v))
+            for k, v in (fixture.get("cat_delays_ms") or {}).items()
+        }
+        self.copy_delays_ms: dict[str, int] = {
+            str(k): max(0, int(v))
+            for k, v in (fixture.get("copy_delays_ms") or {}).items()
+        }
         self.duplicate_siblings: dict[str, dict[str, list[dict[str, Any]]]] = {}
         raw_remotes = fixture.get("remotes")
         if isinstance(raw_remotes, dict) and raw_remotes:
@@ -120,7 +136,15 @@ class FakeRemoteState:
                 raise SystemExit(f"Unsupported fake entry type: {kind!r}")
 
     def to_json(self) -> dict[str, Any]:
-        if set(self.remotes.keys()) == {"dropbox:"} and not self.remote_errors and not self.duplicate_siblings.get("dropbox:"):
+        if (
+            set(self.remotes.keys()) == {"dropbox:"}
+            and not self.remote_errors
+            and not self.duplicate_siblings.get("dropbox:")
+            and not self.path_delays_ms
+            and not self.path_errors
+            and not self.cat_delays_ms
+            and not self.copy_delays_ms
+        ):
             return {"entries": self._serialize_entries("dropbox:")}
         remotes_payload: dict[str, Any] = {}
         for remote_key in sorted(self.remotes.keys()):
@@ -130,7 +154,16 @@ class FakeRemoteState:
             if remote_key in self.remote_delays_ms:
                 spec["delay_ms"] = self.remote_delays_ms[remote_key]
             remotes_payload[remote_key] = spec
-        return {"remotes": remotes_payload}
+        result: dict[str, Any] = {"remotes": remotes_payload}
+        if self.path_delays_ms:
+            result["path_delays_ms"] = dict(self.path_delays_ms)
+        if self.path_errors:
+            result["path_errors"] = dict(self.path_errors)
+        if self.cat_delays_ms:
+            result["cat_delays_ms"] = dict(self.cat_delays_ms)
+        if self.copy_delays_ms:
+            result["copy_delays_ms"] = dict(self.copy_delays_ms)
+        return result
 
     def _serialize_entries(self, remote_key: str) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
@@ -165,9 +198,15 @@ class FakeRemoteState:
 
     def list_dir(self, remote_path: str, *, include_hash: bool = False, skip_gdocs: bool = False) -> list[dict[str, Any]]:
         remote_key, rel_dir = self._split_target(remote_path)
+        full_key = f"{remote_key}{rel_dir}"
+        path_delay = self.path_delays_ms.get(full_key, 0)
+        if path_delay > 0:
+            time.sleep(path_delay / 1000.0)
         delay_ms = self.remote_delays_ms.get(remote_key, 0)
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
+        if full_key in self.path_errors:
+            raise RuntimeError(self.path_errors[full_key])
         if remote_key in self.remote_errors:
             raise RuntimeError(self.remote_errors[remote_key])
         bucket = self.remotes.get(remote_key)
@@ -517,12 +556,25 @@ def main(argv: list[str] | None = None) -> int:
             data = data[offset:]
         if count is not None:
             data = data[:count]
+        remote_key, rel_path = state._split_target(target)
+        cat_delay = state.cat_delays_ms.get(f"{remote_key}{rel_path}", 0)
+        if cat_delay > 0 and len(data) > 1:
+            split_at = max(1, len(data) // 2)
+            sys.stdout.buffer.write(data[:split_at])
+            sys.stdout.buffer.flush()
+            time.sleep(cat_delay / 1000.0)
+            sys.stdout.buffer.write(data[split_at:])
+            sys.stdout.buffer.flush()
+            return 0
         sys.stdout.buffer.write(data)
         return 0
 
     if command == "copyto":
         source = rest[-2]
         destination = rest[-1]
+        delay_ms = state.copy_delays_ms.get(destination, 0) or state.copy_delays_ms.get(source, 0)
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
         def _do_copyto() -> None:
             locked_state = _load_state()
             locked_state.copyto(source, destination)
@@ -535,6 +587,9 @@ def main(argv: list[str] | None = None) -> int:
     if command == "rcat":
         destination = rest[-1]
         data = sys.stdin.buffer.read()
+        delay_ms = state.copy_delays_ms.get(destination, 0)
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
         def _do_rcat() -> None:
             locked_state = _load_state()
             locked_state.rcat(destination, data)

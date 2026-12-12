@@ -147,7 +147,7 @@ function browseRowAttributes(row) {
   if (row.kind === 'folder' && (row.remote || row.replicas)) {
     attrs.push(' data-folder-path="' + esc(row.path) + '"');
   }
-  if (row.kind === 'file' && row.remote && row.local) {
+  if (row.kind === 'file' && row.remote && row.local && !row.replicas) {
     attrs.push(' data-file-status-path="' + esc(row.path) + '"');
   }
   return attrs;
@@ -192,7 +192,7 @@ export function updateBrowseRow(element, row, context) {
   else element.removeAttribute('data-readable-in-active-view');
   if (row.kind === 'folder' && (row.remote || row.replicas)) element.setAttribute('data-folder-path', row.path);
   else element.removeAttribute('data-folder-path');
-  if (row.kind === 'file' && row.remote && row.local) element.setAttribute('data-file-status-path', row.path);
+  if (row.kind === 'file' && row.remote && row.local && !row.replicas) element.setAttribute('data-file-status-path', row.path);
   else element.removeAttribute('data-file-status-path');
   element.innerHTML = renderBrowseRowCells(row, context);
   return element;

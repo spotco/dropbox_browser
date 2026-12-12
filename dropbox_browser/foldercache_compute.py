@@ -78,7 +78,21 @@ def _is_reparse_or_symlink(path: Path) -> bool:
         return True
     attrs = getattr(st, "st_file_attributes", 0)
     reparse_attr = getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    return bool(attrs & reparse_attr)
+    if attrs and (attrs & reparse_attr):
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        # Name-surrogate reparse points (bit 0x20000000: symlinks 0xA000000C,
+        # junctions/mount points 0xA0000003) are links; non-surrogate tags
+        # (Windows Cloud Files placeholders 0x9000xxxx, WOF 0x80000017) are normal entries.
+        if reparse_tag == 0 or bool(reparse_tag & 0x20000000):
+            return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 @dataclass(frozen=True)
@@ -327,7 +341,12 @@ def enumerate_local_directory(
             has_compat_names = True
 
         is_link = _is_reparse_or_symlink(child)
-        if is_link and not _is_path_within_root(child, resolved_root):
+        if is_link:
+            reason = (
+                "symlink_outside_root"
+                if not _is_path_within_root(child, resolved_root)
+                else "local_symlink_or_junction"
+            )
             normalized_entries.append({
                 "name": canonical_name,
                 "exact_name": exact_name,
@@ -340,7 +359,7 @@ def enumerate_local_directory(
                 "hashes": {},
                 "readable": False,
                 "unsupported": True,
-                "unsupported_reason": "symlink_outside_root",
+                "unsupported_reason": reason,
                 "duplicate_count": 1,
                 "type_conflict": False,
             })

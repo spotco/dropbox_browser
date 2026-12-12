@@ -419,6 +419,7 @@ function updateBackendControlsAndGuards(state) {
   (Array.isArray(state && state.backends) ? state.backends : []).forEach(function (b) {
     if (b && b.id === activeBackend && (b.label || b.display_name)) activeLabel = b.label || b.display_name;
   });
+  var restoredLegacyBatchButtons = false;
   document.querySelectorAll('.topbar-actions .batch-sync').forEach(function (btn) {
     if (unsupportedForNonDefault) {
       btn.disabled = true;
@@ -427,9 +428,12 @@ function updateBackendControlsAndGuards(state) {
     } else if (btn.getAttribute('data-backend-unsupported') === '1') {
       btn.removeAttribute('data-backend-unsupported');
       btn.removeAttribute('title');
-      btn.disabled = false;
+      restoredLegacyBatchButtons = true;
     }
   });
+  if (restoredLegacyBatchButtons && window.SyncControls && typeof window.SyncControls.applyToggle === 'function') {
+    window.SyncControls.applyToggle();
+  }
   // Phase 5A: all bottom panes (File Search, Music Player, Video Player, Photo Map)
   // are supported on every readable backend without interrupting active playback.
   if (previousActiveBackend && activeBackend && previousActiveBackend !== activeBackend) {
@@ -758,9 +762,10 @@ function initBrowse() {
 
   var locationState = readBrowseLocation(window.location.search);
   var urlHadExplicitBackend = new URLSearchParams(window.location.search || '').has('backend');
-  var persistedBackend = readSetting('browse-active-backend', '');
+  var hasBackendPickerInDom = !!document.getElementById('browse-backend-select');
+  var persistedBackend = hasBackendPickerInDom ? readSetting('browse-active-backend', '') : '';
   var initialBackend = locationState.backend
-    || (!urlHadExplicitBackend && isSelectableReadableBackend(persistedBackend) ? persistedBackend : '')
+    || (!urlHadExplicitBackend && hasBackendPickerInDom && isSelectableReadableBackend(persistedBackend) ? persistedBackend : '')
     || body.dataset.activeBackend
     || initialDefaultBackend;
   var state = createBrowseState(Object.assign({}, locationState, {
@@ -1927,7 +1932,12 @@ function initBrowse() {
     // (and its scroll offset) still belongs to the entry being left.
     rememberBrowseScrollPosition();
     var entry = adoptBrowseHistoryEntry(event.state);
-    loadBrowseState(readBrowseLocation(window.location.search), {
+    var poppedLocation = readBrowseLocation(window.location.search);
+    var poppedBackend = poppedLocation.backend || state.defaultBackend || '';
+    if (poppedBackend && document.getElementById('browse-backend-select')) {
+      writeSetting('browse-active-backend', poppedBackend);
+    }
+    loadBrowseState(poppedLocation, {
       history: 'none',
       scroll: true,
       restoreScrollTop: entry.restoreScrollTop,
