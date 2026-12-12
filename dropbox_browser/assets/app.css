@@ -168,8 +168,8 @@ table.browse-head-table {
   letter-spacing: 0.05em;
   line-height: 1.25;
   overflow: hidden;
-  padding: 0 12px;
-  text-overflow: ellipsis;
+  padding: 0 2px;
+  text-overflow: clip;
   white-space: nowrap;
 }
 .browse-head-table th a {
@@ -193,7 +193,7 @@ table.browse-head-table {
 .browse-head-table .browse-header-cell > a,
 .browse-head-table .browse-header-cell > span {
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   white-space: nowrap;
 }
 .browse-head-table .browse-column-resizer {
@@ -505,9 +505,9 @@ th {
 .browse-header-cell {
   align-items: center;
   display: flex;
-  gap: 8px;
+  gap: 2px;
   min-width: 0;
-  padding-right: 8px;
+  padding-right: 4px;
   position: relative;
 }
 .browse-header-cell > a,
@@ -553,8 +553,8 @@ th {
   padding: 0;
 }
 .browse-table td.col-name {
-  overflow: visible;
-  padding: 0 12px 0 3px;
+  overflow: hidden;
+  padding: 0 2px;
   vertical-align: middle;
 }
 .name {
@@ -603,15 +603,19 @@ th {
   max-width: 100%;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   white-space: nowrap;
 }
 .browse-table td,
 .browse-table th {
   overflow: hidden;
   line-height: 1.25;
-  text-overflow: ellipsis;
+  padding: 10px 2px;
+  text-overflow: clip;
   white-space: nowrap;
+}
+.browse-table tbody tr:not(.browse-virtual-spacer) td:not(:last-child):not(.empty) {
+  border-right: 1px solid #e7ebef;
 }
 .status {
   border-radius: 999px;
@@ -621,7 +625,7 @@ th {
   max-width: 100%;
   overflow: hidden;
   padding: 3px 8px;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   vertical-align: middle;
   white-space: nowrap;
 }

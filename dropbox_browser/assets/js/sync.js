@@ -876,6 +876,7 @@
           clearActiveSyncForm();
           setSyncBusy(false);
           finishPopup(data.message || 'Sync failed', data.command || data.label || '', false);
+          refreshAfterSync(context, false);
           return;
         }
         var progressText = data.current && data.total ? '[' + data.current + '/' + data.total + '] ' : '';

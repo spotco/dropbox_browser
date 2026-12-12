@@ -1599,7 +1599,10 @@ def build_multi_backend_browse_snapshot(
                 dstate = directory_states[adapter.backend_id]
                 if dstate.presence not in {PRESENCE_PRESENT, PRESENCE_STALE, PRESENCE_UNKNOWN}:
                     continue
-                tier = 0 if adapter.backend_id == active_id else 2
+                # Current visible folder comparison on inactive backends must not starve
+                # behind older tier-1 recursive folder-size crawls; keep tier-0 reserved
+                # for the active backend so active navigation still takes strict priority.
+                tier = 0 if adapter.backend_id == active_id else 1
                 if req_for_backend(
                     adapter.backend_id,
                     rel_path,

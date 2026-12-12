@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import syncstate
 from .errors import BrowserError
-from .paths import canonical_path, logical_segments, remote_target
+from .paths import canonical_path, logical_segments, parent_canonical_path, remote_target
 from .priorityqueue import PriorityQueue
 from .rclone import (
     RcloneCancelToken,
@@ -318,9 +318,7 @@ class SyncJobManager:
             phase_rank = -1
             depth_rank = len(Path(rel_path).parts)
         message, command = _job_message(kind, item)
-        parent_rel = str(Path(rel_path).parent).replace("\\", "/")
-        if parent_rel == ".":
-            parent_rel = ""
+        parent_rel = parent_canonical_path(rel_path) if rel_path else ""
         return SyncJob(
             priority_rank=1 if batch else 0,
             phase_rank=phase_rank,

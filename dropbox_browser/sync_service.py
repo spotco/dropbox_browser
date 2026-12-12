@@ -1632,13 +1632,18 @@ class SyncService:
             if local_adapter is not None and adapter.backend_id == local_adapter.backend_id:
                 local_touched_parents.add(normalized)
         # When local is mutated (e.g. gdrive -> local), paired folder-cache diff
-        # status records on other backends (such as default dropbox) also become stale.
+        # status records on other backends (and their ancestors) also become stale.
         if local_touched_parents and getattr(self.app, "folder_cache", None) is not None:
+            local_ancestors: set[str] = set()
+            for parent in local_touched_parents:
+                segs = logical_segments(parent) if parent else []
+                for index in range(len(segs), -1, -1):
+                    local_ancestors.add(canonical_path(segs[:index]))
             for other in registry.backends:
                 if other.is_local:
                     continue
-                for parent in local_touched_parents:
-                    self.app.invalidate_folder_metadata(parent, backend_id=other.backend_id)
+                for ancestor in local_ancestors:
+                    self.app.invalidate_folder_metadata(ancestor, backend_id=other.backend_id)
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         default_adapter = (

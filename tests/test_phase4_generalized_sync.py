@@ -101,6 +101,7 @@ class StatefulMultiRemoteRclone:
         flight_key: Any = None,
         bypass_singleflight: bool = False,
         extra_args: tuple[str, ...] | list[str] = (),
+        cancel_token: Any = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
             self.calls.append({"cmd": "lsjson", "target": target, "extra_args": tuple(extra_args)})
@@ -150,6 +151,19 @@ class StatefulMultiRemoteRclone:
             for name in sorted(children, key=str.casefold):
                 out.extend(children[name])
             return out
+
+    def run(self, *args: str, cancel_token: Any = None):
+        from types import SimpleNamespace
+        if args and args[0] == "lsjson":
+            target = args[-1]
+            try:
+                items = self.lsjson(target, cancel_token=cancel_token)
+                return SimpleNamespace(returncode=0, stdout=json.dumps(items).encode("utf-8"), stderr=b"")
+            except BrowserError as exc:
+                msg = str(exc).encode("utf-8")
+                rc = 3 if "directory not found" in str(exc).lower() else 1
+                return SimpleNamespace(returncode=rc, stdout=b"", stderr=msg)
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"unsupported command")
 
     def mkdir(
         self,
@@ -1129,6 +1143,193 @@ class Phase4GeneralizedSyncTests(IsolatedPathsTestCase):
         self.assertFalse(is_retryable_provider_throttle_error(BrowserError(HTTPStatus.BAD_GATEWAY, "storageQuotaExceeded")))
         self.assertFalse(is_retryable_provider_throttle_error(BrowserError(HTTPStatus.BAD_GATEWAY, "file_429_report.txt failed")))
         self.assertFalse(is_retryable_provider_throttle_error(BrowserError(HTTPStatus.CONFLICT, "rate limit conflict")))
+
+    def test_post_sync_status_refresh_single_and_batch_selected_and_nonselected_under_bg_crawl(self) -> None:
+        """After single-file and batch dropbox -> gdrive uploads, gdrive status must
+        update cleanly for selected (gdrive), non-selected (dropbox, local), and parent
+        views—even when tier-1 background recursive crawl jobs are queued."""
+        from dropbox_browser.foldercache import PRIORITY_TIER_ACTIVE_RECURSIVE
+
+        def _get_json(base_url: str, path: str) -> tuple[int, dict[str, Any]]:
+            req = Request(base_url + path, method="GET")
+            with urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone = StatefulMultiRemoteRclone({
+                "dropbox:": {
+                    "anime": {"type": "dir"},
+                    "anime/Batch": {"type": "dir"},
+                    "anime/Batch/Season 1": {"type": "dir"},
+                    "anime/Batch/Season 1/ep01.mkv": {"type": "file", "content": b"ep01-bytes"},
+                    "anime/Batch/Season 1/ep02.mkv": {"type": "file", "content": b"ep02-bytes"},
+                    "anime/Batch/Season 1/ep03.mkv": {"type": "file", "content": b"ep03-bytes"},
+                    "slow_bg_1": {"type": "dir"},
+                    "slow_bg_1/a.bin": {"type": "file", "content": b"a"},
+                    "slow_bg_2": {"type": "dir"},
+                    "slow_bg_2/b.bin": {"type": "file", "content": b"b"},
+                    "slow_bg_3": {"type": "dir"},
+                    "slow_bg_3/c.bin": {"type": "file", "content": b"c"},
+                },
+                "gdrive:": {},
+            })
+            # Make slow_bg_* lsjson block until released so tier-1 recursive crawls
+            # starve tier-2 current-folder comparison when priority is too low.
+            bg1_entered = threading.Event()
+            bg1_release = threading.Event()
+            bg_all_release = threading.Event()
+            orig_lsjson = rclone.lsjson
+
+            def _gated_lsjson(*args, **kwargs):
+                remote_path = args[0] if args else kwargs.get("target", "")
+                if remote_path == "dropbox:slow_bg_1":
+                    bg1_entered.set()
+                    bg1_release.wait(timeout=4.0)
+                elif remote_path == "dropbox:slow_bg_2":
+                    bg_all_release.wait(timeout=4.0)
+                return orig_lsjson(*args, **kwargs)
+
+            rclone.lsjson = _gated_lsjson
+            _, app, server = self._make_three_backend_server(tmpdir, rclone)
+            try:
+                with server:
+                    # Prime initial listing of Season 1 on dropbox (gdrive missing)
+                    st0, body0 = _get_json(
+                        server.base_url,
+                        "/browse/endpoints/listing?path=anime%2FBatch%2FSeason+1&path_schema=2",
+                    )
+                    self.assertEqual(st0, HTTPStatus.OK)
+                    rows0 = {r["display_name"]: r for r in body0["rows"]}
+                    self.assertIn(rows0["ep01.mkv"]["replicas"]["gdrive"]["state"], {"missing", "unknown"})
+
+                    # 1. Single-file upload dropbox -> gdrive (ep01.mkv) with dropbox selected
+                    st_s, ps_s = _post_form(server.base_url, "/sync", {
+                        "path": "anime/Batch/Season 1/ep01.mkv",
+                        "path_schema": "2",
+                        "kind": "file",
+                        "source_backend": "dropbox",
+                        "dest_backend": "gdrive",
+                        "enable_write_gdrive": "1",
+                    })
+                    self.assertEqual(st_s, HTTPStatus.ACCEPTED)
+                    res_s = _wait_sync_done(server, ps_s["id"])
+                    self.assertEqual(res_s["status"], "complete")
+
+                    # Fill the sole folder-cache worker with a tier-1 recursive crawl (slow_bg_1)
+                    # and queue slow_bg_2 at tier 1. Then trigger post-sync refresh and release slow_bg_1:
+                    # gdrive current-folder comparison MUST run BEFORE slow_bg_2 (not starve at tier 2)!
+                    older_ts = time.time() - 5.0
+                    bg_consumer = app.folder_cache.browse_consumer("slow_bg_1", "bg-tab", backend_id="dropbox")
+                    app.folder_cache.request_for_backend("dropbox", "slow_bg_1", older_ts, priority_tier=PRIORITY_TIER_ACTIVE_RECURSIVE, consumer=bg_consumer)
+                    self.assertTrue(bg1_entered.wait(timeout=3.0), "slow_bg_1 did not start")
+                    app.folder_cache.request_for_backend("dropbox", "slow_bg_2", older_ts, priority_tier=PRIORITY_TIER_ACTIVE_RECURSIVE, consumer=bg_consumer)
+
+                    # Trigger post-sync listing refresh on dropbox (non-selected dest gdrive), then free the worker
+                    st_first, _ = _get_json(
+                        server.base_url,
+                        "/browse/endpoints/listing?path=anime%2FBatch%2FSeason+1&path_schema=2",
+                    )
+                    self.assertEqual(st_first, HTTPStatus.OK)
+                    bg1_release.set()
+
+                    deadline = time.monotonic() + 2.0
+                    ep01_gdrive = None
+                    while time.monotonic() < deadline:
+                        st_l, body_l = _get_json(
+                            server.base_url,
+                            "/browse/endpoints/listing?path=anime%2FBatch%2FSeason+1&path_schema=2",
+                        )
+                        self.assertEqual(st_l, HTTPStatus.OK)
+                        row_map = {r["display_name"]: r for r in body_l["rows"]}
+                        if row_map["ep01.mkv"]["replicas"]["gdrive"]["state"] == "present":
+                            ep01_gdrive = row_map["ep01.mkv"]["replicas"]["gdrive"]
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(
+                        ep01_gdrive,
+                        "gdrive status for ep01.mkv starved behind tier-1 background crawls after upload!",
+                    )
+                    self.assertEqual(ep01_gdrive["equality_group"], "A")
+                    bg_all_release.set()
+
+                    # 2. Batch upload dropbox -> gdrive (ep02.mkv + ep03.mkv)
+                    pf = {
+                        "path": "anime/Batch/Season 1",
+                        "path_schema": "2",
+                        "action": "copy_all",
+                        "recursive": "0",
+                        "source_backend": "dropbox",
+                        "dest_backend": "gdrive",
+                        "enable_write_gdrive": "1",
+                    }
+                    stp, psp = _post_form(server.base_url, "/sync-batch-plan", pf)
+                    self.assertEqual(stp, HTTPStatus.ACCEPTED)
+                    pres = _wait_sync_done(server, psp["id"])
+                    self.assertEqual(pres["status"], "complete")
+                    stb, rsb = _post_form(server.base_url, "/sync-batch", {**pf, "plan_token": pres["plan_token"]})
+                    self.assertEqual(stb, HTTPStatus.ACCEPTED)
+                    bres = _wait_sync_done(server, rsb["id"])
+                    self.assertEqual(bres["status"], "complete")
+
+                    # Check non-selected dest (dropbox active)
+                    deadline = time.monotonic() + 2.5
+                    all_present_db = False
+                    while time.monotonic() < deadline:
+                        _, b_db = _get_json(
+                            server.base_url,
+                            "/browse/endpoints/listing?path=anime%2FBatch%2FSeason+1&path_schema=2",
+                        )
+                        rmap = {r["display_name"]: r for r in b_db["rows"]}
+                        if all(rmap[f]["replicas"]["gdrive"]["state"] == "present" for f in ("ep01.mkv", "ep02.mkv", "ep03.mkv")):
+                            all_present_db = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(all_present_db, "Batch upload did not update gdrive status on dropbox view")
+
+                    # Check selected dest (gdrive active)
+                    st_g, b_gd = _get_json(
+                        server.base_url,
+                        "/browse/endpoints/listing?backend=gdrive&path=anime%2FBatch%2FSeason+1&path_schema=2",
+                    )
+                    self.assertEqual(st_g, HTTPStatus.OK)
+                    rmap_gd = {r["display_name"]: r for r in b_gd["rows"]}
+                    for fname in ("ep01.mkv", "ep02.mkv", "ep03.mkv"):
+                        self.assertEqual(rmap_gd[fname]["replicas"]["gdrive"]["state"], "present")
+                        self.assertEqual(rmap_gd[fname]["replicas"]["gdrive"]["equality_group"], "A")
+
+                    # Check neither-selected view (local active)
+                    st_loc, b_loc = _get_json(
+                        server.base_url,
+                        "/browse/endpoints/listing?backend=local&path=anime%2FBatch%2FSeason+1&path_schema=2",
+                    )
+                    self.assertEqual(st_loc, HTTPStatus.OK)
+                    rmap_loc = {r["display_name"]: r for r in b_loc["rows"]}
+                    for fname in ("ep01.mkv", "ep02.mkv", "ep03.mkv"):
+                        self.assertEqual(rmap_loc[fname]["replicas"]["gdrive"]["state"], "present")
+
+                    # Check parent folder view (anime/Batch -> Season 1 folder row updates to G:A!)
+                    deadline = time.monotonic() + 3.0
+                    s1_equal = False
+                    while time.monotonic() < deadline:
+                        _, b_par = _get_json(
+                            server.base_url,
+                            "/browse/endpoints/listing?path=anime%2FBatch&path_schema=2",
+                        )
+                        pmap = {r["display_name"]: r for r in b_par["rows"]}
+                        s1_rep = pmap["Season 1"]["replicas"]["gdrive"]
+                        if s1_rep["state"] == "present" and s1_rep.get("equality_group") == "A":
+                            s1_equal = True
+                            break
+                        _get_json(
+                            server.base_url,
+                            "/folder-info?paths=anime%2FBatch%2FSeason+1&current=anime%2FBatch&path_schema=2",
+                        )
+                        time.sleep(0.05)
+                    self.assertTrue(s1_equal, "Parent folder row Season 1 did not update to G:A after batch upload")
+            finally:
+                bg1_release.set()
+                bg_all_release.set()
+                app.folder_cache.shutdown()
 
 
 if __name__ == "__main__":
