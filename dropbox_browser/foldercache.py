@@ -376,6 +376,7 @@ class FolderCacheManager:
 
     def shutdown(self, timeout: float = 5.0) -> None:
         timer: threading.Timer | None = None
+        cancel_tokens: list[RcloneCancelToken] = []
         with self._lock:
             if self._shutdown:
                 return
@@ -384,7 +385,9 @@ class FolderCacheManager:
             self._deferred_flush_timer = None
             for record in self._records.values():
                 if record.active_job is not None:
-                    record.active_job.cancel_token.cancel()
+                    cancel_tokens.append(record.active_job.cancel_token)
+        for token in cancel_tokens:
+            token.cancel()
         if timer is not None:
             timer.cancel()
         with self._io_cond:
@@ -482,6 +485,7 @@ class FolderCacheManager:
     def _preempt_one_background_job(self) -> bool:
         """Preempt one running background job (tier-2 comparison first, then oldest tier-1 recursive)
         so foreground HTTP navigation (tier 0) never starves."""
+        victim_token: RcloneCancelToken | None = None
         with self._lock:
             candidates = [
                 job
@@ -495,24 +499,24 @@ class FolderCacheManager:
             candidates.sort(key=lambda j: (-j.priority_tier, j.page_epoch))
             victim = candidates[0]
             victim.preempted = True
-            victim.cancel_token.cancel()
+            victim_token = victim.cancel_token
             self._trace_locked(
                 "job_preempt_requested",
                 victim.remote_path,
                 backend_id=victim.record_key[0],
                 priority_tier=victim.priority_tier,
             )
-            return True
+        victim_token.cancel()
+        return True
 
     def _preempt_all_background_jobs(self, *, reason: str = "thumbnail") -> int:
         """Preempt all running background jobs so foreground thumbnail generation gets full priority."""
-        preempted_count = 0
+        victim_tokens: list[RcloneCancelToken] = []
         with self._lock:
             for job in list(self._running_background_jobs.values()):
                 if not job.preempted and not job.cancel_token.cancelled:
                     job.preempted = True
-                    job.cancel_token.cancel()
-                    preempted_count += 1
+                    victim_tokens.append(job.cancel_token)
                     self._trace_locked(
                         "job_preempt_requested",
                         job.remote_path,
@@ -520,7 +524,9 @@ class FolderCacheManager:
                         priority_tier=job.priority_tier,
                         reason=reason,
                     )
-        return preempted_count
+        for token in victim_tokens:
+            token.cancel()
+        return len(victim_tokens)
 
     @contextmanager
     def pause_background_for_foreground_io(self, *, reason: str = "foreground_io", grace_seconds: float = 0.35):
@@ -561,7 +567,7 @@ class FolderCacheManager:
                     if self._shutdown and tier > PRIORITY_TIER_ACTIVE_DIRECT:
                         raise RcloneCancelled()
                     paused_for_thumbnails = (
-                        tier > PRIORITY_TIER_ACTIVE_DIRECT
+                        (tier > PRIORITY_TIER_ACTIVE_DIRECT or not allow_preempt)
                         and (
                             self._active_thumbnail_count > 0
                             or (self._thumbnail_pause_until > 0.0 and time.monotonic() < self._thumbnail_pause_until)
@@ -799,8 +805,9 @@ class FolderCacheManager:
             record = self._records.get(key)
             if record is None or record.active_job is None:
                 return False
-            record.active_job.cancel_token.cancel()
-            return True
+            token = record.active_job.cancel_token
+        token.cancel()
+        return True
 
     def _active_job_count_locked(self) -> int:
         return self._active_job_count

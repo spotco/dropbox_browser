@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from dropbox_browser.backends import build_backend_registry_from_config
 from dropbox_browser.foldercache import (
     FolderCacheManager,
+    PRIORITY_TIER_ACTIVE_DIRECT,
     PRIORITY_TIER_ACTIVE_RECURSIVE,
     PRIORITY_TIER_COMPARISON,
 )
@@ -22,8 +23,14 @@ from dropbox_browser.services import DropboxBrowser
 from tests.support import IsolatedPathsTestCase, SimulatedLsjsonResponse, SimulatedRclone, TestServer
 
 
-def _http_request(url: str, *, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
-    req = Request(url, method=method)
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    req = Request(url, data=data, headers=headers or {}, method=method)
     try:
         with urlopen(req, timeout=15) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -944,6 +951,288 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     self.assertIsNotNone(settled_gd, "dropbox-only folder never settled pending_backends to [] under gdrive")
             finally:
                 app.folder_cache.shutdown()
+
+    def test_inactive_parent_listing_runs_before_active_child_crawls_and_skips_missing_gdrive_children(self) -> None:
+        """Opening a folder with many active-backend subfolders (e.g. /music) must list the
+        current folder on inactive backends (gdrive:music) BEFORE crawling all active child
+        subfolders, and must NOT fan out blind gdrive lsjson calls for missing children."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            db_music_items = [
+                {"Name": f"sub_{i}", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"}
+                for i in range(6)
+            ] + [
+                {"Name": "misc_10_8_2026", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+            ]
+            lsjson_map = {
+                "dropbox:": [SimulatedLsjsonResponse(items=[
+                    {"Name": "music", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                ])],
+                "dropbox:music": [SimulatedLsjsonResponse(items=db_music_items)],
+                "dropbox:music/misc_10_8_2026": [SimulatedLsjsonResponse(items=[
+                    {"Name": "song.mp3", "Size": 1234, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                ])],
+                "gdrive:": [SimulatedLsjsonResponse(items=[
+                    {"Name": "music", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                ])],
+                "gdrive:music": [SimulatedLsjsonResponse(items=[
+                    {"Name": "misc_10_8_2026", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                ])],
+                "gdrive:music/misc_10_8_2026": [SimulatedLsjsonResponse(items=[
+                    {"Name": "song.mp3", "Size": 1234, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                ])],
+            }
+            for i in range(6):
+                lsjson_map[f"dropbox:music/sub_{i}"] = [SimulatedLsjsonResponse(items=[
+                    {"Name": f"f{i}.mp3", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                ])]
+            rclone = SimulatedRclone(lsjson_responses=lsjson_map)
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
+            try:
+                with TestServer(app) as server:
+                    st, _, body = _http_request(f"{server.base_url}/browse/endpoints/listing?path=music&path_schema=2")
+                    self.assertEqual(st, HTTPStatus.OK)
+                    payload = json.loads(body.decode("utf-8"))
+                    # Poll /folder-info for all 7 child subfolders + current=music
+                    qs = "&".join(f"paths=music%2Fsub_{i}" for i in range(6)) + "&paths=music%2Fmisc_10_8_2026&current=music&path_schema=2"
+                    deadline = time.monotonic() + 5.0
+                    settled = None
+                    while time.monotonic() < deadline:
+                        st_fi, _, fi_body = _http_request(f"{server.base_url}/folder-info?{qs}")
+                        self.assertEqual(st_fi, HTTPStatus.OK)
+                        res = json.loads(fi_body.decode("utf-8"))["results"]
+                        misc_g = res["music/misc_10_8_2026"]["replicas"]["gdrive"]
+                        sub0_g = res["music/sub_0"]["replicas"]["gdrive"]
+                        if misc_g["state"] == "present" and misc_g["complete"] and sub0_g["state"] == "missing":
+                            settled = res
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(settled, "gdrive:music and music/misc_10_8_2026 did not resolve cleanly")
+                    for i in range(6):
+                        self.assertEqual(settled[f"music/sub_{i}"]["replicas"]["gdrive"]["state"], "missing")
+                    # Zero blind gdrive lsjson calls for non-existent sub_0..sub_5!
+                    blind_gdrive_calls = [
+                        c for c in rclone.calls
+                        if "gdrive:music/sub_" in str(c)
+                    ]
+                    self.assertEqual(blind_gdrive_calls, [], f"Should not fan out gdrive lsjson for missing children: {blind_gdrive_calls}")
+            finally:
+                app.folder_cache.shutdown()
+
+    def test_hung_tier0_background_rclone_is_preempted_and_paused_during_thumbnails(self) -> None:
+        """A hung background job (even at priority_tier=0) must be immediately preempted
+        and stay paused while pause_background_for_thumbnails() is active."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            hung_entered = threading.Event()
+            call_count = 0
+            call_lock = threading.Lock()
+            allow_complete = threading.Event()
+
+            class HungRclone(SimulatedRclone):
+                def run(self, *args, cancel_token=None, **kwargs):
+                    nonlocal call_count
+                    target = args[-1] if args else ""
+                    if target == "dropbox:hung_dir":
+                        with call_lock:
+                            call_count += 1
+                            attempt = call_count
+                        hung_entered.set()
+                        if attempt == 1:
+                            # Hang indefinitely until cancelled!
+                            while True:
+                                if cancel_token is not None and cancel_token.cancelled:
+                                    raise RcloneCancelled()
+                                if allow_complete.is_set():
+                                    break
+                                time.sleep(0.01)
+                    return super().run(*args, cancel_token=cancel_token, **kwargs)
+
+            rclone = HungRclone(
+                lsjson_responses={
+                    "dropbox:hung_dir": [SimulatedLsjsonResponse(items=[
+                        {"Name": "a.jpg", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
+            assert app.folder_cache is not None
+            try:
+                consumer = app.folder_cache.browse_consumer("hung_dir", "tab-hung", backend_id="dropbox")
+                app.folder_cache.request_for_backend(
+                    "dropbox",
+                    "hung_dir",
+                    time.time(),
+                    priority_tier=PRIORITY_TIER_ACTIVE_DIRECT,
+                    consumer=consumer,
+                )
+                self.assertTrue(hung_entered.wait(timeout=3.0), "Hung background job did not start")
+
+                # High-priority thumbnail enters: must preempt the hung tier-0 job immediately
+                # and prevent its rescheduled retry from starting while thumbnail is active.
+                t0 = time.monotonic()
+                with app.folder_cache.pause_background_for_thumbnails(grace_seconds=0.05):
+                    elapsed_enter = time.monotonic() - t0
+                    self.assertLess(elapsed_enter, 1.0, "pause_background_for_thumbnails blocked on hung job")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and app.folder_cache.in_flight_io_count > 0:
+                        time.sleep(0.01)
+                    self.assertEqual(app.folder_cache.in_flight_io_count, 0)
+                    time.sleep(0.15)
+                    with call_lock:
+                        calls_during_thumb = call_count
+                    self.assertEqual(
+                        calls_during_thumb,
+                        1,
+                        "Preempted tier-0 background job restarted during active thumbnail pause!",
+                    )
+
+                # Once thumbnail finishes, the rescheduled background job completes cleanly.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if app.folder_cache.status_for_backend("dropbox", "hung_dir") == "complete":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(app.folder_cache.status_for_backend("dropbox", "hung_dir"), "complete")
+            finally:
+                allow_complete.set()
+                app.folder_cache.shutdown()
+
+    def test_hung_background_rclone_does_not_block_foreground_navigation_track_io(self) -> None:
+        """When all _io_limit slots are held by hung background jobs, foreground
+        track_io(priority=0, allow_preempt=True) must preempt one and proceed immediately."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            hung_entered = threading.Event()
+            allow_complete = threading.Event()
+
+            class HungRclone(SimulatedRclone):
+                def run(self, *args, cancel_token=None, **kwargs):
+                    target = args[-1] if args else ""
+                    if target == "dropbox:hung_nav":
+                        hung_entered.set()
+                        while not allow_complete.is_set():
+                            if cancel_token is not None and cancel_token.cancelled:
+                                raise RcloneCancelled()
+                            time.sleep(0.01)
+                    return super().run(*args, cancel_token=cancel_token, **kwargs)
+
+            rclone = HungRclone(
+                lsjson_responses={
+                    "dropbox:hung_nav": [SimulatedLsjsonResponse(items=[])],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
+            assert app.folder_cache is not None
+            app.folder_cache._io_limit = 1
+            try:
+                consumer = app.folder_cache.browse_consumer("hung_nav", "tab-nav", backend_id="dropbox")
+                app.folder_cache.request_for_backend(
+                    "dropbox",
+                    "hung_nav",
+                    time.time(),
+                    priority_tier=PRIORITY_TIER_ACTIVE_RECURSIVE,
+                    consumer=consumer,
+                )
+                self.assertTrue(hung_entered.wait(timeout=3.0), "Hung background job did not start")
+
+                t0 = time.monotonic()
+                with app.folder_cache.track_io(priority=PRIORITY_TIER_ACTIVE_DIRECT, allow_preempt=True):
+                    elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5, "Foreground track_io blocked on hung background job")
+            finally:
+                allow_complete.set()
+                app.folder_cache.shutdown()
+
+    def test_non_recursive_refresh_with_all_backends_invalidates_inactive_status(self) -> None:
+        """POST /refresh-cache with recursive=0&all_backends=1 invalidates both active
+        and inactive backends for the current folder so status icons re-fetch."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            rclone = SimulatedRclone(
+                lsjson_responses={
+                    "dropbox:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "music", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "dropbox:music": [SimulatedLsjsonResponse(items=[
+                        {"Name": "song.mp3", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "gdrive:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "music", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "gdrive:music": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "song.mp3", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        ]),
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "song.mp3", "Size": 250, "IsDir": False, "ModTime": "2026-01-02T00:00:00Z"},
+                        ]),
+                    ],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=2)
+            try:
+                with TestServer(app) as server:
+                    st, _, _ = _http_request(f"{server.base_url}/browse/endpoints/listing?path=music&path_schema=2")
+                    self.assertEqual(st, HTTPStatus.OK)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        rec = app.folder_cache.get_for_backend("gdrive", "music")
+                        if rec and rec.get("complete") and rec.get("size") == 100:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual((app.folder_cache.get_for_backend("gdrive", "music") or {}).get("size"), 100)
+
+                    # Normal UI refresh sends recursive=0&all_backends=1&backend=dropbox
+                    st_ref, _, _ = _http_request(
+                        f"{server.base_url}/refresh-cache",
+                        method="POST",
+                        data=b"path=music&backend=dropbox&recursive=0&all_backends=1&path_schema=2",
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_ref, HTTPStatus.ACCEPTED)
+                    # GDrive cache for music must be invalidated (not stale size 100)
+                    self.assertIsNone(app.folder_cache.get_for_backend("gdrive", "music"))
+
+                    # Reloading listing + polling folder-info picks up fresh GDrive size 250!
+                    st2, _, body2 = _http_request(
+                        f"{server.base_url}/browse/endpoints/listing?path=music&refresh=1&path_schema=2"
+                    )
+                    self.assertEqual(st2, HTTPStatus.OK)
+                    payload2 = json.loads(body2.decode("utf-8"))
+                    song_row = payload2["rows"][0]
+                    # Immediately after refresh, GDrive status is unknown (loading) until background lsjson completes
+                    self.assertIn(song_row["replicas"]["gdrive"]["state"], ("unknown", "present"))
+
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        _http_request(f"{server.base_url}/folder-info?current=music&path_schema=2")
+                        rec = app.folder_cache.get_for_backend("gdrive", "music")
+                        if rec and rec.get("complete") and rec.get("size") == 250:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual((app.folder_cache.get_for_backend("gdrive", "music") or {}).get("size"), 250)
+            finally:
+                app.folder_cache.shutdown()
+
+    def test_lsjson_timeout_raises_rclone_timeout_error_not_type_error(self) -> None:
+        """Hung rclone lsjson hitting LSJSON_TIMEOUT_SECONDS must raise RcloneTimeoutError
+        (both with and without cancel_token), never TypeError."""
+        import sys
+        from dropbox_browser.rclone import RcloneCancelToken, RcloneClient, RcloneTimeoutError
+
+        client = RcloneClient(sys.executable, None, log_commands=False)
+        client.LSJSON_TIMEOUT_SECONDS = 0.2
+        # Override command() to run a tiny python sleeper that mimics a hung lsjson
+        client.command = lambda *args: [sys.executable, "-c", "import time; time.sleep(10)"]  # type: ignore[method-assign]
+
+        with self.assertRaises(RcloneTimeoutError) as ctx1:
+            client.run("lsjson", "--", "dropbox:hung", cancel_token=None, bypass_singleflight=True)
+        self.assertEqual(ctx1.exception.attempts, 1)
+
+        with self.assertRaises(RcloneTimeoutError) as ctx2:
+            client.run("lsjson", "--", "dropbox:hung", cancel_token=RcloneCancelToken(), bypass_singleflight=True)
+        self.assertEqual(ctx2.exception.attempts, 1)
 
 
 if __name__ == "__main__":

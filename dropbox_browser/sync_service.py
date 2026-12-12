@@ -1658,6 +1658,48 @@ class SyncService:
                 for ancestor in local_ancestors:
                     self.app.invalidate_folder_metadata(ancestor, backend_id=other.backend_id)
 
+        # Immediately re-warm listing_cache for a small set of touched remote leaf
+        # directories so the post-sync UI refresh updates status chips immediately
+        # without waiting behind queued background folder-cache crawls.
+        listing_cache = getattr(self.app, "listing_cache", None)
+        if listing_cache is not None:
+            from .backends import RcloneBackendAdapter, rclone_lsjson_flags_for_adapter
+            remote_leaves: list[tuple[RcloneBackendAdapter, str]] = []
+            seen_leaves: set[tuple[str, str]] = set()
+            for backend_id, parent in touched:
+                normalized = parent or ""
+                if not registry.has(backend_id):
+                    continue
+                adapter = registry.get(backend_id)
+                if not isinstance(adapter, RcloneBackendAdapter) or not adapter.capabilities.readable:
+                    continue
+                key = (adapter.backend_id, normalized)
+                if key in seen_leaves:
+                    continue
+                seen_leaves.add(key)
+                remote_leaves.append((adapter, normalized))
+            if 0 < len(remote_leaves) <= 3:
+                for adapter, parent_rel in remote_leaves:
+                    rclone_client = adapter.rclone if adapter.rclone is not None else self.app.rclone
+                    if rclone_client is None:
+                        continue
+                    target = adapter.target(parent_rel)
+                    extra_args = rclone_lsjson_flags_for_adapter(adapter)
+                    try:
+                        items = rclone_client.lsjson(
+                            target,
+                            flight_key=adapter.cache_namespace,
+                            bypass_singleflight=True,
+                            extra_args=extra_args,
+                        )
+                        if isinstance(items, list):
+                            try:
+                                listing_cache.set(target, items, namespace=adapter.cache_namespace)
+                            except TypeError:
+                                listing_cache.set(target, items)
+                    except Exception:
+                        pass
+
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         default_adapter = (
             self.app.backend_registry.default_backend

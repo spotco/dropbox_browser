@@ -80,7 +80,17 @@ class RcloneCancelToken:
             self._cancel_event.set()
             process = self._process
         if process is not None and process.poll() is None:
-            _kill_process_tree(process)
+            try:
+                process.kill()
+            except OSError:
+                pass
+            if sys.platform == "win32" and process.poll() is None:
+                threading.Thread(
+                    target=_kill_process_tree,
+                    args=(process,),
+                    daemon=True,
+                    name="rclone-kill-tree",
+                ).start()
 
 
 @dataclass(frozen=True)
@@ -370,11 +380,15 @@ class RcloneClient:
             else:
                 self._progress_context.fn = previous
 
+    LSJSON_TIMEOUT_SECONDS = 60.0
+
     def _run_cancelable(
         self,
         cmd: list[str],
         input_file: Any | None,
         cancel_token: RcloneCancelToken,
+        *,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         if cancel_token.cancelled or self._shutdown_event.is_set():
             raise RcloneCancelled()
@@ -391,7 +405,23 @@ class RcloneClient:
             except OSError:
                 pass
         try:
-            stdout, stderr = process.communicate()
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.communicate(timeout=2.0)
+                except Exception:
+                    pass
+                if cancel_token.cancelled or self._shutdown_event.is_set():
+                    raise RcloneCancelled() from exc
+                raise RcloneTimeoutError(
+                    f"rclone timed out after {timeout or 0.0:.1f}s: {shlex.join(cmd)}",
+                    attempts=1,
+                ) from exc
             if cancel_token.cancelled or self._shutdown_event.is_set():
                 raise RcloneCancelled()
             return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
@@ -577,6 +607,7 @@ class RcloneClient:
         t0 = time.monotonic()
         attempt_count = 1
         try:
+            lsjson_timeout = self.LSJSON_TIMEOUT_SECONDS if lsjson_target is not None else None
             if retry_policy is not None:
                 result, attempt_count = self._run_with_retry(
                     cmd,
@@ -589,15 +620,22 @@ class RcloneClient:
                     cancel_token=cancel_token,
                 )
             elif cancel_token is not None:
-                result = self._run_cancelable(cmd, input_file, cancel_token)
+                result = self._run_cancelable(cmd, input_file, cancel_token, timeout=lsjson_timeout)
             else:
-                result = subprocess.run(
-                    cmd,
-                    stdin=input_file,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                )
+                try:
+                    result = subprocess.run(
+                        cmd,
+                        stdin=input_file,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                        timeout=lsjson_timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RcloneTimeoutError(
+                        f"rclone timed out after {lsjson_timeout or 0.0:.1f}s: {shlex.join(cmd)}",
+                        attempts=1,
+                    ) from exc
         except FileNotFoundError as exc:
             error = BrowserError(HTTPStatus.INTERNAL_SERVER_ERROR, f"rclone was not found: {exc}")
             if inflight is not None:

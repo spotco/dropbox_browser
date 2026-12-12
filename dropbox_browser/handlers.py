@@ -3547,7 +3547,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not active_adapter.is_local
             else f"{active_adapter.backend_id}:{rel_path}"
         )
-        if recursive and all_backends:
+        if all_backends:
             invalidated = []
             for adapter in self.app.backend_registry.backends:
                 if not adapter.capabilities.readable:
@@ -3556,7 +3556,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.app.invalidate_backend_cache(
                         adapter.backend_id,
                         rel_path,
-                        recursive=True,
+                        recursive=recursive,
                         include_ancestors=True,
                     )
                 )

@@ -1120,6 +1120,25 @@ def list_backend_directory(
                             cached_at=cached_rec.get("cached_at"),
                             listing_source="folder_cache_direct",
                         )
+            if not force_refresh and app.listing_cache is not None:
+                direct_cached = _get_namespaced_listing_cache(
+                    app.listing_cache,
+                    adapter.target(rel_path),
+                    namespace=cache_ns,
+                    allow_legacy_fallback=False,
+                )
+                if isinstance(direct_cached, list):
+                    parsed_direct = _parse_direct_listing_cached(
+                        direct_cached,
+                        adapter.target(rel_path),
+                        rel_path=rel_path,
+                    )
+                    return BackendDirectorySnapshot(
+                        backend_id=adapter.backend_id,
+                        presence=PRESENCE_PRESENT,
+                        entries=tuple(parsed_direct.normalized_entries),
+                        listing_source="listing_cache_direct",
+                    )
                 if hasattr(fc, "record_presence_for_backend"):
                     rec_pres, rec_err, in_cooldown = fc.record_presence_for_backend(adapter.backend_id, rel_path)
                     if rec_pres == PRESENCE_ERROR and in_cooldown:
@@ -1615,13 +1634,16 @@ def build_multi_backend_browse_snapshot(
                 if dstate.presence not in {PRESENCE_PRESENT, PRESENCE_STALE, PRESENCE_UNKNOWN}:
                     continue
                 # Current visible folder comparison on inactive backends must not starve
-                # behind older tier-1 recursive folder-size crawls; keep tier-0 reserved
-                # for the active backend so active navigation still takes strict priority.
+                # behind active child-folder recursive crawls (tier 1, epoch=page_time);
+                # keep tier-0 reserved for the active backend so active navigation still
+                # takes strict priority, and give current-folder comparison a +1s epoch
+                # boost at tier 1 so it runs before all child-subfolder crawls.
                 tier = 0 if adapter.backend_id == active_id else 1
+                req_epoch = page_time_value if adapter.backend_id == active_id else (page_time_value + 1.0)
                 if req_for_backend(
                     adapter.backend_id,
                     rel_path,
-                    page_time_value,
+                    req_epoch,
                     priority_tier=tier,
                     consumer=consumer_id,
                     client_id=client_id,
@@ -1984,11 +2006,17 @@ def poll_folder_info_for_backend(
                     "_entry_rel": lookup_rel,
                 }
                 if st == "partial" and not stale_nav and not (active_only and bid != active_id and not adapter.is_local):
-                    tier = 0 if bid == active_id else 2
+                    is_current_folder = (current_rel is not None and rel_path == current_rel)
+                    if is_current_folder:
+                        tier = 0 if bid == active_id else 1
+                        req_epoch = request_page_time if bid == active_id else (request_page_time + 1.0)
+                    else:
+                        tier = 1 if bid == active_id else 2
+                        req_epoch = request_page_time
                     if cache.request_for_backend(
                         bid,
                         lookup_rel,
-                        request_page_time,
+                        req_epoch,
                         priority_tier=tier,
                         consumer=browse_consumer,
                         client_id=client_id,
@@ -2063,17 +2091,45 @@ def poll_folder_info_for_backend(
                 pending_backends.append(bid)
                 direct_pending_backends.append(bid)
                 if not stale_nav:
-                    tier = 0 if bid == active_id else 2
-                    if cache.request_for_backend(
-                        bid,
-                        lookup_rel,
-                        request_page_time,
-                        priority_tier=tier,
-                        consumer=browse_consumer,
-                        client_id=client_id,
-                        nav_seq=nav_seq,
-                    ):
-                        requested_count += 1
+                    is_current_folder = (current_rel is not None and rel_path == current_rel)
+                    # For child subfolders on an inactive backend, wait until the current
+                    # parent folder itself has been listed on that backend before fanning out
+                    # hundreds of blind child lsjson requests (most of which may not exist).
+                    parent_not_listed_yet = (
+                        not is_current_folder
+                        and current_rel is not None
+                        and bid != active_id
+                        and not adapter.is_local
+                        and cache.get_for_backend(bid, current_rel) is None
+                    )
+                    if parent_not_listed_yet:
+                        if cache.request_for_backend(
+                            bid,
+                            current_rel,
+                            request_page_time + 1.0,
+                            priority_tier=1,
+                            consumer=browse_consumer,
+                            client_id=client_id,
+                            nav_seq=nav_seq,
+                        ):
+                            requested_count += 1
+                    else:
+                        if is_current_folder:
+                            tier = 0 if bid == active_id else 1
+                            req_epoch = request_page_time if bid == active_id else (request_page_time + 1.0)
+                        else:
+                            tier = 1 if bid == active_id else 2
+                            req_epoch = request_page_time
+                        if cache.request_for_backend(
+                            bid,
+                            lookup_rel,
+                            req_epoch,
+                            priority_tier=tier,
+                            consumer=browse_consumer,
+                            client_id=client_id,
+                            nav_seq=nav_seq,
+                        ):
+                            requested_count += 1
                 replicas[bid] = {
                     "backend_id": bid,
                     "label": adapter.label,
