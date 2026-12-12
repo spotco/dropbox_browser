@@ -29,6 +29,49 @@ import dropbox_browser.video as video_module
 import dropbox_browser.workertrace as workertrace_module
 from dropbox_browser.rclone import RcloneCancelled
 
+# Production-faithful asymmetric cache TTLs (matching config.json / config.py defaults):
+# ListingCache expires after 30 minutes, while FolderCache persists for 14 days.
+REALISTIC_LISTING_CACHE_TTL_SECONDS = 1800.0
+REALISTIC_FOLDER_CACHE_TTL_SECONDS = float(14 * 24 * 60 * 60)
+
+
+def expire_listing_cache_keep_folder_cache(
+    app: Any,
+    *,
+    age_seconds: float = 7200.0,
+) -> None:
+    """Simulate real steady-state cache asymmetry: ListingCache has expired while
+    FolderCache records remain valid (< FolderCacheTTLSeconds) but older than
+    ListingCacheTTLSeconds."""
+    now = time.time()
+    backdated = now - age_seconds
+    listing_cache = getattr(app, "listing_cache", None)
+    if listing_cache is not None:
+        mem_lock = getattr(listing_cache, "_mem_cache_lock", None)
+        mem_cache = getattr(listing_cache, "_mem_cache", None)
+        if mem_lock is not None and isinstance(mem_cache, dict):
+            with mem_lock:
+                mem_cache.clear()
+        cache_dir = listingcache_module.CACHE_DIR
+        if cache_dir.exists():
+            for path in cache_dir.glob("*.json"):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and "cached_at" in data:
+                        data["cached_at"] = backdated
+                        path.write_text(json.dumps(data), encoding="utf-8")
+                except (OSError, ValueError):
+                    pass
+    folder_cache = getattr(app, "folder_cache", None)
+    if folder_cache is not None:
+        lock = getattr(folder_cache, "_lock", None)
+        records = getattr(folder_cache, "_records", None)
+        if lock is not None and isinstance(records, dict):
+            with lock:
+                for rec in records.values():
+                    if hasattr(rec, "cached_at") and rec.cached_at is not None:
+                        rec.cached_at = backdated
+
 
 @dataclass
 class SimulatedLsjsonResponse:

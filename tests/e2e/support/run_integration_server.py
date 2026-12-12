@@ -634,7 +634,7 @@ def _build_app(fixture_path: Path, port: int) -> tuple[DropboxBrowser, Integrati
     folder_cache = FolderCacheManager(
         rclone,
         workers=2,
-        ttl_seconds=86400,
+        ttl_seconds=14 * 24 * 60 * 60,
         listing_cache=listing_cache,
         local_root=local_root,
         remote="dropbox:",

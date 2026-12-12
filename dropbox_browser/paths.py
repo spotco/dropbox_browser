@@ -552,6 +552,37 @@ def canonical_from_remote_path(remote: str, remote_path: str) -> str | None:
         return None
 
 
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if ``path`` is a symlink, Windows junction, or name-surrogate NTFS reparse point.
+
+    Non-surrogate reparse tags (Windows Cloud Files placeholders 0x9000xxxx,
+    WOF 0x80000017) represent normal local entries and return False.
+    """
+    import os
+    import stat as _stat
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_attr = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if attrs and (attrs & reparse_attr):
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        if reparse_tag == 0 or bool(reparse_tag & 0x20000000):
+            return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def resolve_local_source(local_root: Path, canonical_rel_path: str) -> PhysicalSource:
     """Resolve a canonical path against ``local_root``.
 

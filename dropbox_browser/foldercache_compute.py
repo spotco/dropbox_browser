@@ -15,6 +15,7 @@ from .paths import (
     AmbiguousPathError,
     ResolutionStatus,
     child_canonical_path,
+    is_reparse_or_symlink as _is_reparse_or_symlink,
 )
 from .windows_names import (
     decode_rclone_literal_escapes,
@@ -67,32 +68,6 @@ def _is_path_within_root(candidate: Path, root: Path) -> bool:
         return True
     except (OSError, ValueError):
         return False
-
-
-def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat_module.S_ISLNK(st.st_mode):
-        return True
-    attrs = getattr(st, "st_file_attributes", 0)
-    reparse_attr = getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    if attrs and (attrs & reparse_attr):
-        reparse_tag = getattr(st, "st_reparse_tag", 0)
-        # Name-surrogate reparse points (bit 0x20000000: symlinks 0xA000000C,
-        # junctions/mount points 0xA0000003) are links; non-surrogate tags
-        # (Windows Cloud Files placeholders 0x9000xxxx, WOF 0x80000017) are normal entries.
-        if reparse_tag == 0 or bool(reparse_tag & 0x20000000):
-            return True
-    is_junction = getattr(os.path, "isjunction", None)
-    if callable(is_junction):
-        try:
-            if is_junction(path):
-                return True
-        except OSError:
-            pass
-    return False
 
 
 @dataclass(frozen=True)
@@ -408,6 +383,7 @@ def enumerate_local_directory(
             "exact_name": exact_name,
             "canonical_name": canonical_name,
             "rel_path": child_rel,
+            "physical_path": str(child),
             "is_dir": is_dir,
             "size": size_val,
             "mtime": mtime,

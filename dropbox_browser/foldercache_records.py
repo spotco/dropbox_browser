@@ -87,6 +87,12 @@ def validate_cache_record(
         for status in (data.get("file_statuses") or {}).values()
     ):
         return None
-    if data.get("complete") and now - data.get("cached_at", 0) > ttl_seconds:
+    cached_at = data.get("cached_at")
+    if cached_at is None:
+        return None
+    try:
+        if now - float(cached_at) > ttl_seconds:
+            return None
+    except (TypeError, ValueError):
         return None
     return data

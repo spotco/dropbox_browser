@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlpar
 
 from . import logoutput, logstore, syncstate, workertrace
 from .backends import BackendConfigError, RcloneBackendAdapter, rclone_flags_for_adapter
+from .cacheio import replace_file_atomic
+from .rclone import _kill_process_tree
 from .clientlog import append_client_log
 from .comparison import PRESENCE_MISSING
 from .errors import BrowserError
@@ -42,6 +44,7 @@ from .paths import (
 from .services import DropboxBrowser, diff_label
 from .streaming import (
     RangeNotSatisfiable,
+    StallGuardedReader,
     StreamPlan,
     copy_exact,
     copy_exact_with_throttle,
@@ -98,17 +101,8 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
         with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as tmp:
             tmp.write(data)
             tmp_path = Path(tmp.name)
-        delay = 0.02
-        for attempt in range(8):
-            try:
-                tmp_path.replace(path)
-                tmp_path = None
-                return
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(delay)
-                delay *= 2
+        replace_file_atomic(tmp_path, path)
+        tmp_path = None
     finally:
         if tmp_path is not None:
             try:
@@ -123,29 +117,7 @@ LOCAL_FILE_MAX_BODY_BYTES = 8 * 1024 * 1024
 STATIC_ASSET_CACHE_MAX_AGE_SECONDS = 60 * 60
 
 
-class _FirstByteTimingReader:
-    def __init__(self, handle, *, started_at: float, on_first_read=None) -> None:
-        self._handle = handle
-        self._started_at = float(started_at)
-        self._on_first_read = on_first_read
-        self._first_read_notified = False
-        self.first_byte_elapsed_ms: float | None = None
-        self.bytes_read = 0
-
-    def read(self, size: int = -1):
-        chunk = self._handle.read(size)
-        if not self._first_read_notified:
-            self._first_read_notified = True
-            if self._on_first_read is not None:
-                self._on_first_read()
-        if chunk:
-            self.bytes_read += len(chunk)
-            if self.first_byte_elapsed_ms is None:
-                self.first_byte_elapsed_ms = round((time.monotonic() - self._started_at) * 1000, 3)
-        return chunk
-
-    def close(self) -> None:
-        self._handle.close()
+_FirstByteTimingReader = StallGuardedReader
 
 
 _EPHEMERAL_READ_PINS_LOCK = threading.Lock()
@@ -981,7 +953,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
             )
-            resolve_ctx = self._pause_background_io("file_resolve") if not head_only else nullcontext()
+            resolve_bid = pinned_backend_id or backend_id or self.app.backend_registry.default_backend_id
+            resolve_ctx = self._pause_background_io("file_resolve", backend_id=resolve_bid) if not head_only else nullcontext()
             with resolve_ctx:
                 resolved = self.app.resolve_read_source(ctx)
             if resolved.is_local:
@@ -1082,21 +1055,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
             return
 
-        pause_bg_fn = (
-            getattr(self.app.folder_cache, "pause_background_for_foreground_io", None)
-            if self.app.folder_cache is not None
-            else None
+        stream_backend_id = (
+            stream_adapter.backend_id
+            if stream_adapter is not None
+            else (resolved.resolved_backend_id if resolved is not None else (backend_id or self.app.backend_registry.default_backend_id))
         )
-        pause_bg_ctx = pause_bg_fn(reason="file_stream") if callable(pause_bg_fn) else None
-        if pause_bg_ctx is not None:
-            pause_bg_ctx.__enter__()
+        pause_bg_ctx = self._pause_background_io("file_stream", backend_id=stream_backend_id)
+        pause_bg_ctx.__enter__()
+        pause_bg_lock = threading.Lock()
         pause_bg_exited = False
+        pause_bg_safety_timer: threading.Timer | None = None
 
         def _release_pause_bg() -> None:
             nonlocal pause_bg_exited
-            if pause_bg_ctx is not None and not pause_bg_exited:
+            with pause_bg_lock:
+                if pause_bg_exited:
+                    return
                 pause_bg_exited = True
-                pause_bg_ctx.__exit__(None, None, None)
+                timer = pause_bg_safety_timer
+            if timer is not None:
+                timer.cancel()
+            pause_bg_ctx.__exit__(None, None, None)
 
         try:
             open_cat_started = time.monotonic()
@@ -1114,14 +1093,25 @@ class RequestHandler(BaseHTTPRequestHandler):
                     offset=plan.start if plan.is_partial else None,
                     count=plan.length if plan.is_partial else None,
                 )
-        finally:
-            # Foreground preemption protects source resolution and open_cat launch;
-            # release immediately once the stream process is open so long/slow remote
-            # streams never starve tier 1/2 folder metadata or comparison workers.
+        except Exception:
             _release_pause_bg()
+            raise
+        # Keep background workers paused until the first byte arrives (with a 5s safety cap)
+        # so rclone authentication / first-byte latency is protected without starving background work
+        # during long steady-state streams.
+        pause_bg_safety_timer = threading.Timer(5.0, _release_pause_bg)
+        pause_bg_safety_timer.daemon = True
+        pause_bg_safety_timer.start()
         open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
         assert proc.stdout is not None
-        timed_stdout = _FirstByteTimingReader(proc.stdout, started_at=open_cat_started)
+        stream_idle_timeout = float(getattr(rclone_client, "STREAM_IDLE_TIMEOUT_SECONDS", 30.0))
+        timed_stdout = _FirstByteTimingReader(
+            proc.stdout,
+            started_at=open_cat_started,
+            on_first_read=_release_pause_bg,
+            idle_timeout=stream_idle_timeout,
+            on_stall=lambda: _kill_process_tree(proc),
+        )
         stream_error: Exception | None = None
         wait_error: Exception | None = None
         stream_stats: StreamCopyStats | None = None
@@ -1154,33 +1144,28 @@ class RequestHandler(BaseHTTPRequestHandler):
                     sleep_seconds=float(exc.decision.sleep_seconds or 0.0),
                 )
                 if getattr(proc, "poll", lambda: None)() is None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(proc)
                 return
             if is_client_disconnect(exc):
                 outcome = "client_disconnect"
                 if getattr(proc, "poll", lambda: None)() is None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(proc)
                 return
+            if getattr(proc, "poll", lambda: None)() is None:
+                _kill_process_tree(proc)
             outcome = "stream_error"
             raise
         finally:
+            _release_pause_bg()
             timed_stdout.close()
             try:
-                proc.wait(timeout=30)
+                proc.wait(timeout=10.0)
             except Exception as exc:
                 wait_error = exc
                 outcome = "wait_error"
+                _kill_process_tree(proc)
             finally:
                 rclone_client.finish_cat(proc, stream_error or wait_error)
-                if pause_bg_ctx is not None and not pause_bg_exited:
-                    pause_bg_exited = True
-                    pause_bg_ctx.__exit__(None, None, None)
             if tagged_request:
                 bytes_copied = (
                     stream_stats.bytes_copied
@@ -1384,16 +1369,31 @@ class RequestHandler(BaseHTTPRequestHandler):
             if isinstance(resolved_adapter, RcloneBackendAdapter)
             else self.app.rclone
         )
+        thumb_extra_args = (
+            rclone_flags_for_adapter(resolved_adapter)
+            if isinstance(resolved_adapter, RcloneBackendAdapter)
+            else ()
+        )
         pause_bg = (
             getattr(self.app.folder_cache, "pause_background_for_thumbnails", None)
             if self.app.folder_cache is not None and descriptor is not None and not descriptor.cache_path.exists()
             else None
         )
         if callable(pause_bg):
-            with pause_bg():
-                result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
+            try:
+                thumb_pause_ctx = pause_bg(backend_id=resolved.resolved_backend_id)
+            except TypeError:
+                thumb_pause_ctx = pause_bg()
+            with thumb_pause_ctx:
+                try:
+                    result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client, extra_args=thumb_extra_args)
+                except TypeError:
+                    result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
         else:
-            result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
+            try:
+                result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client, extra_args=thumb_extra_args)
+            except TypeError:
+                result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
         self._send_thumbnail_result(result, head_only=head_only)
 
     def _send_thumbnail_result(self, result: ThumbnailResult, *, head_only: bool = False) -> None:
@@ -1453,7 +1453,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         try:
             if callable(pause_bg):
-                with pause_bg():
+                try:
+                    vthumb_pause_ctx = pause_bg(backend_id=resolved.resolved_backend_id)
+                except TypeError:
+                    vthumb_pause_ctx = pause_bg()
+                with vthumb_pause_ctx:
                     result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
             else:
                 result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
@@ -2532,11 +2536,33 @@ class RequestHandler(BaseHTTPRequestHandler):
             "preserve_legacy_key": preserve_legacy_key,
         }
 
-    def _pause_background_io(self, reason: str):
+    def _video_pause_backend_id(self, vkw: dict[str, Any]) -> str | None:
+        if vkw.get("local_path") is not None:
+            local_adapter = self.app.backend_registry.local_backend
+            return local_adapter.backend_id if local_adapter is not None else None
+        return (
+            vkw.get("pinned_backend_id")
+            or vkw.get("backend_id")
+            or self.app.backend_registry.default_backend_id
+        )
+
+    def _pause_background_io(
+        self,
+        reason: str,
+        *,
+        backend_id: str | None = None,
+        grace_seconds: float | None = None,
+    ):
         fc = getattr(self.app, "folder_cache", None)
         pause_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
         if callable(pause_fn):
-            ctx = pause_fn(reason=reason)
+            kwargs: dict[str, Any] = {"reason": reason, "backend_id": backend_id}
+            if grace_seconds is not None:
+                kwargs["grace_seconds"] = grace_seconds
+            try:
+                ctx = pause_fn(**kwargs)
+            except TypeError:
+                ctx = pause_fn(reason=reason)
             if hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__"):
                 return ctx
         return nullcontext()
@@ -2550,7 +2576,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             params = parse_qs(query, keep_blank_values=True)
             vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/probe")
             base_url = self._internal_http_base_url()
-            with self._pause_background_io("video_probe"):
+            with self._pause_background_io("video_probe", backend_id=self._video_pause_backend_id(vkw)):
                 payload = probe_remote_media(
                     self.app,
                     base_url=base_url,
@@ -2561,7 +2587,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             params = parse_qs(query, keep_blank_values=True)
             vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles/all")
             base_url = self._internal_http_base_url()
-            with self._pause_background_io("video_subtitles"):
+            with self._pause_background_io("video_subtitles", backend_id=self._video_pause_backend_id(vkw)):
                 payload = extract_all_remote_subtitles_to_webvtt(
                     self.app,
                     base_url=base_url,
@@ -2586,7 +2612,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track must be an integer stream index.") from exc
             base_url = self._internal_http_base_url()
-            with self._pause_background_io("video_subtitles"):
+            with self._pause_background_io("video_subtitles", backend_id=self._video_pause_backend_id(vkw)):
                 body, language = extract_remote_subtitles_to_webvtt(
                     self.app,
                     subtitle_stream_index=subtitle_stream_index,
@@ -2617,7 +2643,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             window_status = params.get("window_status", ["requested"])[0].strip() or "requested"
             playback_sync_token = parse_playback_sync_token(params.get("playback_sync_token", [""])[0])
             base_url = self._internal_http_base_url()
-            with self._pause_background_io("video_subtitles"):
+            with self._pause_background_io("video_subtitles", backend_id=self._video_pause_backend_id(vkw)):
                 payload = extract_remote_subtitle_window_to_webvtt(
                     self.app,
                     subtitle_stream_index=subtitle_stream_index,
@@ -2704,24 +2730,30 @@ class RequestHandler(BaseHTTPRequestHandler):
                 force_audio_transcode = params.get("force_audio_transcode", [""])[0].strip() == "1"
                 transition_token = parse_video_transition_token(params.get("transition_token", [""])[0])
                 base_url = self._internal_http_base_url()
-                payload = video_session_manager(self.app).create_session(
-                    base_url=base_url,
-                    client_id=client_id,
-                    audio_stream_index=audio_stream_index,
-                    subtitle_stream_index=subtitle_stream_index,
-                    subtitle_stroke_enabled=subtitle_stroke_enabled,
-                    subtitle_shadow_enabled=subtitle_shadow_enabled,
-                    subtitle_font_size_px=subtitle_font_size_px,
-                    subtitle_offset_px=subtitle_offset_px,
-                    subtitle_display_height_px=subtitle_display_height_px,
-                    subtitle_background_enabled=subtitle_background_enabled,
-                    force_subtitle_burn_in=force_subtitle_burn_in,
-                    start_time_seconds=start_time_seconds,
-                    force_video_transcode=force_video_transcode,
-                    force_audio_transcode=force_audio_transcode,
-                    transition_token=transition_token,
-                    **vkw,
+                session_pause_ctx = (
+                    self._pause_background_io("video_session", backend_id=self._video_pause_backend_id(vkw))
+                    if vkw.get("local_path") is None
+                    else nullcontext()
                 )
+                with session_pause_ctx:
+                    payload = video_session_manager(self.app).create_session(
+                        base_url=base_url,
+                        client_id=client_id,
+                        audio_stream_index=audio_stream_index,
+                        subtitle_stream_index=subtitle_stream_index,
+                        subtitle_stroke_enabled=subtitle_stroke_enabled,
+                        subtitle_shadow_enabled=subtitle_shadow_enabled,
+                        subtitle_font_size_px=subtitle_font_size_px,
+                        subtitle_offset_px=subtitle_offset_px,
+                        subtitle_display_height_px=subtitle_display_height_px,
+                        subtitle_background_enabled=subtitle_background_enabled,
+                        force_subtitle_burn_in=force_subtitle_burn_in,
+                        start_time_seconds=start_time_seconds,
+                        force_video_transcode=force_video_transcode,
+                        force_audio_transcode=force_audio_transcode,
+                        transition_token=transition_token,
+                        **vkw,
+                    )
                 status = HTTPStatus.OK
             elif endpoint == "session/stop":
                 session_id = params.get("id", [""])[0].strip() or None
@@ -3541,6 +3573,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         rel_path = http_path_param(params, remote=path_remote)
         recursive = params.get("recursive", [""])[0] == "1"
         all_backends = params.get("all_backends", [""])[0] == "1"
+        defer_reload = params.get("defer_reload", [""])[0] == "1"
         client_id, nav_seq = self._browse_client_context(params)
         full_target = (
             remote_target(active_adapter.root, rel_path)
@@ -3558,6 +3591,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         rel_path,
                         recursive=recursive,
                         include_ancestors=True,
+                        invalidate_ancestor_listings=False,
                     )
                 )
         else:
@@ -3566,6 +3600,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 rel_path,
                 recursive=recursive,
                 include_ancestors=bool(backend_id is not None),
+                invalidate_ancestor_listings=False,
             )
         cache = self.app.folder_cache
         page_time = time.time()
@@ -3581,12 +3616,36 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
             except TypeError:
                 cache.notify_page_load(page_time, page_key=rel_path, force=True)
-            if not recursive:
+            if not recursive and not defer_reload:
+                refresh_consumer = None
+                if client_id and hasattr(cache, "browse_consumer"):
+                    try:
+                        refresh_consumer = cache.browse_consumer(
+                            rel_path,
+                            client_id,
+                            backend_id=active_adapter.backend_id if backend_id is not None else None,
+                        )
+                    except TypeError:
+                        refresh_consumer = cache.browse_consumer(rel_path, client_id)
                 if backend_id is not None or active_adapter.is_local:
                     if hasattr(cache, "request_for_backend"):
-                        cache.request_for_backend(active_adapter.backend_id, rel_path, page_time, priority_tier=0)
+                        cache.request_for_backend(
+                            active_adapter.backend_id,
+                            rel_path,
+                            page_time,
+                            priority_tier=0,
+                            consumer=refresh_consumer,
+                            client_id=client_id,
+                            nav_seq=nav_seq,
+                        )
                 else:
-                    cache.request(full_target, page_time)
+                    if refresh_consumer is not None:
+                        try:
+                            cache.request(full_target, page_time, consumer=refresh_consumer)
+                        except TypeError:
+                            cache.request(full_target, page_time)
+                    else:
+                        cache.request(full_target, page_time)
         body = _json.dumps({
             "status": "refreshing",
             "backend": active_adapter.backend_id,

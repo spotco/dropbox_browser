@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http import HTTPStatus
 import inspect
 from pathlib import Path
@@ -29,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import syncstate
 from .errors import BrowserError
-from .paths import canonical_from_remote_path, canonical_path, logical_segments, parent_canonical_path, remote_target
+from .paths import canonical_basename, canonical_from_remote_path, canonical_path, logical_segments, parent_canonical_path, remote_target
 from .priorityqueue import PriorityQueue
 from .rclone import (
     RcloneCancelToken,
@@ -103,6 +104,8 @@ class SyncGroup:
     errors: list[str] = field(default_factory=list)
     touched_parents: set[str] = field(default_factory=set)
     touched_targets: set[tuple[str, str]] = field(default_factory=set)
+    synced_item_updates: dict[tuple[str, str], list[dict[str, Any]]] = field(default_factory=dict)
+    uncertain_targets: set[tuple[str, str]] = field(default_factory=set)
     remote_mkdirs: dict[tuple[str, str], RemoteMkdirState] = field(default_factory=dict)
     targets: dict[str, TargetProgress] = field(default_factory=dict)
     active_tokens: set[RcloneCancelToken] = field(default_factory=set)
@@ -183,31 +186,93 @@ def _is_remote_write_job(job: SyncJob) -> bool:
     return False
 
 
+class _SyncBackendPool:
+    def __init__(self, pool_id: str) -> None:
+        self.pool_id = pool_id
+        self.queue: PriorityQueue = PriorityQueue()
+        self.workers: list[threading.Thread] = []
+
+
 class SyncJobManager:
     DEFAULT_THROTTLE_RETRY_DELAYS = (2.0, 5.0) + (10.0,) * 18
 
     def __init__(self, app: "DropboxBrowser", workers: int):
         self.app = app
-        self._queue: PriorityQueue = PriorityQueue()
         self._lock = threading.Lock()
         self._submit_order = 0
         self._groups: dict[str, SyncGroup] = {}
         self._shutdown = False
-        self._workers: list[threading.Thread] = []
+        self._pools: dict[str, _SyncBackendPool] = {}
         self._retry_timers: set[threading.Timer] = set()
         self._global_mkdir_lock = threading.Lock()
         self._global_mkdir_locks: dict[tuple[str, str], threading.Lock] = {}
         self.throttle_retry_delays = self.DEFAULT_THROTTLE_RETRY_DELAYS
         worker_count = max(1, workers)
         self.worker_count = worker_count
-        for index in range(worker_count):
-            worker = threading.Thread(
-                target=self._worker,
-                daemon=True,
-                name=f"sync-job-worker-{index + 1}",
-            )
-            worker.start()
-            self._workers.append(worker)
+
+    @property
+    def _workers(self) -> list[threading.Thread]:
+        with self._lock:
+            return [worker for pool in self._pools.values() for worker in pool.workers]
+
+    @property
+    def pool_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._pools.keys())
+
+    def _is_local_backend(self, backend_id: str) -> bool:
+        if not backend_id:
+            return False
+        registry = getattr(self.app, "backend_registry", None)
+        if registry is not None and registry.has(backend_id):
+            return bool(registry.get(backend_id).is_local)
+        return backend_id == "local"
+
+    def _pool_id_for_job(self, job: SyncJob) -> str:
+        src_bid = str(job.item.get("source_backend") or "")
+        dst_bid = str(job.item.get("dest_backend") or "")
+        src_remote = bool(src_bid) and not self._is_local_backend(src_bid)
+        dst_remote = bool(dst_bid) and not self._is_local_backend(dst_bid)
+        if dst_remote:
+            return dst_bid
+        if src_remote:
+            return src_bid
+        if job.kind in {"local_to_dropbox", "local_dir_to_dropbox", "dropbox_to_local", "dropbox_dir_to_local"}:
+            return "dropbox"
+        return dst_bid or src_bid or "local"
+
+    def _involved_backend_ids(self, job: SyncJob) -> tuple[str, ...]:
+        ids: list[str] = []
+        for key in ("source_backend", "dest_backend"):
+            bid = str(job.item.get(key) or "")
+            if bid and bid not in ids:
+                ids.append(bid)
+        if not ids and job.kind in {"local_to_dropbox", "local_dir_to_dropbox", "dropbox_to_local", "dropbox_dir_to_local"}:
+            ids.append("dropbox")
+        return tuple(ids)
+
+    def _get_or_create_pool(self, pool_id: str) -> _SyncBackendPool:
+        with self._lock:
+            pool = self._pools.get(pool_id)
+            if pool is not None:
+                return pool
+            pool = _SyncBackendPool(pool_id)
+            self._pools[pool_id] = pool
+            if not self._shutdown:
+                for index in range(self.worker_count):
+                    worker = threading.Thread(
+                        target=self._worker,
+                        args=(pool,),
+                        daemon=True,
+                        name=f"sync-job-worker-{pool_id}-{index + 1}",
+                    )
+                    worker.start()
+                    pool.workers.append(worker)
+            return pool
+
+    def _enqueue_job(self, job: SyncJob) -> None:
+        pool = self._get_or_create_pool(self._pool_id_for_job(job))
+        pool.queue.put(job)
 
     def shutdown(self, timeout: float = 5.0) -> None:
         with self._lock:
@@ -219,17 +284,19 @@ class SyncJobManager:
                 for group in self._groups.values()
                 for tok in group.active_tokens
             ]
-        for tok in tokens:
-            tok.cancel()
-        for _ in self._workers:
-            self._queue.put(SyncShutdownJob())
-        with self._lock:
+            pools = list(self._pools.values())
             timers = list(self._retry_timers)
             self._retry_timers.clear()
+        for tok in tokens:
+            tok.cancel()
         for timer in timers:
             timer.cancel()
-        per_thread_timeout = timeout / max(1, len(self._workers))
-        for worker in self._workers:
+        for pool in pools:
+            for _ in pool.workers:
+                pool.queue.put(SyncShutdownJob())
+        all_workers = [worker for pool in pools for worker in pool.workers]
+        per_thread_timeout = timeout / max(1, len(all_workers))
+        for worker in all_workers:
             worker.join(timeout=per_thread_timeout)
 
     def submit(
@@ -270,7 +337,7 @@ class SyncJobManager:
             if group.targets:
                 syncstate.update(op_id, targets=group.targets_snapshot())
         for job in jobs:
-            self._queue.put(job)
+            self._enqueue_job(job)
         return op_id
 
     def cancel(self, op_id: str) -> bool:
@@ -332,9 +399,9 @@ class SyncJobManager:
             parent_rel=parent_rel,
         )
 
-    def _worker(self) -> None:
+    def _worker(self, pool: _SyncBackendPool) -> None:
         while True:
-            job = self._queue.get()
+            job = pool.queue.get()
             try:
                 if isinstance(job, SyncShutdownJob):
                     return
@@ -342,7 +409,7 @@ class SyncJobManager:
                     return
                 self._run_job(job)
             finally:
-                self._queue.task_done()
+                pool.queue.task_done()
 
     def _pending_or_failed_ancestor_locked(
         self,
@@ -407,7 +474,14 @@ class SyncJobManager:
             )
             fc = getattr(self.app, "folder_cache", None)
             pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
-            pause_bg = pause_bg_fn(reason="sync") if callable(pause_bg_fn) else nullcontext()
+            involved_bids = self._involved_backend_ids(job)
+            if callable(pause_bg_fn):
+                try:
+                    pause_bg = pause_bg_fn(reason="sync", backend_ids=involved_bids or None)
+                except TypeError:
+                    pause_bg = pause_bg_fn(reason="sync")
+            else:
+                pause_bg = nullcontext()
             with pause_bg, context:
                 self._execute_job_operation(job, cancel_token=cancel_token)
         except RcloneCancelled:
@@ -428,6 +502,30 @@ class SyncJobManager:
             else:
                 error_message = str(exc)
 
+        # Resolve destination canonical path outside self._lock so Path.resolve()
+        # never holds the SyncJobManager lock across filesystem I/O.
+        dest_bid_outer = str(job.item.get("dest_backend") or "")
+        dest_rel_outer: str | None = None
+        dest_parent_outer: str | None = None
+        if dest_bid_outer:
+            dest_target_str = str(job.item.get("dest_target") or "")
+            registry = getattr(self.app, "backend_registry", None)
+            if dest_target_str and registry is not None:
+                try:
+                    dest_adapter = registry.get(dest_bid_outer)
+                    if dest_adapter.is_local:
+                        rel_parts = Path(dest_target_str).resolve().relative_to(dest_adapter.root_path.resolve()).parts
+                        dest_rel_outer = canonical_path(rel_parts) if rel_parts else ""
+                    else:
+                        dest_rel_outer = canonical_from_remote_path(dest_adapter.root, dest_target_str)
+                except Exception:
+                    dest_rel_outer = None
+            if dest_rel_outer:
+                try:
+                    dest_parent_outer = parent_canonical_path(dest_rel_outer)
+                except Exception:
+                    dest_parent_outer = None
+
         finalize: tuple[SyncGroup, list[str], set[tuple[str, str]], bool] | None = None
         released_waiters: list[SyncJob] = []
         with self._lock:
@@ -436,7 +534,7 @@ class SyncJobManager:
                 return
             group.active_tokens.discard(cancel_token)
             group.running = max(0, group.running - 1)
-            dest_bid = str(job.item.get("dest_backend") or "")
+            dest_bid = dest_bid_outer
             if group.cancelled:
                 was_cancelled = True
                 retry_job = None
@@ -449,31 +547,14 @@ class SyncJobManager:
             # Also record the bound destination parent/dir path when destination casing or
             # Windows-compat translation differs from source item['path'] (e.g. local 'notes' -> remote 'Notes',
             # or remote 'Show: 1' -> local 'Show_ 1').
-            if dest_bid:
-                dest_target_str = str(job.item.get("dest_target") or "")
-                registry = getattr(self.app, "backend_registry", None)
-                dest_rel: str | None = None
-                if dest_target_str and registry is not None:
-                    try:
-                        dest_adapter = registry.get(dest_bid)
-                        if dest_adapter.is_local:
-                            rel_parts = Path(dest_target_str).resolve().relative_to(dest_adapter.root_path.resolve()).parts
-                            dest_rel = canonical_path(rel_parts) if rel_parts else ""
-                        else:
-                            dest_rel = canonical_from_remote_path(dest_adapter.root, dest_target_str)
-                    except Exception:
-                        dest_rel = None
-                if dest_rel:
-                    try:
-                        dest_parent = parent_canonical_path(dest_rel)
-                    except Exception:
-                        dest_parent = None
-                    if dest_parent is not None:
-                        group.touched_parents.add(dest_parent)
-                        group.touched_targets.add((dest_bid, dest_parent))
-                        if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
-                            group.touched_parents.add(dest_rel)
-                            group.touched_targets.add((dest_bid, dest_rel))
+            dest_rel = dest_rel_outer
+            dest_parent = dest_parent_outer
+            if dest_bid and dest_rel and dest_parent is not None:
+                group.touched_parents.add(dest_parent)
+                group.touched_targets.add((dest_bid, dest_parent))
+                if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
+                    group.touched_parents.add(dest_rel)
+                    group.touched_targets.add((dest_bid, dest_rel))
             if job.kind in {"local_dir_to_dropbox", "dropbox_dir_to_local", "dir_copy"}:
                 dir_path = str(job.item.get("path") or "")
                 group.touched_parents.add(dir_path)
@@ -487,6 +568,20 @@ class SyncJobManager:
                         waiters = group.dir_waiters.pop(key, [])
                         if not group.cancelled:
                             released_waiters.extend(waiters)
+
+            effective_dest_bid = dest_bid or (
+                "dropbox" if job.kind in {"local_to_dropbox", "local_dir_to_dropbox"} else ""
+            )
+            effective_parent = dest_parent if dest_parent is not None else job.parent_rel
+            if effective_dest_bid and effective_parent is not None:
+                if error_message is not None or was_cancelled:
+                    group.uncertain_targets.add((effective_dest_bid, effective_parent))
+                elif retry_job is None:
+                    post_item = self._build_post_write_listing_item(job, dest_rel=dest_rel)
+                    if post_item is not None:
+                        group.synced_item_updates.setdefault(
+                            (effective_dest_bid, effective_parent), []
+                        ).append(post_item)
 
             if retry_job is not None:
                 group.pending_retries += 1
@@ -545,12 +640,21 @@ class SyncJobManager:
                 syncstate.update(job.op_id, **prog_fields)
 
         for waiter in released_waiters:
-            self._queue.put(waiter)
+            self._enqueue_job(waiter)
         if retry_job is not None:
             self._schedule_retry(retry_job, retry_delay)
         if finalize is not None:
             group, parents, targets, cancelled = finalize
-            self._invalidate_after_group(parents, targets)
+            patchable_items = (
+                {
+                    k: list(v)
+                    for k, v in group.synced_item_updates.items()
+                    if k not in group.uncertain_targets
+                }
+                if not cancelled
+                else None
+            )
+            self._invalidate_after_group(parents, targets, synced_items=patchable_items)
             if group.targets:
                 syncstate.update(job.op_id, targets=group.targets_snapshot(), errors=list(group.errors))
             if cancelled:
@@ -567,9 +671,55 @@ class SyncJobManager:
             else:
                 syncstate.complete(job.op_id, group.success_message)
 
-    def _invalidate_after_group(self, parents: list[str], targets: set[tuple[str, str]]) -> None:
+    @staticmethod
+    def _build_post_write_listing_item(job: SyncJob, *, dest_rel: str | None = None) -> dict[str, Any] | None:
+        captured = job.item.get("_post_write_listing_item")
+        if isinstance(captured, dict) and captured.get("Name"):
+            return dict(captured)
+        rel_path = dest_rel or str(job.item.get("path") or "")
+        if not rel_path:
+            return None
+        name = canonical_basename(rel_path)
+        if not name:
+            return None
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if job.kind in {"dir_copy", "local_dir_to_dropbox"}:
+            return {
+                "Name": name,
+                "Path": name,
+                "Size": 0,
+                "IsDir": True,
+                "ModTime": now_iso,
+            }
+        if job.kind in {"file_copy", "local_to_dropbox"}:
+            size_val = job.item.get("source_size", job.item.get("size"))
+            if size_val is None:
+                return None
+            try:
+                size_int = int(size_val)
+            except (TypeError, ValueError):
+                return None
+            return {
+                "Name": name,
+                "Path": name,
+                "Size": size_int,
+                "IsDir": False,
+                "ModTime": str(job.item.get("source_mtime") or now_iso),
+            }
+        return None
+
+    def _invalidate_after_group(
+        self,
+        parents: list[str],
+        targets: set[tuple[str, str]],
+        *,
+        synced_items: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+    ) -> None:
         if targets and callable(getattr(self.app, "invalidate_sync_targets", None)):
-            self.app.invalidate_sync_targets(targets)
+            try:
+                self.app.invalidate_sync_targets(targets, synced_items=synced_items)
+            except TypeError:
+                self.app.invalidate_sync_targets(targets)
         elif parents and callable(getattr(self.app, "invalidate_sync_parents", None)):
             self.app.invalidate_sync_parents(parents)
 
@@ -642,7 +792,7 @@ class SyncJobManager:
                 return
             group.retry_timers = {timer for timer in group.retry_timers if timer.is_alive()}
             group.pending_retries = max(0, group.pending_retries - 1)
-        self._queue.put(job)
+        self._enqueue_job(job)
 
     @staticmethod
     def _supported_executor_kwargs(func: Any) -> tuple[set[str], bool]:

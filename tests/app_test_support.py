@@ -103,7 +103,7 @@ class AppTestCase(IsolatedPathsTestCase):
         folder_cache = manager_cls(
             rclone,
             workers=workers,
-            ttl_seconds=86400,
+            ttl_seconds=14 * 24 * 60 * 60,
             listing_cache=listing_cache,
             local_root=local_root,
             remote="dropbox:",

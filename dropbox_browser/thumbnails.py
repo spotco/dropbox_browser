@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .cacheio import copy_file_atomic
 from .config import TEMP_DIR, THUMBNAIL_CACHE_DIR, ThumbnailConfig
 from .errors import BrowserError
 from .paths import CanonicalPathError, PhysicalSource, canonical_basename, child_remote_path, clean_rel_path, remote_target
@@ -242,33 +243,7 @@ def thumbnail_descriptor_for_row(
 
 
 def _write_file_atomic(path: Path, source_path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=path.parent,
-            prefix="thumbnail-cache-",
-            suffix=path.suffix,
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-        shutil.copyfile(source_path, tmp_path)
-        delay = _ATOMIC_REPLACE_RETRY_DELAY_SECONDS
-        for attempt in range(_ATOMIC_REPLACE_RETRIES):
-            try:
-                tmp_path.replace(path)
-                break
-            except PermissionError:
-                if attempt == _ATOMIC_REPLACE_RETRIES - 1:
-                    raise
-                threading.Event().wait(delay)
-                delay *= 2
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    copy_file_atomic(path, source_path, prefix="thumbnail-cache-")
 
 
 class ThumbnailService:
@@ -345,6 +320,7 @@ class ThumbnailService:
         descriptor: ThumbnailDescriptor | None,
         *,
         rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
     ) -> ThumbnailResult:
         if descriptor is None:
             return ThumbnailResult(status="unsupported", descriptor=None, path=None, cache_hit=False)
@@ -381,7 +357,15 @@ class ThumbnailService:
             else:
                 owner = False
         if not owner:
-            inflight["event"].wait()
+            wait_timeout = max(5.0, float(self.thumbnail_config.timeout_seconds) * 3.0 + 10.0)
+            if not inflight["event"].wait(timeout=wait_timeout):
+                return ThumbnailResult(
+                    status="timeout",
+                    descriptor=descriptor,
+                    path=None,
+                    cache_hit=False,
+                    error_message="Timed out waiting for in-flight thumbnail generation.",
+                )
             result = inflight.get("result")
             return result if isinstance(result, ThumbnailResult) else ThumbnailResult(
                 status="failed",
@@ -392,10 +376,12 @@ class ThumbnailService:
             )
         try:
             self._trace_event("thumbnail_cache_miss", descriptor)
+            gen_kwargs: dict[str, Any] = {}
             if rclone_client is not None and rclone_client is not self.rclone:
-                result = self._generate_thumbnail(descriptor, rclone_client=rclone_client)
-            else:
-                result = self._generate_thumbnail(descriptor)
+                gen_kwargs["rclone_client"] = rclone_client
+            if extra_args:
+                gen_kwargs["extra_args"] = extra_args
+            result = self._generate_thumbnail(descriptor, **gen_kwargs)
             inflight["result"] = result
             return result
         finally:
@@ -452,6 +438,7 @@ class ThumbnailService:
         descriptor: ThumbnailDescriptor,
         *,
         rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
     ) -> ThumbnailResult:
         if descriptor.cache_path.exists():
             self._trace_event("thumbnail_cache_hit", descriptor)
@@ -462,7 +449,11 @@ class ThumbnailService:
         started = time.perf_counter()
         local_stat_before: tuple[int, int] | None = None
         try:
-            source_path, temp_input_path = self._materialize_source(descriptor, rclone_client=rclone_client)
+            source_path, temp_input_path = self._materialize_source(
+                descriptor,
+                rclone_client=rclone_client,
+                extra_args=extra_args,
+            )
             if descriptor.source == "local" and source_path is not None:
                 try:
                     st_before = source_path.stat()
@@ -591,6 +582,7 @@ class ThumbnailService:
         descriptor: ThumbnailDescriptor,
         *,
         rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
     ) -> tuple[Path, Path | None]:
         if descriptor.source == "local":
             if descriptor.local_path is None:
@@ -611,11 +603,22 @@ class ThumbnailService:
             temp_input_path = Path(handle.name)
         target = descriptor.rclone_target or remote_target(self.remote, descriptor.rel_path)
         client = rclone_client or self.rclone
-        client.copy_file_overwrite(
-            target,
-            temp_input_path,
-            size_bytes=descriptor.size_bytes,
-        )
+        download_fn = getattr(client, "download_file_bounded", None)
+        if callable(download_fn):
+            download_fn(
+                target,
+                temp_input_path,
+                size_bytes=descriptor.size_bytes,
+                timeout_seconds=float(self.thumbnail_config.timeout_seconds),
+                max_attempts=2,
+                extra_args=extra_args,
+            )
+        else:
+            client.copy_file_overwrite(
+                target,
+                temp_input_path,
+                size_bytes=descriptor.size_bytes,
+            )
         if descriptor.size_bytes is not None:
             try:
                 copied_size = temp_input_path.stat().st_size

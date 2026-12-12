@@ -546,12 +546,15 @@ class CodexReviewBlockerRegressionTests(AppTestCase):
         cache.request("dropbox:p", 10.0)
         wait_until(child_started.is_set, description="child listing started")
 
-        # Invalidate child while it is running (clears child.parent), let old run abort.
+        # Invalidate child while it is running (clears child.parent), cancelling the old run immediately.
         cache.invalidate("dropbox:p/c")
         child_release.set()
         wait_until(
-            lambda: any(ev["event"] == "job_aborted" and ev.get("remote_path") == "dropbox:p/c" for ev in self.read_trace_events()),
-            description="invalidated child aborted",
+            lambda: any(
+                ev["event"] in {"job_aborted", "job_canceled_running"} and ev.get("remote_path") == "dropbox:p/c"
+                for ev in self.read_trace_events()
+            ),
+            description="invalidated child aborted/cancelled",
         )
 
         # Resume parent once: child must reattach its parent link and complete parent automatically.

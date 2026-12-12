@@ -13,6 +13,8 @@ from typing import Any
 
 
 DEFAULT_MOD_TIME = "2024-01-01T12:00:00Z"
+# Real Dropbox rclone lsjson returns a placeholder ModTime for directories.
+DROPBOX_DIR_PLACEHOLDER_MOD_TIME = "2000-01-01T00:00:00Z"
 
 
 def _fixture_path() -> Path:
@@ -105,9 +107,14 @@ class FakeRemoteState:
             rel_path = self._clean_rel_path(entry["path"])
             kind = entry["type"]
             if kind == "dir":
+                default_dir_mtime = (
+                    DROPBOX_DIR_PLACEHOLDER_MOD_TIME
+                    if remote_key == "dropbox:"
+                    else DEFAULT_MOD_TIME
+                )
                 record = {
                     "type": "dir",
-                    "mod_time": entry.get("mod_time", DEFAULT_MOD_TIME),
+                    "mod_time": entry.get("mod_time", default_dir_mtime),
                 }
                 if entry.get("id"):
                     record["id"] = str(entry["id"])
@@ -191,10 +198,15 @@ class FakeRemoteState:
 
     def _ensure_parent_dirs(self, rel_path: str, *, remote_key: str = "dropbox:") -> None:
         bucket = self.remotes.setdefault(remote_key, {})
+        default_dir_mtime = (
+            DROPBOX_DIR_PLACEHOLDER_MOD_TIME
+            if remote_key == "dropbox:"
+            else DEFAULT_MOD_TIME
+        )
         parts = self._clean_rel_path(rel_path).split("/")
         for count in range(1, len(parts)):
             parent = "/".join(parts[:count])
-            bucket.setdefault(parent, {"type": "dir", "mod_time": DEFAULT_MOD_TIME})
+            bucket.setdefault(parent, {"type": "dir", "mod_time": default_dir_mtime})
 
     def list_dir(self, remote_path: str, *, include_hash: bool = False, skip_gdocs: bool = False) -> list[dict[str, Any]]:
         remote_key, rel_dir = self._split_target(remote_path)
@@ -214,6 +226,13 @@ class FakeRemoteState:
             raise RuntimeError(f"didn't find section in config file for {remote_key}")
         dups = self.duplicate_siblings.get(remote_key, {})
         prefix = rel_dir + "/" if rel_dir else ""
+        if rel_dir:
+            dir_entry = bucket.get(rel_dir)
+            has_descendants = any(p.startswith(prefix) for p in bucket)
+            if dir_entry is None and not has_descendants:
+                raise FileNotFoundError(f"ERROR : : error listing: directory not found ({remote_path})")
+            if dir_entry is not None and dir_entry.get("type") != "dir" and not has_descendants:
+                raise FileNotFoundError(f"ERROR : : error listing: directory not found ({remote_path})")
         children: dict[str, list[dict[str, Any]]] = {}
         for rel_path in bucket:
             if rel_dir:
@@ -246,6 +265,8 @@ class FakeRemoteState:
                 }
                 if rec.get("id"):
                     row["ID"] = rec["id"]
+                elif remote_key == "gdrive:":
+                    row["ID"] = "gd-" + hashlib.sha1(f"{remote_key}{child_rel}".encode("utf-8")).hexdigest()[:12]
                 if include_hash and rec["type"] == "file" and not is_gdoc:
                     content = rec["content"]
                     row["Hashes"] = {
@@ -278,6 +299,8 @@ class FakeRemoteState:
         }
         if entry.get("id"):
             row["ID"] = entry["id"]
+        elif remote_key == "gdrive:":
+            row["ID"] = "gd-" + hashlib.sha1(f"{remote_key}{rel_path}".encode("utf-8")).hexdigest()[:12]
         if include_hash and entry["type"] == "file" and not is_gdoc:
             content = entry["content"]
             row["Hashes"] = {
@@ -507,6 +530,9 @@ def main(argv: list[str] | None = None) -> int:
         if "--stat" in rest:
             try:
                 sys.stdout.write(json.dumps(state.stat_entry(target, include_hash=include_hash)))
+            except FileNotFoundError as exc:
+                sys.stderr.write(f"ERROR : {exc}: object not found\n")
+                return 3
             except RuntimeError as exc:
                 sys.stderr.write(str(exc) + "\n")
                 return 1
@@ -517,6 +543,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         try:
             sys.stdout.write(json.dumps(state.list_dir(target, include_hash=include_hash, skip_gdocs=skip_gdocs)))
+        except FileNotFoundError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 3
         except RuntimeError as exc:
             sys.stderr.write(str(exc) + "\n")
             return 1
@@ -551,7 +580,14 @@ def main(argv: list[str] | None = None) -> int:
             if not file_paths:
                 raise FileNotFoundError(files_from)
             target = target + file_paths[0] if target.endswith(":") else file_paths[0]
-        data = state.cat(target)
+        try:
+            data = state.cat(target)
+        except FileNotFoundError as exc:
+            sys.stderr.write(f"ERROR : {exc}: object not found\n")
+            return 3
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
         if offset is not None:
             data = data[offset:]
         if count is not None:

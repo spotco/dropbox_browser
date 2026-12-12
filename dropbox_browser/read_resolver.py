@@ -17,6 +17,7 @@ Phase 1 invariants:
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
@@ -173,15 +174,25 @@ def _fresh_backend_directory_listing(
         except TypeError:
             listing_gen = listing_cache.generation(target)
     rclone = adapter.rclone or app.rclone
-    items = live_lsjson_with_retry(
-        rclone,
-        target,
-        rel_dir,
-        retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
-        flight_key=(adapter.fingerprint, listing_gen),
-        bypass_singleflight=bypass_cache,
-        extra_args=rclone_lsjson_flags_for_adapter(adapter),
-    )
+    fc = getattr(app, "folder_cache", None)
+    track_io = getattr(fc, "track_io", None) if fc is not None else None
+    if callable(track_io):
+        try:
+            io_ctx = track_io(backend_id=adapter.backend_id)
+        except TypeError:
+            io_ctx = track_io()
+    else:
+        io_ctx = nullcontext()
+    with io_ctx:
+        items = live_lsjson_with_retry(
+            rclone,
+            target,
+            rel_dir,
+            retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
+            flight_key=(adapter.fingerprint, listing_gen),
+            bypass_singleflight=bypass_cache,
+            extra_args=rclone_lsjson_flags_for_adapter(adapter),
+        )
     app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
     if publish_cache and listing_cache is not None:
         try:

@@ -12,6 +12,7 @@ import tempfile
 import threading
 from typing import Any, Callable
 
+from .cacheio import copy_file_atomic
 from .config import TEMP_DIR, VideoToolsConfig
 from .errors import BrowserError
 from .paths import CanonicalPathError, PhysicalSource, canonical_basename, clean_rel_path, remote_target
@@ -199,7 +200,14 @@ class VideoThumbnailService:
             else:
                 owner = False
         if not owner:
-            state["event"].wait()
+            wait_timeout = max(
+                5.0,
+                float(getattr(self.video_tools_config, "video_thumbnail_timeout_seconds", 20.0)) * 3.0 + 10.0,
+            )
+            if not state["event"].wait(timeout=wait_timeout):
+                return VideoThumbnailResult(
+                    "timeout", descriptor, None, False, "Timed out waiting for in-flight video thumbnail generation."
+                )
             result = state.get("result")
             return result if isinstance(result, VideoThumbnailResult) else VideoThumbnailResult(
                 "failed", descriptor, None, False, "Video thumbnail generation failed."
@@ -394,21 +402,11 @@ class VideoThumbnailService:
                         return VideoThumbnailResult("failed", descriptor, None, False, "Local video source changed during thumbnail generation.")
                 except OSError:
                     return VideoThumbnailResult("failed", descriptor, None, False, "Local video source became unavailable during thumbnail generation.")
-            descriptor.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_temp: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    dir=descriptor.cache_path.parent,
-                    prefix="video-thumbnail-cache-",
-                    suffix=".jpg",
-                    delete=False,
-                ) as cache_handle:
-                    cache_temp = Path(cache_handle.name)
-                shutil.copyfile(output_path, cache_temp)
-                cache_temp.replace(descriptor.cache_path)
-            finally:
-                if cache_temp is not None:
-                    cache_temp.unlink(missing_ok=True)
+            copy_file_atomic(
+                descriptor.cache_path,
+                output_path,
+                prefix="video-thumbnail-cache-",
+            )
             self._trace("video_thumbnail_generation_success", descriptor)
             return VideoThumbnailResult("generated", descriptor, descriptor.cache_path, False)
         except subprocess.TimeoutExpired:

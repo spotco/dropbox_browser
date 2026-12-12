@@ -314,11 +314,11 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
         if extra_config:
             cfg.update(extra_config)
         registry = build_backend_registry_from_config(cfg, rclone=rclone)
-        listing_cache = ListingCacheManager(ttl_seconds=300)
+        listing_cache = ListingCacheManager(ttl_seconds=1800)
         folder_cache = FolderCacheManager(
             rclone,
             workers=workers,
-            ttl_seconds=300,
+            ttl_seconds=14 * 24 * 60 * 60,
             listing_cache=listing_cache,
             local_root=local_root,
             remote="dropbox:",
@@ -404,7 +404,8 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
                 sub_info["comparison"]["equality_groups"],
                 {"A": ["local", "dropbox", "gdrive"], "B": ["archive"]},
             )
-            self.assertLessEqual(app.folder_cache.peak_active_jobs, 2)
+            for bid in ("local", "dropbox", "gdrive", "archive"):
+                self.assertLessEqual(app.folder_cache.peak_active_jobs_for_backend(bid), 2)
 
     def test_unreadable_backend_returns_403_and_is_unsupported_in_comparison_with_zero_io(self) -> None:
         app, rclone, _ = self._build_four_backend_app(
@@ -526,8 +527,8 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
         )
         self.assertNotEqual(reg1.default_backend.fingerprint, reg2.default_backend.fingerprint)
 
-        lc = ListingCacheManager(ttl_seconds=300)
-        fc1 = FolderCacheManager(rclone1, workers=1, ttl_seconds=300, listing_cache=lc, backend_registry=reg1)
+        lc = ListingCacheManager(ttl_seconds=1800)
+        fc1 = FolderCacheManager(rclone1, workers=1, ttl_seconds=14 * 24 * 60 * 60, listing_cache=lc, backend_registry=reg1)
         self.addCleanup(fc1.shutdown)
         fc1.request_for_backend("gdrive", "", 10.0)
         rec1 = wait_until(
@@ -548,7 +549,7 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             },
             rclone=rclone_reloaded,
         )
-        fc_reload = FolderCacheManager(rclone_reloaded, workers=1, ttl_seconds=300, listing_cache=lc, backend_registry=reg1_reload)
+        fc_reload = FolderCacheManager(rclone_reloaded, workers=1, ttl_seconds=14 * 24 * 60 * 60, listing_cache=lc, backend_registry=reg1_reload)
         self.addCleanup(fc_reload.shutdown)
         reloaded = fc_reload.get_for_backend("gdrive", "")
         self.assertIsNotNone(reloaded)
@@ -556,7 +557,7 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
         self.assertEqual(rclone_reloaded.calls, [])
 
         # New manager with DIFFERENT SkipNativeDocs config misses the old namespace cleanly!
-        fc2 = FolderCacheManager(rclone2, workers=1, ttl_seconds=300, listing_cache=lc, backend_registry=reg2)
+        fc2 = FolderCacheManager(rclone2, workers=1, ttl_seconds=14 * 24 * 60 * 60, listing_cache=lc, backend_registry=reg2)
         self.addCleanup(fc2.shutdown)
         self.assertIsNone(fc2.get_for_backend("gdrive", ""))
         fc2.request_for_backend("gdrive", "", 20.0)
@@ -741,7 +742,7 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             local_files={},
             rclone_responses={
                 "dropbox:blocker": [SimulatedLsjsonResponse(items=[], started_event=blocker_started, wait_event=blocker_release)],
-                "gdrive:bg": [SimulatedLsjsonResponse(items=[_file("bg.txt", 2)], on_started=_record("comparison"))],
+                "dropbox:bg": [SimulatedLsjsonResponse(items=[_file("bg.txt", 2)], on_started=_record("comparison"))],
                 "dropbox:active": [SimulatedLsjsonResponse(items=[_file("act.txt", 2)], on_started=_record("active"))],
             },
             workers=1,
@@ -751,8 +752,8 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
         cache.request_for_backend("dropbox", "blocker", 10.0, priority_tier=PRIORITY_TIER_ACTIVE_DIRECT)
         wait_until(blocker_started.is_set, description="blocker started")
 
-        # Enqueue comparison FIRST with newer page_time, then active direct SECOND -> active MUST win!
-        cache.request_for_backend("gdrive", "bg", 30.0, priority_tier=PRIORITY_TIER_COMPARISON)
+        # Enqueue comparison FIRST with newer page_time, then active direct SECOND on the same backend -> active MUST win!
+        cache.request_for_backend("dropbox", "bg", 30.0, priority_tier=PRIORITY_TIER_COMPARISON)
         cache.request_for_backend("dropbox", "active", 20.0, priority_tier=PRIORITY_TIER_ACTIVE_DIRECT)
         blocker_release.set()
 
@@ -840,8 +841,8 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
                 {"DefaultBackend": "dropbox", "Backends": {k: all_backends[k] for k in ids}},
                 rclone=rclone,
             )
-            lc = ListingCacheManager(ttl_seconds=300)
-            fc = FolderCacheManager(rclone, workers=2, ttl_seconds=300, listing_cache=lc, local_root=local_root, remote="dropbox:", backend_registry=reg)
+            lc = ListingCacheManager(ttl_seconds=1800)
+            fc = FolderCacheManager(rclone, workers=2, ttl_seconds=14 * 24 * 60 * 60, listing_cache=lc, local_root=local_root, remote="dropbox:", backend_registry=reg)
             app = DropboxBrowser(rclone, "dropbox:", local_root, folder_cache=fc, listing_cache=lc, backend_registry=reg)
             try:
                 t0 = time.perf_counter()
@@ -866,7 +867,8 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
                     "comparison_ms": warm_snap.timings_ms["status"],
                 }
                 self.assertEqual(warm_extra_calls, 0)
-                self.assertLessEqual(fc.peak_active_jobs, 2)
+                for bid in ids:
+                    self.assertLessEqual(fc.peak_active_jobs_for_backend(bid), 2)
             finally:
                 fc.shutdown()
 
@@ -920,10 +922,10 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             },
             rclone=rclone,
         )
-        lc = ListingCacheManager(ttl_seconds=300)
+        lc = ListingCacheManager(ttl_seconds=1800)
         # Seed an unscoped legacy listing for the exact same remote target.
         lc.set("gdrive:", [_file("stale-legacy.txt", 1)])
-        fc = FolderCacheManager(rclone, workers=1, ttl_seconds=300, listing_cache=lc, backend_registry=reg)
+        fc = FolderCacheManager(rclone, workers=1, ttl_seconds=14 * 24 * 60 * 60, listing_cache=lc, backend_registry=reg)
         self.addCleanup(fc.shutdown)
         app = DropboxBrowser(rclone, "gdrive:", None, folder_cache=fc, listing_cache=lc, backend_registry=reg)
 
@@ -958,8 +960,8 @@ class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
             },
             rclone=rclone,
         )
-        lc = ListingCacheManager(ttl_seconds=300)
-        fc = FolderCacheManager(rclone, workers=2, ttl_seconds=300, listing_cache=lc, local_root=local_root, remote="dropbox:", backend_registry=registry)
+        lc = ListingCacheManager(ttl_seconds=1800)
+        fc = FolderCacheManager(rclone, workers=2, ttl_seconds=14 * 24 * 60 * 60, listing_cache=lc, local_root=local_root, remote="dropbox:", backend_registry=registry)
         self.addCleanup(fc.shutdown)
         app = DropboxBrowser(rclone, "dropbox:", local_root, folder_cache=fc, listing_cache=lc, backend_registry=registry)
 

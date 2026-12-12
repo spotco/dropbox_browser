@@ -87,6 +87,76 @@ class SyncJobManagerTests(unittest.TestCase):
         self.assertEqual(len(app.invalidated), 1)
         self.assertEqual(set(app.invalidated[0]), {"parent", "parent/empty"})
 
+    def test_hung_dropbox_sync_pool_never_starves_gdrive_sync_pool_and_vice_versa(self) -> None:
+        db_started = threading.Event()
+        db_release = threading.Event()
+        gd_started = threading.Event()
+        gd_release = threading.Event()
+        executed: list[str] = []
+
+        class _MultiBackendFakeApp:
+            def execute_sync_operation(self, kind: str, item: dict[str, str]) -> None:
+                path = item["path"]
+                if path == "db-hung.txt":
+                    db_started.set()
+                    if not db_release.wait(5):
+                        raise AssertionError("Timed out releasing db-hung.txt")
+                elif path == "gd-hung.txt":
+                    gd_started.set()
+                    if not gd_release.wait(5):
+                        raise AssertionError("Timed out releasing gd-hung.txt")
+                executed.append(path)
+
+            def invalidate_sync_targets(self, targets) -> None:
+                pass
+
+        manager = SyncJobManager(_MultiBackendFakeApp(), workers=1)  # type: ignore[arg-type]
+        self.addCleanup(lambda: (db_release.set(), gd_release.set(), manager.shutdown()))
+
+        # 1. Saturate dropbox's sole sync worker with a hung job.
+        db_hung_op = manager.submit(
+            "db hung",
+            [("file_copy", {"path": "db-hung.txt", "source_backend": "local", "dest_backend": "dropbox", "source_target": "a", "dest_target": "dropbox:db-hung.txt"})],
+            batch=False,
+            success_message="done",
+        )
+        wait_until(db_started.is_set, description="dropbox sync job started")
+
+        # GDrive sync MUST complete immediately without waiting for hung Dropbox worker!
+        gd_ok_op = manager.submit(
+            "gd ok",
+            [("file_copy", {"path": "gd-ok.txt", "source_backend": "local", "dest_backend": "gdrive", "source_target": "b", "dest_target": "gdrive:gd-ok.txt"})],
+            batch=False,
+            success_message="done",
+        )
+        wait_until(lambda: (syncstate.get(gd_ok_op) or {}).get("status") == "complete", description="gdrive sync completed while dropbox hung")
+        self.assertIn("gd-ok.txt", executed)
+
+        db_release.set()
+        wait_until(lambda: (syncstate.get(db_hung_op) or {}).get("status") == "complete", description="db-hung finished")
+
+        # 2. Reverse direction: saturate gdrive's sole sync worker with a hung job.
+        gd_hung_op = manager.submit(
+            "gd hung",
+            [("file_copy", {"path": "gd-hung.txt", "source_backend": "gdrive", "dest_backend": "local", "source_target": "gdrive:gd-hung.txt", "dest_target": "c"})],
+            batch=False,
+            success_message="done",
+        )
+        wait_until(gd_started.is_set, description="gdrive sync job started")
+
+        # Dropbox sync MUST complete immediately without waiting for hung GDrive worker!
+        db_ok_op = manager.submit(
+            "db ok",
+            [("file_copy", {"path": "db-ok.txt", "source_backend": "dropbox", "dest_backend": "local", "source_target": "dropbox:db-ok.txt", "dest_target": "d"})],
+            batch=False,
+            success_message="done",
+        )
+        wait_until(lambda: (syncstate.get(db_ok_op) or {}).get("status") == "complete", description="dropbox sync completed while gdrive hung")
+        self.assertIn("db-ok.txt", executed)
+
+        gd_release.set()
+        wait_until(lambda: (syncstate.get(gd_hung_op) or {}).get("status") == "complete", description="gd-hung finished")
+
 
 class SyncJobIntegrationTests(IsolatedPathsTestCase):
     def _build_app(self, rclone: SimulatedRclone, local_root: Path | None = None, workers: int = 1, sync_workers: int = 2) -> DropboxBrowser:

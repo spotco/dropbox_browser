@@ -140,10 +140,10 @@ class FolderCacheLifetimeTests(AppTestCase):
         release.set()
         wait_until(
             lambda: any(
-                event["event"] == "job_aborted" and event.get("remote_path") == "dropbox:race"
+                event["event"] in {"job_aborted", "job_canceled_running"} and event.get("remote_path") == "dropbox:race"
                 for event in self.read_trace_events()
             ),
-            description="aborted stale generation",
+            description="aborted/cancelled stale generation",
         )
 
         self.assertIsNone(cache.get("dropbox:race"))
@@ -491,10 +491,10 @@ class ListingCacheRefillTests(AppTestCase):
         release.set()
         wait_until(
             lambda: any(
-                event["event"] == "job_aborted" and event.get("remote_path") == "dropbox:stale-cache"
+                event["event"] in {"job_aborted", "job_canceled_running"} and event.get("remote_path") == "dropbox:stale-cache"
                 for event in self.read_trace_events()
             ),
-            description="stale generation abort",
+            description="stale generation abort/cancel",
         )
         self.assertIsNone(cache.get("dropbox:stale-cache"))
         self.listing_after_invalidate = app.listing_cache.get("dropbox:stale-cache")

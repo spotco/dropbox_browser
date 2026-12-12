@@ -1,5 +1,6 @@
 const { test, expect } = require("@playwright/test");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0") * 100;
@@ -291,6 +292,166 @@ test.describe("Phase 3 many-backend compaction and mobile viewport (6 backends)"
     } finally {
       await desktopCtx.close();
       await mobileCtx.close();
+    }
+  });
+});
+
+test.describe("Dropbox view GDrive status stability after ListingCache TTL expiry", () => {
+  let server = null;
+  let tempFixturePath = null;
+
+  test.beforeAll(async () => {
+    // Model real production TTL asymmetry (ListingCache 30m vs FolderCache 14d)
+    // scaled down to ListingCacheTTLSeconds=2 vs FolderCacheTTLSeconds=86400.
+    const fixture = {
+      backends_config: {
+        DefaultBackend: "dropbox",
+        ListingCacheTTLSeconds: 2,
+        FolderCacheTTLSeconds: 86400,
+        Backends: {
+          local: {
+            Type: "local",
+            Label: "Local",
+            ShortLabel: "L",
+            Root: "__LOCAL_ROOT__",
+            Capabilities: { Readable: true, Writable: true },
+          },
+          dropbox: {
+            Type: "rclone",
+            Label: "Dropbox",
+            ShortLabel: "D",
+            Root: "dropbox:",
+            Capabilities: { Readable: true, Writable: true },
+          },
+          gdrive: {
+            Type: "rclone",
+            Label: "GDrive",
+            ShortLabel: "G",
+            Root: "gdrive:",
+            Capabilities: { Readable: true, Writable: true },
+          },
+        },
+      },
+      local_files: [
+        { path: "music/AlbumShared/song1.mp3", content: "same-bytes-12345" },
+      ],
+      remotes: {
+        "dropbox:": {
+          entries: [
+            { path: "music", type: "dir" },
+            { path: "music/AlbumShared", type: "dir" },
+            { path: "music/AlbumShared/song1.mp3", type: "file", content: "same-bytes-12345" },
+            { path: "music/AlbumDropboxOnly", type: "dir" },
+            { path: "music/AlbumDropboxOnly/only.mp3", type: "file", content: "db-only-track" },
+            { path: "music/AlbumDiff", type: "dir" },
+            { path: "music/AlbumDiff/track.mp3", type: "file", content: "dropbox-version" },
+          ],
+        },
+        "gdrive:": {
+          delay_ms: 100,
+          entries: [
+            { path: "music", type: "dir" },
+            { path: "music/AlbumShared", type: "dir" },
+            { path: "music/AlbumShared/song1.mp3", type: "file", content: "same-bytes-12345" },
+            { path: "music/AlbumDiff", type: "dir" },
+            { path: "music/AlbumDiff/track.mp3", type: "file", content: "gdrive-different-length-version" },
+          ],
+        },
+      },
+    };
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dbb-ttl-e2e-"));
+    tempFixturePath = path.join(tempDir, "ttl-asymmetry.json");
+    fs.writeFileSync(tempFixturePath, JSON.stringify(fixture, null, 2), "utf8");
+    server = await startServer({ fixturePath: tempFixturePath });
+  });
+
+  test.afterAll(async () => {
+    await stopServer(server);
+    server = null;
+    if (tempFixturePath) {
+      fs.rmSync(path.dirname(tempFixturePath), { recursive: true, force: true });
+      tempFixturePath = null;
+    }
+  });
+
+  test("gdrive status icons on dropbox music folder stay stable and never flash unknown after ListingCache expires", async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+
+    try {
+      // 1. Initial load warms BOTH ListingCache (2s TTL) and FolderCache (86400s TTL) for dropbox + gdrive.
+      await page.goto(baseURL + "/?path=music&path_schema=2");
+      await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+
+      const sharedChip = page.locator('tr[data-row-path="music/AlbumShared"] .browse-status-trigger [data-backend-id="gdrive"]');
+      const missingChip = page.locator('tr[data-row-path="music/AlbumDropboxOnly"] .browse-status-trigger [data-backend-id="gdrive"]');
+      const diffChip = page.locator('tr[data-row-path="music/AlbumDiff"] .browse-status-trigger [data-backend-id="gdrive"]');
+
+      await expect(sharedChip).toContainText("G:A", { timeout: 10000 });
+      await expect(missingChip).toContainText("G:\u2014", { timeout: 10000 });
+      await expect(diffChip).toContainText("G:B", { timeout: 10000 });
+
+      // 2. Wait for ListingCache TTL (2s) to naturally expire while FolderCache remains complete & valid.
+      await page.waitForTimeout(2600);
+
+      // 3. Re-open /?path=music&path_schema=2 on Dropbox and monitor listing reloads + GDrive chip transitions.
+      let listingRequests = 0;
+      const listingResponses = [];
+      page.on("request", (req) => {
+        if (req.url().includes("/browse/endpoints/listing")) {
+          listingRequests += 1;
+        }
+      });
+      page.on("response", async (res) => {
+        if (res.url().includes("/browse/endpoints/listing")) {
+          try {
+            const payload = await res.json();
+            listingResponses.push({
+              gdrivePresence: payload?.selection?.backend_states?.gdrive?.presence,
+              pending: payload?.selection?.pending_comparison_backends || [],
+            });
+          } catch (_err) {}
+        }
+      });
+
+      await page.goto(baseURL + "/?path=music&path_schema=2");
+      await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+      await expect(page.locator('tr[data-row-path="music/AlbumShared"]')).toBeVisible();
+
+      // Observe GDrive status chip mutations for 2.5 seconds to catch any unknown <-> real flashing loop.
+      const observedStates = await page.evaluate(async () => {
+        const samples = [];
+        const record = () => {
+          const el = document.querySelector('tr[data-row-path="music/AlbumShared"] .browse-status-trigger [data-backend-id="gdrive"]');
+          if (!el) return;
+          const val = (el.getAttribute("data-replica-relation") || "") + ":" + (el.textContent || "").trim();
+          if (samples[samples.length - 1] !== val) {
+            samples.push(val);
+          }
+        };
+        record();
+        const tbody = document.querySelector("tbody");
+        const observer = new MutationObserver(record);
+        if (tbody) {
+          observer.observe(tbody, { childList: true, subtree: true, attributes: true, characterData: true });
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+        observer.disconnect();
+        record();
+        return samples;
+      });
+
+      // Must NOT flash between unknown (G:?) and real status (G:A), and must NOT loop /browse/endpoints/listing!
+      expect(listingResponses.length).toBeGreaterThanOrEqual(1);
+      expect(listingResponses[0].gdrivePresence).toBe("present");
+      expect(listingResponses[0].pending).not.toContain("gdrive");
+      expect(listingRequests).toBe(1);
+      expect(observedStates.some((s) => s.includes("unknown") || s.includes("G:?"))).toBe(false);
+      await expect(sharedChip).toContainText("G:A");
+      await expect(missingChip).toContainText("G:\u2014");
+      await expect(diffChip).toContainText("G:B");
+    } finally {
+      await ctx.close();
     }
   });
 });

@@ -21,6 +21,7 @@ from pathlib import Path
 
 from .cacheio import write_json_atomic
 from .config import PROJECT_ROOT
+from .namekeys import filename_compare_key
 from . import workertrace
 
 CACHE_DIR = PROJECT_ROOT / "Cache" / "ListingCache"
@@ -247,7 +248,7 @@ class ListingCacheManager:
                         return None
                     if time.time() - mem_cached_at > self.ttl_seconds:
                         return None
-                    result = mem_items
+                    result = [dict(item) if isinstance(item, dict) else item for item in mem_items]
                     return result
             data = json.loads(p.read_text(encoding="utf-8"))
             if not self._matches_envelope(data, remote_path, ns):
@@ -258,14 +259,15 @@ class ListingCacheManager:
                 return None
             if time.time() - cached_at > self.ttl_seconds:
                 return None
-            result = data["items"]
-            self._remember_mem_cache(key, result, cached_at, st.st_mtime_ns, st.st_size)
+            raw_items = data["items"]
+            self._remember_mem_cache(key, raw_items, cached_at, st.st_mtime_ns, st.st_size)
             self._remember_last_good(
                 remote_path,
-                result,
+                raw_items,
                 cached_at,
                 namespace=ns,
             )
+            result = [dict(item) if isinstance(item, dict) else item for item in raw_items]
             return result
         except Exception:
             return None
@@ -332,13 +334,115 @@ class ListingCacheManager:
         self._remember_last_good(remote_path, items, cached_at, namespace=ns)
         return True
 
+    def patch_items(
+        self,
+        remote_path: str,
+        upserts: list[dict],
+        *,
+        namespace: str | None = None,
+        case_sensitive: bool = False,
+    ) -> list[dict] | None:
+        """Atomically upsert items into an existing valid cached listing in place.
+
+        Returns the updated listing copy on cache hit, or None on cache miss/expiry
+        (never fabricates a partial directory listing from scratch).
+        """
+        if not upserts:
+            return None
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        p = self._cache_path(remote_path, namespace=ns)
+        with self._lock:
+            existing_items: list[dict] | None = None
+            existing_cached_at: float | None = None
+            try:
+                st = p.stat()
+            except OSError:
+                self._evict_mem_cache(remote_path, namespace=ns)
+                return None
+            with self._mem_cache_lock:
+                mem_entry = self._mem_cache.get(key)
+            if mem_entry is not None and mem_entry[2] == st.st_mtime_ns and mem_entry[3] == st.st_size:
+                existing_items, existing_cached_at = mem_entry[0], mem_entry[1]
+            else:
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    return None
+                if not self._matches_envelope(raw, remote_path, ns):
+                    return None
+                existing_items = raw["items"]
+                existing_cached_at = float(raw.get("cached_at", 0) or 0)
+            if existing_items is None or existing_cached_at is None:
+                return None
+            invalidated_at = self._invalidated_at_locked(remote_path, ns)
+            if invalidated_at is not None and existing_cached_at <= invalidated_at:
+                return None
+            if time.time() - existing_cached_at > self.ttl_seconds:
+                return None
+
+            updated: list[dict] = [dict(item) if isinstance(item, dict) else item for item in existing_items]
+            for new_item in upserts:
+                if not isinstance(new_item, dict):
+                    continue
+                new_name = str(new_item.get("Name") or new_item.get("Path") or "")
+                if not new_name:
+                    continue
+                new_key = new_name if case_sensitive else filename_compare_key(new_name)
+                replaced = False
+                for idx, old_item in enumerate(updated):
+                    if not isinstance(old_item, dict):
+                        continue
+                    old_name = str(old_item.get("Name") or old_item.get("Path") or "")
+                    old_key = old_name if case_sensitive else filename_compare_key(old_name)
+                    if old_key == new_key:
+                        # Replace outright so stale pre-overwrite provider ID, Hashes,
+                        # MimeType, or Unsupported metadata can never survive.
+                        updated[idx] = dict(new_item)
+                        replaced = True
+                        break
+                if not replaced:
+                    updated.append(dict(new_item))
+
+            cached_at = time.time()
+            if invalidated_at is not None and cached_at <= invalidated_at:
+                cached_at = math.nextafter(invalidated_at, math.inf)
+            data = {
+                "schema_version": LISTING_CACHE_SCHEMA_VERSION,
+                "namespace": ns,
+                "remote_path": remote_path,
+                "items": updated,
+                "cached_at": cached_at,
+            }
+            try:
+                write_json_atomic(p, data)
+                st_new = p.stat()
+                self._remember_mem_cache(key, updated, cached_at, st_new.st_mtime_ns, st_new.st_size)
+                # Advance generation sequence so any pre-sync in-flight lsjson call
+                # holding an older expected_generation cannot overwrite this patched listing.
+                self._invalidation_seq += 1
+                self._path_invalidated_seq[key] = self._invalidation_seq
+                self._path_invalidated_seq.move_to_end(key)
+                self._bound_invalidations_locked()
+            except OSError as exc:
+                self._evict_mem_cache(remote_path, namespace=ns)
+                workertrace.append(
+                    "listing_cache_write_failed",
+                    remote_path=remote_path,
+                    namespace=ns,
+                    error=str(exc)[:500],
+                )
+                return None
+        self._remember_last_good(remote_path, updated, cached_at, namespace=ns)
+        return [dict(item) if isinstance(item, dict) else item for item in updated]
+
     def invalidate(self, remote_path: str, *, namespace: str | None = None) -> None:
         """Delete the cached listing after an operation changes a folder."""
-        self._evict_mem_cache(remote_path, namespace=namespace)
         ns = _normalize_namespace(namespace)
         key = (ns, remote_path)
         now = time.time()
         with self._lock:
+            self._evict_mem_cache(remote_path, namespace=namespace)
             self._invalidation_seq += 1
             self._path_invalidated_seq[key] = self._invalidation_seq
             self._path_invalidated_seq.move_to_end(key)
@@ -366,12 +470,12 @@ class ListingCacheManager:
 
     def invalidate_tree(self, remote_path: str, *, namespace: str | None = None) -> list[str]:
         """Invalidate cached listings for a folder and known descendants in ``namespace``."""
-        self._evict_mem_cache(remote_path, namespace=namespace, tree=True)
         ns = _normalize_namespace(namespace)
         invalidated_at = time.time()
         root_key = (ns, remote_path.rstrip("/"))
         path_key = (ns, remote_path)
         with self._lock:
+            self._evict_mem_cache(remote_path, namespace=namespace, tree=True)
             self._invalidation_seq += 1
             self._tree_invalidated_seq[root_key] = self._invalidation_seq
             self._tree_invalidated_seq.move_to_end(root_key)
@@ -428,23 +532,35 @@ class ListingCacheManager:
         thread.start()
 
     def _cleanup_tree(self, remote_path: str, invalidated_at: float, ns: str) -> None:
-        # Hold the same lock as set() while inspecting and deleting entries.
-        # Otherwise cleanup can read an old record, set() can atomically write a
-        # fresh record, and cleanup can then unlink that fresh record by path.
-        with self._lock:
-            for cache_file in list(CACHE_DIR.glob("*.json")):
+        # Pre-filter candidate files outside self._lock so disk scans never stall
+        # concurrent get()/set()/invalidate() calls across backends, then re-verify
+        # under self._lock immediately before unlinking each matching file.
+        for cache_file in list(CACHE_DIR.glob("*.json")):
+            try:
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or data.get("namespace") != ns:
+                continue
+            cached_path = data.get("remote_path")
+            cached_at = data.get("cached_at", 0)
+            if not (
+                isinstance(cached_path, str)
+                and _same_or_child_path(cached_path, remote_path)
+                and cached_at <= invalidated_at
+            ):
+                continue
+            with self._lock:
                 try:
-                    data = json.loads(cache_file.read_text(encoding="utf-8"))
+                    fresh_data = json.loads(cache_file.read_text(encoding="utf-8"))
                 except Exception:
                     continue
-                if data.get("namespace") != ns:
-                    continue
-                cached_path = data.get("remote_path")
-                cached_at = data.get("cached_at", 0)
                 if (
-                    isinstance(cached_path, str)
-                    and _same_or_child_path(cached_path, remote_path)
-                    and cached_at <= invalidated_at
+                    isinstance(fresh_data, dict)
+                    and fresh_data.get("namespace") == ns
+                    and isinstance(fresh_data.get("remote_path"), str)
+                    and _same_or_child_path(fresh_data["remote_path"], remote_path)
+                    and fresh_data.get("cached_at", 0) <= invalidated_at
                 ):
                     try:
                         cache_file.unlink(missing_ok=True)

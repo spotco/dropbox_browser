@@ -462,6 +462,8 @@ class DropboxBrowser:
         *,
         recursive: bool = False,
         include_ancestors: bool = True,
+        invalidate_ancestor_listings: bool = False,
+        invalidate_listing: bool = True,
         invalidate_artifact_identity: bool = True,
     ) -> list[str]:
         """Invalidate listing and folder caches for one backend without touching other instances."""
@@ -477,7 +479,7 @@ class DropboxBrowser:
             if not adapter.is_local
             else f"{adapter.backend_id}:{rel_path}"
         )
-        if self.listing_cache is not None and not adapter.is_local:
+        if invalidate_listing and self.listing_cache is not None and not adapter.is_local:
             cache_ns = adapter.cache_namespace
             if recursive and hasattr(self.listing_cache, "invalidate_tree"):
                 try:
@@ -515,7 +517,7 @@ class DropboxBrowser:
             segments = logical_segments(rel_path)
             for index in range(len(segments) - 1, -1, -1):
                 ancestor = canonical_path(segments[:index])
-                if self.listing_cache is not None and not adapter.is_local:
+                if invalidate_ancestor_listings and self.listing_cache is not None and not adapter.is_local:
                     anc_target = remote_target(adapter.root, ancestor)
                     try:
                         self.listing_cache.invalidate(anc_target, namespace=adapter.cache_namespace)
@@ -790,8 +792,13 @@ class DropboxBrowser:
             ancestor_cache=ancestor_cache,
         )
 
-    def invalidate_sync_targets(self, touched: set[tuple[str, str]] | list[tuple[str, str]]) -> None:
-        self._sync.invalidate_sync_targets(touched)
+    def invalidate_sync_targets(
+        self,
+        touched: set[tuple[str, str]] | list[tuple[str, str]],
+        *,
+        synced_items: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+    ) -> None:
+        self._sync.invalidate_sync_targets(touched, synced_items=synced_items)
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         self._sync.invalidate_sync_parents(parents)

@@ -20,12 +20,13 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import config as config_module
 from .backends import RcloneBackendAdapter, rclone_flags_for_adapter
+from .rclone import _kill_process_tree
 from .config import TEMP_DIR
 from .artifact_identity import BackendVersionRef
 from .errors import BrowserError
 from .namekeys import filename_compare_key
 from .paths import PATH_SCHEMA_CANONICAL, clean_rel_path, http_path_param, remote_target
-from .streaming import copy_exact
+from .streaming import StallGuardedReader, copy_exact
 from .videocache import DiskCacheStore
 
 
@@ -3629,11 +3630,16 @@ def clear_video_disk_caches(app: Any) -> dict[str, bool]:
     }
 
 
+_HEADER_CACHE_INFLIGHT_GUARD = threading.Lock()
+_HEADER_CACHE_INFLIGHT: dict[str, dict[str, Any]] = {}
+
+
 def ensure_remote_header_cache(
     app: Any,
     *,
     rel_path: str,
     file_size: int,
+    backend_id: str | None = None,
     backend_scope: str | None = None,
     rclone_client: Any = None,
     rclone_target: str | None = None,
@@ -3652,36 +3658,85 @@ def ensure_remote_header_cache(
     cached_path = store.get_path(cache_key, suffix=".bin")
     if cached_path is not None:
         return cached_path
-    target = rclone_target or remote_target(app.remote, rel_path)
-    client = rclone_client or app.rclone
-    cat_flags: tuple[str, ...] = ()
-    registry = getattr(app, "backend_registry", None)
-    if registry is not None:
-        candidate_adapter = None
-        if backend_scope:
-            bid = str(backend_scope).split(":", 1)[0]
+
+    # Singleflight per header cache key so concurrent /probe + /session do not download twice.
+    with _HEADER_CACHE_INFLIGHT_GUARD:
+        inflight = _HEADER_CACHE_INFLIGHT.get(cache_key)
+        if inflight is None:
+            inflight = {"event": threading.Event(), "path": None}
+            _HEADER_CACHE_INFLIGHT[cache_key] = inflight
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        inflight["event"].wait(timeout=35.0)
+        rechecked = store.get_path(cache_key, suffix=".bin")
+        if rechecked is not None:
+            return rechecked
+        return inflight.get("path")
+
+    try:
+        cached_path = store.get_path(cache_key, suffix=".bin")
+        if cached_path is not None:
+            inflight["path"] = cached_path
+            return cached_path
+        target = rclone_target or remote_target(app.remote, rel_path)
+        client = rclone_client or app.rclone
+        cat_flags: tuple[str, ...] = ()
+        registry = getattr(app, "backend_registry", None)
+        if registry is not None:
+            candidate_adapter = None
+            if backend_id and registry.has(backend_id):
+                candidate_adapter = registry.get(backend_id)
+            elif backend_scope and not str(backend_scope).startswith("cid:"):
+                bid = str(backend_scope).split(":", 1)[0]
+                if registry.has(bid):
+                    candidate_adapter = registry.get(bid)
+            if candidate_adapter is None and not registry.default_backend.is_local:
+                candidate_adapter = registry.default_backend
+            if isinstance(candidate_adapter, RcloneBackendAdapter):
+                cat_flags = rclone_flags_for_adapter(candidate_adapter)
+        try:
+            proc = client.open_cat(target, offset=0, count=fetch_count, extra_args=cat_flags)
+        except TypeError:
+            proc = client.open_cat(target, offset=0, count=fetch_count)
+        assert proc.stdout is not None
+        buffer = io.BytesIO()
+        stream_error: Exception | None = None
+        idle_timeout = float(getattr(client, "STREAM_IDLE_TIMEOUT_SECONDS", 30.0))
+        guarded_stdout = StallGuardedReader(
+            proc.stdout,
+            idle_timeout=idle_timeout,
+            on_stall=lambda: _kill_process_tree(proc),
+        )
+        try:
+            copy_exact(guarded_stdout, buffer, fetch_count)
+        except Exception as exc:
+            stream_error = exc
+            _kill_process_tree(proc)
+            raise
+        finally:
             try:
-                candidate_adapter = registry.get(bid)
+                guarded_stdout.close()
             except Exception:
-                candidate_adapter = None
-        if candidate_adapter is None and not registry.default_backend.is_local:
-            candidate_adapter = registry.default_backend
-        if isinstance(candidate_adapter, RcloneBackendAdapter):
-            cat_flags = rclone_flags_for_adapter(candidate_adapter)
-    try:
-        proc = client.open_cat(target, offset=0, count=fetch_count, extra_args=cat_flags)
-    except TypeError:
-        proc = client.open_cat(target, offset=0, count=fetch_count)
-    assert proc.stdout is not None
-    buffer = io.BytesIO()
-    try:
-        copy_exact(proc.stdout, buffer, fetch_count)
+                pass
+            if getattr(proc, "poll", lambda: 0)() is None:
+                _kill_process_tree(proc)
+            try:
+                client.finish_cat(proc, stream_error)
+            except TypeError:
+                client.finish_cat(proc)
+        data = buffer.getvalue()
+        if not data:
+            return None
+        written = store.write_bytes(cache_key, data, suffix=".bin")
+        inflight["path"] = written
+        return written
     finally:
-        client.finish_cat(proc)
-    data = buffer.getvalue()
-    if not data:
-        return None
-    return store.write_bytes(cache_key, data, suffix=".bin")
+        inflight["event"].set()
+        with _HEADER_CACHE_INFLIGHT_GUARD:
+            if _HEADER_CACHE_INFLIGHT.get(cache_key) is inflight:
+                _HEADER_CACHE_INFLIGHT.pop(cache_key, None)
 
 
 def build_internal_file_url(
@@ -3754,6 +3809,7 @@ def resolve_probe_input_url(
             app,
             rel_path=rel_path,
             file_size=file_size,
+            backend_id=pinned_backend_id or backend_id,
             backend_scope=backend_scope,
             rclone_client=rclone_client,
             rclone_target=rclone_target,

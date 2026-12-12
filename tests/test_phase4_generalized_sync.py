@@ -318,11 +318,11 @@ class Phase4GeneralizedSyncTests(IsolatedPathsTestCase):
             },
         }
         registry = build_backend_registry_from_config(config, rclone=remote_state)
-        listing_cache = ListingCacheManager(ttl_seconds=60.0)
+        listing_cache = ListingCacheManager(ttl_seconds=1800.0)
         folder_cache = FolderCacheManager(
             remote_state,  # type: ignore[arg-type]
             workers=1,
-            ttl_seconds=60.0,
+            ttl_seconds=float(14 * 24 * 60 * 60),
             listing_cache=listing_cache,
             local_root=local_root,
             remote="dropbox:",

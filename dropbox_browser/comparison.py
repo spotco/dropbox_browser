@@ -167,6 +167,10 @@ def _cached_subtrees_compat_equal(
     digest_b = rec_b.get("subtree_digest")
     if digest_a and digest_b and digest_a == digest_b:
         return True
+    # O(1) short-circuit: two complete subtrees cannot be name/type/size equal if
+    # their recursive byte totals or file counts differ.
+    if rec_a.get("size") != rec_b.get("size") or rec_a.get("file_count") != rec_b.get("file_count"):
+        return False
 
     entries_a, coll_a = _index_backend_entries(tuple(rec_a.get("normalized_entries") or ()))
     entries_b, coll_b = _index_backend_entries(tuple(rec_b.get("normalized_entries") or ()))
@@ -259,7 +263,6 @@ def assign_recursive_equality_groups(
         if rep is None:
             continue
         digest = rep.get("_subtree_digest") if "_subtree_digest" in rep else rep.get("subtree_digest")
-        has_compat = bool(rep.get("_has_compat") if "_has_compat" in rep else rep.get("has_compat_names", False))
         has_ambig = bool(rep.get("has_internal_ambiguity", False))
         if (
             rep.get("state") != PRESENCE_PRESENT
@@ -276,11 +279,6 @@ def assign_recursive_equality_groups(
                 if "_subtree_digest" in rep_exemplar
                 else rep_exemplar.get("subtree_digest")
             )
-            ex_compat = bool(
-                rep_exemplar.get("_has_compat")
-                if "_has_compat" in rep_exemplar
-                else rep_exemplar.get("has_compat_names", False)
-            )
             group_digests = {
                 (
                     replicas[m].get("_subtree_digest")
@@ -295,8 +293,13 @@ def assign_recursive_equality_groups(
                 matched_group = grp_label
                 break
             non_local_in_group = [m for m in equality_groups.get(grp_label, ()) if m != local_backend_id]
+            totals_match = (
+                rep.get("recursive_size") == rep_exemplar.get("recursive_size")
+                and rep.get("file_count") == rep_exemplar.get("file_count")
+            )
             can_compat_join = (
-                (rep_bid == local_backend_id or bid == local_backend_id)
+                totals_match
+                and (rep_bid == local_backend_id or bid == local_backend_id)
                 and (bid == local_backend_id or not non_local_in_group)
             )
             if (
@@ -683,8 +686,13 @@ def compare_folder_replicas(
                         matched_group = grp_label
                         break
                     non_local_in_group = [m for m in equality_groups.get(grp_label, ()) if m != local_backend_id]
+                    totals_match = (
+                        rep.get("recursive_size") == rep_exemplar.get("recursive_size")
+                        and rep.get("file_count") == rep_exemplar.get("file_count")
+                    )
                     can_compat_join = (
-                        (rep_bid == local_backend_id or bid == local_backend_id)
+                        totals_match
+                        and (rep_bid == local_backend_id or bid == local_backend_id)
                         and (bid == local_backend_id or not non_local_in_group)
                     )
                     if (

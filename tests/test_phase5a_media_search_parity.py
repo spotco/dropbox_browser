@@ -130,7 +130,7 @@ class Phase5AMediaSearchParityTests(AppTestCase):
                 rclone=rclone,
                 remote="dropbox:" if default_backend != "local" else "",
                 local_root=local_root,
-                ttl_seconds=60.0,
+                ttl_seconds=float(14 * 24 * 60 * 60),
                 workers=1,
                 backend_registry=registry,
             )
@@ -139,7 +139,7 @@ class Phase5AMediaSearchParityTests(AppTestCase):
             rclone=rclone,
             remote="dropbox:" if default_backend != "local" else "",
             local_root=local_root,
-            listing_cache=ListingCacheManager(ttl_seconds=60.0),
+            listing_cache=ListingCacheManager(ttl_seconds=1800.0),
             folder_cache=folder_cache,
             backend_registry=registry,
             thumbnail_config=thumbnail_config,

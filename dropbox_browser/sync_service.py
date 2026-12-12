@@ -983,7 +983,15 @@ class SyncService:
         def run_plan() -> None:
             fc = getattr(self.app, "folder_cache", None)
             pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
-            pause_bg = pause_bg_fn(reason="sync_plan") if callable(pause_bg_fn) else nullcontext()
+            default_bid = getattr(getattr(self.app, "backend_registry", None), "default_backend_id", None)
+            plan_bids = [bid for bid in (default_bid, "local") if bid]
+            if callable(pause_bg_fn):
+                try:
+                    pause_bg = pause_bg_fn(reason="sync_plan", backend_ids=plan_bids or None)
+                except TypeError:
+                    pause_bg = pause_bg_fn(reason="sync_plan")
+            else:
+                pause_bg = nullcontext()
             try:
                 with pause_bg:
                     snapshot = self.build_batch_plan_snapshot(rel_path, action, recursive, status_id=op_id)
@@ -1592,7 +1600,14 @@ class SyncService:
         def run_plan() -> None:
             fc = getattr(self.app, "folder_cache", None)
             pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
-            pause_bg = pause_bg_fn(reason="sync_plan") if callable(pause_bg_fn) else nullcontext()
+            plan_bids = [source_backend_id, *dest_list]
+            if callable(pause_bg_fn):
+                try:
+                    pause_bg = pause_bg_fn(reason="sync_plan", backend_ids=plan_bids)
+                except TypeError:
+                    pause_bg = pause_bg_fn(reason="sync_plan")
+            else:
+                pause_bg = nullcontext()
             try:
                 with pause_bg:
                     snapshot = self.generalized.build_batch_plan_snapshot(
@@ -1614,91 +1629,202 @@ class SyncService:
         thread.start()
         return op_id
 
-    def invalidate_sync_targets(self, touched: set[tuple[str, str]] | list[tuple[str, str]]) -> None:
-        """Invalidate listing, ancestor, and diff caches for every touched ``(backend_id, parent_rel)``."""
+    def invalidate_sync_targets(
+        self,
+        touched: set[tuple[str, str]] | list[tuple[str, str]],
+        *,
+        synced_items: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Smartly patch or invalidate listing, ancestor folder-aggregate, and diff caches
+        for every touched ``(backend_id, parent_rel)``.
+
+        - Never invalidates ancestor ``listing_cache`` entries (a write inside ``a/b/c``
+          changes recursive aggregates on ``a/b``, ``a``, ``""`` in ``folder_cache``,
+          not their direct listings).
+        - For remote leaves with a warm ``listing_cache`` entry and verified post-write
+          item metadata (``synced_items``), patches ``listing_cache`` in place and primes
+          ``folder_cache`` direct items immediately with zero extra ``rclone lsjson`` calls.
+        - Falls back to generation-fenced leaf invalidation/re-warm when no warm listing
+          exists or the target outcome was uncertain.
+        """
         registry = getattr(self.app, "backend_registry", None)
         if registry is None:
             self.invalidate_sync_parents({parent for _, parent in touched})
             return
+        from .backends import RcloneBackendAdapter, rclone_lsjson_flags_for_adapter
+
+        listing_cache = getattr(self.app, "listing_cache", None)
+        folder_cache = getattr(self.app, "folder_cache", None)
         local_adapter = registry.local_backend
         local_touched_parents: set[str] = set()
-        seen_backend_ancestors: set[tuple[str, str]] = set()
+        seen_leaves: set[tuple[str, str]] = set()
+        unpatched_remote_leaves: list[tuple[RcloneBackendAdapter, str]] = []
+        seen_folder_ancestors: set[tuple[str, str]] = set()
+
         for backend_id, parent in touched:
             normalized = parent or ""
             if not registry.has(backend_id):
                 continue
             adapter = registry.get(backend_id)
+            leaf_key = (adapter.backend_id, normalized)
+            if leaf_key in seen_leaves:
+                continue
+            seen_leaves.add(leaf_key)
+
+            # 1. Invalidate recursive folder-cache metadata for the leaf and its ancestors.
             segments = logical_segments(normalized) if normalized else []
             for index in range(len(segments), -1, -1):
                 ancestor = canonical_path(segments[:index])
                 pair = (adapter.backend_id, ancestor)
-                if pair in seen_backend_ancestors:
+                if pair in seen_folder_ancestors:
                     continue
-                seen_backend_ancestors.add(pair)
+                seen_folder_ancestors.add(pair)
                 self.app.invalidate_backend_cache(
                     adapter.backend_id,
                     ancestor,
                     recursive=False,
                     include_ancestors=False,
+                    invalidate_listing=False,
                     invalidate_artifact_identity=False,
                 )
+
+            # 2. For remote leaves, patch warm listing_cache in place when possible;
+            #    otherwise invalidate only this leaf's listing_cache.
+            if isinstance(adapter, RcloneBackendAdapter) and adapter.capabilities.readable:
+                patched_items: list[dict[str, Any]] | None = None
+                leaf_updates = (synced_items or {}).get(leaf_key)
+                allow_legacy_ns = False
+                default_ns_fn = getattr(self.app, "_default_rclone_namespace", None)
+                if callable(default_ns_fn):
+                    try:
+                        _, allow_legacy_flag = default_ns_fn()
+                        allow_legacy_ns = bool(
+                            allow_legacy_flag and adapter.backend_id == registry.default_backend_id
+                        )
+                    except Exception:
+                        allow_legacy_ns = False
+                if (
+                    leaf_updates
+                    and listing_cache is not None
+                    and hasattr(listing_cache, "patch_items")
+                ):
+                    target = adapter.target(normalized)
+                    patched_items = listing_cache.patch_items(
+                        target,
+                        leaf_updates,
+                        namespace=adapter.cache_namespace,
+                        case_sensitive=bool(adapter.capabilities.case_sensitive),
+                    )
+                    if allow_legacy_ns:
+                        listing_cache.patch_items(
+                            target,
+                            leaf_updates,
+                            namespace="legacy",
+                            case_sensitive=bool(adapter.capabilities.case_sensitive),
+                        )
+                if patched_items is not None:
+                    if folder_cache is not None and hasattr(folder_cache, "prime_direct_listing_for_backend"):
+                        folder_cache.prime_direct_listing_for_backend(
+                            adapter.backend_id,
+                            normalized,
+                            patched_items,
+                        )
+                else:
+                    if listing_cache is not None:
+                        target = adapter.target(normalized)
+                        try:
+                            listing_cache.invalidate(target, namespace=adapter.cache_namespace)
+                        except TypeError:
+                            listing_cache.invalidate(target)
+                        if allow_legacy_ns:
+                            try:
+                                listing_cache.invalidate(target, namespace="legacy")
+                            except TypeError:
+                                pass
+                    unpatched_remote_leaves.append((adapter, normalized))
+
             if local_adapter is not None and adapter.backend_id == local_adapter.backend_id:
                 local_touched_parents.add(normalized)
-        # When local is mutated (e.g. gdrive -> local), paired folder-cache diff
-        # status records on other backends (and their ancestors) also become stale.
-        if local_touched_parents and getattr(self.app, "folder_cache", None) is not None:
-            local_ancestors: set[str] = set()
-            for parent in local_touched_parents:
-                segs = logical_segments(parent) if parent else []
-                for index in range(len(segs), -1, -1):
-                    local_ancestors.add(canonical_path(segs[:index]))
-            for other in registry.backends:
-                if other.is_local:
-                    continue
-                for ancestor in local_ancestors:
-                    self.app.invalidate_folder_metadata(ancestor, backend_id=other.backend_id)
 
-        # Immediately re-warm listing_cache for a small set of touched remote leaf
-        # directories so the post-sync UI refresh updates status chips immediately
-        # without waiting behind queued background folder-cache crawls.
-        listing_cache = getattr(self.app, "listing_cache", None)
-        if listing_cache is not None:
-            from .backends import RcloneBackendAdapter, rclone_lsjson_flags_for_adapter
-            remote_leaves: list[tuple[RcloneBackendAdapter, str]] = []
-            seen_leaves: set[tuple[str, str]] = set()
-            for backend_id, parent in touched:
-                normalized = parent or ""
-                if not registry.has(backend_id):
+        # When local is mutated (e.g. dropbox -> local or gdrive -> local), only invalidate
+        # paired legacy local-diff folder-cache records on the backend that stores them
+        # (not unrelated multi-backend clouds whose FolderCache records are independent of local).
+        if local_touched_parents and folder_cache is not None:
+            legacy_diff_bid = getattr(folder_cache, "_legacy_remote_backend_id", None)
+            if legacy_diff_bid and registry.has(legacy_diff_bid):
+                local_ancestors: set[str] = set()
+                for parent in local_touched_parents:
+                    segs = logical_segments(parent) if parent else []
+                    for index in range(len(segs), -1, -1):
+                        local_ancestors.add(canonical_path(segs[:index]))
+                for ancestor in local_ancestors:
+                    self.app.invalidate_folder_metadata(ancestor, backend_id=legacy_diff_bid)
+
+        # For a small set of unpatched remote leaves (cold cache before sync or partial
+        # failure), do a generation-fenced re-warm so post-sync UI updates stay snappy
+        # without ever resurrecting stale data past a concurrent invalidation.
+        if listing_cache is not None and 0 < len(unpatched_remote_leaves) <= 3:
+            for adapter, parent_rel in unpatched_remote_leaves:
+                rclone_client = adapter.rclone if adapter.rclone is not None else self.app.rclone
+                if rclone_client is None:
                     continue
-                adapter = registry.get(backend_id)
-                if not isinstance(adapter, RcloneBackendAdapter) or not adapter.capabilities.readable:
-                    continue
-                key = (adapter.backend_id, normalized)
-                if key in seen_leaves:
-                    continue
-                seen_leaves.add(key)
-                remote_leaves.append((adapter, normalized))
-            if 0 < len(remote_leaves) <= 3:
-                for adapter, parent_rel in remote_leaves:
-                    rclone_client = adapter.rclone if adapter.rclone is not None else self.app.rclone
-                    if rclone_client is None:
-                        continue
-                    target = adapter.target(parent_rel)
-                    extra_args = rclone_lsjson_flags_for_adapter(adapter)
+                target = adapter.target(parent_rel)
+                extra_args = rclone_lsjson_flags_for_adapter(adapter)
+                listing_gen = (
+                    listing_cache.generation(target, namespace=adapter.cache_namespace)
+                    if hasattr(listing_cache, "generation")
+                    else None
+                )
+                folder_gen = (
+                    folder_cache.generation_for_backend(adapter.backend_id, parent_rel)
+                    if folder_cache is not None and hasattr(folder_cache, "generation_for_backend")
+                    else None
+                )
+                track_io = getattr(folder_cache, "track_io", None) if folder_cache is not None else None
+                if callable(track_io):
                     try:
+                        io_ctx = track_io(backend_id=adapter.backend_id)
+                    except TypeError:
+                        io_ctx = track_io()
+                else:
+                    io_ctx = nullcontext()
+                try:
+                    with io_ctx:
                         items = rclone_client.lsjson(
                             target,
-                            flight_key=adapter.cache_namespace,
+                            flight_key=(adapter.cache_namespace, listing_gen),
                             bypass_singleflight=True,
                             extra_args=extra_args,
                         )
-                        if isinstance(items, list):
-                            try:
+                    if isinstance(items, list):
+                        stored = True
+                        try:
+                            if listing_gen is not None:
+                                stored = bool(
+                                    listing_cache.set(
+                                        target,
+                                        items,
+                                        expected_generation=listing_gen,
+                                        namespace=adapter.cache_namespace,
+                                    )
+                                )
+                            else:
                                 listing_cache.set(target, items, namespace=adapter.cache_namespace)
-                            except TypeError:
-                                listing_cache.set(target, items)
-                    except Exception:
-                        pass
+                        except TypeError:
+                            listing_cache.set(target, items)
+                        if (
+                            stored
+                            and folder_cache is not None
+                            and hasattr(folder_cache, "prime_direct_listing_for_backend")
+                        ):
+                            folder_cache.prime_direct_listing_for_backend(
+                                adapter.backend_id,
+                                parent_rel,
+                                items,
+                                expected_generation=folder_gen,
+                            )
+                except Exception:
+                    pass
 
     def invalidate_sync_parents(self, parents: list[str] | set[str]) -> None:
         default_adapter = (
@@ -1715,21 +1841,16 @@ class SyncService:
         for parent in parents:
             normalized = parent or ""
             if default_adapter is not None:
-                segments = logical_segments(normalized) if normalized else []
-                for index in range(len(segments), -1, -1):
-                    ancestor = canonical_path(segments[:index])
-                    self.app.invalidate_backend_cache(
-                        default_adapter.backend_id,
-                        ancestor,
-                        recursive=False,
-                        include_ancestors=False,
-                    )
+                self.app.invalidate_backend_cache(
+                    default_adapter.backend_id,
+                    normalized,
+                    recursive=False,
+                    include_ancestors=True,
+                    invalidate_ancestor_listings=False,
+                )
             else:
                 if self.app.listing_cache:
-                    segments = logical_segments(normalized) if normalized else []
-                    for index in range(len(segments), -1, -1):
-                        ancestor = canonical_path(segments[:index])
-                        self.app.listing_cache.invalidate(remote_target(self.app.remote, ancestor))
+                    self.app.listing_cache.invalidate(remote_target(self.app.remote, normalized))
                 self.app.invalidate_folder_metadata(normalized)
             if local_adapter is not None:
                 self.app.invalidate_folder_metadata(normalized, backend_id=local_adapter.backend_id)

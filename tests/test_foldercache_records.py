@@ -94,7 +94,7 @@ class FolderCacheRecordTests(unittest.TestCase):
         self.assertEqual(record["diff_status"], "loading")
         self.assertFalse(record["diff_complete"])
 
-    def test_validate_cache_record_accepts_partial_records_past_ttl(self) -> None:
+    def test_validate_cache_record_rejects_partial_records_past_ttl(self) -> None:
         record = {
             "local_root": "C:\\Sync",
             "schema_version": DIFF_CACHE_SCHEMA_VERSION,
@@ -102,9 +102,8 @@ class FolderCacheRecordTests(unittest.TestCase):
             "cached_at": 1.0,
         }
 
-        self.assertIs(
-            validate_cache_record(record, expected_local_root="C:\\Sync", ttl_seconds=10, now=1000.0),
-            record,
+        self.assertIsNone(
+            validate_cache_record(record, expected_local_root="C:\\Sync", ttl_seconds=10, now=1000.0)
         )
 
     def test_validate_cache_record_rejects_mismatched_local_root(self) -> None:

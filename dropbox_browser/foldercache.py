@@ -3,9 +3,10 @@
 Generalized multi-backend hierarchy manager:
 - One authoritative ``DirectoryRecord`` per collision-safe ``RecordKey``
   ``(backend_id, backend_fingerprint, rel_path)`` in ``self._records``.
-- One globally bounded worker pool (``workers`` threads total across all
-  configured backends — local, Dropbox, GDrive, and any additional registered
-  backend instance; zero provider-specific manager clones).
+- Isolated per-backend worker pools (``workers`` threads per registered backend —
+  local, Dropbox, GDrive, and any additional configured backend instance) so a
+  hung or throttled remote can never starve workers or foreground I/O on another
+  backend.
 - ``DemandTracker`` (``self._demand``) tracks active consumers separately from
   cache-record validity. Work is abandoned only when its last consumer leaves;
   bounded lease expiry cleans up disconnected clients and cancels orphaned
@@ -28,7 +29,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 
 if TYPE_CHECKING:
     from .rclone import RcloneClient
@@ -51,6 +52,12 @@ from .foldercache_compute import (
     PRESENCE_UNSUPPORTED,
     enumerate_local_directory,
     parse_direct_listing,
+)
+from .foldercache_pool import (
+    BackendWorkerPool,
+    PRIORITY_TIER_ACTIVE_DIRECT,
+    PRIORITY_TIER_ACTIVE_RECURSIVE,
+    PRIORITY_TIER_COMPARISON,
 )
 from .foldercache_records import DIFF_CACHE_SCHEMA_VERSION, build_cache_record, validate_cache_record
 from .foldercache_state import (
@@ -84,7 +91,6 @@ from .paths import (
     canonical_from_remote_path,
     remote_target,
 )
-from .priorityqueue import PriorityQueue
 from .rclone import RcloneCancelled, RcloneCancelToken, is_directory_not_found_message
 from .windows_names import resolve_local_source
 from . import workertrace
@@ -93,11 +99,6 @@ CACHE_DIR = PROJECT_ROOT / "Cache" / "FolderInfo"
 
 # Folders are intentionally processed breadth-first within each priority tier & page load.
 BREADTH_FIRST_DEPTH_CAP = 3
-
-# Priority tiers: active navigation/direct > active backend recursive > comparison/other backends.
-PRIORITY_TIER_ACTIVE_DIRECT = 0
-PRIORITY_TIER_ACTIVE_RECURSIVE = 1
-PRIORITY_TIER_COMPARISON = 2
 
 # Background lsjson retry schedule (seconds slept before each extra attempt)
 # for failures other than "directory not found".
@@ -300,7 +301,6 @@ class FolderCacheManager:
         if self.local_root is None and self.backend_registry.local_backend is not None:
             self.local_root = self.backend_registry.local_backend.root_path
 
-        self._queue: PriorityQueue = PriorityQueue()
         self._lock = threading.RLock()
 
         # Single authoritative record table keyed by collision-safe RecordKey (LRU-ordered).
@@ -314,28 +314,17 @@ class FolderCacheManager:
         self._active_job_count: int = 0
         self._peak_active_job_count: int = 0
         self._in_progress_count: int = 0
-        # Global priority-aware I/O concurrency budget shared across background
-        # workers AND foreground listings. Foreground active listings (tier 0)
-        # acquire ahead of queued background tiers and can preempt running
-        # background jobs (tier-2 comparison first, then tier-1 recursive) so
-        # active navigation never starves behind slow or rate-limited crawls.
+        # Isolated per-backend worker pools: each registered backend owns its own
+        # priority queue, worker threads, I/O concurrency budget, and foreground
+        # preemption/pause gate so a hung backend never starves another backend.
         worker_count = max(1, workers)
-        self._io_limit: int = worker_count
-        self._io_counter_lock = threading.Lock()
-        self._io_cond = threading.Condition(self._io_counter_lock)
-        self._io_waiters: dict[int, int] = {
-            PRIORITY_TIER_ACTIVE_DIRECT: 0,
-            PRIORITY_TIER_ACTIVE_RECURSIVE: 0,
-            PRIORITY_TIER_COMPARISON: 0,
-        }
-        self._in_flight_io_count: int = 0
-        self._peak_in_flight_io_count: int = 0
-        self._running_background_jobs: dict[int, ActiveFolderJob] = {}
-        # Foreground thumbnail priority gate: active cache-miss thumbnail
-        # generations immediately preempt running background jobs and pause
-        # new background I/O (with a short grace window for bursts).
-        self._active_thumbnail_count: int = 0
-        self._thumbnail_pause_until: float = 0.0
+        self.worker_limit = worker_count
+        self._pools: dict[str, BackendWorkerPool] = {}
+        self._default_pool_id: str = (
+            self._legacy_remote_backend_id
+            if self._legacy_remote_backend_id
+            else default_adapter.backend_id
+        )
         # Consumer demand ownership (strictly separate from record validity).
         self._demand = DemandTracker(max_consumers=256, idle_ttl_seconds=_BROWSE_CLIENT_IDLE_TTL_SECONDS)
         # Per-client browse state: client_key -> (page_key, nav_seq, page_epoch, last_seen_monotonic)
@@ -356,33 +345,100 @@ class FolderCacheManager:
         # In-process revision for recursive media/search/comparison snapshots.
         self._revision = 0
         self._shutdown = False
-        self._workers: list[threading.Thread] = []
         self._cleanup_threads: set[threading.Thread] = set()
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        self.worker_limit = worker_count
         workertrace.append(
             "manager_started",
             workers=worker_count,
+            workers_per_backend=worker_count,
             local_root=str(self.local_root) if self.local_root is not None else None,
             remote=self.remote,
             backends=list(self.backend_registry.backend_ids),
         )
-        for index in range(worker_count):
-            t = threading.Thread(target=self._worker, daemon=True, name=f"folder-cache-worker-{index + 1}")
-            t.start()
-            self._workers.append(t)
-            workertrace.append("worker_started", worker=t.name)
+        eager_pool_ids = [
+            adapter.backend_id
+            for adapter in self.backend_registry.backends
+            if adapter.capabilities.readable
+        ]
+        if not eager_pool_ids:
+            eager_pool_ids = [self._default_pool_id]
+        if self._default_pool_id not in eager_pool_ids:
+            self._default_pool_id = eager_pool_ids[0]
+        for pool_id in eager_pool_ids:
+            self._get_or_create_pool(pool_id)
+
+    def _get_or_create_pool(self, pool_id: str | None) -> BackendWorkerPool:
+        resolved_id = pool_id or self._default_pool_id
+        with self._lock:
+            pool = self._pools.get(resolved_id)
+            if pool is not None:
+                return pool
+            pool = BackendWorkerPool(resolved_id, self.worker_limit)
+            self._pools[resolved_id] = pool
+            if not self._shutdown:
+                pool.start(
+                    self._worker,
+                    on_worker_started=lambda t: workertrace.append(
+                        "worker_started",
+                        worker=t.name,
+                        backend_id=resolved_id,
+                    ),
+                )
+            return pool
+
+    def _target_pools(
+        self,
+        *,
+        backend_id: str | None = None,
+        backend_ids: Iterable[str] | None = None,
+    ) -> list[BackendWorkerPool]:
+        ids: list[str] = []
+        if backend_ids is not None:
+            for bid in backend_ids:
+                if bid and bid not in ids:
+                    ids.append(bid)
+        elif backend_id is not None:
+            ids.append(backend_id)
+        if ids:
+            return [self._get_or_create_pool(bid) for bid in ids]
+        with self._lock:
+            return list(self._pools.values())
+
+    @property
+    def _workers(self) -> list[threading.Thread]:
+        with self._lock:
+            return [worker for pool in self._pools.values() for worker in pool.workers]
+
+    @property
+    def _io_limit(self) -> int:
+        return self.worker_limit
+
+    @_io_limit.setter
+    def _io_limit(self, value: int) -> None:
+        limit = max(1, int(value))
+        self.worker_limit = limit
+        with self._lock:
+            pools = list(self._pools.values())
+        for pool in pools:
+            pool.set_io_limit(limit)
+
+    @property
+    def pool_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._pools.keys())
 
     def shutdown(self, timeout: float = 5.0) -> None:
         timer: threading.Timer | None = None
         cancel_tokens: list[RcloneCancelToken] = []
+        pools: list[BackendWorkerPool] = []
         with self._lock:
             if self._shutdown:
                 return
             self._shutdown = True
             timer = self._deferred_flush_timer
             self._deferred_flush_timer = None
+            pools = list(self._pools.values())
             for record in self._records.values():
                 if record.active_job is not None:
                     cancel_tokens.append(record.active_job.cancel_token)
@@ -390,13 +446,12 @@ class FolderCacheManager:
             token.cancel()
         if timer is not None:
             timer.cancel()
-        with self._io_cond:
-            self._io_cond.notify_all()
-        for _ in self._workers:
-            self._queue.put(FolderShutdownJob())
-        per_thread_timeout = timeout / max(1, len(self._workers))
-        for worker in self._workers:
-            worker.join(timeout=per_thread_timeout)
+        for pool in pools:
+            pool.enqueue_shutdown(FolderShutdownJob)
+        total_workers = sum(len(pool.workers) for pool in pools)
+        per_thread_timeout = timeout / max(1, total_workers)
+        for pool in pools:
+            pool.join(per_thread_timeout)
         with self._lock:
             cleanup_threads = list(self._cleanup_threads)
         for cleanup_thread in cleanup_threads:
@@ -472,31 +527,60 @@ class FolderCacheManager:
         with self._lock:
             return self._peak_active_job_count
 
+    def peak_active_jobs_for_backend(self, backend_id: str) -> int:
+        with self._lock:
+            pool = self._pools.get(backend_id)
+            return pool.peak_active_job_count if pool is not None else 0
+
     @property
     def in_flight_io_count(self) -> int:
-        with self._io_counter_lock:
-            return self._in_flight_io_count
+        with self._lock:
+            pools = list(self._pools.values())
+        return sum(pool.in_flight_io_count for pool in pools)
+
+    def in_flight_io_count_for_backend(self, backend_id: str) -> int:
+        with self._lock:
+            pool = self._pools.get(backend_id)
+        return pool.in_flight_io_count if pool is not None else 0
 
     @property
     def peak_in_flight_io_count(self) -> int:
-        with self._io_counter_lock:
-            return self._peak_in_flight_io_count
+        with self._lock:
+            pools = list(self._pools.values())
+        return max((pool.peak_in_flight_io_count for pool in pools), default=0)
 
-    def _preempt_one_background_job(self) -> bool:
-        """Preempt one running background job (tier-2 comparison first, then oldest tier-1 recursive)
-        so foreground HTTP navigation (tier 0) never starves."""
+    def peak_in_flight_io_count_for_backend(self, backend_id: str) -> int:
+        with self._lock:
+            pool = self._pools.get(backend_id)
+        return pool.peak_in_flight_io_count if pool is not None else 0
+
+    def _preempt_one_background_job(self, *, pool_id: str | None = None) -> bool:
+        """Preempt one running background job in ``pool_id`` (tier-2 comparison first,
+        then oldest tier-1 recursive) so foreground HTTP navigation never starves."""
         victim_token: RcloneCancelToken | None = None
         with self._lock:
+            if pool_id is not None:
+                pool = self._pools.get(pool_id)
+                pools = [pool] if pool is not None else []
+            else:
+                pools = list(self._pools.values())
             candidates = [
                 job
-                for job in self._running_background_jobs.values()
+                for p in pools
+                for job in p.running_background_jobs.values()
                 if not job.preempted and not job.cancel_token.cancelled
             ]
             if not candidates:
                 return False
-            # Prefer preempting lower-priority tiers (higher priority_tier number),
-            # then older page_epoch jobs first.
-            candidates.sort(key=lambda j: (-j.priority_tier, j.page_epoch))
+            # Prefer preempting orphaned jobs (no remaining demand holders) first,
+            # then lower-priority tiers (higher priority_tier number), then older page_epoch jobs.
+            candidates.sort(
+                key=lambda j: (
+                    0 if not self._demand.has_holders(j.record_key) else 1,
+                    -j.priority_tier,
+                    j.page_epoch,
+                )
+            )
             victim = candidates[0]
             victim.preempted = True
             victim_token = victim.cancel_token
@@ -509,99 +593,91 @@ class FolderCacheManager:
         victim_token.cancel()
         return True
 
-    def _preempt_all_background_jobs(self, *, reason: str = "thumbnail") -> int:
-        """Preempt all running background jobs so foreground thumbnail generation gets full priority."""
+    def _preempt_all_background_jobs(
+        self,
+        *,
+        reason: str = "thumbnail",
+        pool_ids: Iterable[str] | None = None,
+    ) -> int:
+        """Preempt running background jobs in the target pool(s) (or all pools when None)."""
         victim_tokens: list[RcloneCancelToken] = []
+        target_set = set(pool_ids) if pool_ids is not None else None
         with self._lock:
-            for job in list(self._running_background_jobs.values()):
-                if not job.preempted and not job.cancel_token.cancelled:
-                    job.preempted = True
-                    victim_tokens.append(job.cancel_token)
-                    self._trace_locked(
-                        "job_preempt_requested",
-                        job.remote_path,
-                        backend_id=job.record_key[0],
-                        priority_tier=job.priority_tier,
-                        reason=reason,
-                    )
+            pools = [
+                pool
+                for pid, pool in self._pools.items()
+                if target_set is None or pid in target_set
+            ]
+            for pool in pools:
+                for job in list(pool.running_background_jobs.values()):
+                    if not job.preempted and not job.cancel_token.cancelled:
+                        job.preempted = True
+                        victim_tokens.append(job.cancel_token)
+                        self._trace_locked(
+                            "job_preempt_requested",
+                            job.remote_path,
+                            backend_id=job.record_key[0],
+                            priority_tier=job.priority_tier,
+                            reason=reason,
+                        )
         for token in victim_tokens:
             token.cancel()
         return len(victim_tokens)
 
     @contextmanager
-    def pause_background_for_foreground_io(self, *, reason: str = "foreground_io", grace_seconds: float = 0.35):
-        """Immediately preempt running background jobs and pause new background I/O during foreground media/file I/O."""
-        with self._io_cond:
-            self._active_thumbnail_count += 1
-            self._thumbnail_pause_until = 0.0
-        self._preempt_all_background_jobs(reason=reason)
+    def pause_background_for_foreground_io(
+        self,
+        *,
+        reason: str = "foreground_io",
+        grace_seconds: float = 0.35,
+        backend_id: str | None = None,
+        backend_ids: Iterable[str] | None = None,
+    ):
+        """Immediately preempt running background jobs and pause new background I/O
+        on the target backend pool(s) (or all pools when unspecified)."""
+        pools = self._target_pools(backend_id=backend_id, backend_ids=backend_ids)
+        pool_ids = [pool.pool_id for pool in pools]
+        for pool in pools:
+            pool.begin_foreground_pause()
+        self._preempt_all_background_jobs(reason=reason, pool_ids=pool_ids)
         try:
             yield
         finally:
-            with self._io_cond:
-                self._active_thumbnail_count = max(0, self._active_thumbnail_count - 1)
-                if self._active_thumbnail_count == 0 and grace_seconds > 0:
-                    self._thumbnail_pause_until = max(
-                        self._thumbnail_pause_until,
-                        time.monotonic() + float(grace_seconds),
-                    )
-                self._io_cond.notify_all()
+            for pool in pools:
+                pool.end_foreground_pause(grace_seconds)
 
     @contextmanager
-    def pause_background_for_thumbnails(self, *, grace_seconds: float = 0.35):
+    def pause_background_for_thumbnails(
+        self,
+        *,
+        grace_seconds: float = 0.75,
+        backend_id: str | None = None,
+    ):
         """Immediately preempt running background jobs and pause new background I/O while thumbnails generate."""
-        with self.pause_background_for_foreground_io(reason="thumbnail", grace_seconds=grace_seconds):
+        with self.pause_background_for_foreground_io(
+            reason="thumbnail",
+            grace_seconds=grace_seconds,
+            backend_id=backend_id,
+        ):
             yield
 
     @contextmanager
-    def track_io(self, *, priority: int = PRIORITY_TIER_ACTIVE_DIRECT, allow_preempt: bool = True):
-        """Acquire one global priority-aware I/O slot shared by foreground and background listings."""
-        tier = max(
-            PRIORITY_TIER_ACTIVE_DIRECT,
-            min(PRIORITY_TIER_COMPARISON, int(priority)),
-        )
-        with self._io_cond:
-            self._io_waiters[tier] = self._io_waiters.get(tier, 0) + 1
-            try:
-                while True:
-                    if self._shutdown and tier > PRIORITY_TIER_ACTIVE_DIRECT:
-                        raise RcloneCancelled()
-                    paused_for_thumbnails = (
-                        (tier > PRIORITY_TIER_ACTIVE_DIRECT or not allow_preempt)
-                        and (
-                            self._active_thumbnail_count > 0
-                            or (self._thumbnail_pause_until > 0.0 and time.monotonic() < self._thumbnail_pause_until)
-                        )
-                    )
-                    higher_waiting = any(
-                        self._io_waiters.get(p, 0) > 0 for p in range(tier)
-                    )
-                    if not paused_for_thumbnails and self._in_flight_io_count < self._io_limit and not higher_waiting:
-                        self._in_flight_io_count += 1
-                        if self._in_flight_io_count > self._peak_in_flight_io_count:
-                            self._peak_in_flight_io_count = self._in_flight_io_count
-                        break
-                    if allow_preempt and tier == PRIORITY_TIER_ACTIVE_DIRECT and self._in_flight_io_count >= self._io_limit:
-                        # Release _io_cond before acquiring self._lock to keep lock order consistent.
-                        self._io_cond.release()
-                        try:
-                            preempted = self._preempt_one_background_job()
-                        finally:
-                            self._io_cond.acquire()
-                        if self._in_flight_io_count < self._io_limit:
-                            continue
-                        self._io_cond.wait(timeout=0.05 if preempted else 0.1)
-                    else:
-                        self._io_cond.wait(timeout=0.05 if paused_for_thumbnails else 0.1)
-            finally:
-                self._io_waiters[tier] = max(0, self._io_waiters.get(tier, 0) - 1)
-                self._io_cond.notify_all()
-        try:
+    def track_io(
+        self,
+        *,
+        priority: int = PRIORITY_TIER_ACTIVE_DIRECT,
+        allow_preempt: bool = True,
+        backend_id: str | None = None,
+    ):
+        """Acquire one per-backend priority-aware I/O slot shared by foreground and background listings."""
+        pool = self._get_or_create_pool(backend_id)
+        with pool.track_io(
+            priority=priority,
+            allow_preempt=allow_preempt,
+            is_shutdown=lambda: self._shutdown,
+            preempt_one=lambda: self._preempt_one_background_job(pool_id=pool.pool_id),
+        ):
             yield
-        finally:
-            with self._io_cond:
-                self._in_flight_io_count = max(0, self._in_flight_io_count - 1)
-                self._io_cond.notify_all()
 
     def _merged_cloud_sibling_names(self, parent_rel: str) -> list[str] | None:
         """Return cached non-local sibling names for exact-first local reservation (zero network I/O)."""
@@ -667,9 +743,17 @@ class FolderCacheManager:
     def _set_active_job_locked(self, record: DirectoryRecord, active_job: ActiveFolderJob | None) -> None:
         old_job = record.active_job
         if old_job is not None:
-            self._running_background_jobs.pop(id(old_job), None)
+            old_pool = self._pools.get(old_job.record_key[0])
+            if old_pool is not None:
+                old_pool.running_background_jobs.pop(id(old_job), None)
+                old_pool.active_job_count = max(0, old_pool.active_job_count - 1)
         if active_job is not None:
-            self._running_background_jobs[id(active_job)] = active_job
+            new_pool = self._pools.get(active_job.record_key[0])
+            if new_pool is not None:
+                new_pool.running_background_jobs[id(active_job)] = active_job
+                new_pool.active_job_count += 1
+                if new_pool.active_job_count > new_pool.peak_active_job_count:
+                    new_pool.peak_active_job_count = new_pool.active_job_count
         had_active = old_job is not None
         has_active = active_job is not None
         if had_active != has_active:
@@ -1031,9 +1115,12 @@ class FolderCacheManager:
 
     def _invalidate_key(self, key: RecordKey, remote_path: str) -> None:
         invalidated_at = time.time()
+        cancel_token: RcloneCancelToken | None = None
         with self._lock:
             self._advance_revision_locked()
             record = self._get_or_create_record_locked(key, remote_path)
+            if record.active_job is not None and not record.active_job.cancel_token.cancelled:
+                cancel_token = record.active_job.cancel_token
             old_parent = record.parent
             old_parent_gen = record.parent_generation
             was_in_progress = record.state in {STATE_QUEUED, STATE_RUNNING}
@@ -1063,10 +1150,12 @@ class FolderCacheManager:
                     parent_rec.abandoned = True
                     if parent_rec.has_data:
                         self._mark_cache_dirty_locked(old_parent, complete=False)
-            try:
-                self._cache_path_for_key(key).unlink(missing_ok=True)
-            except Exception:
-                pass
+        if cancel_token is not None:
+            cancel_token.cancel()
+        try:
+            self._cache_path_for_key(key).unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def invalidate_for_backend(self, backend_id: str, rel_path: str) -> None:
         key, target, _ = self._key_for_backend(backend_id, rel_path)
@@ -1193,7 +1282,7 @@ class FolderCacheManager:
             write_json_atomic(self._cache_path(remote_path), data)
 
     def _write_cache(self, remote_path: str, complete: bool) -> None:
-        """Flush one cache record to disk immediately."""
+        """Flush one cache record to disk immediately under lock (synchronous test/compat seam)."""
         key, target, _ = self._resolve_legacy_remote_path(remote_path)
         with self._lock:
             self._advance_revision_locked()
@@ -1442,7 +1531,7 @@ class FolderCacheManager:
 
     def _trace_locked(self, event: str, remote_path: str | None = None, **details: object) -> None:
         payload: dict[str, object] = {
-            "queue_size": self._queue.qsize(),
+            "queue_size": sum(pool.qsize() for pool in self._pools.values()),
             "active_jobs": self._active_job_count_locked(),
             "in_progress": self._in_progress_count_locked(),
             "page_completed": self._page_completed,
@@ -1454,7 +1543,8 @@ class FolderCacheManager:
         workertrace.append(event, **payload)
 
     def _queue_job(self, job: FolderJob, reason: str) -> None:
-        self._queue.put(job)
+        pool = self._get_or_create_pool(job.record_key[0])
+        pool.put(job)
         self._trace(
             "job_queued",
             job.remote_path,
@@ -1571,22 +1661,27 @@ class FolderCacheManager:
 
     def status_for_backend(self, backend_id: str, rel_path: str) -> str:
         key, target, _ = self._key_for_backend(backend_id, rel_path)
-        return self._status_for_key(key, target)
+        return self._status_and_record_for_key(key, target)[0]
+
+    def get_status_and_record_for_backend(self, backend_id: str, rel_path: str) -> tuple[str, dict[str, Any] | None]:
+        """Return ``(status, record_snapshot)`` in a single cache lookup."""
+        key, target, _ = self._key_for_backend(backend_id, rel_path)
+        return self._status_and_record_for_key(key, target)
 
     def status(self, remote_path: str) -> str:
         """Return 'complete', 'partial', 'calculating', or 'pending'."""
         key, target, _ = self._resolve_legacy_remote_path(remote_path)
-        return self._status_for_key(key, target)
+        return self._status_and_record_for_key(key, target)[0]
 
-    def _status_for_key(self, key: RecordKey, remote_path: str) -> str:
+    def _status_and_record_for_key(self, key: RecordKey, remote_path: str) -> tuple[str, dict[str, Any] | None]:
         data = self._get_for_key(key, remote_path)
         with self._lock:
             record = self._records.get(key)
             if data is not None and not (record is not None and record.abandoned and not data.get("complete")):
-                return "complete" if data.get("complete") else "partial"
+                return ("complete" if data.get("complete") else "partial"), data
             if record is not None and record.state in {STATE_QUEUED, STATE_RUNNING}:
-                return "calculating"
-        return "pending"
+                return "calculating", data
+        return "pending", data
 
     def notify_page_load(
         self,
@@ -2012,8 +2107,13 @@ class FolderCacheManager:
                 if page_time > record.priority_epoch or priority_tier < record.priority_tier:
                     record.priority_epoch = max(record.priority_epoch, page_time)
                     record.priority_tier = min(record.priority_tier, priority_tier)
-                    removed = self._queue.remove_matching(
-                        lambda item: isinstance(item, FolderJob) and item.record_key == key
+                    pool = self._pools.get(key[0])
+                    removed = (
+                        pool.remove_matching(
+                            lambda item: isinstance(item, FolderJob) and item.record_key == key
+                        )
+                        if pool is not None
+                        else []
                     )
                     self._advance_page_time(page_time)
                     self._record_dispatched(page_time)
@@ -2200,7 +2300,7 @@ class FolderCacheManager:
         record_lookup=None,
         trace_dedup: bool = True,
         consumer: str | None = None,
-        priority_tier: int = PRIORITY_TIER_ACTIVE_DIRECT,
+        priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
     ) -> dict[str, int | float]:
         """Queue known missing or incomplete subtree records for one backend without blocking."""
         result: dict[str, int | float] = {
@@ -2276,17 +2376,17 @@ class FolderCacheManager:
         return result
 
     # ------------------------------------------------------------------
-    # Globally bounded worker loop
+    # Per-backend isolated worker loop
     # ------------------------------------------------------------------
 
-    def _worker(self) -> None:
+    def _worker(self, pool: BackendWorkerPool) -> None:
         while True:
-            job = self._queue.get()
+            job = pool.get()
             if isinstance(job, FolderShutdownJob):
-                self._queue.task_done()
+                pool.task_done()
                 return
             if not isinstance(job, FolderJob):
-                self._queue.task_done()
+                pool.task_done()
                 continue
             key = job.record_key
             remote_path = job.remote_path
@@ -2504,7 +2604,7 @@ class FolderCacheManager:
                         backend_id=key[0],
                         traceback=traceback.format_exc(),
                     )
-                self._queue.task_done()
+                pool.task_done()
                 if reschedule_epoch is not None:
                     self._queue_job(
                         FolderJob.create(
@@ -2524,11 +2624,12 @@ class FolderCacheManager:
         page_time: float,
         cancel_token: RcloneCancelToken,
         *,
+        backend_id: str | None = None,
         priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
         extra_args: tuple[str, ...] = (),
     ):
         context_factory = getattr(rclone_client, "progress_context", None)
-        with self.track_io(priority=priority_tier, allow_preempt=False):
+        with self.track_io(priority=priority_tier, allow_preempt=False, backend_id=backend_id):
             if cancel_token.cancelled or self._shutdown:
                 raise RcloneCancelled()
             if context_factory is None:
@@ -2580,6 +2681,7 @@ class FolderCacheManager:
                 remote_path,
                 page_time,
                 cancel_token,
+                backend_id=key[0],
                 priority_tier=priority_tier,
                 extra_args=extra_args,
             )
@@ -2719,7 +2821,7 @@ class FolderCacheManager:
         if isinstance(adapter, LocalBackendAdapter):
             if cancel_token.cancelled or self._shutdown:
                 raise RcloneCancelled()
-            with self.track_io(priority=priority_tier, allow_preempt=False):
+            with self.track_io(priority=priority_tier, allow_preempt=False, backend_id=key[0]):
                 if cancel_token.cancelled or self._shutdown:
                     raise RcloneCancelled()
                 enum = enumerate_local_directory(

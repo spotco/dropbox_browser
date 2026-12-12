@@ -139,7 +139,7 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
         app.folder_cache = FolderCacheManager(
             rclone=rclone,
             workers=workers,
-            ttl_seconds=300.0,
+            ttl_seconds=14 * 24 * 60 * 60,
             listing_cache=app.listing_cache,
             local_root=local_root,
             remote="dropbox:",
@@ -148,36 +148,36 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
         return app
 
     def test_concurrent_http_navigation_preempts_occupied_comparison_slot_and_resumes_cleanly(self) -> None:
-        """Entry check: with workers=1 and comparison occupying the sole slot, active HTTP preempts and comparison resumes."""
+        """Entry check: with workers=1 and comparison occupying the sole slot on a backend,
+        same-backend active HTTP preempts and comparison resumes cleanly."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
             rclone = _PreemptableSimulatedRclone(
-                hold_target="gdrive:slowdir",
+                hold_target="dropbox:slowdir",
                 lsjson_responses={
                     "dropbox:": [SimulatedLsjsonResponse(items=[
                         {"Name": "active.txt", "Size": 10, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
                         {"Name": "target", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "slowdir", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
                     ])],
                     "dropbox:target": [SimulatedLsjsonResponse(items=[
                         {"Name": "fast.txt", "Size": 5, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
                     ])],
-                    "gdrive:": [SimulatedLsjsonResponse(items=[
-                        {"Name": "slowdir", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
-                    ])],
-                    "gdrive:slowdir": [
+                    "dropbox:slowdir": [
                         SimulatedLsjsonResponse(items=[
                             {"Name": "done.txt", "Size": 42, "IsDir": False, "ModTime": "2026-01-02T00:00:00Z"},
                         ]),
                     ],
+                    "gdrive:": [SimulatedLsjsonResponse(items=[])],
                 },
                 cat_data={},
             )
             app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
             try:
-                # Saturate the sole I/O worker slot with a tier-2 background comparison job.
-                consumer = app.folder_cache.browse_consumer("", "c1", backend_id="dropbox")
+                # Saturate dropbox's sole I/O worker slot with a tier-2 background comparison job.
+                consumer = app.folder_cache.browse_consumer("", "c1", backend_id="gdrive")
                 app.folder_cache.request_for_backend(
-                    "gdrive",
+                    "dropbox",
                     "slowdir",
                     time.time(),
                     priority_tier=PRIORITY_TIER_COMPARISON,
@@ -200,17 +200,17 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     # Active HTTP navigation must not wait for the 5-second hold!
                     self.assertLess(elapsed_ms, 1500.0)
                     self.assertGreaterEqual(rclone.preempt_count, 1)
-                    self.assertLessEqual(app.folder_cache.peak_in_flight_io_count, 1)
+                    self.assertLessEqual(app.folder_cache.peak_in_flight_io_count_for_backend("dropbox"), 1)
 
                 # Release and confirm the preempted comparison job cleanly resumed and completed (not failed/abandoned).
                 rclone.release_hold.set()
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
-                    if app.folder_cache.status_for_backend("gdrive", "slowdir") == "complete":
+                    if app.folder_cache.status_for_backend("dropbox", "slowdir") == "complete":
                         break
                     time.sleep(0.05)
-                self.assertEqual(app.folder_cache.status_for_backend("gdrive", "slowdir"), "complete")
-                rec = app.folder_cache.get_for_backend("gdrive", "slowdir")
+                self.assertEqual(app.folder_cache.status_for_backend("dropbox", "slowdir"), "complete")
+                rec = app.folder_cache.get_for_backend("dropbox", "slowdir")
                 self.assertIsNotNone(rec)
                 self.assertEqual(rec["size"], 42)
                 self.assertEqual(rec["file_count"], 1)
@@ -219,13 +219,19 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                 app.folder_cache.shutdown()
 
     def test_concurrent_http_navigation_preempts_occupied_tier1_recursive_slot_and_resumes_cleanly(self) -> None:
-        """With workers=1 and a tier-1 recursive folder-size job occupying the sole slot (e.g. slow Dropbox crawl),
-        foreground HTTP navigation to another backend (gdrive) must preempt it and never hang."""
+        """With workers=1 and a tier-1 recursive folder-size job occupying dropbox's sole slot:
+        1. Foreground navigation to gdrive completes immediately on gdrive's isolated pool without starving or preempting dropbox.
+        2. Foreground navigation to dropbox preempts the tier-1 dropbox job immediately and lets it resume cleanly."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
             rclone = _PreemptableSimulatedRclone(
                 hold_target="dropbox:slow_backup",
                 lsjson_responses={
+                    "dropbox:": [
+                        SimulatedLsjsonResponse(items=[
+                            {"Name": "dropbox-root.txt", "Size": 10, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        ]),
+                    ],
                     "dropbox:slow_backup": [
                         SimulatedLsjsonResponse(items=[
                             {"Name": "backup.dat", "Size": 99, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
@@ -241,7 +247,7 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
             )
             app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
             try:
-                # Saturate the sole I/O worker slot with a tier-1 recursive background job on dropbox.
+                # Saturate dropbox's sole I/O worker slot with a tier-1 recursive background job.
                 consumer = app.folder_cache.browse_consumer("", "tab-dropbox", backend_id="dropbox")
                 app.folder_cache.request_for_backend(
                     "dropbox",
@@ -256,6 +262,7 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                 )
 
                 with TestServer(app) as server:
+                    # 1. Cross-backend navigation to gdrive must succeed immediately without touching dropbox's pool.
                     started = time.perf_counter()
                     st, _, body = _http_request(
                         f"{server.base_url}/browse/endpoints/listing?backend=gdrive&path_schema=2&client_id=tab-gdrive&nav_seq=1"
@@ -265,10 +272,21 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     payload = json.loads(body.decode("utf-8"))
                     row_names = {r["display_name"] for r in payload["rows"]}
                     self.assertIn("gdrive-root.txt", row_names)
-                    # Foreground gdrive navigation must NOT wait for the 5-second hung dropbox job!
                     self.assertLess(elapsed_ms, 1500.0)
+                    self.assertEqual(rclone.preempt_count, 0)
+
+                    # 2. Same-backend navigation to dropbox MUST preempt the held dropbox job immediately!
+                    started_db = time.perf_counter()
+                    st_db, _, body_db = _http_request(
+                        f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path_schema=2&client_id=tab-db2&nav_seq=1"
+                    )
+                    elapsed_db_ms = (time.perf_counter() - started_db) * 1000.0
+                    self.assertEqual(st_db, HTTPStatus.OK)
+                    payload_db = json.loads(body_db.decode("utf-8"))
+                    self.assertIn("dropbox-root.txt", {r["display_name"] for r in payload_db["rows"]})
+                    self.assertLess(elapsed_db_ms, 1500.0)
                     self.assertGreaterEqual(rclone.preempt_count, 1)
-                    self.assertLessEqual(app.folder_cache.peak_in_flight_io_count, 1)
+                    self.assertLessEqual(app.folder_cache.peak_in_flight_io_count_for_backend("dropbox"), 1)
 
                 # Release and confirm the preempted tier-1 job cleanly resumed and completed.
                 rclone.release_hold.set()
@@ -280,6 +298,70 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                 self.assertEqual(app.folder_cache.status_for_backend("dropbox", "slow_backup"), "complete")
             finally:
                 rclone.release_hold.set()
+                app.folder_cache.shutdown()
+
+    def test_hung_dropbox_and_gdrive_worker_pools_never_starve_each_other(self) -> None:
+        """Per-backend worker pools isolate hung remotes bidirectionally:
+        - A completely hung Dropbox worker pool must never starve GDrive background workers.
+        - A completely hung GDrive worker pool must never starve Dropbox background workers."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            db_hung_started = threading.Event()
+            db_hung_release = threading.Event()
+            gd_hung_started = threading.Event()
+            gd_hung_release = threading.Event()
+            rclone = SimulatedRclone(
+                lsjson_responses={
+                    "dropbox:hung": [SimulatedLsjsonResponse(items=[], started_event=db_hung_started, wait_event=db_hung_release)],
+                    "dropbox:healthy": [SimulatedLsjsonResponse(items=[
+                        {"Name": "db-ok.txt", "Size": 7, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "gdrive:hung": [SimulatedLsjsonResponse(items=[], started_event=gd_hung_started, wait_event=gd_hung_release)],
+                    "gdrive:healthy": [SimulatedLsjsonResponse(items=[
+                        {"Name": "gd-ok.txt", "Size": 11, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=1)
+            assert app.folder_cache is not None
+            try:
+                # 1. Hang Dropbox's entire worker pool (workers=1).
+                app.folder_cache.request_for_backend("dropbox", "hung", 10.0)
+                self.assertTrue(db_hung_started.wait(timeout=3.0), "dropbox:hung did not start")
+
+                # GDrive background worker MUST complete independently while Dropbox is completely hung.
+                app.folder_cache.request_for_backend("gdrive", "healthy", 11.0)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if app.folder_cache.status_for_backend("gdrive", "healthy") == "complete":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(app.folder_cache.status_for_backend("gdrive", "healthy"), "complete")
+                self.assertEqual((app.folder_cache.get_for_backend("gdrive", "healthy") or {}).get("size"), 11)
+
+                # Release Dropbox hang and verify reverse direction: hang GDrive's entire worker pool.
+                db_hung_release.set()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if app.folder_cache.status_for_backend("dropbox", "hung") == "complete":
+                        break
+                    time.sleep(0.02)
+
+                app.folder_cache.request_for_backend("gdrive", "hung", 20.0)
+                self.assertTrue(gd_hung_started.wait(timeout=3.0), "gdrive:hung did not start")
+
+                # Dropbox background worker MUST complete independently while GDrive is completely hung.
+                app.folder_cache.request_for_backend("dropbox", "healthy", 21.0)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if app.folder_cache.status_for_backend("dropbox", "healthy") == "complete":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(app.folder_cache.status_for_backend("dropbox", "healthy"), "complete")
+                self.assertEqual((app.folder_cache.get_for_backend("dropbox", "healthy") or {}).get("size"), 7)
+            finally:
+                db_hung_release.set()
+                gd_hung_release.set()
                 app.folder_cache.shutdown()
 
     def test_page_shell_backend_selection_overflow_gates_and_route_links(self) -> None:
@@ -503,9 +585,23 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
                     self.assertEqual(p2["selection"].get("pending_comparison_backends", []), [])
                     gdrive_state = p2["selection"]["backend_states"]["gdrive"]
                     self.assertEqual(gdrive_state["presence"], "present")
-                    self.assertEqual(gdrive_state["listing_source"], "folder_cache_direct")
+                    self.assertEqual(gdrive_state["listing_source"], "listing_cache_direct")
                     row_names = {r["display_name"] for r in p2["rows"]}
                     self.assertIn("gdrive-bonus.mp3", row_names)
+
+                    # Also expire the leaf ListingCache entry: FolderCache direct_items must still satisfy browse.
+                    app.listing_cache.invalidate(
+                        gdrive_adapter.target("music/shared_album"),
+                        namespace=gdrive_adapter.cache_namespace,
+                    )
+                    st2b, _, body2b = _http_request(
+                        f"{server.base_url}/browse/endpoints/listing?path=music%2Fshared_album&path_schema=2"
+                    )
+                    self.assertEqual(st2b, HTTPStatus.OK)
+                    p2b = json.loads(body2b.decode("utf-8"))
+                    self.assertEqual(p2b["selection"]["backend_states"]["gdrive"]["presence"], "present")
+                    self.assertEqual(p2b["selection"]["backend_states"]["gdrive"]["listing_source"], "folder_cache_direct")
+                    self.assertIn("gdrive-bonus.mp3", {r["display_name"] for r in p2b["rows"]})
 
                     # --- Case 2: cached error in cooldown on inactive cloud with uncached ancestors ---
                     st3, _, body3 = _http_request(

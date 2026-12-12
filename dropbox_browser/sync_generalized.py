@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
 import inspect
@@ -15,6 +16,7 @@ import time
 from typing import Any
 import uuid
 
+from . import syncstate
 from .artifact_identity import BackendVersionRef
 from .backends import (
     BaseBackendAdapter,
@@ -31,8 +33,10 @@ from .paths import (
     AmbiguousPathError,
     MissingPathError,
     UnsupportedPathError,
+    canonical_basename,
     canonical_path,
     child_canonical_path,
+    is_reparse_or_symlink as _is_reparse_or_symlink,
     logical_segments,
     parent_canonical_path,
     remote_target,
@@ -50,34 +54,6 @@ _GOOGLE_NATIVE_DOC_PREFIX = "application/vnd.google-apps."
 _GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
 _GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 _BUILTIN_ENCODING_LABELS = {"default", "native", "dropbox", "drive"}
-
-
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """Return True if path is a symlink, Windows junction, or NTFS reparse point."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if _stat.S_ISLNK(st.st_mode):
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    reparse_flag = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if file_attrs and (file_attrs & reparse_flag):
-        reparse_tag = getattr(st, "st_reparse_tag", 0)
-        # Name-surrogate reparse points (bit 0x20000000: symlinks 0xA000000C,
-        # junctions/mount points 0xA0000003) are links; non-surrogate reparse
-        # tags (e.g. Windows Cloud Files placeholders 0x9000xxxx, WOF 0x80000017)
-        # represent normal local entries.
-        if reparse_tag == 0 or bool(reparse_tag & 0x20000000):
-            return True
-    is_junction = getattr(os.path, "isjunction", None)
-    if callable(is_junction):
-        try:
-            if is_junction(path):
-                return True
-        except OSError:
-            pass
-    return False
 
 
 def _local_stat_identity(path: Path) -> tuple[int, int, int, int]:
@@ -1217,6 +1193,21 @@ class GeneralizedSyncEngine:
         file_ops: list[GeneralizedSyncOp] = []
         bound_dest_targets: dict[tuple[str, str], str] = {}
         skipped_matches = 0
+        scanned_dirs = 0
+        discovered_dirs = 1
+
+        def _update_plan_progress(cur_rel: str) -> None:
+            if not status_id:
+                return
+            pct = int(scanned_dirs / max(1, discovered_dirs) * 100)
+            syncstate.update(
+                status_id,
+                percent=min(99, pct),
+                current=scanned_dirs,
+                total=discovered_dirs,
+                message=f"Scanning folders ({scanned_dirs}/{discovered_dirs})",
+                command=f"Scanning {cur_rel or '/'}",
+            )
 
         def _claim_dest_target(dest_adapter: BaseBackendAdapter, dest_target: str, child_rel: str) -> None:
             norm = dest_target if _dest_is_case_sensitive(dest_adapter) else dest_target.casefold()
@@ -1229,8 +1220,35 @@ class GeneralizedSyncEngine:
                 )
             bound_dest_targets[claim_key] = child_rel
 
+        def _prefetch_remote_dirs(targets_to_fetch: list[tuple[RcloneBackendAdapter, str]]) -> None:
+            pending = [
+                (ad, rel)
+                for ad, rel in targets_to_fetch
+                if (ad.backend_id, rel) not in remote_cache
+            ]
+            if len(pending) <= 1:
+                return
+            fetched_lock = threading.Lock()
+            fetched_results: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+
+            def _fetch_one(ad: RcloneBackendAdapter, rel: str) -> None:
+                local_tmp: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+                try:
+                    res = self._list_remote_dir_live(
+                        ad, rel, cache=local_tmp, allow_missing=True
+                    )
+                except Exception:
+                    return
+                with fetched_lock:
+                    fetched_results[(ad.backend_id, rel)] = res
+
+            with ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
+                list(pool.map(lambda pair: _fetch_one(pair[0], pair[1]), pending))
+            remote_cache.update(fetched_results)
+
         def _walk(cur_rel: str, cur_local: Path | None) -> None:
-            nonlocal skipped_matches
+            nonlocal skipped_matches, scanned_dirs, discovered_dirs
+            _update_plan_progress(cur_rel)
             if isinstance(source_adapter, LocalBackendAdapter):
                 assert cur_local is not None
                 entries_map, _ = self._list_local_dir_live(source_adapter, cur_local, cache=local_cache)
@@ -1240,6 +1258,15 @@ class GeneralizedSyncEngine:
                     source_adapter, cur_rel, cache=remote_cache, allow_missing=(cur_rel == "")
                 )
 
+            # Prefetch all remote destinations for cur_rel in parallel when multi-target.
+            remote_dests_for_dir = [
+                (d, cur_rel)
+                for d in dest_adapters
+                if isinstance(d, RcloneBackendAdapter)
+            ]
+            if len(remote_dests_for_dir) > 1:
+                _prefetch_remote_dirs(remote_dests_for_dir)
+
             entries_list = sorted(entries_map.values(), key=lambda e: (e.canonical_name.casefold(), e.canonical_name))
             exact_name_counts = Counter(e.canonical_name for e in entries_list)
             if any_case_insensitive_dest:
@@ -1247,6 +1274,7 @@ class GeneralizedSyncEngine:
             else:
                 key_counts = Counter()
 
+            child_dirs_to_walk: list[tuple[str, Path | None]] = []
             for entry in entries_list:
                 if entry.duplicate or exact_name_counts[entry.canonical_name] > 1:
                     raise AmbiguousPathError(
@@ -1346,7 +1374,16 @@ class GeneralizedSyncEngine:
                                 )
                             )
                 if entry.is_dir and recursive:
-                    _walk(child_rel, entry.physical_path)
+                    child_dirs_to_walk.append((child_rel, entry.physical_path))
+
+            scanned_dirs += 1
+            if child_dirs_to_walk:
+                discovered_dirs += len(child_dirs_to_walk)
+                _update_plan_progress(cur_rel)
+                if isinstance(source_adapter, RcloneBackendAdapter) and len(child_dirs_to_walk) > 1:
+                    _prefetch_remote_dirs([(source_adapter, cr) for cr, _ in child_dirs_to_walk])
+                for child_rel, child_local in child_dirs_to_walk:
+                    _walk(child_rel, child_local)
 
         _walk(root_rel, root_local)
         dir_ops.sort(key=lambda op: (op.path.count("/"), op.path.casefold(), op.dest_backend_id))
@@ -2098,6 +2135,15 @@ class GeneralizedSyncEngine:
                     dst_stamp,
                 )
                 dst_hashes = stat_item.get("Hashes") if isinstance(stat_item.get("Hashes"), dict) else None
+                item["_post_write_listing_item"] = {
+                    "Name": str(stat_item.get("Name") or canonical_basename(rel_path)),
+                    "Path": str(stat_item.get("Name") or canonical_basename(rel_path)),
+                    "Size": int(dst_size_val),
+                    "IsDir": False,
+                    "ModTime": str(stat_item.get("ModTime") or ""),
+                    **({"ID": str(stat_item["ID"])} if stat_item.get("ID") else {}),
+                    **({"Hashes": dict(dst_hashes)} if dst_hashes else {}),
+                }
             except Exception:
                 return
             dst_ref = BackendVersionRef(

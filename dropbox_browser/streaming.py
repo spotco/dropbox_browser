@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from http import HTTPStatus
+import threading
 import time
-from typing import BinaryIO, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import quote
 
 
@@ -118,6 +119,92 @@ def plan_stream(range_header: str | None, file_size: int) -> StreamPlan:
         file_size=file_size,
         is_partial=True,
     )
+
+
+class StallGuardedReader:
+    """Stream reader wrapper with first-byte timing and a single-thread idle stall watchdog.
+
+    Only counts time spent actively blocked inside ``handle.read()`` so intentional
+    inter-read throttle sleeps (such as HLS read-ahead pacing) never trigger a false stall.
+    """
+
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        started_at: float | None = None,
+        on_first_read: Callable[[], None] | None = None,
+        idle_timeout: float | None = None,
+        on_stall: Callable[[], None] | None = None,
+    ) -> None:
+        self._handle = handle
+        self._started_at = time.monotonic() if started_at is None else float(started_at)
+        self._on_first_read = on_first_read
+        self._idle_timeout = float(idle_timeout) if idle_timeout is not None and idle_timeout > 0 else None
+        self._on_stall = on_stall
+        self._first_read_notified = False
+        self.stalled = False
+        self.first_byte_elapsed_ms: float | None = None
+        self.bytes_read = 0
+
+        self._lock = threading.Lock()
+        self._read_started_at: float | None = None
+        self._closed_event = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        if self._idle_timeout is not None and self._on_stall is not None:
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                daemon=True,
+                name="stream-stall-watchdog",
+            )
+            self._watchdog_thread.start()
+
+    def _watchdog_loop(self) -> None:
+        assert self._idle_timeout is not None
+        poll_interval = min(0.5, max(0.05, self._idle_timeout / 4.0))
+        while not self._closed_event.wait(poll_interval):
+            trigger = False
+            with self._lock:
+                if self._read_started_at is not None and not self.stalled:
+                    if (time.monotonic() - self._read_started_at) >= self._idle_timeout:
+                        self.stalled = True
+                        trigger = True
+            if trigger and self._on_stall is not None:
+                try:
+                    self._on_stall()
+                except Exception:
+                    pass
+                return
+
+    def read(self, size: int = -1):
+        if self._watchdog_thread is not None:
+            with self._lock:
+                self._read_started_at = time.monotonic()
+        read1 = getattr(self._handle, "read1", None)
+        try:
+            if callable(read1) and size > 0:
+                chunk = read1(size)
+            else:
+                chunk = self._handle.read(size)
+        finally:
+            if self._watchdog_thread is not None:
+                with self._lock:
+                    self._read_started_at = None
+        if not self._first_read_notified:
+            self._first_read_notified = True
+            if self._on_first_read is not None:
+                self._on_first_read()
+        if self.stalled and not chunk:
+            raise TimeoutError(f"Remote stream stalled with no data for {self._idle_timeout or 0.0:.1f}s")
+        if chunk:
+            self.bytes_read += len(chunk)
+            if self.first_byte_elapsed_ms is None:
+                self.first_byte_elapsed_ms = round((time.monotonic() - self._started_at) * 1000, 3)
+        return chunk
+
+    def close(self) -> None:
+        self._closed_event.set()
+        self._handle.close()
 
 
 def copy_exact(src: BinaryIO, dst: BinaryIO, count: int, buffer_size: int = 1024 * 1024) -> None:

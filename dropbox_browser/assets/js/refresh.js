@@ -99,6 +99,9 @@
       recursive: recursive ? '1' : '0',
       all_backends: '1'
     };
+    if (clientBrowseReloadAvailable()) {
+      refreshFields.defer_reload = '1';
+    }
     if (activeBackend) {
       refreshFields.backend = activeBackend;
     }

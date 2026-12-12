@@ -28,9 +28,12 @@ Folder cache jobs:
   collision-safe `RecordKey` `(backend_id, backend_fingerprint, rel_path)` in
   `_records` (bounded LRU with monotonic `_generation_seq`/`_generation_floor`
   and `_write_epoch_seq`);
-- share ONE globally bounded worker pool (`workers` threads total) across all
-  registered backends (`local`, `dropbox`, `gdrive`, and additional instances)
-  with priority tiers (`active direct` > `active recursive` > `comparison`);
+- run in isolated per-backend worker pools (`workers` threads per registered
+  backend — `local`, `dropbox`, `gdrive`, and additional instances — via
+  `foldercache_pool.BackendWorkerPool`) with per-backend priority tiers
+  (`active direct` > `active recursive` > `comparison`) and per-backend
+  foreground preemption/pause gates so a hung or throttled remote can never
+  starve another backend;
 - use `rclone lsjson` for rclone backends and direct safe filesystem enumeration
   (with `lstat` symlink-escape checks and explicit `OSError` -> `error`) for
   local backends, publishing to schema-v2 namespace-isolated `ListingCacheManager`;
