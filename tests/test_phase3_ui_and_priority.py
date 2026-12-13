@@ -1330,6 +1330,241 @@ class Phase3EntryChecksAndShellTests(IsolatedPathsTestCase):
             client.run("lsjson", "--", "dropbox:hung", cancel_token=RcloneCancelToken(), bypass_singleflight=True)
         self.assertEqual(ctx2.exception.attempts, 1)
 
+    def test_client_render_root_shell_skips_rclone_io_on_default_backend(self) -> None:
+        """With client_render=True, GET / and HEAD / render the client shell directly
+        with zero rclone I/O even on the default backend (avoiding duplicate full-folder
+        snapshot builds on large folders)."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            rclone = SimulatedRclone(
+                lsjson_responses={
+                    "dropbox:huge": [SimulatedLsjsonResponse(items=[
+                        {"Name": f"img_{i:04d}.jpg", "Size": 1000 + i, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"}
+                        for i in range(50)
+                    ])],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=2)
+            self.assertTrue(app.client_render)
+            try:
+                with TestServer(app) as server:
+                    st, _, body = _http_request(f"{server.base_url}/?path=huge&path_schema=2")
+                    self.assertEqual(st, HTTPStatus.OK)
+                    self.assertIn(b'data-client-render="1"', body)
+                    self.assertEqual(rclone.calls, [], "GET / in client_render mode must not invoke rclone")
+
+                    st_head, _, head_body = _http_request(
+                        f"{server.base_url}/?path=huge&path_schema=2",
+                        method="HEAD",
+                    )
+                    self.assertEqual(st_head, HTTPStatus.OK)
+                    self.assertEqual(head_body, b"")
+                    self.assertEqual(rclone.calls, [], "HEAD / in client_render mode must not invoke rclone")
+            finally:
+                app.folder_cache.shutdown()
+
+    def test_http_gzip_compression_for_listing_html_and_assets(self) -> None:
+        """Responses >= 1024 bytes compress with gzip when Accept-Encoding allows it,
+        set Vary: Accept-Encoding, and respect gzip;q=0 / omitted header."""
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            rclone = SimulatedRclone(
+                lsjson_responses={
+                    "dropbox:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "large", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "gdrive:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "large", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "dropbox:large": [SimulatedLsjsonResponse(items=[
+                        {"Name": f"IMG_{i:05d}.jpg", "Size": 4096 + i, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"}
+                        for i in range(40)
+                    ])],
+                    "gdrive:large": [SimulatedLsjsonResponse(items=[
+                        {"Name": f"IMG_{i:05d}.jpg", "Size": 4096 + i, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"}
+                        for i in range(40)
+                    ])],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=2)
+            try:
+                with TestServer(app) as server:
+                    listing_url = f"{server.base_url}/browse/endpoints/listing?path=large&path_schema=2"
+
+                    # 1. Uncompressed when Accept-Encoding omitted
+                    st_plain, hdr_plain, body_plain = _http_request(listing_url)
+                    self.assertEqual(st_plain, HTTPStatus.OK)
+                    self.assertNotIn("content-encoding", hdr_plain)
+                    self.assertEqual(hdr_plain.get("vary"), "Accept-Encoding")
+                    parsed_plain = json.loads(body_plain.decode("utf-8"))
+                    self.assertEqual(len(parsed_plain["rows"]), 40)
+
+                    # 2. Gzipped when Accept-Encoding includes gzip
+                    st_gz, hdr_gz, body_gz = _http_request(
+                        listing_url,
+                        headers={"Accept-Encoding": "gzip, deflate, br"},
+                    )
+                    self.assertEqual(st_gz, HTTPStatus.OK)
+                    self.assertEqual(hdr_gz.get("content-encoding"), "gzip")
+                    self.assertEqual(hdr_gz.get("vary"), "Accept-Encoding")
+                    self.assertLess(len(body_gz), len(body_plain) // 4)
+                    decompressed = gzip.decompress(body_gz)
+                    parsed_gz = json.loads(decompressed.decode("utf-8"))
+                    self.assertEqual(len(parsed_gz["rows"]), 40)
+                    self.assertEqual(
+                        [r["path"] for r in parsed_gz["rows"]],
+                        [r["path"] for r in parsed_plain["rows"]],
+                    )
+
+                    # 3. Respects gzip;q=0
+                    st_q0, hdr_q0, body_q0 = _http_request(
+                        listing_url,
+                        headers={"Accept-Encoding": "gzip;q=0, identity;q=1"},
+                    )
+                    self.assertEqual(st_q0, HTTPStatus.OK)
+                    self.assertNotIn("content-encoding", hdr_q0)
+                    self.assertEqual(len(json.loads(body_q0.decode("utf-8"))["rows"]), 40)
+
+                    # 4. HTML shell and CSS asset compress cleanly, and HEAD matches compressed length
+                    st_html, hdr_html, body_html = _http_request(
+                        f"{server.base_url}/?path=large&path_schema=2",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    self.assertEqual(st_html, HTTPStatus.OK)
+                    self.assertEqual(hdr_html.get("content-encoding"), "gzip")
+                    self.assertEqual(hdr_html.get("vary"), "Accept-Encoding")
+                    self.assertIn(b"<!doctype html>", gzip.decompress(body_html).lower())
+
+                    st_css, hdr_css, body_css = _http_request(
+                        f"{server.base_url}/assets/app.css",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    self.assertEqual(st_css, HTTPStatus.OK)
+                    self.assertEqual(hdr_css.get("content-encoding"), "gzip")
+                    self.assertEqual(hdr_css.get("vary"), "Accept-Encoding")
+                    self.assertGreater(len(gzip.decompress(body_css)), len(body_css))
+
+                    st_head, hdr_head, body_head = _http_request(
+                        f"{server.base_url}/assets/app.css",
+                        method="HEAD",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    self.assertEqual(st_head, HTTPStatus.OK)
+                    self.assertEqual(hdr_head.get("content-encoding"), "gzip")
+                    self.assertEqual(body_head, b"")
+                    self.assertEqual(int(hdr_head["content-length"]), len(body_css))
+            finally:
+                app.folder_cache.shutdown()
+
+    def test_compact_listing_endpoint_roundtrip_matches_full_payload_via_node(self) -> None:
+        """X-Browse-Compact: 1 (and ?compact=1) shrinks the listing payload and
+        hydrates via browse/compact.js to exact field-for-field parity with the full payload."""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            local_root = tmp / "local_root"
+            (local_root / "mix" / "Sub Folder").mkdir(parents=True, exist_ok=True)
+            (local_root / "mix" / "photo! (1).jpg").write_bytes(b"a" * 2048)
+            (local_root / "mix" / "clip.mp4").write_bytes(b"b" * 4096)
+            (local_root / "mix" / "local_only.txt").write_bytes(b"local")
+            (local_root / "mix" / "카페_100%.jpg").write_bytes(b"u" * 100)
+
+            rclone = SimulatedRclone(
+                lsjson_responses={
+                    "dropbox:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "mix", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "gdrive:": [SimulatedLsjsonResponse(items=[
+                        {"Name": "mix", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "dropbox:mix": [SimulatedLsjsonResponse(items=[
+                        {"Name": "photo! (1).jpg", "Size": 2048, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "clip.mp4", "Size": 4096, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "cloud_only.pdf", "Size": 512, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "카페_100%.jpg", "Size": 100, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "Sub Folder", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                    "gdrive:mix": [SimulatedLsjsonResponse(items=[
+                        {"Name": "photo! (1).jpg", "Size": 2048, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "clip.mp4", "Size": 9999, "IsDir": False, "ModTime": "2026-01-02T00:00:00Z"},
+                        {"Name": "dup.txt", "Size": 10, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "dup.txt", "Size": 12, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+                        {"Name": "Sub Folder", "Size": 0, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+                    ])],
+                },
+            )
+            app = self._build_multi_backend_app(tmp, rclone=rclone, workers=2)
+            try:
+                with TestServer(app) as server:
+                    # Wait until gdrive:mix cache is populated so both requests compare the same state
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        _http_request(f"{server.base_url}/browse/endpoints/listing?path=mix&path_schema=2")
+                        rec = app.folder_cache.get_for_backend("gdrive", "mix")
+                        if rec is not None:
+                            break
+                        time.sleep(0.05)
+
+                    url = f"{server.base_url}/browse/endpoints/listing?path=mix&path_schema=2"
+                    st_full, _, body_full = _http_request(url)
+                    st_cmp, _, body_cmp = _http_request(url, headers={"X-Browse-Compact": "1"})
+                    st_qp, _, body_qp = _http_request(url + "&compact=1")
+                    self.assertEqual(st_full, HTTPStatus.OK)
+                    self.assertEqual(st_cmp, HTTPStatus.OK)
+                    self.assertEqual(st_qp, HTTPStatus.OK)
+
+                    full_payload = json.loads(body_full.decode("utf-8"))
+                    cmp_payload = json.loads(body_cmp.decode("utf-8"))
+                    qp_payload = json.loads(body_qp.decode("utf-8"))
+                    self.assertEqual(cmp_payload.get("compact_schema"), 1)
+                    self.assertEqual(qp_payload.get("compact_schema"), 1)
+                    self.assertNotIn("compact_schema", full_payload)
+                    self.assertLess(len(body_cmp), len(body_full))
+
+                    compact_js = Path(__file__).resolve().parents[1] / "dropbox_browser" / "assets" / "js" / "browse" / "compact.js"
+                    script = (
+                        "const fs = require('fs');"
+                        "const { pathToFileURL } = require('url');"
+                        "(async () => {"
+                        "  const { hydrateBrowseListingPayload, materializeBrowseRow } = await import(pathToFileURL(process.argv[1]).href);"
+                        "  const data = JSON.parse(fs.readFileSync(0, 'utf8'));"
+                        "  hydrateBrowseListingPayload(data);"
+                        "  process.stdout.write(JSON.stringify(data.rows.map(materializeBrowseRow)));"
+                        "})();"
+                    )
+                    proc = subprocess.run(
+                        [node, "-e", script, str(compact_js)],
+                        input=body_cmp,
+                        capture_output=True,
+                        check=True,
+                        timeout=15,
+                    )
+                    hydrated_rows = json.loads(proc.stdout.decode("utf-8"))
+                    # Normalize live local snapshot cached_at timestamps between the two HTTP requests
+                    def _strip_live_cached_at(rows_list):
+                        cleaned = []
+                        for r in rows_list:
+                            rc = dict(r)
+                            if isinstance(rc.get("replicas"), dict):
+                                rc["replicas"] = {
+                                    bid: {k: (None if k == "cached_at" else v) for k, v in rep.items()}
+                                    for bid, rep in rc["replicas"].items()
+                                }
+                            cleaned.append(rc)
+                        return cleaned
+
+                    self.assertEqual(_strip_live_cached_at(hydrated_rows), _strip_live_cached_at(full_payload["rows"]))
+            finally:
+                app.folder_cache.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

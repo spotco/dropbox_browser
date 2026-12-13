@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" type="image/svg+xml" href="${icon_base_url}box-favicon.svg">
-  <link rel="stylesheet" href="/assets/app.css">
-  <link rel="stylesheet" href="/assets/css/file-search.css">
-  <link rel="stylesheet" href="/assets/css/media-library.css">
-  <link rel="stylesheet" href="/assets/css/music.css">
-  <link rel="stylesheet" href="/assets/css/photo-map.css">
-  <link rel="stylesheet" href="/assets/css/photo-map-preview.css">
-  <link rel="stylesheet" href="/assets/css/video.css">
+  <link rel="stylesheet" href="${asset_base_url}app.css">
+  <link rel="stylesheet" href="${asset_base_url}css/file-search.css">
+  <link rel="stylesheet" href="${asset_base_url}css/media-library.css">
+  <link rel="stylesheet" href="${asset_base_url}css/music.css">
+  <link rel="stylesheet" href="${asset_base_url}css/photo-map.css">
+  <link rel="stylesheet" href="${asset_base_url}css/photo-map-preview.css">
+  <link rel="stylesheet" href="${asset_base_url}css/video.css">
   <script>
     // Apply the saved bottom-panel height before first paint (log.js owns the
     // full restore logic; this only avoids a flash of the CSS default).
@@ -65,6 +65,9 @@
     $browse_filter_html
     $browse_table_html
   </main>
+  <div id="browse-touch-scrollbar" class="browse-touch-scrollbar hidden" aria-hidden="true">
+    <div id="browse-touch-scrollbar-thumb" class="browse-touch-scrollbar-thumb"></div>
+  </div>
   <div id="browse-scroll-preview" class="browse-scroll-preview hidden" aria-hidden="true">
     <div id="browse-scroll-preview-index" class="browse-scroll-preview-index"></div>
     <div id="browse-scroll-preview-name" class="browse-scroll-preview-name"></div>

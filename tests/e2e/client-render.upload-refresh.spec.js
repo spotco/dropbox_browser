@@ -110,7 +110,11 @@ async function uploadThroughUi(page, relPath, folder = FOLDER) {
   await expect(row(page, relPath).locator(".status")).toHaveText("Local Only");
   await expect(listingWarning(page)).toHaveCount(0);
 
+  if (!(await page.locator("#enable-write-dropbox").isVisible())) {
+    await page.locator("#sync-gates-overflow-toggle").click();
+  }
   await page.locator("#enable-write-dropbox").check();
+  await page.keyboard.press("Escape");
   const uploadButton = row(page, relPath).locator('form.sync-form[data-sync-direction="local_to_dropbox"] button');
   await expect(uploadButton).toBeEnabled();
   const refreshesBefore = await inPlaceRefreshCount(page);

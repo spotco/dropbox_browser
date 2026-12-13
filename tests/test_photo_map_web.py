@@ -4,6 +4,8 @@ from http import HTTPStatus
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from dropbox_browser.views import versioned_asset_base_url
+
 try:
     from tests.app_test_support import AppTestCase
     from tests.support import SimulatedLsjsonResponse, SimulatedRclone, TestServer
@@ -54,8 +56,9 @@ class PhotoMapWebTests(AppTestCase):
         self.assertIn('class="photo-map-toolbar-actions"', html)
         self.assertIn('id="photo-map-custom-range" class="photo-map-custom-range hidden" hidden', html)
         self.assertIn('id="photo-map-map" class="photo-map-map" role="application"', html)
-        self.assertIn('type="module" src="/assets/js/photo-map.js"', html)
-        self.assertIn('type="module" src="/assets/js/photo-map-preview.js"', html)
+        asset_base = versioned_asset_base_url()
+        self.assertIn(f'type="module" src="{asset_base}js/photo-map.js"', html)
+        self.assertIn(f'type="module" src="{asset_base}js/photo-map-preview.js"', html)
         for path, content in assets.items():
             self.assertTrue(content, path)
 

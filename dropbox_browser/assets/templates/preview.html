@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="/assets/app.css">
-  <link rel="stylesheet" href="/assets/css/photo-map-preview.css">
+  <link rel="stylesheet" href="${asset_base_url}app.css">
+  <link rel="stylesheet" href="${asset_base_url}css/photo-map-preview.css">
   <title>Video Preview: ${title}</title>
 </head>
 <body class="photo-map-preview-page" data-preview-path="${path_attr}" data-preview-source="${source_attr}" data-preview-kind="${kind_attr}" data-preview-backend="${backend_attr}" data-preview-pinned-backend="${pinned_backend_attr}" data-preview-pinned-version="${pinned_version_attr}">
@@ -22,6 +22,6 @@
     </section>
     <p><a href="/">Return to browser</a></p>
   </main>
-  <script type="module" src="/assets/js/photo-map-preview.js"></script>
+  <script type="module" src="${asset_base_url}js/photo-map-preview.js"></script>
 </body>
 </html>

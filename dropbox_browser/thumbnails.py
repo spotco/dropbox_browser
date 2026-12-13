@@ -643,10 +643,15 @@ class ThumbnailService:
 
     def _run_magick(self, input_path: Path, output_path: Path, thumbnail_size: int) -> subprocess.CompletedProcess[bytes]:
         assert self.thumbnail_config.magick_exe is not None
-        geometry = f"{int(thumbnail_size)}x{int(thumbnail_size)}>"
-        extent = f"{int(thumbnail_size)}x{int(thumbnail_size)}"
-        command = [
-            str(self.thumbnail_config.magick_exe),
+        size_px = int(thumbnail_size)
+        geometry = f"{size_px}x{size_px}>"
+        extent = f"{size_px}x{size_px}"
+        command = [str(self.thumbnail_config.magick_exe)]
+        if input_path.suffix.lower() in {".jpg", ".jpeg"}:
+            # Libjpeg DCT shrink-on-decode avoids full-resolution decode for large camera photos.
+            hint_px = max(128, size_px * 2)
+            command.extend(["-define", f"jpeg:size={hint_px}x{hint_px}"])
+        command.extend([
             f"{input_path}[0]",
             "-auto-orient",
             "-thumbnail",
@@ -658,7 +663,7 @@ class ThumbnailService:
             "-extent",
             extent,
             f"png:{output_path}",
-        ]
+        ])
         return subprocess.run(
             command,
             stdout=subprocess.PIPE,

@@ -47,8 +47,8 @@ def copy_file_atomic(target_path: Path, source_path: Path, *, prefix: str = "cac
                 pass
 
 
-def write_json_atomic(path: Path, data: Any) -> None:
-    """Write JSON by replacing the cache file only after a full temp write."""
+def stage_json_temp_file(path: Path, data: Any) -> Path | None:
+    """Serialize JSON into a sibling temp file next to ``path`` without replacing ``path`` yet."""
     tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,8 +58,32 @@ def write_json_atomic(path: Path, data: Any) -> None:
             dir=path.parent,
             delete=False,
         ) as tmp:
-            json.dump(data, tmp)
+            json.dump(data, tmp, separators=(",", ":"))
             tmp_path = Path(tmp.name)
+        return tmp_path
+    except FileNotFoundError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    """Write JSON by replacing the cache file only after a full temp write."""
+    tmp_path: Path | None = None
+    try:
+        tmp_path = stage_json_temp_file(path, data)
+        if tmp_path is None:
+            return
         replace_file_atomic(tmp_path, path)
     except FileNotFoundError:
         # Cache state is disposable.  A test or server teardown can remove the

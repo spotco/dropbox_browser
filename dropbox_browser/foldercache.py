@@ -305,6 +305,10 @@ class FolderCacheManager:
 
         # Single authoritative record table keyed by collision-safe RecordKey (LRU-ordered).
         self._records: OrderedDict[RecordKey, DirectoryRecord] = _RecordTable(self._resolve_legacy_remote_path)
+        self._disk_read_cache_lock = threading.Lock()
+        self._disk_read_cache: OrderedDict[Path, tuple[int, int, dict[str, Any]]] = OrderedDict()
+        # Separate tier for large folder records (>= 256 KB) so background crawls of tiny folders never evict them.
+        self._large_disk_read_cache: OrderedDict[Path, tuple[int, int, dict[str, Any]]] = OrderedDict()
         # Global monotonic generation & write-epoch counters prevent ABA reuse across evictions.
         self._generation_seq: int = 0
         self._generation_floor: int = 0
@@ -985,17 +989,52 @@ class FolderCacheManager:
             return math.nextafter(invalidated_at, math.inf)
         return now
 
+    def _evict_disk_read_cache(self, path: Path) -> None:
+        with self._disk_read_cache_lock:
+            self._disk_read_cache.pop(path, None)
+            self._large_disk_read_cache.pop(path, None)
+
     def _read_disk_record_for_key(self, key: RecordKey, remote_path: str) -> dict[str, Any] | None:
         """Read and validate one on-disk cache record against namespace, schema, TTL and invalidation fences."""
         p = self._cache_path_for_key(key)
-        if not p.exists():
-            return None
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+            st = p.stat()
+        except OSError:
+            self._evict_disk_read_cache(p)
             return None
-        if not isinstance(data, dict):
-            return None
+        mtime_ns = st.st_mtime_ns
+        size_bytes = st.st_size
+        is_large = size_bytes >= 262144
+        data: dict[str, Any] | None = None
+        with self._disk_read_cache_lock:
+            target_cache = self._large_disk_read_cache if is_large else self._disk_read_cache
+            cached = target_cache.get(p)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size_bytes:
+                target_cache.move_to_end(p)
+                data = cached[2]
+        if data is None:
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                self._evict_disk_read_cache(p)
+                return None
+            if not isinstance(loaded, dict):
+                self._evict_disk_read_cache(p)
+                return None
+            data = loaded
+            with self._disk_read_cache_lock:
+                if is_large:
+                    self._disk_read_cache.pop(p, None)
+                    self._large_disk_read_cache[p] = (mtime_ns, size_bytes, data)
+                    self._large_disk_read_cache.move_to_end(p)
+                    while len(self._large_disk_read_cache) > 16:
+                        self._large_disk_read_cache.popitem(last=False)
+                else:
+                    self._large_disk_read_cache.pop(p, None)
+                    self._disk_read_cache[p] = (mtime_ns, size_bytes, data)
+                    self._disk_read_cache.move_to_end(p)
+                    while len(self._disk_read_cache) > 64:
+                        self._disk_read_cache.popitem(last=False)
         with self._lock:
             invalidated_at = self._invalidated_at_locked(key)
         if invalidated_at is not None and data.get("cached_at", 0) <= invalidated_at:
@@ -1152,8 +1191,10 @@ class FolderCacheManager:
                         self._mark_cache_dirty_locked(old_parent, complete=False)
         if cancel_token is not None:
             cancel_token.cancel()
+        cache_file = self._cache_path_for_key(key)
+        self._evict_disk_read_cache(cache_file)
         try:
-            self._cache_path_for_key(key).unlink(missing_ok=True)
+            cache_file.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -1275,11 +1316,14 @@ class FolderCacheManager:
     def _write_cache_record(self, remote_path: str | RecordKey, data: dict[str, Any], target_path: Path | None = None) -> None:
         if target_path is not None:
             write_json_atomic(target_path, data)
+            self._evict_disk_read_cache(target_path)
             return
         if isinstance(remote_path, tuple):
-            write_json_atomic(self._cache_path_for_key(remote_path), data)
+            path = self._cache_path_for_key(remote_path)
         else:
-            write_json_atomic(self._cache_path(remote_path), data)
+            path = self._cache_path(remote_path)
+        write_json_atomic(path, data)
+        self._evict_disk_read_cache(path)
 
     def _write_cache(self, remote_path: str, complete: bool) -> None:
         """Flush one cache record to disk immediately under lock (synchronous test/compat seam)."""
@@ -1399,6 +1443,7 @@ class FolderCacheManager:
                             break
                         try:
                             temporary_path.replace(target_path)
+                            self._evict_disk_read_cache(target_path)
                             replaced = True
                             any_succeeded = True
                             break

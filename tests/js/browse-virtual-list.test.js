@@ -195,3 +195,103 @@ test("scroll preview row mapping respects the active filtered sort order", async
   assert.equal(rowIndex, 10);
   assert.equal(sortedRows[rowIndex].display_name, "2024-03-01 0039.jpg");
 });
+
+test("createVirtualRowRecycler recycles only entering rows on overlapping scroll and preserves DOM order", async () => {
+  const previousWindow = global.window;
+  const previousDocument = global.document;
+  global.window = {};
+  global.document = {};
+
+  try {
+    const virtualList = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/virtual-list.js");
+    const viewport = { scrollTop: 0, clientHeight: 40 };
+    const domOrder = [];
+    let updateCalls = [];
+    let nextId = 0;
+
+    function moveInDom(row, ref) {
+      const existing = domOrder.indexOf(row);
+      if (existing !== -1) domOrder.splice(existing, 1);
+      if (ref) {
+        const refIdx = domOrder.indexOf(ref);
+        if (refIdx !== -1) {
+          domOrder.splice(refIdx, 0, row);
+          return;
+        }
+      }
+      domOrder.push(row);
+    }
+
+    const recycler = virtualList.createVirtualRowRecycler({
+      rowCount: 100,
+      rowHeight: 10,
+      overscan: 1,
+      threshold: 10,
+      viewport,
+      createRow() {
+        const row = { hidden: false, id: nextId++ };
+        return row;
+      },
+      mountRow(row) {
+        moveInDom(row, null);
+      },
+      insertRowBefore(row, ref) {
+        moveInDom(row, ref);
+      },
+      updateRow(row, item, index) {
+        row.item = item;
+        row.index = index;
+        updateCalls.push({ id: row.id, index });
+      },
+    });
+
+    recycler.setData(100, (index) => `item-${index}`);
+    const w0 = recycler.render(true);
+    // Initial window: [0, 6) -> 6 rows updated.
+    assert.deepEqual([w0.startIndex, w0.endIndex], [0, 6]);
+    assert.equal(updateCalls.length, 6);
+    assert.deepEqual(domOrder.filter((r) => !r.hidden).map((r) => r.index), [0, 1, 2, 3, 4, 5]);
+
+    // Scroll down by 2 rows: [0, 6) -> [1, 7) (scrollTop=20 -> start=2-1=1, end=1+4+2=7).
+    updateCalls = [];
+    viewport.scrollTop = 20;
+    const w1 = recycler.render(false);
+    assert.deepEqual([w1.startIndex, w1.endIndex], [1, 7]);
+    // Only the 1 newly entering row (index 6) should be updated!
+    assert.deepEqual(updateCalls.map((c) => c.index), [6]);
+    assert.deepEqual(domOrder.filter((r) => !r.hidden).map((r) => r.index), [1, 2, 3, 4, 5, 6]);
+
+    // Scroll down 2 more rows: [1, 7) -> [3, 9). Only indices 7 and 8 updated!
+    updateCalls = [];
+    viewport.scrollTop = 40;
+    const w2 = recycler.render(false);
+    assert.deepEqual([w2.startIndex, w2.endIndex], [3, 9]);
+    assert.deepEqual(updateCalls.map((c) => c.index), [7, 8]);
+    assert.deepEqual(domOrder.filter((r) => !r.hidden).map((r) => r.index), [3, 4, 5, 6, 7, 8]);
+
+    // Scroll back UP 2 rows: [3, 9) -> [1, 7). Only indices 1 and 2 updated, prepended in order!
+    updateCalls = [];
+    viewport.scrollTop = 20;
+    const w3 = recycler.render(false);
+    assert.deepEqual([w3.startIndex, w3.endIndex], [1, 7]);
+    assert.deepEqual(updateCalls.map((c) => c.index), [1, 2]);
+    assert.deepEqual(domOrder.filter((r) => !r.hidden).map((r) => r.index), [1, 2, 3, 4, 5, 6]);
+
+    // Shrink viewport so spare rows become hidden, then jump & force render -> DOM order remains exact.
+    viewport.clientHeight = 20;
+    const w4 = recycler.render(false);
+    assert.deepEqual([w4.startIndex, w4.endIndex], [1, 5]);
+    assert.deepEqual(domOrder.filter((r) => !r.hidden).map((r) => r.index), [1, 2, 3, 4]);
+
+    viewport.clientHeight = 40;
+    viewport.scrollTop = 500;
+    const w5 = recycler.render(true);
+    assert.deepEqual([w5.startIndex, w5.endIndex], [49, 55]);
+    assert.deepEqual(domOrder.filter((r) => !r.hidden).map((r) => r.index), [49, 50, 51, 52, 53, 54]);
+  } finally {
+    if (previousWindow === undefined) delete global.window;
+    else global.window = previousWindow;
+    if (previousDocument === undefined) delete global.document;
+    else global.document = previousDocument;
+  }
+});

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import nullcontext
+import gzip
+import hashlib
 import json as _json
 import ipaddress
 import mimetypes
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +28,7 @@ from .clientlog import append_client_log
 from .comparison import PRESENCE_MISSING
 from .errors import BrowserError
 from .formatting import display_date, file_type, human_size, status_class
+from .listing_response_cache import get_listing_response_cache
 from .music import MUSIC_ENDPOINT_PREFIX, handle_music_get
 from .namekeys import filename_compare_key
 from .read_resolver import ReadRequestContext, ResolvedReadSource
@@ -113,6 +119,7 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
             except OSError:
                 pass
 ASSET_ROUTE_PREFIX = "/assets/"
+_ASSET_VERSION_TOKEN_RE = re.compile(r"^[0-9a-f]{6,32}$")
 PHOTO_MAP_ENDPOINT_PREFIX = "/photo-map/endpoints/"
 TAGGED_INPUT_COPY_BUFFER_SIZE = 2 * 1024 * 1024
 PHOTO_MAP_MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
@@ -183,14 +190,66 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._send_no_store_headers()
 
-    def _send_json(self, status: HTTPStatus, payload: dict[str, object]) -> None:
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    def _client_accepts_gzip(self) -> bool:
+        headers = getattr(self, "headers", None)
+        header = headers.get("Accept-Encoding", "") if headers is not None else ""
+        if not header:
+            return False
+        for raw_part in header.split(","):
+            part = raw_part.strip().lower()
+            if not part:
+                continue
+            coding, _, params = part.partition(";")
+            if coding.strip() != "gzip":
+                continue
+            if not params:
+                return True
+            q_value = 1.0
+            for param in params.split(";"):
+                key, eq, val = param.strip().partition("=")
+                if eq and key.strip() == "q":
+                    try:
+                        q_value = float(val.strip())
+                    except ValueError:
+                        q_value = 0.0
+            if q_value > 0.0:
+                return True
+        return False
+
+    def _maybe_gzip_body(self, body: bytes, *, min_bytes: int = 1024) -> tuple[bytes, bool]:
+        if len(body) >= min_bytes and self._client_accepts_gzip():
+            return gzip.compress(body, compresslevel=1), True
+        return body, False
+
+    def _send_raw_json_bytes(
+        self,
+        status: HTTPStatus,
+        raw_body: bytes,
+        *,
+        gzipped_body: bytes | None = None,
+    ) -> None:
+        if len(raw_body) >= 1024 and self._client_accepts_gzip():
+            body = gzipped_body if gzipped_body is not None else gzip.compress(raw_body, compresslevel=1)
+            compressed = True
+        else:
+            body = raw_body
+            compressed = False
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_no_store_headers()
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, BrokenPipeError):
+            pass
+
+    def _send_json(self, status: HTTPStatus, payload: dict[str, object]) -> None:
+        raw_body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self._send_raw_json_bytes(status, raw_body)
 
     def _send_json_error(self, status: HTTPStatus, message: str, details: dict[str, object] | None = None) -> None:
         payload: dict[str, object] = {
@@ -633,11 +692,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         sort_key = "name"
         direction = "asc"
-        use_shell_only = bool(getattr(self.app, "client_render", False)) and (
-            active_adapter.is_local
-            or active_only
-            or (backend_id is not None and backend_id != self.app.backend_registry.default_backend.backend_id)
-        )
+        use_shell_only = bool(getattr(self.app, "client_render", False))
         if use_shell_only:
             body = page_html(
                 self.app,
@@ -1546,6 +1601,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         current_folder_cache: dict[str, object] | None,
         folder_cache_map: dict[str, object] | None,
         active_only: bool = False,
+        _ctx: dict[str, object] | None = None,
     ) -> dict[str, object]:
         name = str(row["name"])
         child_path = child_canonical_path(rel_path, name)
@@ -1553,15 +1609,31 @@ class RequestHandler(BaseHTTPRequestHandler):
         status = str(row.get("status_label") or ("Both" if row["remote"] and row["local"] else "Dropbox Only" if row["remote"] else "Local Only"))
         type_label = file_type(name, is_dir)
         icon_name = icon_for_entry(name, is_dir)
-        current_file_statuses = ((current_folder_cache or {}).get("file_statuses") or {}) if self.app.local_root else {}
+        if _ctx is not None:
+            current_file_statuses = _ctx["current_file_statuses"]
+            local_id = _ctx["local_id"]
+            quoted_local_id = _ctx["quoted_local_id"]
+            has_local_root = bool(_ctx["has_local_root"])
+        else:
+            has_local_root = bool(self.app.local_root)
+            current_file_statuses = ((current_folder_cache or {}).get("file_statuses") or {}) if has_local_root else {}
+            local_adapter = self.app.backend_registry.local_backend
+            local_id = local_adapter.backend_id if local_adapter is not None else None
+            quoted_local_id = quote_plus(local_id) if local_id else None
         source = "remote" if row["remote"] else "local"
         active_backend_id = row.get("active_backend_id")
         is_multi_row = "replicas" in row
         readable_in_active_view = bool(row.get("readable_in_active_view", True))
-        route_extras = self._browse_route_query_extras(
-            backend_id=str(active_backend_id) if active_backend_id else None,
-            active_only=active_only,
-        )
+        if _ctx is not None and active_backend_id == _ctx["active_backend_id"]:
+            route_extras = _ctx["route_extras"]
+            quoted_active_id = _ctx["quoted_active_id"]
+        else:
+            active_id_key = str(active_backend_id) if active_backend_id else None
+            route_extras = self._browse_route_query_extras(
+                backend_id=active_id_key,
+                active_only=active_only,
+            )
+            quoted_active_id = quote_plus(active_id_key) if active_id_key else None
         encoded_child_path = quote_plus(child_path)
         thumbnailable = is_thumbnailable_image(name, is_dir)
         video_thumbnailable = is_video_thumbnailable(name, is_dir)
@@ -1690,8 +1762,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             count_display = ""
             metadata_complete = True
 
-        local_adapter = self.app.backend_registry.local_backend
-        local_id = local_adapter.backend_id if local_adapter is not None else None
         read_source_id = str(row.get("read_source") or "") if row.get("read_source") else None
         use_backend_thumbnail_params = bool(is_multi_row or active_backend_id is not None)
         thumbnail_source: str | None = None
@@ -1702,9 +1772,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if readable_in_active_view and not is_dir:
             if use_backend_thumbnail_params and active_backend_id:
                 active_id_str = str(active_backend_id)
-                multi_query = f"backend={quote_plus(active_id_str)}&path={encoded_child_path}&path_schema={PATH_SCHEMA_CANONICAL}"
+                multi_query = f"backend={quoted_active_id or quote_plus(active_id_str)}&path={encoded_child_path}&path_schema={PATH_SCHEMA_CANONICAL}"
                 if local_id and read_source_id == local_id and active_id_str != local_id:
-                    multi_query += f"&pinned_backend={quote_plus(local_id)}"
+                    multi_query += f"&pinned_backend={quoted_local_id or quote_plus(local_id)}"
                 resolved_thumb_source = "local" if (local_id and (read_source_id == local_id or active_id_str == local_id)) else "remote"
                 if thumbnailable:
                     thumbnail_source = resolved_thumb_source
@@ -1810,6 +1880,505 @@ class RequestHandler(BaseHTTPRequestHandler):
             payload["type_conflict"] = bool(row.get("type_conflict", False))
         return payload
 
+    def _serialize_browse_rows_compact(
+        self,
+        rel_path: str,
+        entries: list[dict[str, object]],
+        *,
+        current_folder_cache: dict[str, object] | None,
+        folder_cache_map: dict[str, object] | None,
+        active_only: bool = False,
+        local_root_prefix: str | None = None,
+        row_serialize_ctx: dict[str, object],
+        multi_backend: bool = False,
+        backend_states: dict[str, dict[str, object]] | None = None,
+    ) -> tuple[list[list[object]], dict[str, object]]:
+        has_local_root = bool(row_serialize_ctx["has_local_root"])
+        current_file_statuses = row_serialize_ctx["current_file_statuses"]
+        local_id = row_serialize_ctx["local_id"]
+        quoted_local_id = row_serialize_ctx["quoted_local_id"]
+        ctx_active_id = row_serialize_ctx["active_backend_id"]
+        quoted_active_id = row_serialize_ctx["quoted_active_id"]
+        route_extras = row_serialize_ctx["route_extras"]
+        route_extras_query = ("&" + urlencode(route_extras)) if route_extras else ""
+
+        effective_active_id = str(ctx_active_id) if (multi_backend and ctx_active_id) else None
+        if not multi_backend and entries:
+            first_active = entries[0].get("active_backend_id")
+            if first_active:
+                effective_active_id = str(first_active)
+        effective_quoted_active_id = (
+            quoted_active_id
+            if (effective_active_id and effective_active_id == ctx_active_id)
+            else (quote_plus(effective_active_id) if effective_active_id else None)
+        )
+
+        local_path_prefix = ""
+        if local_root_prefix:
+            local_path_prefix = local_root_prefix if local_root_prefix.endswith(os.sep) else (local_root_prefix + os.sep)
+
+        rel_prefix = (rel_path + "/") if rel_path else ""
+
+        type_table: list[str] = []
+        type_idx_map: dict[str, int] = {}
+        icon_table: list[str] = []
+        icon_idx_map: dict[str, int] = {}
+        status_table: list[str] = []
+        status_idx_map: dict[str, int] = {}
+        str_table: list[str] = []
+        str_idx_map: dict[str, int] = {}
+        state_table: list[str] = []
+        state_idx_map: dict[str, int] = {}
+        sync_dirs_table: list[list[str]] = [[]]
+        sync_dirs_idx_map: dict[tuple[str, ...], int] = {(): 0}
+        comparison_table: list[dict[str, object]] = []
+        comparison_idx_map: dict[object, int] = {}
+
+        backend_states_map = backend_states if isinstance(backend_states, dict) else {}
+        backend_specs: list[dict[str, object]] = [
+            {
+                "backend_id": adapter.backend_id,
+                "label": adapter.label or adapter.backend_id,
+                "short_label": adapter.short_label or adapter.backend_id[:1].upper(),
+                "cached_at": (backend_states_map.get(adapter.backend_id) or {}).get("cached_at"),
+            }
+            for adapter in self.app.backend_registry.backends
+        ]
+        backend_order = [str(spec["backend_id"]) for spec in backend_specs]
+
+        def intern(table: list[str], idx_map: dict[str, int], value: str) -> int:
+            idx = idx_map.get(value)
+            if idx is None:
+                idx = len(table)
+                table.append(value)
+                idx_map[value] = idx
+            return idx
+
+        def intern_comp(comp: dict[str, object]) -> int:
+            if len(comp) <= 13:
+                try:
+                    eq_groups = comp.get("equality_groups")
+                    eq_key = (
+                        tuple((k, tuple(v)) for k, v in eq_groups.items())
+                        if isinstance(eq_groups, dict)
+                        else None
+                    )
+                    key: object = (
+                        comp.get("policy"),
+                        comp.get("content_identity"),
+                        comp.get("complete"),
+                        comp.get("partial"),
+                        comp.get("all_equal"),
+                        comp.get("known_diff"),
+                        comp.get("type_conflict"),
+                        comp.get("ambiguous"),
+                        tuple(comp.get("pending_backends") or ()),
+                        tuple(comp.get("error_backends") or ()),
+                        tuple(comp.get("ambiguous_backends") or ()),
+                        tuple(comp.get("unsupported_backends") or ()),
+                        eq_key,
+                    )
+                    if len(comp) != sum(
+                        1
+                        for k in (
+                            "policy", "content_identity", "complete", "partial",
+                            "all_equal", "known_diff", "type_conflict", "ambiguous",
+                            "pending_backends", "error_backends", "ambiguous_backends",
+                            "unsupported_backends", "equality_groups",
+                        )
+                        if k in comp
+                    ):
+                        key = _json.dumps(comp, sort_keys=True, separators=(",", ":"))
+                except TypeError:
+                    key = _json.dumps(comp, sort_keys=True, separators=(",", ":"))
+            else:
+                key = _json.dumps(comp, sort_keys=True, separators=(",", ":"))
+            idx = comparison_idx_map.get(key)
+            if idx is None:
+                idx = len(comparison_table)
+                comparison_table.append(comp)
+                comparison_idx_map[key] = idx
+            return idx
+
+        _BASE_REP_KEYS = frozenset((
+            "backend_id", "label", "short_label", "state", "is_dir", "exact_name",
+            "size", "mtime", "provider_id", "hashes", "equality_group",
+            "complete", "partial", "error", "reason", "cached_at",
+            "file_count", "recursive_size",
+        ))
+        _PRESENT_STATES = ("present", "stale")
+        _EMPTY_DICT: dict[str, object] = {}
+        _fc_map = folder_cache_map or {}
+        compact_rows: list[list[object]] = []
+        append_row = compact_rows.append
+
+        for row in entries:
+            name = str(row["name"])
+            if "/" not in name and "\\" not in name and "%" not in name:
+                child_path = (rel_prefix + name) if rel_prefix else name
+                path_override: str | None = None
+            else:
+                child_path = child_canonical_path(rel_path, name)
+                default_path = (rel_prefix + name) if rel_prefix else name
+                path_override = None if child_path == default_path else child_path
+
+            is_dir = bool(row["is_dir"])
+            remote_flag = bool(row["remote"])
+            local_flag = bool(row["local"])
+            status = str(
+                row.get("status_label")
+                or ("Both" if remote_flag and local_flag else "Dropbox Only" if remote_flag else "Local Only")
+            )
+            type_label = file_type(name, is_dir)
+            icon_name = icon_for_entry(name, is_dir)
+            source: str | None = "remote" if remote_flag else "local"
+            active_backend_id = row.get("active_backend_id")
+            is_multi_row = "replicas" in row
+            readable_in_active_view = bool(row.get("readable_in_active_view", True))
+            thumbnailable = is_thumbnailable_image(name, is_dir)
+            video_thumbnailable = is_video_thumbnailable(name, is_dir)
+
+            local_copy_path: str | None = None
+            if has_local_root and local_flag:
+                raw_lp = row.get("local_path")
+                if raw_lp:
+                    local_copy_path = str(raw_lp)
+                else:
+                    try:
+                        display_path = self.app.local_display_path(
+                            child_path,
+                            backend_id=active_backend_id,
+                            cache_only=True,
+                        )
+                    except TypeError:
+                        display_path = self.app.local_display_path(child_path)
+                    local_copy_path = str(display_path) if display_path is not None else None
+
+            if is_dir:
+                cached_folder = (
+                    _fc_map.get(name)
+                    if (remote_flag or is_multi_row or row.get("cached_size") is not None)
+                    else None
+                )
+                count_display = ""
+                if is_multi_row:
+                    replicas_map = row.get("replicas") if isinstance(row.get("replicas"), dict) else {}
+                    active_rep = replicas_map.get(active_backend_id) if active_backend_id else None
+                    active_missing = isinstance(active_rep, dict) and active_rep.get("state") == PRESENCE_MISSING
+                    comp_dict = row.get("comparison") if isinstance(row.get("comparison"), dict) else {}
+                    pending_backends = comp_dict.get("pending_backends")
+                    if active_missing:
+                        size_value = None
+                        date_value = None
+                        size_display = "—"
+                        date_display = "—"
+                        metadata_complete = True
+                    else:
+                        size_value = row.get("display_size") if row.get("display_size") is not None else row.get("cached_size")
+                        date_value = row.get("display_mtime") if row.get("display_mtime") is not None else row.get("cached_mtime")
+                        size_display = human_size(int(size_value)) if size_value is not None else "—"
+                        date_display = display_date(float(date_value) if isinstance(date_value, (int, float)) else None)
+                        if isinstance(pending_backends, list) and active_backend_id:
+                            metadata_complete = active_backend_id not in pending_backends
+                        else:
+                            metadata_complete = bool(comp_dict.get("complete", False))
+                        if isinstance(cached_folder, dict):
+                            file_count = cached_folder.get("file_count")
+                            if file_count is not None:
+                                count_display = f"{int(file_count):,} files"
+                elif remote_flag:
+                    size_value = row.get("cached_size")
+                    date_value = row.get("cached_mtime")
+                    size_display = human_size(int(size_value)) if size_value is not None else "—"
+                    date_display = display_date(date_value if isinstance(date_value, (int, float)) else None)
+                    metadata_complete = False
+                    if isinstance(cached_folder, dict):
+                        metadata_complete = bool(cached_folder.get("complete", False))
+                        file_count = cached_folder.get("file_count")
+                        if file_count is not None:
+                            count_display = f"{int(file_count):,} files"
+                else:
+                    size_value = row.get("cached_size")
+                    date_value = row.get("cached_mtime") if row.get("cached_mtime") is not None else row.get("local_mtime")
+                    size_display = human_size(int(size_value)) if size_value is not None else "—"
+                    date_display = display_date(date_value if isinstance(date_value, (int, float)) else None)
+                    metadata_complete = True
+                    if isinstance(cached_folder, dict):
+                        metadata_complete = bool(cached_folder.get("complete", True))
+                        file_count = cached_folder.get("file_count")
+                        if file_count is not None:
+                            count_display = f"{int(file_count):,} files"
+                sync_dirs: tuple[str, ...] = ()
+            else:
+                if is_multi_row and row.get("display_size") is not None:
+                    size_value = row.get("display_size")
+                else:
+                    size_value = row.get("remote_size") if row.get("remote_size") is not None else row.get("local_size")
+                if is_multi_row and row.get("display_mtime") is not None:
+                    date_value = row.get("display_mtime") or 0
+                else:
+                    date_value = max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0) or 0
+                size_display = human_size(int(size_value)) if size_value is not None else "—"
+                date_display = display_date(float(date_value) if date_value else None)
+                if (
+                    not is_multi_row
+                    and not row.get("ambiguous")
+                    and has_local_root
+                    and remote_flag
+                    and local_flag
+                    and name in current_file_statuses
+                ):
+                    file_status = current_file_statuses.get(name, {})
+                    status = diff_label(file_status.get("diff_status"))
+                if has_local_root:
+                    if status == "Local Only":
+                        sync_dirs = ("local_to_dropbox",)
+                    elif status == "Dropbox Only":
+                        sync_dirs = ("dropbox_to_local",)
+                    elif status == "Has Diffs":
+                        sync_dirs = ("local_to_dropbox", "dropbox_to_local")
+                    else:
+                        sync_dirs = ()
+                else:
+                    sync_dirs = ()
+                count_display = ""
+                metadata_complete = True
+
+            read_source_id = str(row.get("read_source") or "") if row.get("read_source") else None
+            use_backend_thumbnail_params = bool(is_multi_row or active_backend_id is not None)
+            thumb_source: str | None = None
+            if readable_in_active_view and not is_dir:
+                if use_backend_thumbnail_params and active_backend_id:
+                    active_id_str = str(active_backend_id)
+                    if thumbnailable or video_thumbnailable:
+                        thumb_source = (
+                            "local"
+                            if (local_id and (read_source_id == local_id or active_id_str == local_id))
+                            else "remote"
+                        )
+                else:
+                    if thumbnailable:
+                        thumb_source = thumbnail_source_for_row(row, status_label=status)
+                    elif video_thumbnailable:
+                        thumb_source = video_thumbnail_source_for_row(row, status_label=status)
+
+            sort_date_value = (
+                date_value
+                if is_multi_row
+                else (
+                    row.get("cached_mtime")
+                    if is_dir and row.get("cached_mtime") is not None
+                    else max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0)
+                )
+            ) or 0
+            sort_size_value = (
+                size_value or 0
+                if is_multi_row
+                else (
+                    row.get("cached_size") or 0
+                    if is_dir
+                    else row.get("remote_size") or row.get("local_size") or 0
+                )
+            )
+            ambiguous = bool(row.get("ambiguous"))
+            type_conflict = bool(row.get("type_conflict", False))
+            if ambiguous or type_conflict:
+                sync_dirs = ()
+
+            if is_multi_row or active_backend_id:
+                if not readable_in_active_view:
+                    source = None
+                elif not is_dir and active_backend_id:
+                    source = str(row.get("read_source") or active_backend_id)
+
+            sync_allowed = bool(has_local_root and not is_dir and not ambiguous and bool(sync_dirs))
+            sync_dirs_idx = sync_dirs_idx_map.get(sync_dirs)
+            if sync_dirs_idx is None:
+                sync_dirs_idx = len(sync_dirs_table)
+                sync_dirs_table.append(list(sync_dirs))
+                sync_dirs_idx_map[sync_dirs] = sync_dirs_idx
+
+            flags = (
+                (1 if is_dir else 0)
+                | (2 if remote_flag else 0)
+                | (4 if local_flag else 0)
+                | (8 if thumbnailable else 0)
+                | (16 if video_thumbnailable else 0)
+                | (32 if metadata_complete else 0)
+                | (64 if ambiguous else 0)
+                | (128 if readable_in_active_view else 0)
+                | (256 if type_conflict else 0)
+                | (512 if is_multi_row else 0)
+                | (1024 if sync_allowed else 0)
+            )
+
+            if name.isascii():
+                sort_name_val: str | None = None
+            else:
+                ck = filename_compare_key(name)
+                sort_name_val = None if ck == name.lower() else ck
+
+            local_copy_encoded: str | None = None
+            if local_copy_path is not None:
+                if local_path_prefix and local_copy_path.startswith(local_path_prefix):
+                    local_copy_encoded = local_copy_path[len(local_path_prefix):]
+                else:
+                    local_copy_encoded = "\x00" + local_copy_path
+
+            source_idx = None if (is_dir or source is None) else intern(str_table, str_idx_map, source)
+            thumb_src_idx = None if thumb_source is None else intern(str_table, str_idx_map, thumb_source)
+
+            comp_idx: int | None = None
+            meta_src_idx: int | None = None
+            read_src_idx: int | None = None
+            compact_replicas: list[list[object]] | None = None
+            if is_multi_row:
+                comp_obj = row.get("comparison")
+                if isinstance(comp_obj, dict):
+                    comp_idx = intern_comp(comp_obj)
+                meta_src = row.get("metadata_source")
+                if meta_src is not None:
+                    meta_src_idx = intern(str_table, str_idx_map, str(meta_src))
+                if read_source_id is not None:
+                    read_src_idx = intern(str_table, str_idx_map, read_source_id)
+                reps_dict = row["replicas"]
+                compact_replicas = []
+                for idx_b, bid in enumerate(backend_order):
+                    rep = reps_dict.get(bid)
+                    if not isinstance(rep, dict):
+                        compact_replicas.append(None)  # type: ignore[arg-type]
+                        continue
+                    rep_state = str(rep.get("state") or "")
+                    st_idx = intern(state_table, state_idx_map, rep_state)
+                    present_like = rep_state in _PRESENT_STATES
+                    expected_is_dir = is_dir if present_like else None
+                    expected_exact = name if present_like else None
+                    expected_complete = present_like or rep_state == "missing"
+                    spec_b = backend_specs[idx_b]
+                    expected_cached_at = spec_b["cached_at"] if present_like else None
+                    extra: dict[str, object] | None = None
+                    if rep.get("is_dir") != expected_is_dir:
+                        extra = {"is_dir": rep.get("is_dir")}
+                    if rep.get("exact_name") != expected_exact:
+                        if extra is None:
+                            extra = {}
+                        extra["exact_name"] = rep.get("exact_name")
+                    if rep.get("provider_id") is not None:
+                        if extra is None:
+                            extra = {}
+                        extra["provider_id"] = rep.get("provider_id")
+                    rep_hashes = rep.get("hashes")
+                    if rep_hashes != _EMPTY_DICT:
+                        if extra is None:
+                            extra = {}
+                        extra["hashes"] = rep_hashes
+                    if rep.get("complete") is not expected_complete:
+                        if extra is None:
+                            extra = {}
+                        extra["complete"] = rep.get("complete")
+                    if rep.get("partial", False) is not False:
+                        if extra is None:
+                            extra = {}
+                        extra["partial"] = rep.get("partial")
+                    if rep.get("error") is not None:
+                        if extra is None:
+                            extra = {}
+                        extra["error"] = rep.get("error")
+                    if rep.get("reason") is not None:
+                        if extra is None:
+                            extra = {}
+                        extra["reason"] = rep.get("reason")
+                    if rep.get("cached_at") != expected_cached_at:
+                        if extra is None:
+                            extra = {}
+                        extra["cached_at"] = rep.get("cached_at")
+                    if rep.get("file_count") is not None:
+                        if extra is None:
+                            extra = {}
+                        extra["file_count"] = rep.get("file_count")
+                    if rep.get("recursive_size") is not None:
+                        if extra is None:
+                            extra = {}
+                        extra["recursive_size"] = rep.get("recursive_size")
+                    if rep.get("label") != spec_b["label"]:
+                        if extra is None:
+                            extra = {}
+                        extra["label"] = rep.get("label")
+                    if rep.get("short_label") != spec_b["short_label"]:
+                        if extra is None:
+                            extra = {}
+                        extra["short_label"] = rep.get("short_label")
+                    if not _BASE_REP_KEYS.issuperset(rep):
+                        for rk, rv in rep.items():
+                            if rk not in _BASE_REP_KEYS:
+                                if extra is None:
+                                    extra = {}
+                                extra[rk] = rv
+                    if extra is None:
+                        compact_replicas.append([st_idx, rep.get("size"), rep.get("mtime"), rep.get("equality_group")])
+                    else:
+                        compact_replicas.append([st_idx, rep.get("size"), rep.get("mtime"), rep.get("equality_group"), extra])
+
+            append_row([
+                name,
+                path_override,
+                flags,
+                intern(type_table, type_idx_map, type_label),
+                intern(icon_table, icon_idx_map, icon_name),
+                intern(status_table, status_idx_map, status),
+                source_idx,
+                size_display,
+                count_display,
+                date_display,
+                sort_name_val,
+                int(sort_size_value),
+                float(sort_date_value),
+                local_copy_encoded,
+                thumb_src_idx,
+                sync_dirs_idx,
+                comp_idx,
+                meta_src_idx,
+                read_src_idx,
+                compact_replicas,
+            ])
+
+        compact_meta: dict[str, object] = {
+            "active_backend_id": effective_active_id,
+            "quoted_active_id": effective_quoted_active_id,
+            "local_backend_id": local_id,
+            "quoted_local_id": quoted_local_id,
+            "route_extras_query": route_extras_query,
+            "local_path_prefix": local_path_prefix,
+            "backends": backend_specs,
+            "type_table": type_table,
+            "icon_table": icon_table,
+            "status_table": status_table,
+            "str_table": str_table,
+            "state_table": state_table,
+            "sync_dirs_table": sync_dirs_table,
+            "comparison_table": comparison_table,
+        }
+        return compact_rows, compact_meta
+
+    def _notify_browse_page_load(
+        self,
+        active_adapter: Any,
+        rel_path: str,
+        client_id: str | None,
+        nav_seq: int | None,
+    ) -> None:
+        fc = getattr(self.app, "folder_cache", None)
+        if fc is not None and hasattr(fc, "notify_page_load"):
+            try:
+                fc.notify_page_load(
+                    time.time(),
+                    page_key=f"{active_adapter.backend_id}:{rel_path}",
+                    client_id=client_id,
+                    nav_seq=nav_seq,
+                )
+            except TypeError:
+                fc.notify_page_load(time.time(), page_key=rel_path)
+
     def serve_browse_listing_endpoint(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
@@ -1824,6 +2393,104 @@ class RequestHandler(BaseHTTPRequestHandler):
         direction = params.get("dir", ["asc"])[0]
         force_refresh = params.get("refresh", [""])[0] == "1"
         client_id, nav_seq = self._browse_client_context(params)
+        use_compact = (
+            params.get("compact", [""])[0] == "1"
+            or (self.headers.get("X-Browse-Compact", "").strip() == "1" if getattr(self, "headers", None) is not None else False)
+        )
+        response_cache = get_listing_response_cache(self.app)
+        if not force_refresh:
+            response_cache_key = response_cache.build_cache_key(
+                self.app,
+                rel_path,
+                active_adapter.backend_id,
+                active_only,
+                sort_key,
+                direction,
+                use_compact,
+            )
+            if response_cache_key is not None:
+                cached_resp = response_cache.get(response_cache_key)
+                if cached_resp is not None:
+                    raw_cached, gz_cached, cached_row_count = cached_resp
+                    self._notify_browse_page_load(active_adapter, rel_path, client_id, nav_seq)
+                    elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+                    workertrace.append(
+                        "browse_listing_endpoint_complete",
+                        rel_path=rel_path,
+                        remote_path=active_adapter.target(rel_path) if not active_adapter.is_local else active_adapter.backend_id,
+                        force_refresh=False,
+                        listing_source="response_cache",
+                        row_count=cached_row_count,
+                        client_render=bool(getattr(self.app, "client_render", False)),
+                        total_elapsed_ms=elapsed_ms,
+                    )
+                    self._send_raw_json_bytes(HTTPStatus.OK, raw_cached, gzipped_body=gz_cached)
+                    return
+
+        def _produce_listing_response() -> tuple[bytes, bytes | None, int]:
+            return self._build_browse_listing_response(
+                started=started,
+                rel_path=rel_path,
+                sort_key=sort_key,
+                direction=direction,
+                force_refresh=force_refresh,
+                client_id=client_id,
+                nav_seq=nav_seq,
+                backend_id=backend_id,
+                active_adapter=active_adapter,
+                active_only=active_only,
+                use_compact=use_compact,
+                response_cache=response_cache,
+            )
+
+        if force_refresh:
+            raw_body, gz_body, _row_count = _produce_listing_response()
+            self._send_raw_json_bytes(HTTPStatus.OK, raw_body, gzipped_body=gz_body)
+            return
+
+        flight_key = (
+            rel_path,
+            active_adapter.backend_id,
+            active_only,
+            sort_key,
+            direction,
+            use_compact,
+        )
+        (raw_body, gz_body, row_count), coalesced = response_cache.run_singleflight(
+            flight_key,
+            _produce_listing_response,
+        )
+        if coalesced:
+            self._notify_browse_page_load(active_adapter, rel_path, client_id, nav_seq)
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+            workertrace.append(
+                "browse_listing_endpoint_complete",
+                rel_path=rel_path,
+                remote_path=active_adapter.target(rel_path) if not active_adapter.is_local else active_adapter.backend_id,
+                force_refresh=False,
+                listing_source="singleflight_coalesced",
+                row_count=row_count,
+                client_render=bool(getattr(self.app, "client_render", False)),
+                total_elapsed_ms=elapsed_ms,
+            )
+        self._send_raw_json_bytes(HTTPStatus.OK, raw_body, gzipped_body=gz_body)
+
+    def _build_browse_listing_response(
+        self,
+        *,
+        started: float,
+        rel_path: str,
+        sort_key: str,
+        direction: str,
+        force_refresh: bool,
+        client_id: str | None,
+        nav_seq: int | None,
+        backend_id: str | None,
+        active_adapter: Any,
+        active_only: bool,
+        use_compact: bool,
+        response_cache: Any,
+    ) -> tuple[bytes, bytes | None, int]:
         snapshot = self.app.build_browse_snapshot(
             rel_path,
             sort_key,
@@ -1924,6 +2591,45 @@ class RequestHandler(BaseHTTPRequestHandler):
             backend_label=active_adapter.label or active_adapter.backend_id,
             backend_root=(active_adapter.backend_id if active_adapter.is_local else active_adapter.root),
         )
+        local_adapter = self.app.backend_registry.local_backend
+        local_id = local_adapter.backend_id if local_adapter is not None else None
+        row_serialize_ctx: dict[str, object] = {
+            "has_local_root": bool(self.app.local_root),
+            "current_file_statuses": ((snapshot.current_folder_cache or {}).get("file_statuses") or {}) if self.app.local_root else {},
+            "local_id": local_id,
+            "quoted_local_id": quote_plus(local_id) if local_id else None,
+            "active_backend_id": active_id,
+            "quoted_active_id": quote_plus(str(active_id)) if active_id else None,
+            "route_extras": self._browse_route_query_extras(
+                backend_id=str(active_id) if active_id else None,
+                active_only=active_only,
+            ),
+        }
+        if use_compact:
+            serialized_rows, compact_meta = self._serialize_browse_rows_compact(
+                snapshot.rel_path,
+                snapshot.entries,
+                current_folder_cache=snapshot.current_folder_cache,
+                folder_cache_map=snapshot.folder_cache_map,
+                active_only=active_only,
+                local_root_prefix=local_root_prefix,
+                row_serialize_ctx=row_serialize_ctx,
+                multi_backend=bool(snapshot.multi_backend),
+                backend_states=snapshot.backend_states,
+            )
+        else:
+            compact_meta = None
+            serialized_rows = [
+                self._serialize_browse_row(
+                    snapshot.rel_path,
+                    row,
+                    current_folder_cache=snapshot.current_folder_cache,
+                    folder_cache_map=snapshot.folder_cache_map,
+                    active_only=active_only,
+                    _ctx=row_serialize_ctx,
+                )
+                for row in snapshot.entries
+            ]
         payload = {
             "page": {
                 "title": page_title,
@@ -1951,16 +2657,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 active_only=active_only,
                 root_name=active_adapter.config.label or "Dropbox",
             ),
-            "rows": [
-                self._serialize_browse_row(
-                    snapshot.rel_path,
-                    row,
-                    current_folder_cache=snapshot.current_folder_cache,
-                    folder_cache_map=snapshot.folder_cache_map,
-                    active_only=active_only,
-                )
-                for row in snapshot.entries
-            ],
+            "rows": serialized_rows,
             "pending_metadata_paths": pending_metadata_paths,
             "current_folder_info": {
                 "path": snapshot.rel_path,
@@ -1985,6 +2682,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             },
             "timings_ms": dict(snapshot.timings_ms),
         }
+        if use_compact and compact_meta is not None:
+            payload["compact_schema"] = 1
+            payload["compact_meta"] = compact_meta
         json_elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
         if json_elapsed_ms >= workertrace.SLOW_OPERATION_THRESHOLD_MS:
             workertrace.record_diagnostic(
@@ -2042,13 +2742,33 @@ class RequestHandler(BaseHTTPRequestHandler):
             sort_elapsed_ms=snapshot.timings_ms["sort"],
             total_elapsed_ms=json_elapsed_ms,
         )
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        raw_body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        gz_body: bytes | None = None
+        if len(raw_body) >= 1024 and self._client_accepts_gzip():
+            gz_body = gzip.compress(raw_body, compresslevel=1)
+        if (
+            not force_refresh
+            and len(snapshot.entries) >= 50
+            and not snapshot.listing_stale
+            and snapshot.listing_source != "stale_while_revalidate"
+            and not snapshot.remote_error
+            and not pending_metadata_paths
+            and not snapshot.pending_comparison_backends
+        ):
+            store_key = response_cache.build_cache_key(
+                self.app,
+                snapshot.rel_path,
+                active_id,
+                active_only,
+                snapshot.sort_key,
+                snapshot.direction,
+                use_compact,
+            )
+            if store_key is not None:
+                if gz_body is None and len(raw_body) >= 1024:
+                    gz_body = gzip.compress(raw_body, compresslevel=1)
+                response_cache.put(store_key, raw_body, gz_body, len(snapshot.entries))
+        return raw_body, gz_body, len(snapshot.entries)
 
     def _serve_search_session_payload(self, payload: dict, *, started: float) -> None:
         result_serialization_started = time.perf_counter()
@@ -2101,13 +2821,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             client_render=bool(getattr(self.app, "client_render", False)),
             total_elapsed_ms=elapsed_ms,
         )
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json(HTTPStatus.OK, payload)
 
     def serve_browse_search_endpoint(self, query: str) -> None:
         started = time.perf_counter()
@@ -2280,13 +2994,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             client_render=bool(getattr(self.app, "client_render", False)),
             total_elapsed_ms=elapsed_ms,
         )
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json(HTTPStatus.OK, payload)
 
     def serve_sync_status(self, query: str) -> None:
         params = parse_qs(query)
@@ -3223,6 +3931,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         parts = Path(rel).parts
         if not parts or any(part in {"", ".", ".."} for part in parts):
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
+        if parts[0] == "v":
+            if len(parts) < 3 or not _ASSET_VERSION_TOKEN_RE.fullmatch(parts[1]):
+                raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
+            parts = parts[2:]
+            rel = "/".join(parts)
         vendor_content_type = PHOTO_MAP_VENDOR_ASSETS.get(rel)
         if vendor_content_type is not None:
             content_type = vendor_content_type
@@ -3250,17 +3963,44 @@ class RequestHandler(BaseHTTPRequestHandler):
             path.resolve().relative_to(ASSET_DIR.resolve())
         except ValueError:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
+        try:
+            st = path.stat()
+        except OSError:
+            raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         if not path.is_file():
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if_none_match = (self.headers.get("If-None-Match") or "").strip() if getattr(self, "headers", None) is not None else ""
+        if if_none_match and (
+            if_none_match == "*"
+            or any(tag.strip() == etag for tag in if_none_match.split(","))
+        ):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self._send_html_asset_cache_headers()
+            self.end_headers()
+            return
         body = path.read_bytes()
+        compressible = content_type.startswith(("text/", "application/javascript", "image/svg+xml"))
+        compressed = False
+        if compressible:
+            body, compressed = self._maybe_gzip_body(body)
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
+        self.send_header("ETag", etag)
         self._send_html_asset_cache_headers()
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if head_only:
             return
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, BrokenPipeError):
+            pass
 
     def handle_local_file(self) -> None:
         parsed = urlparse(self.path)
@@ -3781,10 +4521,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_html(self, status: HTTPStatus, body: str, head_only: bool = False) -> None:
-        encoded = body.encode("utf-8")
+        encoded, compressed = self._maybe_gzip_body(body.encode("utf-8"))
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self._send_html_asset_cache_headers()
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         if head_only:

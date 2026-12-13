@@ -12,6 +12,15 @@ var SCROLL_SUPPRESS_THRESHOLD_PX = 2;
 var SCROLL_SUPPRESS_WINDOW_MS = 320;
 var KEYBOARD_SCROLL_STEP_PX = 48;
 
+function setCellScrollActive(scroller, active) {
+  if (!scroller || !scroller.classList) return;
+  if (active) {
+    if (typeof scroller.classList.add === 'function') scroller.classList.add('is-scroll-active');
+  } else if (typeof scroller.classList.remove === 'function') {
+    scroller.classList.remove('is-scroll-active');
+  }
+}
+
 export function captureRowCellScrollOffsets(rowElement) {
   var offsets = {};
   if (!rowElement || typeof rowElement.querySelectorAll !== 'function') return offsets;
@@ -37,7 +46,9 @@ export function restoreRowCellScrollOffsets(rowElement, offsets) {
     var target = Math.max(0, Number(offsets[key]) || 0);
     if (target <= 0) continue;
     var maxScroll = Math.max(0, (Number(scroller.scrollWidth) || 0) - (Number(scroller.clientWidth) || 0));
-    scroller.scrollLeft = maxScroll > 0 ? Math.min(target, maxScroll) : 0;
+    var nextLeft = maxScroll > 0 ? Math.min(target, maxScroll) : 0;
+    scroller.scrollLeft = nextLeft;
+    setCellScrollActive(scroller, nextLeft > 0);
   }
 }
 
@@ -46,6 +57,7 @@ export function resetRowCellScrollOffsets(rowElement) {
   var scrollers = rowElement.querySelectorAll('.browse-cell-scroll');
   for (var i = 0; i < scrollers.length; i += 1) {
     if (scrollers[i].scrollLeft) scrollers[i].scrollLeft = 0;
+    setCellScrollActive(scrollers[i], false);
   }
 }
 
@@ -60,7 +72,9 @@ export function setBrowseCellHtml(cellElement, html) {
   host.innerHTML = nextHtml;
   if (prevScrollLeft > 0) {
     var maxScroll = Math.max(0, (Number(host.scrollWidth) || 0) - (Number(host.clientWidth) || 0));
-    host.scrollLeft = maxScroll > 0 ? Math.min(prevScrollLeft, maxScroll) : 0;
+    var nextLeft = maxScroll > 0 ? Math.min(prevScrollLeft, maxScroll) : 0;
+    host.scrollLeft = nextLeft;
+    setCellScrollActive(host, nextLeft > 0);
   }
   return true;
 }
@@ -87,7 +101,7 @@ export function initBrowseCellScroll(options) {
   var lastScrolledScroller = null;
   var lastScrolledAt = 0;
 
-  function noteGestureStart(target, clientX, clientY) {
+  function noteGestureStart(target, clientX, clientY, activateScroller) {
     var scroller = closestCellScroller(target);
     lastScrolledScroller = null;
     lastScrolledAt = 0;
@@ -95,12 +109,15 @@ export function initBrowseCellScroll(options) {
       activeGesture = null;
       return;
     }
+    if (activateScroller) setCellScrollActive(scroller, true);
     activeGesture = {
       scroller: scroller,
       startScrollLeft: Number(scroller.scrollLeft) || 0,
       startX: Number(clientX) || 0,
       startY: Number(clientY) || 0,
       scrolled: false,
+      vertical: false,
+      jsPan: false,
     };
   }
 
@@ -110,42 +127,73 @@ export function initBrowseCellScroll(options) {
       activeGesture = null;
       return;
     }
-    noteGestureStart(event.target, touch.clientX, touch.clientY);
+    noteGestureStart(event.target, touch.clientX, touch.clientY, true);
   }
 
   function onTouchMove(event) {
-    if (!activeGesture) return;
+    if (!activeGesture || activeGesture.vertical) return;
     var touch = event && event.touches && event.touches.length === 1 ? event.touches[0] : null;
     if (!touch) return;
     var dx = Math.abs(touch.clientX - activeGesture.startX);
-    var scrollDelta = Math.abs((Number(activeGesture.scroller.scrollLeft) || 0) - activeGesture.startScrollLeft);
-    if (scrollDelta >= SCROLL_SUPPRESS_THRESHOLD_PX || (dx >= 10 && isOverflowingHorizontally(activeGesture.scroller))) {
-      activeGesture.scrolled = true;
-      lastScrolledScroller = activeGesture.scroller;
-      lastScrolledAt = Date.now();
+    var dy = Math.abs(touch.clientY - activeGesture.startY);
+    if (!activeGesture.scrolled && dy > dx && dy >= 10) {
+      activeGesture.vertical = true;
+      if (!activeGesture.startScrollLeft) setCellScrollActive(activeGesture.scroller, false);
+      return;
     }
-  }
-
-  function onTouchEnd() {
-    if (!activeGesture) return;
+    if (activeGesture.jsPan) {
+      var targetLeft = Math.max(0, activeGesture.startScrollLeft + (activeGesture.startX - touch.clientX));
+      activeGesture.scroller.scrollLeft = targetLeft;
+      lastScrolledAt = Date.now();
+      return;
+    }
+    if (activeGesture.scrolled) return;
+    if (dx < SCROLL_SUPPRESS_THRESHOLD_PX) return;
     var scrollDelta = Math.abs((Number(activeGesture.scroller.scrollLeft) || 0) - activeGesture.startScrollLeft);
     if (scrollDelta >= SCROLL_SUPPRESS_THRESHOLD_PX) {
       activeGesture.scrolled = true;
       lastScrolledScroller = activeGesture.scroller;
       lastScrolledAt = Date.now();
+    } else if (dx >= 10 && dx > dy && isOverflowingHorizontally(activeGesture.scroller)) {
+      activeGesture.scrolled = true;
+      activeGesture.jsPan = true;
+      lastScrolledScroller = activeGesture.scroller;
+      lastScrolledAt = Date.now();
+      activeGesture.scroller.scrollLeft = Math.max(0, activeGesture.startScrollLeft + (activeGesture.startX - touch.clientX));
     }
+  }
+
+  function onTouchEnd() {
+    if (!activeGesture) return;
+    var scroller = activeGesture.scroller;
+    if (activeGesture.vertical) {
+      if (!activeGesture.startScrollLeft) setCellScrollActive(scroller, false);
+      return;
+    }
+    var currentLeft = Number(scroller.scrollLeft) || 0;
+    if (!activeGesture.scrolled) {
+      var scrollDelta = Math.abs(currentLeft - activeGesture.startScrollLeft);
+      if (scrollDelta >= SCROLL_SUPPRESS_THRESHOLD_PX) {
+        activeGesture.scrolled = true;
+        lastScrolledScroller = scroller;
+        lastScrolledAt = Date.now();
+      }
+    }
+    if (currentLeft <= 0) setCellScrollActive(scroller, false);
   }
 
   function onPointerDown(event) {
     if (!event || event.pointerType === 'touch') return;
-    noteGestureStart(event.target, event.clientX, event.clientY);
+    noteGestureStart(event.target, event.clientX, event.clientY, false);
   }
 
   function onScrollCapture(event) {
     var target = event && event.target;
     if (!target || !target.classList || !target.classList.contains('browse-cell-scroll')) return;
+    var currentLeft = Number(target.scrollLeft) || 0;
+    setCellScrollActive(target, currentLeft > 0 || !!(activeGesture && activeGesture.scroller === target && !activeGesture.vertical));
     if (activeGesture && activeGesture.scroller === target) {
-      var delta = Math.abs((Number(target.scrollLeft) || 0) - activeGesture.startScrollLeft);
+      var delta = Math.abs(currentLeft - activeGesture.startScrollLeft);
       if (delta >= SCROLL_SUPPRESS_THRESHOLD_PX) {
         activeGesture.scrolled = true;
       }
@@ -181,6 +229,7 @@ export function initBrowseCellScroll(options) {
     var before = scroller.scrollLeft;
     scroller.scrollLeft += delta;
     if (scroller.scrollLeft !== before) {
+      setCellScrollActive(scroller, scroller.scrollLeft > 0);
       event.preventDefault();
     }
   }
@@ -196,6 +245,7 @@ export function initBrowseCellScroll(options) {
     var before = scroller.scrollLeft;
     scroller.scrollLeft += step;
     if (scroller.scrollLeft !== before) {
+      setCellScrollActive(scroller, scroller.scrollLeft > 0);
       event.preventDefault();
     }
   }

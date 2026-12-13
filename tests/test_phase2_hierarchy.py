@@ -283,6 +283,37 @@ class Phase2PureComparisonTests(unittest.TestCase):
         self.assertTrue(comp_complete["all_equal"])
         self.assertEqual(comp_complete["equality_groups"], {"A": ["local", "dropbox", "gdrive"]})
 
+    def test_compare_folder_replicas_strips_internal_private_keys(self) -> None:
+        backends = self._four_configs()[:3]
+        states = {
+            b.backend_id: BackendDirectorySnapshot(
+                b.backend_id,
+                PRESENCE_PRESENT,
+                (
+                    {"name": "photo.jpg", "exact_name": "photo.jpg", "canonical_name": "photo.jpg", "rel_path": "cam/photo.jpg", "is_dir": False, "size": 1234, "mtime": 10.0, "readable": True, "unsupported": False, "duplicate_count": 1},
+                    {"name": "sub", "exact_name": "sub", "canonical_name": "sub", "rel_path": "cam/sub", "is_dir": True, "size": None, "mtime": 10.0, "readable": True, "unsupported": False, "duplicate_count": 1},
+                ),
+            )
+            for b in backends
+        }
+        records = {
+            b.backend_id: {"sub": {"complete": True, "presence": PRESENCE_PRESENT, "subtree_digest": "d1", "size": 50, "file_count": 1}}
+            for b in backends
+        }
+        rows = compare_folder_replicas(
+            backends=backends,
+            rel_path="cam",
+            active_backend_id="dropbox",
+            local_backend_id="local",
+            directory_states=states,
+            child_folder_records=records,
+        )
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            for bid, rep in row["replicas"].items():
+                leaked = [k for k in rep if k.startswith("_")]
+                self.assertEqual(leaked, [], f"Leaked private keys on {row['name']} replica {bid}: {leaked}")
+
 
 class Phase2MultiBackendRuntimeTests(IsolatedPathsTestCase):
     def _build_four_backend_app(

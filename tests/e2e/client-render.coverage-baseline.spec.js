@@ -110,6 +110,9 @@ test("batch confirmation copies the confirmed file once and reaches a terminal s
   await page.goto("/");
   await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
   await expect(row(page, "local-only.txt").locator(".status")).toHaveText("Local Only");
+  if (!(await page.locator("#enable-write-dropbox").isVisible())) {
+    await page.locator("#sync-gates-overflow-toggle").click();
+  }
   await page.locator("#enable-write-dropbox").check();
   await page.locator(".batch-sync[data-batch-action='local_to_dropbox_all']").click();
   await expect(page.locator("#batch-confirm")).toBeVisible();

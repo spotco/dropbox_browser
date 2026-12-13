@@ -14,6 +14,7 @@ from .browse_service import (
     BrowseSnapshot,
     DirectListingResult,
     REMOTE_UNKNOWN_LISTING_SOURCES,
+    STALE_WHILE_REVALIDATE_MIN_ITEMS,
     UNKNOWN_STATUS_LABEL,
     build_browse_snapshot as _build_browse_snapshot,
     build_multi_backend_browse_snapshot as _build_multi_backend_browse_snapshot,
@@ -39,6 +40,7 @@ from .config import (
 )
 from .artifact_identity import ArtifactIdentityStore, ref_from_resolved_source
 from .errors import BrowserError
+from .listing_response_cache import BrowseListingResponseCache
 from .listingcache import ListingCacheManager
 from .paths import (
     AmbiguousPathError,
@@ -139,6 +141,7 @@ class DropboxBrowser:
         self.photo_map_cache = photo_map_cache or PhotoMapCache()
         self.artifact_identity = artifact_identity or ArtifactIdentityStore.default_store()
         self.listing_retry_delay_seconds = self.LISTING_RETRY_DELAY_SECONDS
+        self.stale_while_revalidate_min_items = STALE_WHILE_REVALIDATE_MIN_ITEMS
         self.video_debug_logs = False
         self.music_waveform_cache_entry_limit = MUSIC_WAVEFORM_CACHE_ENTRY_LIMIT_DEFAULT
         self.music_waveform_max_resolution = MUSIC_WAVEFORM_MAX_RESOLUTION_DEFAULT
@@ -160,6 +163,7 @@ class DropboxBrowser:
         self.sync_jobs: Any | None = None
         self._search_session_manager = CachedSearchSessionManager(self)
         self._search_snapshot_cache = SearchSnapshotCache()
+        self.listing_response_cache = BrowseListingResponseCache()
         self._sync = SyncService(self)
         self._batch_plan_lock = self._sync._batch_plan_lock
         self._batch_plans = self._sync._batch_plans

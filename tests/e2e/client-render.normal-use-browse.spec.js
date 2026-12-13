@@ -247,6 +247,9 @@ test("Bug 8: switching to GDrive or Local keeps legacy Dropbox batch buttons dis
     await expect(page.locator('tr[data-row-path="gd_only.txt"]')).toBeVisible({ timeout: 8000 });
 
     // Enable "Enable sync to local" (triggers applyToggle -> applySyncBusyState).
+    if (!(await page.locator("#enable-to-local").isVisible())) {
+      await page.locator("#sync-gates-overflow-toggle").click();
+    }
     await page.locator("#enable-to-local").check();
     // Legacy Dropbox batch button MUST stay disabled while viewing GDrive!
     const legacyBtn = page.locator('.topbar-actions button.batch-sync[data-batch-action="dropbox_only_to_local_all"]');

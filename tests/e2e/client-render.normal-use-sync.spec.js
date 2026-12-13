@@ -76,7 +76,11 @@ test("Bug 3A: confirming generalized batch sync when source folder case differs 
   }, async () => {
     await page.goto(baseURL + "/?backend=dropbox&path=Notes&path_schema=2");
     await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+    if (!(await page.locator("#enable-write-dropbox").isVisible())) {
+      await page.locator("#sync-gates-overflow-toggle").click();
+    }
     await page.locator("#enable-write-dropbox").check();
+    await page.keyboard.press("Escape");
 
     // Use generalized Sync Folder (Local -> Dropbox) on "Notes" while local folder is lowercase "notes":
     // plan stores resolved_rel="notes", confirm posts requested path="Notes" -> HTTP 400 on buggy baseline!
@@ -155,7 +159,11 @@ test("Bug 9A & 9B: cancelling in-flight legacy Local -> Dropbox copy stops trans
   }, async ({ tempRoot }) => {
     await page.goto(baseURL + "/");
     await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+    if (!(await page.locator("#enable-write-dropbox").isVisible())) {
+      await page.locator("#sync-gates-overflow-toggle").click();
+    }
     await page.locator("#enable-write-dropbox").check();
+    await page.keyboard.press("Escape");
 
     const row = page.locator('tr[data-row-path="slow_upload.bin"]');
     await expect(row).toBeVisible();

@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from dropbox_browser.backends import build_backend_registry_from_config
@@ -241,6 +241,41 @@ class Phase5BPlaylistTests(IsolatedPathsTestCase):
 
             remote_bytes = rclone.remotes[f"{dest}:"]["Playlists/sample.json"]["content"]
             self.assertIn(b'["Music/a.mp3","Music/b.mp3"]', remote_bytes)
+
+    def test_sync_into_new_remote_folder_invalidates_parent_listing_cache(self) -> None:
+        """Creating a new remote subfolder via sync mkdir must invalidate the parent's
+        listing_cache so a subsequent /file read resolves the newly created folder."""
+        srv, _, rclone = self._start_multicloud_server()
+        base = srv.base_url
+
+        # Warm dropbox: root listing cache BEFORE BrandNewDir exists on Dropbox.
+        with urlopen(f"{base}/browse/endpoints/listing?path=&backend=dropbox&path_schema=2", timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+
+        new_path = "BrandNewDir/fresh.json"
+        body = b'{"version":2,"playlists":[]}'
+        code_local, _ = self._post_raw(f"{base}/local-file?path={quote(new_path)}&enable_write_dropbox=1&path_schema=2", body)
+        self.assertEqual(code_local, 200)
+
+        code_sync, accepted = self._post_form(f"{base}/sync", {
+            "source_backend": "local",
+            "dest_backend": "dropbox",
+            "enable_write_dropbox": "1",
+            "kind": "file",
+            "path": new_path,
+            "path_schema": "2",
+        })
+        self.assertEqual(code_sync, 202)
+        done = self._wait_sync(base, accepted["id"])
+        self.assertEqual(done["status"], "complete")
+        self.assertEqual(done.get("errors", []), [])
+        self.assertEqual(rclone.remotes["dropbox:"][new_path]["content"], body)
+
+        # Immediately resolving /file on dropbox MUST succeed (200), not 404 from stale dropbox: listing_cache.
+        req = Request(f"{base}/file?path={quote(new_path)}&backend=dropbox&strict=1&path_schema=2", method="HEAD")
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(int(resp.headers["Content-Length"]), len(body))
 
 
 if __name__ == "__main__":

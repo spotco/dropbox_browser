@@ -241,7 +241,8 @@ body.bottom-panel-full-window-mode > header,
 body.bottom-panel-full-window-mode > main {
   display: none !important;
 }
-body.bottom-panel-full-window-mode .browse-horizontal-scrollbar {
+body.bottom-panel-full-window-mode .browse-horizontal-scrollbar,
+body.bottom-panel-full-window-mode .browse-touch-scrollbar {
   display: none !important;
 }
 body.bottom-panel-full-window-mode #log-panel {
@@ -597,12 +598,16 @@ th {
   height: 100%;
   max-width: 100%;
   min-width: 0;
-  overflow-x: auto;
+  overflow-x: hidden;
   overflow-y: hidden;
-  overscroll-behavior-x: contain;
   scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
   width: 100%;
+}
+.browse-cell-scroll:hover,
+.browse-cell-scroll:focus-within,
+.browse-cell-scroll.is-scroll-active {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 .browse-cell-scroll::-webkit-scrollbar {
   display: none;
@@ -832,6 +837,58 @@ button:disabled {
 }
 .browse-scroll-preview.hidden {
   display: none;
+}
+.browse-touch-scrollbar {
+  display: none;
+  pointer-events: auto;
+  position: fixed;
+  right: env(safe-area-inset-right, 0px);
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  width: 38px;
+  z-index: 135;
+}
+.browse-touch-scrollbar::before {
+  background: rgba(26, 31, 46, 0.08);
+  border-radius: 999px;
+  bottom: 0;
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  right: 6px;
+  top: 0;
+  width: 4px;
+}
+.browse-touch-scrollbar.hidden {
+  display: none !important;
+}
+.browse-touch-scrollbar-thumb {
+  background: rgba(26, 31, 46, 0.58);
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  min-height: 48px;
+  pointer-events: none;
+  position: absolute;
+  right: 4px;
+  top: 0;
+  transition: width 100ms ease, background 100ms ease;
+  width: 8px;
+  will-change: transform;
+}
+.browse-touch-scrollbar.is-dragging .browse-touch-scrollbar-thumb {
+  background: rgba(26, 31, 46, 0.9);
+  width: 12px;
+}
+@media (pointer: coarse), (any-pointer: coarse), (hover: none), (max-width: 768px) {
+  .browse-touch-scrollbar {
+    display: block;
+  }
+  body.is-touch-scrollbar-dragging .browse-scroll-preview {
+    right: calc(46px + env(safe-area-inset-right, 0px));
+  }
 }
 .browse-horizontal-scrollbar {
   background: #f7f7f4;

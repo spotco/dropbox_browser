@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -31,7 +32,37 @@ PHOTO_MAP_VENDOR_ASSETS = {
     "vendor/leaflet/markercluster/MarkerCluster.Default.css": "text/css; charset=utf-8",
     "vendor/leaflet/markercluster/leaflet.markercluster.js": "application/javascript; charset=utf-8",
 }
-TEMPLATE_DIR = Path(__file__).resolve().parent / "assets" / "templates"
+ASSET_DIR = Path(__file__).resolve().parent / "assets"
+TEMPLATE_DIR = ASSET_DIR / "templates"
+
+
+@lru_cache(maxsize=1)
+def asset_version_token() -> str:
+    """Stable short digest of all CSS/JS assets on disk for cache-busting URLs."""
+    h = hashlib.blake2b(digest_size=6)
+    candidates: list[Path] = []
+    app_css = ASSET_DIR / "app.css"
+    if app_css.is_file():
+        candidates.append(app_css)
+    for sub in ("css", "js"):
+        root = ASSET_DIR / sub
+        if root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file() and p.suffix in {".css", ".js"}:
+                    candidates.append(p)
+    for path in sorted(candidates, key=lambda item: item.relative_to(ASSET_DIR).as_posix()):
+        rel = path.relative_to(ASSET_DIR).as_posix()
+        try:
+            st = path.stat()
+            h.update(f"{rel}\x00{st.st_mtime_ns}\x00{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{rel}\x00missing\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def versioned_asset_base_url() -> str:
+    """Return the versioned ``/assets/v/<token>/`` prefix so CSS, JS, and ES submodule imports bust cleanly."""
+    return f"/assets/v/{asset_version_token()}/"
 FOLDER_ICON = "folder-base.svg"
 DEFAULT_FILE_ICON = "document.svg"
 FILE_ICON_BY_EXTENSION = {
@@ -295,26 +326,27 @@ def browse_table_html(*, rows_html: str, tbody_attrs: str = "") -> str:
 
 
 def browse_script_tags(client_render: bool) -> str:
+    base = versioned_asset_base_url()
     tags = [
         # Playlist sync reads its file path from the opening URL. Capture it
         # before browse modules replace the history entry.
         '<script>window.__dropboxBrowserInitialSearch=window.location.search;</script>',
-        '<script src="/assets/js/settings.js"></script>',
-        '<script src="/assets/js/popover.js"></script>',
-        '<script src="/assets/js/client-log.js"></script>',
-        '<script src="/assets/js/bottom-pane.js"></script>',
-        '<script src="/assets/js/log.js"></script>',
-        '<script type="module" src="/assets/js/browse/main.js"></script>' if client_render else '',
-        '<script type="module" src="/assets/js/file-search.js"></script>',
-        '<script type="module" src="/assets/js/music.js"></script>',
-        '<script type="module" src="/assets/js/video.js"></script>',
-        '<script type="module" src="/assets/js/photo-map.js"></script>',
-        '<script type="module" src="/assets/js/photo-map-preview.js"></script>',
-        '<script src="/assets/js/refresh.js"></script>',
-        '<script src="/assets/js/sync.js"></script>',
+        f'<script src="{base}js/settings.js"></script>',
+        f'<script src="{base}js/popover.js"></script>',
+        f'<script src="{base}js/client-log.js"></script>',
+        f'<script src="{base}js/bottom-pane.js"></script>',
+        f'<script src="{base}js/log.js"></script>',
+        f'<script type="module" src="{base}js/browse/main.js"></script>' if client_render else '',
+        f'<script type="module" src="{base}js/file-search.js"></script>',
+        f'<script type="module" src="{base}js/music.js"></script>',
+        f'<script type="module" src="{base}js/video.js"></script>',
+        f'<script type="module" src="{base}js/photo-map.js"></script>',
+        f'<script type="module" src="{base}js/photo-map-preview.js"></script>',
+        f'<script src="{base}js/refresh.js"></script>',
+        f'<script src="{base}js/sync.js"></script>',
     ]
     if not client_render:
-        tags.append('<script type="module" src="/assets/js/folder.js"></script>')
+        tags.append(f'<script type="module" src="{base}js/folder.js"></script>')
     return "\n  ".join(tag for tag in tags if tag)
 
 
@@ -819,6 +851,7 @@ def page_html(
 
     return _render_template(
         "page.html",
+        asset_base_url=versioned_asset_base_url(),
         icon_base_url=ICON_BASE_URL,
         page_title=html.escape(page_title),
         header_meta_html=header_meta,
@@ -887,6 +920,7 @@ def preview_html(
         poster_query = query
     return _render_template(
         "preview.html",
+        asset_base_url=versioned_asset_base_url(),
         title=html.escape(title),
         path_attr=html.escape(rel_path, quote=True),
         source_attr=html.escape(source, quote=True),
@@ -1081,6 +1115,7 @@ def entry_row(app: Any, rel_path: str, row: dict[str, Any], folder_cache_map: di
 def error_html(status: Any, message: str) -> str:
     return _render_template(
         "error.html",
+        asset_base_url=versioned_asset_base_url(),
         status_value=html.escape(str(status.value)),
         status_phrase=html.escape(status.phrase),
         message=html.escape(message),

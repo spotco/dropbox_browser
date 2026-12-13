@@ -92,15 +92,26 @@ def _index_backend_entries(
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
     """Index entries by exact canonical name and detect internal compare-key collisions."""
     by_name: dict[str, dict[str, Any]] = {}
-    by_compare_key: dict[str, set[str]] = {}
+    first_for_ck: dict[str, str] = {}
+    internal_collisions: set[str] = set()
     for entry in entries:
-        cname = str(entry.get("canonical_name") or entry.get("name") or "")
+        cname = entry.get("canonical_name") or entry.get("name") or ""
         if not cname:
             continue
-        by_compare_key.setdefault(filename_compare_key(cname), set()).add(cname)
+        if not isinstance(cname, str):
+            cname = str(cname)
+        ck = cname.lower() if cname.isascii() else filename_compare_key(cname)
+        prev_name = first_for_ck.get(ck)
+        if prev_name is None:
+            first_for_ck[ck] = cname
+        elif prev_name != cname:
+            internal_collisions.add(prev_name)
+            internal_collisions.add(cname)
         existing = by_name.get(cname)
         if existing is None:
-            by_name[cname] = dict(entry)
+            by_name[cname] = entry
+            if int(entry.get("duplicate_count") or 1) > 1 or entry.get("type_conflict"):
+                internal_collisions.add(cname)
         else:
             # Never collapse duplicate exact names silently.
             merged = dict(existing)
@@ -115,14 +126,7 @@ def _index_backend_entries(
             merged["provider_id"] = None
             merged["hashes"] = {}
             by_name[cname] = merged
-
-    internal_collisions: set[str] = set()
-    for names in by_compare_key.values():
-        if len(names) > 1:
-            internal_collisions.update(names)
-    for name, entry in by_name.items():
-        if int(entry.get("duplicate_count") or 1) > 1 or entry.get("type_conflict"):
-            internal_collisions.add(name)
+            internal_collisions.add(cname)
     return by_name, internal_collisions
 
 
@@ -377,65 +381,130 @@ def compare_folder_replicas(
     # local Windows-renamed files matching cloud canonical names).
     # Only entries without internal collisions and rows without an existing binding
     # for that backend may participate.
-    cloud_canonical_names = [
-        cname
-        for cname, row_map in canonical_rows.items()
-        if any(not b.is_local and b.backend_id in row_map for b in backends)
-    ]
-    for cfg in canonical_order:
-        bid = cfg.backend_id
-        if not cfg.is_local:
-            continue
-        unreserved_local = [
-            name
-            for name in indexed_by_backend[bid]
-            if name not in collisions_by_backend[bid]
-            and len(canonical_rows.get(name, {})) == 1
-            and bid in canonical_rows.get(name, {})
-        ]
-        candidate_cloud = [
-            cname
-            for cname in cloud_canonical_names
-            if bid not in canonical_rows[cname]
-        ]
-        if not unreserved_local or not candidate_cloud:
-            continue
-        sibling_match = match_sibling_names(candidate_cloud, unreserved_local)
-        for amb in sibling_match.ambiguous:
-            for rname in amb.remote_names:
-                compat_ambiguous.setdefault(rname, set()).add(bid)
-            for lname in amb.local_names:
-                compat_ambiguous.setdefault(lname, set()).add(bid)
-        for cloud_name, local_name in sibling_match.matched_names().items():
-            if bid in canonical_rows[cloud_name]:
+    local_backends = tuple(cfg for cfg in canonical_order if cfg.is_local)
+    if local_backends:
+        non_local_ids = tuple(b.backend_id for b in backends if not b.is_local)
+        cloud_canonical_names: list[str] | None = None
+        for cfg in local_backends:
+            bid = cfg.backend_id
+            collisions_for_bid = collisions_by_backend[bid]
+            unreserved_local = [
+                name
+                for name in indexed_by_backend[bid]
+                if name not in collisions_for_bid
+                and len(canonical_rows.get(name, ())) == 1
+                and bid in canonical_rows[name]
+            ]
+            if not unreserved_local:
                 continue
-            entry = indexed_by_backend[bid][local_name]
-            canonical_rows[cloud_name][bid] = entry
-            # Remove the standalone local-only row now that it merged unambiguously.
-            standalone = canonical_rows.get(local_name)
-            if standalone is not None and list(standalone.keys()) == [bid]:
-                canonical_rows.pop(local_name, None)
+            if cloud_canonical_names is None:
+                cloud_canonical_names = [
+                    cname
+                    for cname, row_map in canonical_rows.items()
+                    if any(nlid in row_map for nlid in non_local_ids)
+                ]
+            candidate_cloud = [
+                cname
+                for cname in cloud_canonical_names
+                if bid not in canonical_rows[cname]
+            ]
+            if not candidate_cloud:
+                continue
+            sibling_match = match_sibling_names(candidate_cloud, unreserved_local)
+            for amb in sibling_match.ambiguous:
+                for rname in amb.remote_names:
+                    compat_ambiguous.setdefault(rname, set()).add(bid)
+                for lname in amb.local_names:
+                    compat_ambiguous.setdefault(lname, set()).add(bid)
+            for cloud_name, local_name in sibling_match.matched_names().items():
+                if bid in canonical_rows[cloud_name]:
+                    continue
+                entry = indexed_by_backend[bid][local_name]
+                canonical_rows[cloud_name][bid] = entry
+                # Remove the standalone local-only row now that it merged unambiguously.
+                standalone = canonical_rows.get(local_name)
+                if standalone is not None and len(standalone) == 1 and bid in standalone:
+                    canonical_rows.pop(local_name, None)
 
     folder_records_map = child_folder_records or {}
     merged_rows: list[dict[str, Any]] = []
 
+    # Precompute loop-invariant per-backend metadata so large folders (tens of thousands
+    # of rows) avoid repeating registry/snapshot/presence lookups on every row.
+    _NON_LISTED_PRESENCES = {
+        PRESENCE_ERROR,
+        PRESENCE_UNSUPPORTED,
+        PRESENCE_AMBIGUOUS,
+        PRESENCE_UNKNOWN,
+        PRESENCE_MISSING,
+    }
+    backend_specs: list[tuple[Any, ...]] = []
+    backend_ids = tuple(cfg.backend_id for cfg in backends)
+    num_backends = len(backends)
+    for cfg in backends:
+        bid = cfg.backend_id
+        dstate = directory_states.get(bid)
+        readable = bool(cfg.capabilities.readable)
+        dir_presence = dstate.presence if dstate is not None else PRESENCE_UNKNOWN
+        is_non_listed = dir_presence in _NON_LISTED_PRESENCES
+        is_stale_dir = dir_presence == PRESENCE_STALE or (dstate is not None and dstate.stale)
+        dstate_cached_at = dstate.cached_at if dstate is not None else None
+        dstate_error = dstate.error if dstate is not None else None
+        folder_bucket = folder_records_map.get(bid) or {}
+        backend_specs.append((
+            bid,
+            cfg.label,
+            cfg.short_label,
+            readable,
+            is_non_listed,
+            dir_presence,
+            is_stale_dir,
+            dstate_cached_at,
+            dstate_error,
+            folder_bucket,
+        ))
+
+    metadata_order_list: list[str] = []
+    for candidate_id in (active_backend_id, local_backend_id, *backend_ids):
+        if candidate_id and candidate_id not in metadata_order_list:
+            metadata_order_list.append(candidate_id)
+    metadata_order = tuple(metadata_order_list)
+    has_compat_ambiguous = bool(compat_ambiguous)
+    rel_prefix = f"{rel_path}/" if rel_path else ""
+
     for cname in sorted(canonical_rows.keys(), key=lambda s: (s.casefold(), s)):
         row_bindings = canonical_rows[cname]
-        child_rel = child_canonical_path(rel_path, cname)
+        if "/" not in cname and "\\" not in cname and "%" not in cname:
+            child_rel = f"{rel_prefix}{cname}" if rel_prefix else cname
+        else:
+            child_rel = child_canonical_path(rel_path, cname)
 
         # Build per-replica state in stable registry order.
         replicas: dict[str, dict[str, Any]] = {}
+        dir_extras: dict[str, tuple[str, str | None, bool, dict[str, Any] | None]] | None = None
         present_dir_flags: set[bool] = set()
-        for cfg in backends:
-            bid = cfg.backend_id
-            dstate = directory_states.get(bid)
+        entry_type_conflict = False
+        amb_set = compat_ambiguous.get(cname) if has_compat_ambiguous else None
+
+        for (
+            bid,
+            cfg_label,
+            cfg_short_label,
+            readable,
+            is_non_listed,
+            dir_presence,
+            is_stale_dir,
+            dstate_cached_at,
+            dstate_error,
+            folder_bucket,
+        ) in backend_specs:
             entry = row_bindings.get(bid)
 
-            if not cfg.capabilities.readable:
+            if not readable:
                 replicas[bid] = {
                     "backend_id": bid,
-                    "label": cfg.label,
-                    "short_label": cfg.short_label,
+                    "label": cfg_label,
+                    "short_label": cfg_short_label,
                     "state": PRESENCE_UNSUPPORTED,
                     "is_dir": None,
                     "exact_name": None,
@@ -454,12 +523,11 @@ def compare_folder_replicas(
                 }
                 continue
 
-            dir_presence = dstate.presence if dstate is not None else PRESENCE_UNKNOWN
-            if dir_presence in {PRESENCE_ERROR, PRESENCE_UNSUPPORTED, PRESENCE_AMBIGUOUS, PRESENCE_UNKNOWN, PRESENCE_MISSING}:
+            if is_non_listed:
                 replicas[bid] = {
                     "backend_id": bid,
-                    "label": cfg.label,
-                    "short_label": cfg.short_label,
+                    "label": cfg_label,
+                    "short_label": cfg_short_label,
                     "state": dir_presence,
                     "is_dir": None,
                     "exact_name": None,
@@ -470,9 +538,9 @@ def compare_folder_replicas(
                     "equality_group": None,
                     "complete": dir_presence == PRESENCE_MISSING,
                     "partial": False,
-                    "error": dstate.error if dstate is not None else None,
-                    "reason": dstate.error if (dstate is not None and dir_presence != PRESENCE_MISSING) else None,
-                    "cached_at": dstate.cached_at if dstate is not None else None,
+                    "error": dstate_error,
+                    "reason": dstate_error if dir_presence != PRESENCE_MISSING else None,
+                    "cached_at": dstate_cached_at,
                     "file_count": None,
                     "recursive_size": None,
                 }
@@ -480,11 +548,11 @@ def compare_folder_replicas(
 
             # Directory itself was listed (present or stale).
             if entry is None:
-                if bid in compat_ambiguous.get(cname, set()):
+                if amb_set is not None and bid in amb_set:
                     replicas[bid] = {
                         "backend_id": bid,
-                        "label": cfg.label,
-                        "short_label": cfg.short_label,
+                        "label": cfg_label,
+                        "short_label": cfg_short_label,
                         "state": PRESENCE_AMBIGUOUS,
                         "is_dir": None,
                         "exact_name": None,
@@ -497,16 +565,15 @@ def compare_folder_replicas(
                         "partial": False,
                         "error": None,
                         "reason": "ambiguous_name_collision",
-                        "cached_at": dstate.cached_at if dstate is not None else None,
+                        "cached_at": dstate_cached_at,
                         "file_count": None,
                         "recursive_size": None,
                     }
                     continue
-                is_stale_dir = dir_presence == PRESENCE_STALE or (dstate is not None and dstate.stale)
                 replicas[bid] = {
                     "backend_id": bid,
-                    "label": cfg.label,
-                    "short_label": cfg.short_label,
+                    "label": cfg_label,
+                    "short_label": cfg_short_label,
                     "state": PRESENCE_STALE if is_stale_dir else PRESENCE_MISSING,
                     "is_dir": None,
                     "exact_name": None,
@@ -517,18 +584,21 @@ def compare_folder_replicas(
                     "equality_group": None,
                     "complete": not is_stale_dir,
                     "partial": False,
-                    "error": dstate.error if (dstate is not None and is_stale_dir) else None,
+                    "error": dstate_error if is_stale_dir else None,
                     "reason": "stale_parent_listing" if is_stale_dir else None,
-                    "cached_at": dstate.cached_at if dstate is not None else None,
+                    "cached_at": dstate_cached_at,
                     "file_count": None,
                     "recursive_size": None,
                 }
                 continue
 
             is_dir = bool(entry.get("is_dir"))
-            is_stale_dir = dir_presence == PRESENCE_STALE or (dstate is not None and dstate.stale)
-            is_dup = int(entry.get("duplicate_count") or 1) > 1 or bool(entry.get("type_conflict"))
-            is_compat_amb = bid in compat_ambiguous.get(cname, set())
+            raw_tc = bool(entry.get("type_conflict"))
+            if raw_tc:
+                entry_type_conflict = True
+            dup_count = entry.get("duplicate_count")
+            is_dup = (dup_count is not None and int(dup_count) > 1) or raw_tc
+            is_compat_amb = amb_set is not None and bid in amb_set
 
             if is_dup or is_compat_amb:
                 r_state = PRESENCE_AMBIGUOUS
@@ -546,101 +616,97 @@ def compare_folder_replicas(
                 r_state = PRESENCE_PRESENT
                 reason = None
 
-            entry_rel = str(entry.get("rel_path") or child_rel)
-            child_rec: dict[str, Any] | None = None
-            if is_dir and r_state == PRESENCE_PRESENT:
-                child_rec = (folder_records_map.get(bid) or {}).get(entry_rel)
-                if child_rec is None and entry_rel != child_rel:
-                    child_rec = (folder_records_map.get(bid) or {}).get(child_rel)
-
             rec_complete = False
             rec_partial = False
             rec_size: int | None = None
             rec_count: int | None = None
             rec_mtime = entry.get("mtime")
-            rec_digest: str | None = None
-            rec_has_compat = False
-            rec_error: str | None = dstate.error if (dstate is not None and is_stale_dir) else None
+            rec_error: str | None = dstate_error if is_stale_dir else None
+            rec_cached_at = dstate_cached_at
 
             if not is_dir:
                 rec_complete = r_state == PRESENCE_PRESENT and entry.get("size") is not None
-            elif child_rec is not None:
-                c_presence = child_rec.get("presence", PRESENCE_PRESENT)
-                if c_presence == PRESENCE_MISSING:
-                    r_state = PRESENCE_MISSING
-                    rec_complete = True
-                    rec_size = None
-                    rec_count = None
-                    rec_mtime = None
-                    rec_digest = None
-                    reason = None
-                elif c_presence == PRESENCE_ERROR:
-                    r_state = PRESENCE_ERROR
-                    rec_error = child_rec.get("last_error") or "folder_listing_failed"
-                elif c_presence == PRESENCE_UNSUPPORTED:
-                    r_state = PRESENCE_UNSUPPORTED
-                    reason = child_rec.get("last_error") or "unsupported_folder"
-                elif c_presence == PRESENCE_AMBIGUOUS or (
-                    bool(child_rec.get("complete")) and bool(child_rec.get("has_internal_ambiguity"))
-                ):
-                    r_state = PRESENCE_AMBIGUOUS
-                    reason = child_rec.get("last_error") or "ambiguous_folder"
-                    rec_size = child_rec.get("size")
-                    rec_count = child_rec.get("file_count")
-                    if child_rec.get("newest_mtime") is not None:
-                        rec_mtime = child_rec.get("newest_mtime")
-                    rec_has_compat = bool(child_rec.get("has_compat_names", False))
-                else:
-                    rec_size = child_rec.get("size")
-                    rec_count = child_rec.get("file_count")
-                    if child_rec.get("newest_mtime") is not None:
-                        rec_mtime = child_rec.get("newest_mtime")
-                    rec_has_compat = bool(child_rec.get("has_compat_names", False))
-                    if (
-                        bool(child_rec.get("complete"))
-                        and not bool(child_rec.get("has_internal_ambiguity"))
-                        and child_rec.get("subtree_digest")
-                    ):
+            else:
+                entry_rel = str(entry.get("rel_path") or child_rel)
+                child_rec: dict[str, Any] | None = None
+                if r_state == PRESENCE_PRESENT and folder_bucket:
+                    child_rec = folder_bucket.get(entry_rel)
+                    if child_rec is None and entry_rel != child_rel:
+                        child_rec = folder_bucket.get(child_rel)
+                rec_digest: str | None = None
+                rec_has_compat = False
+                if child_rec is not None:
+                    c_presence = child_rec.get("presence", PRESENCE_PRESENT)
+                    if c_presence == PRESENCE_MISSING:
+                        r_state = PRESENCE_MISSING
                         rec_complete = True
-                        rec_digest = str(child_rec["subtree_digest"])
-                    elif bool(child_rec.get("complete")):
-                        # Walk finished cleanly, but subtree cannot be digested (e.g. unsupported/unknown-size child).
-                        # Terminal non-comparable state: never leave in pending_backends.
+                        rec_mtime = None
+                        reason = None
+                    elif c_presence == PRESENCE_ERROR:
+                        r_state = PRESENCE_ERROR
+                        rec_error = child_rec.get("last_error") or "folder_listing_failed"
+                    elif c_presence == PRESENCE_UNSUPPORTED:
                         r_state = PRESENCE_UNSUPPORTED
-                        reason = child_rec.get("last_error") or "non_comparable_subtree"
+                        reason = child_rec.get("last_error") or "unsupported_folder"
+                    elif c_presence == PRESENCE_AMBIGUOUS or (
+                        bool(child_rec.get("complete")) and bool(child_rec.get("has_internal_ambiguity"))
+                    ):
+                        r_state = PRESENCE_AMBIGUOUS
+                        reason = child_rec.get("last_error") or "ambiguous_folder"
+                        rec_size = child_rec.get("size")
+                        rec_count = child_rec.get("file_count")
+                        if child_rec.get("newest_mtime") is not None:
+                            rec_mtime = child_rec.get("newest_mtime")
+                        rec_has_compat = bool(child_rec.get("has_compat_names", False))
                     else:
-                        rec_partial = True
+                        rec_size = child_rec.get("size")
+                        rec_count = child_rec.get("file_count")
+                        if child_rec.get("newest_mtime") is not None:
+                            rec_mtime = child_rec.get("newest_mtime")
+                        rec_has_compat = bool(child_rec.get("has_compat_names", False))
+                        if (
+                            bool(child_rec.get("complete"))
+                            and not bool(child_rec.get("has_internal_ambiguity"))
+                            and child_rec.get("subtree_digest")
+                        ):
+                            rec_complete = True
+                            rec_digest = str(child_rec["subtree_digest"])
+                        elif bool(child_rec.get("complete")):
+                            # Walk finished cleanly, but subtree cannot be digested (e.g. unsupported/unknown-size child).
+                            # Terminal non-comparable state: never leave in pending_backends.
+                            r_state = PRESENCE_UNSUPPORTED
+                            reason = child_rec.get("last_error") or "non_comparable_subtree"
+                        else:
+                            rec_partial = True
+                    if child_rec.get("cached_at") is not None:
+                        rec_cached_at = child_rec.get("cached_at")
+                if dir_extras is None:
+                    dir_extras = {}
+                dir_extras[bid] = (entry_rel, rec_digest, rec_has_compat, child_rec)
 
-            if r_state in {PRESENCE_PRESENT, PRESENCE_STALE}:
+            if r_state == PRESENCE_PRESENT or r_state == PRESENCE_STALE:
                 present_dir_flags.add(is_dir)
 
+            raw_hashes = entry.get("hashes")
             replicas[bid] = {
                 "backend_id": bid,
-                "label": cfg.label,
-                "short_label": cfg.short_label,
+                "label": cfg_label,
+                "short_label": cfg_short_label,
                 "state": r_state,
                 "is_dir": is_dir,
                 "exact_name": str(entry.get("exact_name") or cname),
                 "size": None if is_dir else entry.get("size"),
                 "mtime": rec_mtime,
                 "provider_id": entry.get("provider_id"),
-                "hashes": dict(entry.get("hashes") or {}),
+                "hashes": dict(raw_hashes) if raw_hashes else {},
                 "equality_group": None,
                 "complete": rec_complete,
                 "partial": rec_partial,
                 "error": rec_error,
                 "reason": reason,
-                "cached_at": (
-                    child_rec.get("cached_at")
-                    if (child_rec is not None and child_rec.get("cached_at") is not None)
-                    else (dstate.cached_at if dstate is not None else None)
-                ),
+                "cached_at": rec_cached_at,
                 "file_count": rec_count,
                 "recursive_size": rec_size,
-                "_entry_rel": entry_rel,
-                "_subtree_digest": rec_digest,
-                "_has_compat": rec_has_compat,
-                "_child_rec": child_rec,
             }
 
         # Apply active_only filter strictly: confirmed presence on active backend only.
@@ -649,18 +715,14 @@ def compare_folder_replicas(
             if active_rep is None or active_rep["state"] != PRESENCE_PRESENT:
                 continue
 
-        type_conflict = len(present_dir_flags) > 1 or any(
-            bool((row_bindings.get(cfg.backend_id) or {}).get("type_conflict"))
-            for cfg in backends
-        )
+        type_conflict = len(present_dir_flags) > 1 or entry_type_conflict
 
         # Assign deterministic equality groups (A, B, C, ...) in stable registry order.
         # Only replicas with state == "present" and complete == True qualify.
         group_representatives: list[tuple[str, str, dict[str, Any]]] = []
         equality_groups: dict[str, list[str]] = {}
 
-        for cfg in backends:
-            bid = cfg.backend_id
+        for bid in backend_ids:
             rep = replicas[bid]
             if rep["state"] != PRESENCE_PRESENT or not rep["complete"]:
                 continue
@@ -670,18 +732,21 @@ def compare_folder_replicas(
                 if bool(rep_exemplar["is_dir"]) != rep_is_dir:
                     continue
                 if not rep_is_dir:
-                    if rep["size"] is not None and rep_exemplar["size"] is not None and int(rep["size"]) == int(rep_exemplar["size"]):
+                    r_sz = rep["size"]
+                    e_sz = rep_exemplar["size"]
+                    if r_sz is not None and e_sz is not None and int(r_sz) == int(e_sz):
                         matched_group = grp_label
                         break
                 else:
-                    d1 = rep.get("_subtree_digest")
-                    d2 = rep_exemplar.get("_subtree_digest")
+                    extra1 = dir_extras.get(bid) if dir_extras is not None else None
+                    extra2 = dir_extras.get(rep_bid) if dir_extras is not None else None
+                    d1 = extra1[1] if extra1 is not None else None
+                    d2 = extra2[1] if extra2 is not None else None
                     group_digests = {
-                        replicas[m].get("_subtree_digest")
+                        dir_extras[m][1]
                         for m in equality_groups.get(grp_label, ())
-                        if m in replicas
+                        if dir_extras is not None and m in dir_extras and dir_extras[m][1] is not None
                     }
-                    group_digests.discard(None)
                     if d1 and ((d2 and d1 == d2) or d1 in group_digests):
                         matched_group = grp_label
                         break
@@ -701,9 +766,9 @@ def compare_folder_replicas(
                         and _cached_subtrees_compat_equal(
                             rep_bid,
                             bid,
-                            str(rep_exemplar.get("_entry_rel") or child_rel),
+                            str((extra2[0] if extra2 is not None else "") or child_rel),
                             record_reader,
-                            rel_path_b=str(rep.get("_entry_rel") or child_rel),
+                            rel_path_b=str((extra1[0] if extra1 is not None else "") or child_rel),
                             local_backend_id=local_backend_id,
                         )
                     ):
@@ -724,8 +789,7 @@ def compare_folder_replicas(
         stale_backends: list[str] = []
         present_backends: list[str] = []
         has_any_partial = False
-        for cfg in backends:
-            bid = cfg.backend_id
+        for bid in backend_ids:
             rep = replicas[bid]
             rstate = rep["state"]
             if rep["partial"]:
@@ -757,14 +821,14 @@ def compare_folder_replicas(
         known_diff = bool(
             type_conflict
             or len(equality_groups) > 1
-            or (bool(present_backends) and bool(missing_backends))
+            or (present_backends and missing_backends)
         )
-        if not known_diff and not comp_complete:
+        if not known_diff and not comp_complete and dir_extras is not None:
             # Check if two present folder replicas already have direct normalized_entries that differ.
             direct_folder_lists = [
-                (bid, (replicas[bid].get("_child_rec") or {}).get("normalized_entries"))
+                (bid, dir_extras[bid][3].get("normalized_entries"))
                 for bid in present_backends
-                if replicas[bid]["is_dir"] and (replicas[bid].get("_child_rec") or {}).get("normalized_entries") is not None
+                if bid in dir_extras and dir_extras[bid][3] is not None and dir_extras[bid][3].get("normalized_entries") is not None
             ]
             if len(direct_folder_lists) >= 2:
                 base_entries = direct_folder_lists[0][1]
@@ -780,7 +844,7 @@ def compare_folder_replicas(
             and not unsupported_backends
             and not missing_backends
             and len(equality_groups) == 1
-            and len(next(iter(equality_groups.values()), ())) == len(backends)
+            and len(next(iter(equality_groups.values()), ())) == num_backends
         )
 
         comparison_dict = {
@@ -803,62 +867,47 @@ def compare_folder_replicas(
 
         # Metadata attribution: active backend -> local fallback -> first present/stale in registry order.
         metadata_source: str | None = None
-        for candidate_id in (
-            active_backend_id,
-            local_backend_id,
-            *(cfg.backend_id for cfg in backends),
-        ):
-            if not candidate_id or candidate_id not in replicas:
-                continue
-            if replicas[candidate_id]["state"] in {PRESENCE_PRESENT, PRESENCE_STALE}:
+        for candidate_id in metadata_order:
+            cand_rep = replicas.get(candidate_id)
+            if cand_rep is not None and (cand_rep["state"] == PRESENCE_PRESENT or cand_rep["state"] == PRESENCE_STALE):
                 metadata_source = candidate_id
                 break
         if metadata_source is None:
-            for cfg in backends:
-                if replicas[cfg.backend_id]["state"] == PRESENCE_AMBIGUOUS:
-                    metadata_source = cfg.backend_id
+            for bid in backend_ids:
+                if replicas[bid]["state"] == PRESENCE_AMBIGUOUS:
+                    metadata_source = bid
                     break
 
         active_rep = replicas.get(active_backend_id)
         local_rep = replicas.get(local_backend_id) if local_backend_id else None
-        readable_in_active_view = bool(
-            (active_rep is not None and active_rep["state"] in {PRESENCE_PRESENT, PRESENCE_STALE})
-            or (
-                local_rep is not None
-                and local_backend_id != active_backend_id
-                and local_rep["state"] == PRESENCE_PRESENT
-            )
+        active_is_readable = active_rep is not None and (active_rep["state"] == PRESENCE_PRESENT or active_rep["state"] == PRESENCE_STALE)
+        local_fallback_readable = (
+            local_rep is not None
+            and local_backend_id != active_backend_id
+            and local_rep["state"] == PRESENCE_PRESENT
         )
+        readable_in_active_view = active_is_readable or local_fallback_readable
         read_source = (
             active_backend_id
-            if (active_rep is not None and active_rep["state"] in {PRESENCE_PRESENT, PRESENCE_STALE})
-            else (
-                local_backend_id
-                if (
-                    local_rep is not None
-                    and local_backend_id != active_backend_id
-                    and local_rep["state"] == PRESENCE_PRESENT
-                )
-                else None
-            )
+            if active_is_readable
+            else (local_backend_id if local_fallback_readable else None)
         )
 
         meta_rep = replicas.get(metadata_source) if metadata_source else None
-        row_is_dir = bool(meta_rep["is_dir"]) if (meta_rep is not None and meta_rep["is_dir"] is not None) else any(
-            bool(r["is_dir"]) for r in replicas.values()
-        )
+        if meta_rep is not None and meta_rep["is_dir"] is not None:
+            row_is_dir = bool(meta_rep["is_dir"])
+        else:
+            row_is_dir = False
+            for r in replicas.values():
+                if r["is_dir"]:
+                    row_is_dir = True
+                    break
         row_size = (
             meta_rep["recursive_size"]
             if (meta_rep is not None and row_is_dir)
             else (meta_rep["size"] if meta_rep is not None else None)
         )
         row_mtime = meta_rep["mtime"] if meta_rep is not None else None
-
-        # Strip private helper keys from replicas in-place before returning.
-        for rep in replicas.values():
-            rep.pop("_subtree_digest", None)
-            rep.pop("_has_compat", None)
-            rep.pop("_child_rec", None)
 
         merged_rows.append({
             "name": cname,

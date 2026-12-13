@@ -52,6 +52,7 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
       await overflowToggle.click();
     }
     await page.locator("#enable-write-backend-gdrive").check();
+    await page.keyboard.press("Escape");
     await crossRow.locator(".row-sync-menu-trigger").click();
     await expect(d2gBtn).toBeEnabled();
     await d2gBtn.click();
@@ -81,10 +82,10 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     expect((await readBackendFileText(page.request, "gdrive", "shared-diff.txt")).text).toBe("dropbox-new-content-longer");
 
     // 4. Multi-target recursive folder sync (Dropbox -> Local + GDrive):
-    // First verify #batch-recursive is visible when ONLY a non-legacy write gate (To GDrive) is checked,
+    // First verify #batch-recursive lives inside #gen-batch-sync-menu and is visible when opened,
     // and Sync Folder hides self & unchecked write-gate destinations and shows empty-state hint:
-    await expect(page.locator("#batch-recursive")).toBeVisible();
     await page.locator("#gen-batch-sync-toggle").click();
+    await expect(page.locator("#gen-batch-sync-menu #batch-recursive")).toBeVisible();
     await page.locator("#gen-batch-source").selectOption("gdrive");
     await expect(page.locator('[data-gen-dest-row="gdrive"]')).toBeHidden();
     await expect(page.locator('[data-gen-dest-row="local"]')).toBeHidden();
@@ -92,9 +93,13 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     await expect(page.locator("[data-gen-dests-empty]")).toBeVisible();
     await expect(page.locator("[data-gen-dests-empty]")).toContainText(/Enable sync to a destination/i);
 
+    if (!(await page.locator("#enable-to-local").isVisible())) {
+      await page.locator("#sync-gates-overflow-toggle").click();
+    }
     await page.locator("#enable-to-local").check();
-    await page.locator("#batch-recursive").check();
+    await page.keyboard.press("Escape");
     await page.locator("#gen-batch-sync-toggle").click();
+    await page.locator("#batch-recursive").check();
     await page.locator("#gen-batch-source").selectOption("dropbox");
     await expect(page.locator("[data-gen-dests-empty]")).toBeHidden();
     await expect(page.locator('[data-gen-dest-row="dropbox"]')).toBeHidden();
@@ -162,13 +167,17 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     await expect(complexRow).toBeVisible();
     await expect(gdriveKeepRow).toBeVisible({ timeout: 10000 });
 
-    // Enable Dropbox + GDrive write gates (checking overflow menu if present).
-    await page.locator("#enable-write-dropbox").check();
+    // Enable Dropbox + GDrive write gates inside the Allow Sync dropdown.
     const overflowToggle = page.locator("#sync-gates-overflow-toggle");
-    if (await overflowToggle.isVisible()) {
+    if (!(await page.locator("#enable-write-dropbox").isVisible()) && (await overflowToggle.isVisible())) {
+      await overflowToggle.click();
+    }
+    await page.locator("#enable-write-dropbox").check();
+    if (!(await page.locator("#enable-write-backend-gdrive").isVisible()) && (await overflowToggle.isVisible())) {
       await overflowToggle.click();
     }
     await page.locator("#enable-write-backend-gdrive").check();
+    await page.keyboard.press("Escape");
 
     // Reverse cloud-to-cloud: GDrive -> Dropbox on gdrive-keep.txt
     await gdriveKeepRow.locator(".row-sync-menu-trigger").click();

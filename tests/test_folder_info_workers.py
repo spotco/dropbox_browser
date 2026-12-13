@@ -570,9 +570,9 @@ class FolderInfoWorkerTests(AppTestCase):
         app = self._build_app(rclone, local_root=local_root, workers=2)
 
         with TestServer(app) as server:
-            server.get_text("/")
+            server.get_json("/browse/endpoints/listing")
             wait_until(slow_started.is_set, description="slow child listing to start")
-            server.get_text("/")
+            server.get_json("/browse/endpoints/listing")
             slow_release.set()
             results = self._wait_folder_info(
                 server,

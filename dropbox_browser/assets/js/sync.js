@@ -64,14 +64,21 @@
     return [];
   }
 
+  var gateInputCache = Object.create(null);
+
   function gateInputForBackend(backendId) {
     if (!backendId) return null;
-    var escaped = String(backendId).replace(/"/g, '\\"');
+    var key = String(backendId);
+    var cached = gateInputCache[key];
+    if (cached && cached.isConnected !== false) return cached;
+    var escaped = key.replace(/"/g, '\\"');
     var input = document.querySelector('input[data-write-gate-backend="' + escaped + '"]');
-    if (input) return input;
-    if (backendId === 'local' && enableToLocal) return enableToLocal;
-    if (backendId === 'dropbox' && enableWriteDropbox) return enableWriteDropbox;
-    return null;
+    if (!input) {
+      if (key === 'local' && enableToLocal) input = enableToLocal;
+      else if (key === 'dropbox' && enableWriteDropbox) input = enableWriteDropbox;
+    }
+    if (input) gateInputCache[key] = input;
+    return input || null;
   }
 
   function isDestinationGateEnabled(backendId) {
@@ -139,6 +146,7 @@
         var label = destUnresolved
           ? ('Check & Copy ' + srcName + ' -> ' + destName)
           : ('Copy ' + srcName + ' -> ' + destName);
+        var destGateEnabled = isDestinationGateEnabled(dest.id);
         actions.push({
           sourceId: src.id,
           destId: dest.id,
@@ -150,8 +158,8 @@
           destState: destState,
           destUnresolved: destUnresolved,
           isOverwrite: isOverwrite,
-          gateEnabled: isDestinationGateEnabled(dest.id),
-          disabledReason: isDestinationGateEnabled(dest.id) ? '' : ('Enable sync to ' + destName + ' first'),
+          gateEnabled: destGateEnabled,
+          disabledReason: destGateEnabled ? '' : ('Enable sync to ' + destName + ' first'),
         });
       });
     });
@@ -175,7 +183,7 @@
   }
 
   function renderGeneralizedMenuItem(relPath, item) {
-    var gateOk = isDestinationGateEnabled(item.destId);
+    var gateOk = typeof item.gateEnabled === 'boolean' ? item.gateEnabled : isDestinationGateEnabled(item.destId);
     var disabledAttr = gateOk ? '' : ' disabled data-base-disabled="1"';
     var titleText = gateOk
       ? (item.destUnresolved ? 'Destination state is ' + item.destState + '; will verify live before writing' : item.label)
@@ -210,7 +218,9 @@
       var destIds = group.items.map(function (it) { return it.destId; });
       var destLabels = group.items.map(function (it) { return it.destLabel; });
       var anyUnresolved = group.items.some(function (it) { return it.destUnresolved; });
-      var allGatesOk = areAllDestinationGatesEnabled(destIds);
+      var allGatesOk = group.items.every(function (it) {
+        return typeof it.gateEnabled === 'boolean' ? it.gateEnabled : isDestinationGateEnabled(it.destId);
+      });
       var disabledAttr = allGatesOk ? '' : ' disabled data-base-disabled="1"';
       var titleText = allGatesOk
         ? ('Copy ' + group.sourceLabel + ' to ' + destLabels.join(', '))

@@ -1080,7 +1080,7 @@ class CacheInvalidationTests(AppTestCase):
         assert app.folder_cache is not None
 
         with TestServer(app) as server:
-            server.get_text("/?path=music")
+            server.get_json("/browse/endpoints/listing?path=music")
             wait_until(
                 lambda: (
                     app.folder_cache.get("dropbox:music/Album")
@@ -1366,7 +1366,7 @@ class CacheInvalidationTests(AppTestCase):
 
                 with TestServer(app) as server:
                     server.post_json("/refresh-cache", {"path": "music", "recursive": recursive})
-                    server.get_text("/?path=music")
+                    server.get_json("/browse/endpoints/listing?path=music")
 
                 data = cache.get("dropbox:music") or {}
                 self.assertEqual(
@@ -1463,14 +1463,14 @@ class CacheInvalidationTests(AppTestCase):
         assert cache is not None
 
         with TestServer(app) as server:
-            server.get_text("/?path=dropbox_browser_test")
+            server.get_json("/browse/endpoints/listing?path=dropbox_browser_test")
             self._wait_folder_info(
                 server,
                 current="dropbox_browser_test",
                 predicate=lambda data: data.get("dropbox_browser_test", {}).get("diff_status") == "synced",
             )
 
-            html = server.get_text("/?path=dropbox_browser_test&refresh=1")
+            refreshed = server.get_json("/browse/endpoints/listing?path=dropbox_browser_test&refresh=1")
             data = wait_until(
                 lambda: cache.get("dropbox:dropbox_browser_test")
                 if (cache.get("dropbox:dropbox_browser_test") or {}).get("diff_status") == "has_diffs"
@@ -1478,12 +1478,128 @@ class CacheInvalidationTests(AppTestCase):
                 description="refreshed folder diff recompute",
             )
 
-        self.assertIn("Has Diffs", html)
+        audio_row = next(row for row in refreshed["rows"] if row["display_name"] == "audio_urls.txt")
+        self.assertEqual(audio_row["status_label"], "Has Diffs")
         self.assertEqual(data["file_statuses"]["audio_urls.txt"]["diff_status"], "has_diffs")
         self.assertGreaterEqual(
             sum(1 for call in rclone.calls if call["target"] == "dropbox:dropbox_browser_test"),
             2,
         )
+
+    def test_folder_cache_disk_read_lru_reuses_parsed_record_and_invalidates_on_rewrite(self) -> None:
+        rclone = SimulatedRclone()
+        app = self._build_app(rclone, local_root=None, workers=1)
+        cache = app.folder_cache
+        assert cache is not None
+        key, remote_path, _ = cache._key_for_backend("dropbox", "huge")
+        cache_file = cache._cache_path_for_key(key)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        record_v1 = {
+            "remote_path": remote_path,
+            "backend_id": key[0],
+            "backend_fingerprint": key[1],
+            "rel_path": key[2],
+            "schema_version": DIFF_CACHE_SCHEMA_VERSION,
+            "local_root": None,
+            "cached_at": time.time(),
+            "complete": True,
+            "diff_complete": True,
+            "size": 100,
+            "file_count": 1,
+            "direct_items": [],
+            "direct_files": [],
+            "direct_folders": [],
+            "normalized_entries": [],
+        }
+        cache_file.write_text(json.dumps(record_v1), encoding="utf-8")
+
+        real_loads = json.loads
+        load_calls = 0
+
+        def counting_loads(text, *args, **kwargs):
+            nonlocal load_calls
+            load_calls += 1
+            return real_loads(text, *args, **kwargs)
+
+        from unittest.mock import patch
+
+        with patch("dropbox_browser.foldercache.json.loads", side_effect=counting_loads):
+            first = cache.get_for_backend("dropbox", "huge")
+            second = cache.get_for_backend("dropbox", "huge")
+            third = cache.get_for_backend("dropbox", "huge")
+            self.assertIsNotNone(first)
+            self.assertEqual(first["size"], 100)
+            self.assertEqual(second["size"], 100)
+            self.assertEqual(third["size"], 100)
+            self.assertEqual(load_calls, 1, "Repeated reads of unchanged disk cache must hit stat-validated LRU")
+
+            # External rewrite with new content/size invalidates the cached parse
+            record_v2 = dict(record_v1, size=250000, cached_at=time.time() + 1)
+            cache_file.write_text(json.dumps(record_v2), encoding="utf-8")
+            fourth = cache.get_for_backend("dropbox", "huge")
+            self.assertIsNotNone(fourth)
+            self.assertEqual(fourth["size"], 250000)
+            self.assertEqual(load_calls, 2)
+
+            # Explicit invalidation removes disk file and LRU entry
+            cache.invalidate_for_backend("dropbox", "huge")
+            self.assertIsNone(cache.get_for_backend("dropbox", "huge"))
+
+    def test_parse_direct_listing_entries_matches_parse_direct_listing(self) -> None:
+        from dropbox_browser.foldercache_compute import parse_direct_listing, parse_direct_listing_entries
+
+        items = [
+            {"Name": "photo.jpg", "Size": 1024, "IsDir": False, "ModTime": "2026-01-01T12:00:00Z", "ID": "id-1", "Hashes": {"sha1": "ABC"}},
+            {"Name": "100% real.png", "Size": 50, "IsDir": False, "ModTime": "2026-01-02T12:00:00Z"},
+            {"Name": "sub", "Size": 0, "IsDir": True, "ModTime": "2026-01-03T12:00:00Z"},
+            {"Name": "dup.txt", "Size": 10, "IsDir": False, "ModTime": "2026-01-01T00:00:00Z"},
+            {"Name": "dup.txt", "Size": 20, "IsDir": True, "ModTime": "2026-01-01T00:00:00Z"},
+            {"Name": "doc.gdoc", "Size": 0, "IsDir": False, "Unsupported": True, "UnsupportedReason": "gdoc"},
+            {"Name": ".DS_Store", "Size": 12, "IsDir": False},
+        ]
+        full = parse_direct_listing(items, "dropbox:Camera Uploads", rel_path="Camera Uploads")
+        fast = parse_direct_listing_entries(items, rel_path="Camera Uploads")
+        self.assertEqual(fast, full.normalized_entries)
+
+    def test_listing_cache_siblings_map_is_cached_and_invalidated(self) -> None:
+        cache = ListingCacheManager(ttl_seconds=1800)
+        items = [
+            {"Name": "a.jpg", "Path": "a.jpg", "IsDir": False, "Size": 100},
+            {"Name": "b.jpg", "Path": "b.jpg", "IsDir": False, "Size": 200},
+        ]
+        cache.set("dropbox:cam", items, namespace="ns1")
+        sibs1 = cache.get_siblings_map("dropbox:cam", namespace="ns1")
+        sibs2 = cache.get_siblings_map("dropbox:cam", namespace="ns1")
+        self.assertIsNotNone(sibs1)
+        self.assertIs(sibs1, sibs2)
+        self.assertEqual(sibs1["a.jpg"][0]["Size"], 100)
+
+        cache.invalidate("dropbox:cam", namespace="ns1")
+        self.assertIsNone(cache.get_siblings_map("dropbox:cam", namespace="ns1"))
+
+    def test_browse_listing_response_cache_serves_warm_payload_and_busts_on_local_edit(self) -> None:
+        local_files = {f"big/img_{i:03d}.jpg": b"data" for i in range(60)}
+        local_root = self.create_local_root(local_files)
+        remote_items = [
+            remote_file_item(f"img_{i:03d}.jpg", local_root / "big" / f"img_{i:03d}.jpg")
+            for i in range(60)
+        ]
+        rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[remote_dir_item("big")])],
+            "dropbox:big": [SimulatedLsjsonResponse(items=remote_items)],
+        })
+        app = self._build_app(rclone, local_root=local_root, workers=1)
+        with TestServer(app) as server:
+            first = server.get_json("/browse/endpoints/listing?path=big&path_schema=2")
+            self.assertEqual(len(first["rows"]), 60)
+            second = server.get_json("/browse/endpoints/listing?path=big&path_schema=2")
+            self.assertEqual(len(second["rows"]), 60)
+
+            # Mutating one local file's content in place MUST bust the response cache immediately!
+            (local_root / "big" / "img_000.jpg").write_bytes(b"mutated-longer-content!!")
+            third = server.get_json("/browse/endpoints/listing?path=big&path_schema=2")
+            row0 = next(r for r in third["rows"] if r["display_name"] == "img_000.jpg")
+            self.assertEqual(row0["status_label"], "Has Diffs")
 
 
 class FolderCacheFlushInvalidationRaceTests(AppTestCase):

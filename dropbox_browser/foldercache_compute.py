@@ -93,6 +93,82 @@ class LocalDirectoryEnumeration:
     error: str | None = None
 
 
+def _fast_suffix_casefold(name: str) -> str:
+    """Equivalent to Path(name).suffix.casefold() without Path object allocation."""
+    idx = name.rfind(".")
+    if 0 < idx < len(name) - 1:
+        return name[idx:].casefold()
+    return ""
+
+
+def parse_direct_listing_entries(
+    items: list[dict[str, Any]],
+    *,
+    rel_path: str = "",
+) -> list[dict[str, Any]]:
+    """Fast path returning only ``normalized_entries`` for one non-recursive listing."""
+    raw_by_name: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("Name") or item.get("Path") or ""
+        if not name or "/" in name or "\\" in name or is_ignored_name(name):
+            continue
+        bucket = raw_by_name.get(name)
+        if bucket is None:
+            raw_by_name[name] = [item]
+        else:
+            bucket.append(item)
+
+    rel_prefix = f"{rel_path}/" if rel_path else ""
+    normalized_entries: list[dict[str, Any]] = []
+    append_entry = normalized_entries.append
+    for name, group in raw_by_name.items():
+        duplicate_count = len(group)
+        is_duplicate = duplicate_count > 1
+        primary = group[0]
+        if is_duplicate:
+            any_dir = any(bool(entry.get("IsDir")) for entry in group)
+            all_dir = all(bool(entry.get("IsDir")) for entry in group)
+            type_conflict = any_dir and not all_dir
+            item_time = None
+            size_val = None
+            provider_id_str = None
+            hashes: dict[str, str] = {}
+        else:
+            any_dir = bool(primary.get("IsDir"))
+            type_conflict = False
+            item_time = parse_rclone_time(primary.get("ModTime"))
+            raw_size = primary.get("Size")
+            size_val = None if (any_dir or raw_size is None) else int(raw_size)
+            provider_id = primary.get("ID")
+            provider_id_str = str(provider_id) if provider_id is not None else None
+            raw_hashes = primary.get("Hashes")
+            hashes = _normalize_hashes(raw_hashes) if raw_hashes else {}
+
+        child_rel = (rel_prefix + name) if ("%" not in name) else child_canonical_path(rel_path, name)
+        unsupported = bool(primary.get("Unsupported", False))
+        unsupported_reason = str(primary.get("UnsupportedReason")) if unsupported and primary.get("UnsupportedReason") else None
+
+        append_entry({
+            "name": name,
+            "exact_name": name,
+            "canonical_name": name,
+            "rel_path": child_rel,
+            "is_dir": any_dir,
+            "size": size_val,
+            "mtime": item_time,
+            "provider_id": provider_id_str,
+            "hashes": hashes,
+            "readable": not unsupported,
+            "unsupported": unsupported,
+            "unsupported_reason": unsupported_reason,
+            "duplicate_count": duplicate_count,
+            "type_conflict": type_conflict,
+        })
+    return normalized_entries
+
+
 def parse_direct_listing(
     items: list[dict[str, Any]],
     remote_path: str,
@@ -110,7 +186,7 @@ def parse_direct_listing(
     direct_files: list[dict[str, Any]] = []
     direct_folders: list[dict[str, Any]] = []
 
-    raw_by_name: dict[str, list[dict[str, Any]]] = {}
+    raw_by_name: dict[str, list[tuple[dict[str, Any], float | None]]] = {}
     compare_key_names: dict[str, set[str]] = {}
     has_compat_names = False
 
@@ -120,13 +196,22 @@ def parse_direct_listing(
         name = item.get("Name") or item.get("Path") or ""
         if not name or "/" in name or "\\" in name or is_ignored_name(name):
             continue
-        raw_by_name.setdefault(name, []).append(item)
-        compare_key_names.setdefault(filename_compare_key(name), set()).add(name)
-        if _has_windows_compat_name(name):
+        item_time = parse_rclone_time(item.get("ModTime"))
+        bucket = raw_by_name.get(name)
+        if bucket is None:
+            raw_by_name[name] = [(item, item_time)]
+        else:
+            bucket.append((item, item_time))
+        ck = filename_compare_key(name)
+        ck_set = compare_key_names.get(ck)
+        if ck_set is None:
+            compare_key_names[ck] = {name}
+        else:
+            ck_set.add(name)
+        if not has_compat_names and _has_windows_compat_name(name):
             has_compat_names = True
         remote_children[name] = item
         direct_items.append(dict(item))
-        item_time = parse_rclone_time(item.get("ModTime"))
         if item_time and (direct_mtime is None or item_time > direct_mtime):
             direct_mtime = item_time
 
@@ -136,21 +221,33 @@ def parse_direct_listing(
 
     normalized_entries: list[dict[str, Any]] = []
     seen_subfolder_paths: set[str] = set()
+    rel_prefix = f"{rel_path}/" if rel_path else ""
+    remote_prefix = remote_path if remote_path.endswith(":") else (remote_path.rstrip("/") + "/")
 
     for name, group in raw_by_name.items():
         duplicate_count = len(group)
         is_duplicate = duplicate_count > 1
-        any_dir = any(bool(entry.get("IsDir")) for entry in group)
-        all_dir = all(bool(entry.get("IsDir")) for entry in group)
-        type_conflict = any_dir and not all_dir
-        primary = group[0]
-        child_rel = child_canonical_path(rel_path, name)
-        item_time = parse_rclone_time(primary.get("ModTime")) if not is_duplicate else None
-        raw_size = primary.get("Size")
-        size_val = None if (any_dir or is_duplicate or raw_size is None) else int(raw_size)
-        provider_id = primary.get("ID")
-        provider_id_str = str(provider_id) if (provider_id is not None and not is_duplicate) else None
-        hashes = _normalize_hashes(primary.get("Hashes")) if not is_duplicate else {}
+        primary, primary_time = group[0]
+        if is_duplicate:
+            any_dir = any(bool(entry.get("IsDir")) for entry, _ in group)
+            all_dir = all(bool(entry.get("IsDir")) for entry, _ in group)
+            type_conflict = any_dir and not all_dir
+            item_time = None
+            size_val = None
+            provider_id_str = None
+            hashes = {}
+        else:
+            any_dir = bool(primary.get("IsDir"))
+            type_conflict = False
+            item_time = primary_time
+            raw_size = primary.get("Size")
+            size_val = None if (any_dir or raw_size is None) else int(raw_size)
+            provider_id = primary.get("ID")
+            provider_id_str = str(provider_id) if provider_id is not None else None
+            raw_hashes = primary.get("Hashes")
+            hashes = _normalize_hashes(raw_hashes) if raw_hashes else {}
+
+        child_rel = (rel_prefix + name) if ("%" not in name) else child_canonical_path(rel_path, name)
         unsupported = bool(primary.get("Unsupported", False))
         unsupported_reason = str(primary.get("UnsupportedReason")) if unsupported and primary.get("UnsupportedReason") else None
 
@@ -171,16 +268,11 @@ def parse_direct_listing(
             "type_conflict": type_conflict,
         })
 
-        for entry in group:
-            entry_time = parse_rclone_time(entry.get("ModTime"))
+        for entry, entry_time in group:
             if entry.get("IsDir"):
                 folder_name = entry.get("Path") or entry.get("Name", "")
                 if folder_name:
-                    folder_remote_path = (
-                        remote_path + folder_name
-                        if remote_path.endswith(":")
-                        else remote_path.rstrip("/") + "/" + folder_name
-                    )
+                    folder_remote_path = remote_prefix + folder_name
                     if not is_duplicate and folder_remote_path not in seen_subfolder_paths:
                         seen_subfolder_paths.add(folder_remote_path)
                         subfolders.append(folder_remote_path)
@@ -196,16 +288,12 @@ def parse_direct_listing(
                 if size > 0:
                     direct_size += size
                 direct_count += 1
-                file_remote_path = (
-                    remote_path + name
-                    if remote_path.endswith(":")
-                    else remote_path.rstrip("/") + "/" + name
-                )
+                file_remote_path = remote_prefix + name
                 direct_files.append({
                     "name": name,
                     "path": name,
                     "remote_path": file_remote_path,
-                    "extension": Path(name).suffix.casefold(),
+                    "extension": _fast_suffix_casefold(name),
                     "size": entry.get("Size"),
                     "mtime": entry_time,
                 })

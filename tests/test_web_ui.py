@@ -15,6 +15,7 @@ from dropbox_browser.errors import BrowserError
 from dropbox_browser.foldercache import DIFF_CACHE_SCHEMA_VERSION
 from dropbox_browser.listingcache import ListingCacheManager
 from dropbox_browser.services import DropboxBrowser
+from dropbox_browser.views import versioned_asset_base_url
 
 try:
     from tests.app_test_support import AppTestCase, PreloadedFolderCache, RecordingFolderCache
@@ -55,9 +56,10 @@ class WebUiTests(AppTestCase):
         self.assertIn('id="browse-filter-type"', html)
         self.assertIn('id="browse-filter-reset"', html)
         self.assertNotIn('<span class="entry-name">cached.txt</span>', html)
-        self.assertIn('<script type="module" src="/assets/js/browse/main.js"></script>', html)
-        self.assertLess(html.index('/assets/js/client-log.js'), html.index('/assets/js/browse/main.js'))
-        self.assertNotIn('<script src="/assets/js/folder.js"></script>', html)
+        asset_base = versioned_asset_base_url()
+        self.assertIn(f'<script type="module" src="{asset_base}js/browse/main.js"></script>', html)
+        self.assertLess(html.index(f'{asset_base}js/client-log.js'), html.index(f'{asset_base}js/browse/main.js'))
+        self.assertNotIn(f'<script src="{asset_base}js/folder.js"></script>', html)
 
     def test_initial_page_load_only_requests_current_folder_metadata(self) -> None:
         class RecordingChildFolderCache:
@@ -261,7 +263,8 @@ class WebUiTests(AppTestCase):
         self.assertIn('data-browse-column-key="sync"', html)
         self.assertIn("Resize View column", html)
         self.assertNotIn("Resize Sync column", html)
-        self.assertIn('<link rel="stylesheet" href="/assets/app.css">', html)
+        asset_base = versioned_asset_base_url()
+        self.assertIn(f'<link rel="stylesheet" href="{asset_base}app.css">', html)
         self.assertIn("bottom-panel-bootstrapping", html)
         self.assertIn('data-bottom-panel-ready="0"', html)
         self.assertIn("body.bottom-panel-bootstrapping #log-panel", css)
@@ -282,23 +285,23 @@ class WebUiTests(AppTestCase):
         self.assertIn('id="bottom-pane-minimize"', html)
         self.assertIn('/assets/icons/material-icon-theme/video-full-window-enter.svg', html)
         self.assertIn('/assets/icons/material-icon-theme/shared-panel-minimize.svg', html)
-        self.assertIn('<link rel="stylesheet" href="/assets/css/file-search.css">', html)
-        self.assertIn('<link rel="stylesheet" href="/assets/css/media-library.css">', html)
-        self.assertIn('<link rel="stylesheet" href="/assets/css/music.css">', html)
-        self.assertIn('<link rel="stylesheet" href="/assets/css/photo-map.css">', html)
-        self.assertIn('<link rel="stylesheet" href="/assets/css/video.css">', html)
-        self.assertIn('<script src="/assets/js/settings.js"></script>', html)
-        self.assertIn('<script src="/assets/js/bottom-pane.js"></script>', html)
-        self.assertIn('<script src="/assets/js/log.js"></script>', html)
-        self.assertIn('<script type="module" src="/assets/js/file-search.js"></script>', html)
-        self.assertIn('<script type="module" src="/assets/js/music.js"></script>', html)
-        self.assertIn('<script type="module" src="/assets/js/video.js"></script>', html)
-        self.assertIn('<script type="module" src="/assets/js/photo-map.js"></script>', html)
-        self.assertIn('<script src="/assets/js/refresh.js"></script>', html)
-        self.assertIn('<script src="/assets/js/sync.js"></script>', html)
-        self.assertIn('<script type="module" src="/assets/js/browse/main.js"></script>', html)
-        self.assertLess(html.index('/assets/js/browse/main.js'), html.index('/assets/js/photo-map.js'))
-        self.assertNotIn('/assets/js/folder.js', html)
+        self.assertIn(f'<link rel="stylesheet" href="{asset_base}css/file-search.css">', html)
+        self.assertIn(f'<link rel="stylesheet" href="{asset_base}css/media-library.css">', html)
+        self.assertIn(f'<link rel="stylesheet" href="{asset_base}css/music.css">', html)
+        self.assertIn(f'<link rel="stylesheet" href="{asset_base}css/photo-map.css">', html)
+        self.assertIn(f'<link rel="stylesheet" href="{asset_base}css/video.css">', html)
+        self.assertIn(f'<script src="{asset_base}js/settings.js"></script>', html)
+        self.assertIn(f'<script src="{asset_base}js/bottom-pane.js"></script>', html)
+        self.assertIn(f'<script src="{asset_base}js/log.js"></script>', html)
+        self.assertIn(f'<script type="module" src="{asset_base}js/file-search.js"></script>', html)
+        self.assertIn(f'<script type="module" src="{asset_base}js/music.js"></script>', html)
+        self.assertIn(f'<script type="module" src="{asset_base}js/video.js"></script>', html)
+        self.assertIn(f'<script type="module" src="{asset_base}js/photo-map.js"></script>', html)
+        self.assertIn(f'<script src="{asset_base}js/refresh.js"></script>', html)
+        self.assertIn(f'<script src="{asset_base}js/sync.js"></script>', html)
+        self.assertIn(f'<script type="module" src="{asset_base}js/browse/main.js"></script>', html)
+        self.assertLess(html.index(f'{asset_base}js/browse/main.js'), html.index(f'{asset_base}js/photo-map.js'))
+        self.assertNotIn('js/folder.js', html)
         self.assertIn("getCurrentListing: function", browse_main_js)
         self.assertNotIn("<style>", html)
         self.assertNotIn("<script>var CURRENT_FOLDER_PATH", html)

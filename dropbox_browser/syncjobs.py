@@ -922,6 +922,24 @@ class SyncJobManager:
                 self._global_mkdir_locks[key] = lock
             return lock
 
+    def _remote_mkdir_parent_rel(self, backend_id: str, target: str) -> str | None:
+        root = ""
+        registry = getattr(self.app, "backend_registry", None)
+        if registry is not None and registry.has(backend_id):
+            adapter = registry.get(backend_id)
+            root = str(getattr(adapter, "root", "") or "")
+        elif backend_id == "dropbox":
+            root = str(getattr(self.app, "remote", "") or "")
+        if not root:
+            return None
+        prefix = root if root.endswith(":") else (root.rstrip("/") + "/")
+        if not target.startswith(prefix):
+            return None
+        dir_rel = target[len(prefix):].strip("/")
+        if not dir_rel:
+            return None
+        return parent_canonical_path(dir_rel)
+
     def _ensure_remote_mkdir_once(
         self,
         op_id: str,
@@ -963,6 +981,13 @@ class SyncJobManager:
                     if extra_args and ("extra_args" in names or has_var_kw):
                         kwargs["extra_args"] = extra_args
                     mkdir_fn(target, **kwargs)
+                    dir_parent_rel = self._remote_mkdir_parent_rel(backend_id, target)
+                    if dir_parent_rel is not None:
+                        with self._lock:
+                            group = self._groups.get(op_id)
+                            if group is not None:
+                                group.touched_targets.add((backend_id, dir_parent_rel))
+                                group.uncertain_targets.add((backend_id, dir_parent_rel))
             except Exception as exc:
                 failed = True
                 state.error = exc

@@ -117,6 +117,11 @@ export function createVirtualRowRecycler(options) {
   var pool = [];
   var windowKey = '';
   var lastWindow = null;
+  var activeStart = -1;
+  var activeEnd = -1;
+  var dataVersion = 0;
+  var activeDataVersion = -1;
+  var domOrderDirty = false;
   var renderFrame = null;
   var destroyed = false;
   var rowHeightMeasured = false;
@@ -180,9 +185,17 @@ export function createVirtualRowRecycler(options) {
     var row;
     var measuredHeight;
     var measuredDiff;
+    var meta;
+    var canIncremental;
+    var overlapStart;
+    var overlapEnd;
+    var changedRows = null;
     if (destroyed) return lastWindow;
     if (!shouldVirtualizeRows(rowCount, {threshold: threshold})) {
       pool.forEach(function (pooledRow) { hideRow(pooledRow, true); });
+      activeStart = -1;
+      activeEnd = -1;
+      activeDataVersion = -1;
       lastWindow = null;
       return null;
     }
@@ -198,29 +211,101 @@ export function createVirtualRowRecycler(options) {
     if (!force && windowKey === nextWindowKey) return lastWindow;
 
     activeCount = poolSizeFor(windowState);
-    ensurePool(activeCount);
-    for (index = 0; index < pool.length; index += 1) {
-      row = pool[index];
-      if (index >= activeCount) {
-        hideRow(row, true);
-        continue;
+    meta = {
+      rowHeight: rowHeight,
+      rowHeightMeasured: rowHeightMeasured,
+      rowCount: rowCount,
+    };
+    canIncremental = !force && activeDataVersion === dataVersion && activeStart >= 0 && activeEnd > activeStart;
+    overlapStart = canIncremental ? Math.max(activeStart, windowState.startIndex) : 0;
+    overlapEnd = canIncremental ? Math.min(activeEnd, windowState.endIndex) : 0;
+
+    if (canIncremental && overlapStart < overlapEnd) {
+      var keepFrom = overlapStart - activeStart;
+      var keepTo = overlapEnd - activeStart;
+      var keptRows = pool.slice(keepFrom, keepTo);
+      var reusable = pool.slice(0, keepFrom).concat(pool.slice(keepTo));
+      var prefixCount = overlapStart - windowState.startIndex;
+      var suffixCount = windowState.endIndex - overlapEnd;
+      var prefixRows = [];
+      var suffixRows = [];
+      var hasInsertBefore = typeof settings.insertRowBefore === 'function';
+      var hasMountRow = typeof settings.mountRow === 'function';
+      var firstKept = keptRows[0] || null;
+      var i;
+      var isNew;
+      var itemIndex;
+      changedRows = [];
+
+      for (i = 0; i < prefixCount; i += 1) {
+        isNew = reusable.length === 0;
+        row = isNew
+          ? (typeof settings.createRow === 'function' ? settings.createRow(pool.length + prefixRows.length) : null)
+          : reusable.shift();
+        if (!row) continue;
+        if (hasInsertBefore) settings.insertRowBefore(row, firstKept);
+        else if (isNew && hasMountRow) settings.mountRow(row, i);
+        hideRow(row, false);
+        itemIndex = windowState.startIndex + i;
+        if (typeof settings.updateRow === 'function') {
+          settings.updateRow(row, getItem(itemIndex), itemIndex, i, windowState, meta);
+        }
+        prefixRows.push(row);
+        changedRows.push(row);
       }
-      hideRow(row, false);
-      if (typeof settings.updateRow === 'function') {
-        settings.updateRow(
-          row,
-          getItem(windowState.startIndex + index),
-          windowState.startIndex + index,
-          index,
-          windowState,
-          {
-            rowHeight: rowHeight,
-            rowHeightMeasured: rowHeightMeasured,
-            rowCount: rowCount,
-          },
-        );
+
+      for (i = 0; i < suffixCount; i += 1) {
+        isNew = reusable.length === 0;
+        row = isNew
+          ? (typeof settings.createRow === 'function' ? settings.createRow(pool.length + prefixRows.length + suffixRows.length) : null)
+          : reusable.shift();
+        if (!row) continue;
+        if (hasInsertBefore && hasMountRow) settings.mountRow(row, prefixCount + keptRows.length + i);
+        else if (isNew && hasMountRow) settings.mountRow(row, prefixCount + keptRows.length + i);
+        hideRow(row, false);
+        itemIndex = overlapEnd + i;
+        if (typeof settings.updateRow === 'function') {
+          settings.updateRow(row, getItem(itemIndex), itemIndex, prefixCount + keptRows.length + i, windowState, meta);
+        }
+        suffixRows.push(row);
+        changedRows.push(row);
       }
+
+      for (i = 0; i < reusable.length; i += 1) {
+        hideRow(reusable[i], true);
+      }
+      if (reusable.length > 0) {
+        domOrderDirty = true;
+      }
+      pool = prefixRows.concat(keptRows, suffixRows, reusable);
+    } else {
+      ensurePool(activeCount);
+      var syncDomOrder = domOrderDirty && typeof settings.insertRowBefore === 'function' && typeof settings.mountRow === 'function';
+      for (index = 0; index < pool.length; index += 1) {
+        row = pool[index];
+        if (index >= activeCount) {
+          hideRow(row, true);
+          continue;
+        }
+        if (syncDomOrder) settings.mountRow(row, index);
+        hideRow(row, false);
+        if (typeof settings.updateRow === 'function') {
+          settings.updateRow(
+            row,
+            getItem(windowState.startIndex + index),
+            windowState.startIndex + index,
+            index,
+            windowState,
+            meta,
+          );
+        }
+      }
+      if (syncDomOrder) domOrderDirty = false;
     }
+
+    activeStart = windowState.startIndex;
+    activeEnd = windowState.endIndex;
+    activeDataVersion = dataVersion;
     windowKey = nextWindowKey;
     lastWindow = windowState;
     if (typeof settings.renderWindow === 'function') {
@@ -229,6 +314,7 @@ export function createVirtualRowRecycler(options) {
         rowHeightMeasured: rowHeightMeasured,
         rowCount: rowCount,
         windowKey: windowKey,
+        changedRows: changedRows,
       });
     }
 
@@ -240,6 +326,8 @@ export function createVirtualRowRecycler(options) {
         if (measuredDiff > 0.5) {
           rowHeight = measuredHeight;
           windowKey = '';
+          activeStart = -1;
+          activeEnd = -1;
           return render(true);
         }
       }
@@ -250,6 +338,7 @@ export function createVirtualRowRecycler(options) {
         rowHeightMeasured: rowHeightMeasured,
         rowCount: rowCount,
         windowKey: windowKey,
+        changedRows: changedRows,
       });
     }
     return lastWindow;
@@ -278,6 +367,7 @@ export function createVirtualRowRecycler(options) {
   function setData(nextRowCount, nextGetItem) {
     rowCount = Math.max(0, Number(nextRowCount) || 0);
     if (typeof nextGetItem === 'function') getItem = nextGetItem;
+    dataVersion += 1;
     windowKey = '';
     lastWindow = null;
     return api;
@@ -286,6 +376,7 @@ export function createVirtualRowRecycler(options) {
   function setRowHeight(nextRowHeight) {
     rowHeight = Math.max(1, Number(nextRowHeight) || DEFAULT_VIRTUAL_ROW_HEIGHT);
     rowHeightMeasured = false;
+    dataVersion += 1;
     windowKey = '';
     lastWindow = null;
     return api;
@@ -313,6 +404,10 @@ export function createVirtualRowRecycler(options) {
       else if (row && row.parentNode && typeof row.parentNode.removeChild === 'function') row.parentNode.removeChild(row);
     });
     pool = [];
+    activeStart = -1;
+    activeEnd = -1;
+    activeDataVersion = -1;
+    domOrderDirty = false;
     destroyed = true;
     lastWindow = null;
   }

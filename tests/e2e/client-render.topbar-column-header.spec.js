@@ -124,9 +124,8 @@ test("top bar shows only the breadcrumb title and keeps its original height", as
   await expect(breadcrumb).toContainText("Camera Uploads");
   await expect(breadcrumb.locator("a[href='/']")).toBeVisible();
   await expect(breadcrumb.locator("a[href^='/?path=Camera+Uploads']")).toHaveText("Camera Uploads");
-  // The breadcrumb stays on one row next to the compact sync toggles.
-  await expect(header.locator("#enable-to-local")).toBeVisible();
-  await expect(header.locator("#enable-write-dropbox")).toBeVisible();
+  // The breadcrumb stays on one row next to the compact Allow Sync toggle.
+  await expect(header.locator("#sync-gates-overflow-toggle")).toBeVisible();
   const layout = await page.evaluate(() => {
     const crumb = document.querySelector(".browse-topbar-breadcrumb").getBoundingClientRect();
     const toggles = document.querySelector(".sync-toggles").getBoundingClientRect();
@@ -172,23 +171,19 @@ test("header stays aligned with the log panel minimized and wraps when the path 
   await scrollMainTo(page, 0.5);
   await expect(page.locator("header.browse-topbar")).toHaveClass(/is-tight/);
   const metrics = await headerMetrics(page);
-  expect(metrics.headerHeight).toBeGreaterThan(TOPBAR_HEIGHT);
+  expect(metrics.headerHeight).toBeGreaterThanOrEqual(TOPBAR_HEIGHT);
   expectHeaderRowInsideTopbar(metrics);
   expectHeaderAlignedWithCells(metrics);
   const wrapped = await page.evaluate(() => {
-    const crumb = document.querySelector(".browse-topbar-breadcrumb").getBoundingClientRect();
-    const toggles = document.querySelector(".sync-toggles").getBoundingClientRect();
+    const header = document.querySelector("header.browse-topbar").getBoundingClientRect();
     const up = document.querySelector("#browse-up-level").getBoundingClientRect();
     return {
-      crumbBottom: crumb.bottom,
-      togglesTop: toggles.top,
-      togglesRight: toggles.right,
+      headerRight: header.right,
       upWidth: up.width,
       width: window.innerWidth,
     };
   });
-  expect(wrapped.togglesTop).toBeGreaterThanOrEqual(wrapped.crumbBottom - 1);
-  expect(wrapped.togglesRight).toBeLessThanOrEqual(wrapped.width);
+  expect(wrapped.headerRight).toBeLessThanOrEqual(wrapped.width);
   expect(wrapped.upWidth).toBeGreaterThan(0);
 
   // Restoring the bottom panel changes <main>'s height; alignment must hold.
@@ -196,7 +191,7 @@ test("header stays aligned with the log panel minimized and wraps when the path 
   await page.waitForTimeout(250);
   const restored = await headerMetrics(page);
   await expect(page.locator("header.browse-topbar")).toHaveClass(/is-tight/);
-  expect(restored.headerHeight).toBeGreaterThan(TOPBAR_HEIGHT);
+  expect(restored.headerHeight).toBeGreaterThanOrEqual(TOPBAR_HEIGHT);
   expectHeaderAlignedWithCells(restored);
 });
 

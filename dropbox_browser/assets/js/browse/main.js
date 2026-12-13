@@ -1,6 +1,7 @@
 import {buildBrowseListingEndpoint, buildBrowsePageHref, createBrowseClientId} from './api.js';
 import {initBrowseCellScroll} from './cell-scroll.js';
 import {initBrowseColumnResizing} from './columns.js';
+import {hydrateBrowseListingPayload, materializeBrowseRow} from './compact.js';
 import {startFolderInfoPolling} from './folder-info.js';
 import {initBrowseHorizontalScrollbar} from './horizontal-scrollbar.js';
 import {initImageHoverPreview} from './image-hover-preview.js';
@@ -25,6 +26,7 @@ import {
 } from './sort-settings.js';
 import {buildStatusDetailModel} from './status.js';
 import {initBrowseThumbnails} from './thumbnails.js';
+import {createTouchScrollbarController} from './touch-scrollbar.js';
 import {
   DEFAULT_VIRTUAL_OVERSCAN,
   DEFAULT_VIRTUAL_ROW_HEIGHT,
@@ -582,7 +584,26 @@ function getFilteredRows(state) {
 }
 
 function getSortedFilteredRows(state) {
-  return sortBrowseRows(getFilteredRows(state), state.sort, state.dir);
+  if (!state) return [];
+  var filters = getEffectiveBrowseFilters(state);
+  var cacheKey = String(state.sort || '') + '\x00' + String(state.dir || '') + '\x00'
+    + (state.activeOnly ? '1' : '0') + '\x00' + String(state.backend || '') + '\x00'
+    + String(filters.query || '') + '\x00' + String(filters.kind || '') + '\x00'
+    + String(filters.status || '') + '\x00' + String(filters.type || '');
+  if (
+    state._sortedCacheRows === state.rows &&
+    state._sortedCacheLen === (Array.isArray(state.rows) ? state.rows.length : -1) &&
+    state._sortedCacheKey === cacheKey &&
+    Array.isArray(state._sortedCacheResult)
+  ) {
+    return state._sortedCacheResult;
+  }
+  var computed = sortBrowseRows(getFilteredRows(state), state.sort, state.dir);
+  state._sortedCacheRows = state.rows;
+  state._sortedCacheLen = Array.isArray(state.rows) ? state.rows.length : -1;
+  state._sortedCacheKey = cacheKey;
+  state._sortedCacheResult = computed;
+  return computed;
 }
 
 function browsePreviewMetaText(row) {
@@ -650,10 +671,15 @@ function destroyBrowseVirtualRecycler(virtualState) {
 
 function setBrowseSpacerHeight(spacer, height) {
   var cell;
+  var numericHeight = Math.max(0, Number(height) || 0);
+  var shouldHide = !(numericHeight > 0);
   if (!spacer) return;
+  if (spacer.hidden !== shouldHide) spacer.hidden = shouldHide;
   cell = spacer.firstElementChild;
-  spacer.hidden = !(Number(height) > 0);
-  if (cell) cell.style.height = String(Math.max(0, Number(height) || 0)) + 'px';
+  if (cell) {
+    var heightText = String(numericHeight) + 'px';
+    if (cell.style.height !== heightText) cell.style.height = heightText;
+  }
 }
 
 function renderRows(mount, state, virtualState, options) {
@@ -733,6 +759,7 @@ function renderSnapshot(mount, state, payload, virtualState, onRendered, options
         (filters.type !== 'all' && affectedKeys.type) ||
         filters.kind !== 'all';
       if (!affectedKeys[state.sort] && !filterSensitive) return;
+      state._sortedCacheResult = null;
       renderRows(mount, state, virtualState, {force: true, reason: 'folder-info'});
       if (typeof onRendered === 'function') onRendered();
     },
@@ -774,6 +801,8 @@ function initBrowse() {
   var scrollPreviewName = document.getElementById('browse-scroll-preview-name');
   var scrollPreviewMeta = document.getElementById('browse-scroll-preview-meta');
   var scrollPreviewDetail = document.getElementById('browse-scroll-preview-detail');
+  var touchScrollbar = document.getElementById('browse-touch-scrollbar');
+  var touchScrollbarThumb = document.getElementById('browse-touch-scrollbar-thumb');
   var pageScrollEl = document.querySelector('main');
 
   var initialBackendsPayload = null;
@@ -1024,6 +1053,45 @@ function initBrowse() {
     }
   }
 
+  var touchScrollbarController = createTouchScrollbarController({
+    railEl: touchScrollbar,
+    thumbEl: touchScrollbarThumb,
+    scrollEl: pageScrollEl,
+    body: body,
+    isEnabled: function () {
+      return !state.loading && !!virtualState.enabled;
+    },
+    onDragStart: function () {
+      previewScrollbarDragActive = true;
+      if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
+        thumbnailLoader.setPaused(true);
+      }
+    },
+    onScrub: function () {
+      if (virtualState.recycler) virtualState.recycler.schedule(false);
+      updateScrollPreview({persistent: true});
+    },
+    onDragEnd: function (cancelled) {
+      previewScrollbarDragActive = false;
+      if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
+        thumbnailLoader.setPaused(false);
+      }
+      if (cancelled) {
+        hideScrollPreview();
+      } else if (body.dataset.browseScrollPreview === 'visible') {
+        scheduleScrollPreviewHide(PREVIEW_DRAG_RELEASE_DELAY_MS);
+      }
+    },
+  });
+
+  function syncTouchScrollbar() {
+    touchScrollbarController.sync();
+  }
+
+  function endTouchScrollbarDrag(cancelled) {
+    touchScrollbarController.endDrag(cancelled);
+  }
+
   function hideScrollPreview() {
     cancelPreviewHideTimer();
     body.dataset.browseScrollPreview = 'hidden';
@@ -1104,11 +1172,24 @@ function initBrowse() {
       getViewport: function () { return readTableViewport(mount, virtualState.rowHeight); },
       createRow: createBrowseRow,
       mountRow: function (row) { insertBeforeChild(mount, row, bottomSpacer); },
+      insertRowBefore: function (row, reference) { insertBeforeChild(mount, row, reference || bottomSpacer); },
       hideRow: function (row, hidden) {
-        if (hidden && window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
-          window.UIPopover.closeIfInside(row);
+        if (hidden) {
+          if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+            window.UIPopover.closeIfInside(row);
+          }
+          if (!row.hidden) {
+            row.hidden = true;
+            row.removeAttribute('data-browse-row-id');
+            row.removeAttribute('data-row-path');
+            row.removeAttribute('data-row-kind');
+            row.removeAttribute('data-folder-path');
+            row.removeAttribute('data-file-status-path');
+            row.innerHTML = '';
+          }
+          return;
         }
-        row.hidden = !!hidden;
+        if (row.hidden) row.hidden = false;
       },
       updateRow: function (element, row) { return updateBrowseRow(element, row, browseRenderContext(state)); },
       measureRowHeight: function (row) {
@@ -1123,17 +1204,18 @@ function initBrowse() {
         setBrowseSpacerHeight(bottomSpacer, windowState.bottomSpacerHeight);
         setVirtualizationDataset(document.body, virtualState, windowState, _mountedCount);
       },
-      afterRender: function (windowState, mountedCount, _pool, recyclerState) {
-        virtualState.rowHeight = recyclerState.rowHeight;
-        virtualState.rowHeightMeasured = recyclerState.rowHeightMeasured;
-        virtualState.windowKey = recyclerState.windowKey;
-        setBrowseSpacerHeight(topSpacer, windowState.topSpacerHeight);
-        setBrowseSpacerHeight(bottomSpacer, windowState.bottomSpacerHeight);
-        setVirtualizationDataset(document.body, virtualState, windowState, mountedCount);
-        thumbnailLoader.refresh();
+      afterRender: function (_windowState, _mountedCount, _pool, recyclerState) {
+        if (recyclerState && Array.isArray(recyclerState.changedRows)) {
+          if (recyclerState.changedRows.length > 0) {
+            thumbnailLoader.refresh(recyclerState.changedRows);
+          }
+        } else {
+          thumbnailLoader.refresh();
+        }
         if (body.dataset.browseScrollPreview === 'visible') {
           updateScrollPreview({persistent: previewScrollbarDragActive});
         }
+        syncTouchScrollbar();
       },
     });
   }
@@ -1146,6 +1228,7 @@ function initBrowse() {
     renderRows(mount, state, virtualState, nextOptions);
     thumbnailLoader.refresh();
     horizontalScrollbar.refresh();
+    syncTouchScrollbar();
     if (state.reveal) scheduleRevealAttempt();
     if (!virtualState.enabled) {
       hideScrollPreview();
@@ -1475,7 +1558,9 @@ function initBrowse() {
     }
     cancelFilterUrlTimer();
     previewScrollbarDragActive = false;
+    endTouchScrollbarDrag(true);
     hideScrollPreview();
+    syncTouchScrollbar();
     if (currentController) {
       currentController.abort();
       currentController = null;
@@ -1571,17 +1656,21 @@ function initBrowse() {
       renderLoading(normalized);
     }
     currentController = typeof AbortController === 'function' ? new AbortController() : null;
+    var fetchOptions = {headers: {'X-Browse-Compact': '1'}};
+    if (currentController) fetchOptions.signal = currentController.signal;
     var listingPromise = fetch(
       buildBrowseListingEndpoint(normalized, {clientId: state.clientId, navSeq: version}),
-      currentController ? {signal: currentController.signal} : undefined,
+      fetchOptions,
     )
       .then(function (response) {
         if (!response.ok) throw new Error('Could not load folder listing.');
         return response.json();
       })
-      .then(function (payload) {
+      .then(function (rawPayload) {
         if (version !== requestVersion) return false;
+        var payload = hydrateBrowseListingPayload(rawPayload);
         currentController = null;
+        var openRowSyncMenuPath = null;
         if (inPlace) {
           stopFolderPolling();
           stopFolderPolling = function () {};
@@ -1589,10 +1678,23 @@ function initBrowse() {
           // counts.
           preservedScrollTop = readBrowseScrollTop();
           scrollAnchor = captureBrowseScrollAnchor(revealPath);
+          var openTrigger = mount.querySelector('.row-sync-menu-trigger[aria-expanded="true"]');
+          var openTr = openTrigger && typeof openTrigger.closest === 'function' ? openTrigger.closest('tr[data-row-path]') : null;
+          if (openTr) {
+            openRowSyncMenuPath = openTr.getAttribute('data-row-path');
+          } else {
+            var openPop = mount.querySelector('.row-sync-menu-popover:not(.hidden)');
+            var openPopTr = openPop && typeof openPop.closest === 'function' ? openPop.closest('tr[data-row-path]') : null;
+            if (openPopTr) openRowSyncMenuPath = openPopTr.getAttribute('data-row-path');
+          }
+          if (openRowSyncMenuPath && window.UIPopover && typeof window.UIPopover.close === 'function') {
+            window.UIPopover.close();
+          }
         }
         stopFolderPolling = renderSnapshot(mount, state, payload, virtualState, function () {
           thumbnailLoader.refresh();
           horizontalScrollbar.refresh();
+          syncTouchScrollbar();
           if (state.reveal) scheduleRevealAttempt();
           if (!virtualState.enabled) {
             hideScrollPreview();
@@ -1623,6 +1725,11 @@ function initBrowse() {
           restoreBrowseScrollTop(preservedScrollTop);
           restoreBrowseScrollAnchor(scrollAnchor);
           if (revealPath) keepBrowseRowVisible(revealPath);
+          if (openRowSyncMenuPath) {
+            var restoredRow = findMountedRowByPath(openRowSyncMenuPath);
+            var restoredTrigger = restoredRow ? restoredRow.querySelector('.row-sync-menu-trigger') : null;
+            if (restoredTrigger) restoredTrigger.click();
+          }
           body.dataset.browseInPlaceRefresh = 'done';
           body.dataset.browseInPlaceRefreshCount = String((Number(body.dataset.browseInPlaceRefreshCount) || 0) + 1);
         } else if (state.reveal) scheduleRevealAttempt();
@@ -1671,7 +1778,7 @@ function initBrowse() {
         defaultBackend: state.defaultBackend,
         activeOnly: !!state.activeOnly,
         backends: Array.isArray(state.backends) ? state.backends.slice() : [],
-        rows: Array.isArray(state.rows) ? state.rows.slice() : [],
+        rows: Array.isArray(state.rows) ? state.rows.map(materializeBrowseRow) : [],
         loading: !!state.loading,
         error: state.error || null,
       };
@@ -1782,6 +1889,7 @@ function initBrowse() {
 
   function scheduleViewportRender() {
     if (state.loading || !virtualState.enabled) return;
+    syncTouchScrollbar();
     if (virtualState.recycler) {
       virtualState.recycler.schedule(false);
       if (body.dataset.browseScrollPreview === 'visible') {
@@ -2012,20 +2120,44 @@ function initBrowse() {
   });
   window.addEventListener('pagehide', rememberBrowseScrollPosition);
   window.addEventListener('pointerdown', function (event) {
+    if (touchScrollbarController.containsTarget(event.target)) return;
     previewScrollbarDragActive = isScrollbarGesture(event);
-    if (previewScrollbarDragActive) updateScrollPreview({persistent: true});
+    if (previewScrollbarDragActive) {
+      if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
+        thumbnailLoader.setPaused(true);
+      }
+      updateScrollPreview({persistent: true});
+    }
   }, {passive: true});
   window.addEventListener('pointerup', function () {
+    if (touchScrollbarController.isDragging()) {
+      endTouchScrollbarDrag(false);
+      return;
+    }
     if (!previewScrollbarDragActive) return;
     previewScrollbarDragActive = false;
+    if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
+      thumbnailLoader.setPaused(false);
+    }
     if (body.dataset.browseScrollPreview === 'visible') scheduleScrollPreviewHide(PREVIEW_DRAG_RELEASE_DELAY_MS);
   }, {passive: true});
   window.addEventListener('pointercancel', function () {
+    if (touchScrollbarController.isDragging()) {
+      endTouchScrollbarDrag(true);
+      return;
+    }
     previewScrollbarDragActive = false;
+    if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
+      thumbnailLoader.setPaused(false);
+    }
     hideScrollPreview();
   }, {passive: true});
   window.addEventListener('blur', function () {
+    endTouchScrollbarDrag(true);
     previewScrollbarDragActive = false;
+    if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
+      thumbnailLoader.setPaused(false);
+    }
     hideScrollPreview();
   });
   window.addEventListener('scroll', scheduleViewportRender, {passive: true});

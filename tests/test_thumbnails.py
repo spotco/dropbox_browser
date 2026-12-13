@@ -348,7 +348,10 @@ class ThumbnailServiceTests(IsolatedPathsTestCase):
         descriptor = service.descriptor_for_path("photos/cover.jpg", "remote")
 
         def fake_run(cmd, stdout=None, stderr=None, check=None, timeout=None):
-            input_path = Path(str(cmd[1]).rsplit("[0]", 1)[0])
+            self.assertIn("-define", cmd)
+            self.assertIn("jpeg:size=128x128", cmd)
+            input_arg = next(str(arg) for arg in cmd[1:] if str(arg).endswith("[0]"))
+            input_path = Path(input_arg.rsplit("[0]", 1)[0])
             output_path = Path(str(cmd[-1]).split("png:", 1)[1])
             self.assertEqual(input_path.read_bytes(), remote_bytes)
             output_path.write_bytes(b"png-thumb")
@@ -590,7 +593,10 @@ class ThumbnailHttpTests(AppTestCase):
         )
 
         def fake_run(cmd, stdout=None, stderr=None, check=None, timeout=None):
-            input_path = Path(str(cmd[1]).rsplit("[0]", 1)[0])
+            self.assertIn("-define", cmd)
+            self.assertIn("jpeg:size=128x128", cmd)
+            input_arg = next(str(arg) for arg in cmd[1:] if str(arg).endswith("[0]"))
+            input_path = Path(input_arg.rsplit("[0]", 1)[0])
             output_path = Path(str(cmd[-1]).split("png:", 1)[1])
             self.assertEqual(input_path.read_bytes(), remote_bytes)
             output_path.write_bytes(b"png-thumb")

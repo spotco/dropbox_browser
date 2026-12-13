@@ -64,8 +64,12 @@ async function openSyncFolder(page) {
   await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
   await expect(row(page, file(1)).locator(".status")).toHaveText("Dropbox Only");
   await expect(row(page, file(2)).locator(".status")).toHaveText("Local Only");
+  if (!(await page.locator("#enable-to-local").isVisible())) {
+    await page.locator("#sync-gates-overflow-toggle").click();
+  }
   await page.locator("#enable-to-local").check();
   await page.locator("#enable-write-dropbox").check();
+  await page.keyboard.press("Escape");
   await page.evaluate(() => { window.__syncInPlaceMarker = "same-document"; });
 }
 
@@ -304,7 +308,11 @@ test("a batch sync refreshes the folder in place", async ({ page }) => {
 test("batch confirmation rejects externally mutated local file with explicit replan and succeeds after replanning", async ({ page, request }) => {
   await page.goto(`/?path=${FOLDER}`);
   await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+  if (!(await page.locator("#enable-write-dropbox").isVisible())) {
+    await page.locator("#sync-gates-overflow-toggle").click();
+  }
   await page.locator("#enable-write-dropbox").check();
+  await page.keyboard.press("Escape");
   const mutatedFile = file(2);
   const untouchedFile = file(4);
   await expect(row(page, mutatedFile).locator(".status")).toHaveText("Local Only");

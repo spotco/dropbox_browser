@@ -1,6 +1,5 @@
 import {
   captureRowCellScrollOffsets,
-  resetRowCellScrollOffsets,
   restoreRowCellScrollOffsets,
 } from './cell-scroll.js';
 import {findBackendById, renderStatusCellHtml} from './status.js';
@@ -210,10 +209,11 @@ export function updateBrowseRow(element, row, context) {
   if (row.kind === 'file' && row.remote && row.local && !row.replicas) element.setAttribute('data-file-status-path', row.path);
   else element.removeAttribute('data-file-status-path');
   element.innerHTML = renderBrowseRowCells(row, context);
+  // element.innerHTML replaces all child .browse-cell-scroll nodes with fresh
+  // elements whose scrollLeft is already 0, so reading/resetting scrollLeft
+  // here would force a synchronous layout on every recycled row for no effect.
   if (sameRow && savedScrollOffsets) {
     restoreRowCellScrollOffsets(element, savedScrollOffsets);
-  } else {
-    resetRowCellScrollOffsets(element);
   }
   return element;
 }

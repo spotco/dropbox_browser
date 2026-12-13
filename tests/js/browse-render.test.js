@@ -311,3 +311,101 @@ test("initBrowseCellScroll suppresses click after swipe, preserves deliberate ta
     api.destroy();
   }
 });
+
+test("updateBrowseRow skips layout-forcing scrollLeft reads on recycled rows", async () => {
+  global.window = { SyncControls: null };
+  const render = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/render.js");
+  let queryCalls = 0;
+  const attrs = new Map([["data-browse-row-id", "file:old"]]);
+  const fakeRow = {
+    className: "",
+    innerHTML: "",
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    setAttribute(name, value) { attrs.set(name, String(value)); },
+    removeAttribute(name) { attrs.delete(name); },
+    querySelectorAll() {
+      queryCalls += 1;
+      return [];
+    },
+  };
+  render.updateBrowseRow(fakeRow, {
+    id: "file:new",
+    display_name: "new.txt",
+    path: "new.txt",
+    kind: "file",
+    remote: true,
+    local: false,
+    type_label: "txt",
+    icon_href: "/assets/icons/material-icon-theme/document.svg",
+    status_label: "Dropbox Only",
+    status_class: "remote",
+    size_display: "5 B",
+    count_display: "",
+    date_display: "2024-01-01 00:00",
+    metadata_complete: true,
+    sort_name: "new.txt",
+    sort_date: 1,
+    preview_href: "/file?path=new.txt&source=remote",
+    download_href: "/download?path=new.txt&source=remote",
+    sync: { allowed: false, directions: [] },
+  });
+  assert.equal(queryCalls, 0);
+  assert.equal(attrs.get("data-browse-row-id"), "file:new");
+});
+
+test("initBrowseCellScroll toggles is-scroll-active on demand and short-circuits vertical swipes", async () => {
+  const cellScroll = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/cell-scroll.js");
+  const listeners = new Map();
+  const root = {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+  };
+  const emit = (type, ev) => (listeners.get(type) || []).forEach((fn) => fn(ev));
+  const classes = new Set(["browse-cell-scroll"]);
+  let scrollLeftReads = 0;
+  let scrollLeftVal = 0;
+  const scroller = {
+    scrollWidth: 320,
+    clientWidth: 100,
+    get scrollLeft() {
+      scrollLeftReads += 1;
+      return scrollLeftVal;
+    },
+    set scrollLeft(v) {
+      scrollLeftVal = Math.max(0, v);
+    },
+    classList: {
+      contains: (c) => classes.has(c),
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+    },
+    closest: (sel) => (sel === ".browse-cell-scroll" ? scroller : null),
+  };
+
+  const api = cellScroll.initBrowseCellScroll({ root });
+  try {
+    // Vertical swipe activates on touchstart, deactivates on first vertical touchmove,
+    // and performs zero scrollLeft reads on subsequent vertical touchmove events.
+    emit("touchstart", { target: scroller, touches: [{ clientX: 50, clientY: 100 }] });
+    assert.equal(classes.has("is-scroll-active"), true);
+    const readsAfterStart = scrollLeftReads;
+    emit("touchmove", { target: scroller, touches: [{ clientX: 51, clientY: 130 }] });
+    assert.equal(classes.has("is-scroll-active"), false);
+    emit("touchmove", { target: scroller, touches: [{ clientX: 52, clientY: 170 }] });
+    emit("touchmove", { target: scroller, touches: [{ clientX: 52, clientY: 220 }] });
+    emit("touchend", { target: scroller });
+    assert.equal(scrollLeftReads, readsAfterStart);
+
+    // Horizontal swipe activates jsPan fallback if native scroll hasn't moved yet and keeps is-scroll-active.
+    emit("touchstart", { target: scroller, touches: [{ clientX: 90, clientY: 20 }] });
+    emit("touchmove", { target: scroller, touches: [{ clientX: 60, clientY: 21 }] });
+    assert.equal(scrollLeftVal, 30);
+    emit("touchend", { target: scroller });
+    assert.equal(classes.has("is-scroll-active"), true);
+  } finally {
+    api.destroy();
+  }
+});

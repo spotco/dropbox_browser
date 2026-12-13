@@ -52,7 +52,7 @@ export function readLoadedThumbnailSrc(link) {
   if (!thumbnailHref) return "";
   if (icon.getAttribute("data-thumbnail-state") !== "loaded") return "";
   const src = icon.getAttribute("src") || "";
-  return src === thumbnailHref ? src : "";
+  return (src === thumbnailHref || src.startsWith("blob:")) ? src : "";
 }
 
 export function computeHoverPreviewPosition(pointer, previewSize, viewportSize, marginPx) {

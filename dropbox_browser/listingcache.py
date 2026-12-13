@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from .cacheio import write_json_atomic
+from .cacheio import replace_file_atomic, stage_json_temp_file, write_json_atomic
 from .config import PROJECT_ROOT
 from .namekeys import filename_compare_key
 from . import workertrace
@@ -69,6 +69,8 @@ class ListingCacheManager:
         self._mem_cache_lock = threading.Lock()
         # (namespace, remote_path) -> (items, cached_at, mtime_ns, size_bytes); bounded LRU.
         self._mem_cache: OrderedDict[ScopedListingKey, tuple[list[dict], float, int, int]] = OrderedDict()
+        # (namespace, remote_path) -> (mtime_ns, size_bytes, siblings_by_name); bounded LRU for O(1) file lookups.
+        self._siblings_cache: OrderedDict[ScopedListingKey, tuple[int, int, dict[str, list[dict]]]] = OrderedDict()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -105,6 +107,11 @@ class ListingCacheManager:
                 self._evicted_invalidated_at = (
                     old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
                 )
+
+    @property
+    def invalidation_seq(self) -> int:
+        with self._lock:
+            return self._invalidation_seq
 
     def generation(self, remote_path: str, *, namespace: str | None = None) -> int:
         """Return the current invalidation generation for one folder path."""
@@ -184,6 +191,46 @@ class ListingCacheManager:
         items, cached_at = entry
         return [dict(item) if isinstance(item, dict) else item for item in items], cached_at
 
+    def get_uninvalidated_stale(
+        self,
+        remote_path: str,
+        *,
+        namespace: str | None = None,
+    ) -> tuple[list[dict], float] | None:
+        """Return ``(items, cached_at)`` for a TTL-expired entry that has NOT been invalidated.
+
+        Used for stale-while-revalidate on very large folders: explicit invalidations
+        (e.g. post-sync writes or refresh requests) are strictly respected and return
+        ``None``, whereas passive TTL expiry can still be served immediately while a
+        background refresh runs.
+        """
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        entry: tuple[list[dict], float] | None = None
+        with self._mem_cache_lock:
+            mem_entry = self._mem_cache.get(key)
+        if mem_entry is not None:
+            entry = (mem_entry[0], mem_entry[1])
+        else:
+            with self._last_good_lock:
+                lg = self._last_good.get(key)
+            if lg is not None:
+                entry = lg
+            else:
+                p = self._cache_path(remote_path, namespace=ns)
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    return None
+                if not self._matches_envelope(data, remote_path, ns):
+                    return None
+                entry = (data["items"], float(data.get("cached_at", 0) or 0))
+        items, cached_at = entry
+        invalidated_at = self._invalidated_at(remote_path, namespace=ns)
+        if invalidated_at is not None and cached_at <= invalidated_at:
+            return None
+        return [dict(item) if isinstance(item, dict) else item for item in items], cached_at
+
     def _cache_path(self, remote_path: str, *, namespace: str | None = None) -> Path:
         ns = _normalize_namespace(namespace)
         payload = f"v{LISTING_CACHE_SCHEMA_VERSION}\x00{ns}\x00{remote_path}".encode("utf-8")
@@ -201,20 +248,27 @@ class ListingCacheManager:
         with self._mem_cache_lock:
             self._mem_cache[key] = (items, cached_at, mtime_ns, size_bytes)
             self._mem_cache.move_to_end(key)
+            self._siblings_cache.pop(key, None)
             while len(self._mem_cache) > 32:
-                self._mem_cache.popitem(last=False)
+                evicted_key, _ = self._mem_cache.popitem(last=False)
+                self._siblings_cache.pop(evicted_key, None)
 
     def _evict_mem_cache(self, remote_path: str | None = None, *, namespace: str | None = None, tree: bool = False) -> None:
         with self._mem_cache_lock:
             if remote_path is None:
                 self._mem_cache.clear()
+                self._siblings_cache.clear()
                 return
             if not tree:
                 if namespace is None:
                     for key in [k for k in self._mem_cache if k[1] == remote_path]:
                         self._mem_cache.pop(key, None)
+                    for key in [k for k in self._siblings_cache if k[1] == remote_path]:
+                        self._siblings_cache.pop(key, None)
                 else:
-                    self._mem_cache.pop((_normalize_namespace(namespace), remote_path), None)
+                    scoped = (_normalize_namespace(namespace), remote_path)
+                    self._mem_cache.pop(scoped, None)
+                    self._siblings_cache.pop(scoped, None)
                 return
             ns = _normalize_namespace(namespace) if namespace is not None else None
             for key in [
@@ -222,6 +276,96 @@ class ListingCacheManager:
                 if (ns is None or k[0] == ns) and _same_or_child_path(k[1], remote_path)
             ]:
                 self._mem_cache.pop(key, None)
+            for key in [
+                k for k in self._siblings_cache
+                if (ns is None or k[0] == ns) and _same_or_child_path(k[1], remote_path)
+            ]:
+                self._siblings_cache.pop(key, None)
+
+    def get_cache_signature(self, remote_path: str, *, namespace: str | None = None) -> tuple[int, int, float] | None:
+        """Fast stat-backed signature (mtime_ns, size_bytes, cached_at) for a fresh entry, or None."""
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        p = self._cache_path(remote_path, namespace=ns)
+        try:
+            st = p.stat()
+        except OSError:
+            self._evict_mem_cache(remote_path, namespace=ns)
+            return None
+        with self._mem_cache_lock:
+            mem_entry = self._mem_cache.get(key)
+        if mem_entry is not None and mem_entry[2] == st.st_mtime_ns and mem_entry[3] == st.st_size:
+            cached_at = mem_entry[1]
+            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
+            if invalidated_at is not None and cached_at <= invalidated_at:
+                return None
+            if time.time() - cached_at > self.ttl_seconds:
+                return None
+            return (st.st_mtime_ns, st.st_size, cached_at)
+        return None
+
+    def get_siblings_map(self, remote_path: str, *, namespace: str | None = None) -> dict[str, list[dict]] | None:
+        """Return a cached read-only {name: [item, ...]} map for O(1) lookup, or None on miss."""
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        p = self._cache_path(remote_path, namespace=ns)
+        try:
+            st = p.stat()
+        except OSError:
+            self._evict_mem_cache(remote_path, namespace=ns)
+            return None
+        mtime_ns = st.st_mtime_ns
+        size_bytes = st.st_size
+        with self._mem_cache_lock:
+            mem_entry = self._mem_cache.get(key)
+            sib_entry = self._siblings_cache.get(key)
+        if mem_entry is not None and mem_entry[2] == mtime_ns and mem_entry[3] == size_bytes:
+            cached_at = mem_entry[1]
+            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
+            if invalidated_at is not None and cached_at <= invalidated_at:
+                return None
+            if time.time() - cached_at > self.ttl_seconds:
+                return None
+            if sib_entry is not None and sib_entry[0] == mtime_ns and sib_entry[1] == size_bytes:
+                with self._mem_cache_lock:
+                    self._siblings_cache.move_to_end(key)
+                return sib_entry[2]
+            raw_items = mem_entry[0]
+        else:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            if not self._matches_envelope(data, remote_path, ns):
+                return None
+            cached_at = float(data.get("cached_at", 0) or 0)
+            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
+            if invalidated_at is not None and cached_at <= invalidated_at:
+                return None
+            if time.time() - cached_at > self.ttl_seconds:
+                return None
+            raw_items = data["items"]
+            self._remember_mem_cache(key, raw_items, cached_at, mtime_ns, size_bytes)
+            self._remember_last_good(remote_path, raw_items, cached_at, namespace=ns)
+
+        siblings: dict[str, list[dict]] = {}
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            item_name = item.get("Name") or item.get("Path") or ""
+            if not item_name or "/" in item_name or "\\" in item_name:
+                continue
+            bucket = siblings.get(item_name)
+            if bucket is None:
+                siblings[item_name] = [item]
+            else:
+                bucket.append(item)
+        with self._mem_cache_lock:
+            self._siblings_cache[key] = (mtime_ns, size_bytes, siblings)
+            self._siblings_cache.move_to_end(key)
+            while len(self._siblings_cache) > 32:
+                self._siblings_cache.popitem(last=False)
+        return siblings
 
     def get(self, remote_path: str, *, namespace: str | None = None) -> list[dict] | None:
         """Return cached lsjson items, or None if missing or expired."""
@@ -311,26 +455,57 @@ class ListingCacheManager:
             invalidated_at = self._invalidated_at_locked(remote_path, ns)
             if invalidated_at is not None and cached_at <= invalidated_at:
                 cached_at = math.nextafter(invalidated_at, math.inf)
-            data = {
-                "schema_version": LISTING_CACHE_SCHEMA_VERSION,
-                "namespace": ns,
-                "remote_path": remote_path,
-                "items": items,
-                "cached_at": cached_at,
-            }
-            cache_path = self._cache_path(remote_path, namespace=ns)
-            try:
-                write_json_atomic(cache_path, data)
-                st = cache_path.stat()
-                self._remember_mem_cache((ns, remote_path), items, cached_at, st.st_mtime_ns, st.st_size)
-            except OSError as exc:
-                self._evict_mem_cache(remote_path, namespace=ns)
-                workertrace.append(
-                    "listing_cache_write_failed",
-                    remote_path=remote_path,
-                    namespace=ns,
-                    error=str(exc)[:500],
-                )
+        data = {
+            "schema_version": LISTING_CACHE_SCHEMA_VERSION,
+            "namespace": ns,
+            "remote_path": remote_path,
+            "items": items,
+            "cached_at": cached_at,
+        }
+        cache_path = self._cache_path(remote_path, namespace=ns)
+        tmp_path: Path | None = None
+        write_error: OSError | None = None
+        try:
+            # Serialize and write the temp file outside self._lock so large
+            # folder writes never stall concurrent reads or invalidations.
+            tmp_path = stage_json_temp_file(cache_path, data)
+        except OSError as exc:
+            write_error = exc
+
+        try:
+            with self._lock:
+                if expected_generation is not None and self._generation_locked(remote_path, ns) != expected_generation:
+                    return False
+                if write_error is not None:
+                    self._evict_mem_cache(remote_path, namespace=ns)
+                    workertrace.append(
+                        "listing_cache_write_failed",
+                        remote_path=remote_path,
+                        namespace=ns,
+                        error=str(write_error)[:500],
+                    )
+                elif tmp_path is not None:
+                    try:
+                        replace_file_atomic(tmp_path, cache_path)
+                        tmp_path = None
+                        st = cache_path.stat()
+                        self._remember_mem_cache((ns, remote_path), items, cached_at, st.st_mtime_ns, st.st_size)
+                    except FileNotFoundError:
+                        self._evict_mem_cache(remote_path, namespace=ns)
+                    except OSError as exc:
+                        self._evict_mem_cache(remote_path, namespace=ns)
+                        workertrace.append(
+                            "listing_cache_write_failed",
+                            remote_path=remote_path,
+                            namespace=ns,
+                            error=str(exc)[:500],
+                        )
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self._remember_last_good(remote_path, items, cached_at, namespace=ns)
         return True
 

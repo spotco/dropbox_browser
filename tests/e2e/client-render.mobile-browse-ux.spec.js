@@ -676,6 +676,37 @@ test("Part B: compact browse rows match pane selector font size, keep uniform th
       expect(bottomCheck.lastVisible).toBe(true);
       expect(bottomCheck.hasOverlap).toBe(false);
 
+      // Mobile right-side fast-scrollbar dragger appears on virtualized folders and scrubs with preview bubble.
+      const touchRail = page.locator("#browse-touch-scrollbar");
+      await expect(touchRail).toBeVisible();
+      const railBox = await touchRail.boundingBox();
+      expect(railBox && railBox.height).toBeGreaterThan(80);
+      const dragX = railBox.x + railBox.width / 2;
+      const startY = railBox.y + railBox.height * 0.85;
+      const midY = railBox.y + railBox.height * 0.4;
+      await page.mouse.move(dragX, startY);
+      await page.mouse.down();
+      await page.mouse.move(dragX, midY, { steps: 6 });
+      await expect(page.locator("body")).toHaveAttribute("data-browse-scroll-preview", "visible");
+      const previewState = await page.evaluate(() => {
+        const main = document.querySelector("main");
+        const preview = document.getElementById("browse-scroll-preview");
+        return {
+          scrollTop: main ? main.scrollTop : 0,
+          maxScrollTop: main ? main.scrollHeight - main.clientHeight : 0,
+          indexText: (document.getElementById("browse-scroll-preview-index") || {}).textContent || "",
+          nameText: (document.getElementById("browse-scroll-preview-name") || {}).textContent || "",
+          visible: !!(preview && !preview.classList.contains("hidden")),
+        };
+      });
+      expect(previewState.visible).toBe(true);
+      expect(previewState.indexText).toMatch(/\d+\s*\/\s*\d+/);
+      expect(previewState.nameText.length).toBeGreaterThan(0);
+      expect(previewState.scrollTop).toBeGreaterThan(100);
+      expect(previewState.scrollTop).toBeLessThan(previewState.maxScrollTop - 100);
+      await page.mouse.up();
+      await expect(page.locator("body")).toHaveAttribute("data-browse-scroll-preview", "hidden", { timeout: 3000 });
+
       // Verify real non-zero scroll restore across navigation + Back:
       // scroll to ~260px so Sub_10 is visible inside the viewport, tap into Sub_10, then goBack().
       await page.evaluate(() => {

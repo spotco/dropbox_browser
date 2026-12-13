@@ -341,3 +341,79 @@ test("browse thumbnails resets failed and loaded urls on folder change", async (
 
   controller.cleanup();
 });
+
+test("browse thumbnails incremental refresh(changedRows) observes only new rows without disconnecting observer", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const row1Icon = new FakeIcon(iconHref, "/thumbnail?path=one.png&source=remote");
+  const row2Icon = new FakeIcon(iconHref, "/thumbnail?path=two.png&source=remote");
+  const row2Root = new FakeRoot([row2Icon]);
+  const root = new FakeRoot([row1Icon]);
+  const controller = mod.initBrowseThumbnails({document: {}, window: win, root: root});
+
+  controller.refresh();
+  assert.deepEqual(win.ioInstances[0].observed, [row1Icon]);
+
+  root.elements.push(row2Icon);
+  controller.refresh([row2Root]);
+  assert.deepEqual(win.ioInstances[0].observed, [row1Icon, row2Icon]);
+
+  controller.cleanup();
+});
+
+test("browse thumbnails uses fetch+AbortController to cancel off-screen requests, cache blob URLs, and pause during scrubbing", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  const revokedUrls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.URL = {
+    createObjectURL: () => `blob:thumb-${++blobSeq}`,
+    revokeObjectURL: (url) => revokedUrls.push(url),
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    const entry = { url, signal: opts.signal, resolve, reject, aborted: false };
+    opts.signal.addEventListener("abort", () => {
+      entry.aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+    fetchCalls.push(entry);
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const a = new FakeIcon(iconHref, "/thumbnail?path=a.jpg&source=remote");
+  const b = new FakeIcon(iconHref, "/thumbnail?path=b.jpg&source=remote");
+  const root = new FakeRoot([a, b]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root });
+
+  controller.refresh();
+  win.ioInstances[0].trigger(a, true);
+  assert.equal(fetchCalls.length, 1);
+
+  // Scrolling off-screen aborts in-flight fetch without marking failed
+  win.ioInstances[0].trigger(a, false);
+  assert.equal(fetchCalls[0].aborted, true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(a.getAttribute("data-thumbnail-state"), "idle");
+
+  // Re-entering viewport loads cleanly via blob URL and caches it without refetching
+  win.ioInstances[0].trigger(a, true);
+  assert.equal(fetchCalls.length, 2);
+  fetchCalls[1].resolve({ ok: true, blob: async () => ({ size: 12 }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(a.getAttribute("src"), "blob:thumb-1");
+  assert.equal(a.getAttribute("data-thumbnail-state"), "loaded");
+
+  // Pausing during scrollbar drag aborts in-flight requests and defers new ones until unpaused
+  win.ioInstances[0].trigger(b, true);
+  assert.equal(fetchCalls.length, 3);
+  controller.setPaused(true);
+  assert.equal(fetchCalls[2].aborted, true);
+
+  controller.cleanup();
+  assert.deepEqual(revokedUrls, ["blob:thumb-1"]);
+});

@@ -225,23 +225,38 @@ def _resolve_rclone_file(
         is_leaf = index == len(segments) - 1
         step_bypass = bool(bypass_cache and is_leaf)
         step_publish = publish_cache
-        try:
-            items = _fresh_backend_directory_listing(
-                app,
-                adapter,
-                parent,
-                bypass_cache=step_bypass,
-                publish_cache=step_publish,
-            )
-        except BrowserError as exc:
-            if is_directory_not_found_message(exc.message):
-                if not parent:
-                    items = []
+        cached_siblings: dict[str, list[dict[str, Any]]] | None = None
+        if not step_bypass:
+            listing_cache = getattr(app, "listing_cache", None)
+            get_sibs = getattr(listing_cache, "get_siblings_map", None) if listing_cache is not None else None
+            if callable(get_sibs):
+                target_parent = adapter.target(parent)
+                try:
+                    cached_siblings = get_sibs(target_parent, namespace=adapter.cache_namespace)
+                except TypeError:
+                    cached_siblings = None
+                if cached_siblings is not None:
+                    app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
+        if cached_siblings is not None:
+            siblings = cached_siblings
+        else:
+            try:
+                items = _fresh_backend_directory_listing(
+                    app,
+                    adapter,
+                    parent,
+                    bypass_cache=step_bypass,
+                    publish_cache=step_publish,
+                )
+            except BrowserError as exc:
+                if is_directory_not_found_message(exc.message):
+                    if not parent:
+                        items = []
+                    else:
+                        raise MissingPathError(f"Remote folder {parent!r} not found.") from exc
                 else:
-                    raise MissingPathError(f"Remote folder {parent!r} not found.") from exc
-            else:
-                raise
-        siblings = remote_siblings(items, include_ignored=True)
+                    raise
+            siblings = remote_siblings(items, include_ignored=True)
         # If an ancestor was read from cache during a live revalidation and missed,
         # retry that ancestor live once before declaring it missing.
         if bypass_cache and not is_leaf and name not in siblings:

@@ -1,5 +1,6 @@
 export const DEFAULT_THUMBNAIL_ROOT_MARGIN = "88px 0px";
-export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 6;
+export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 4;
+const MAX_OBJECT_URL_CACHE = 250;
 
 function readThumbnailHref(element) {
   if (!element || typeof element.getAttribute !== "function") return "";
@@ -22,18 +23,126 @@ export function initBrowseThumbnails(options) {
   if (!doc || !win || !rootNode) {
     return {
       refresh() {},
+      setPaused() {},
       cleanup() {},
     };
   }
 
+  const useFetchObjectUrls = (
+    typeof win.fetch === "function" &&
+    typeof win.AbortController === "function" &&
+    win.URL &&
+    typeof win.URL.createObjectURL === "function"
+  );
+
   let observer = null;
   let generation = 0;
   let activeLoads = 0;
+  let paused = false;
   let pending = [];
   let failedUrls = new Set();
   let loadedUrls = new Set();
   let inflightUrls = new Set();
+  const inflightControllers = new Map();
+  const objectUrlByHref = new Map();
   const queuedUrls = new Set();
+
+  function revokeAllObjectUrls() {
+    if (!win.URL || typeof win.URL.revokeObjectURL !== "function") {
+      objectUrlByHref.clear();
+      return;
+    }
+    objectUrlByHref.forEach(function (blobUrl) {
+      try {
+        win.URL.revokeObjectURL(blobUrl);
+      } catch (_err) {}
+    });
+    objectUrlByHref.clear();
+  }
+
+  function rememberObjectUrl(href, blobUrl) {
+    if (objectUrlByHref.has(href)) {
+      const prev = objectUrlByHref.get(href);
+      objectUrlByHref.delete(href);
+      if (prev && prev !== blobUrl && win.URL && typeof win.URL.revokeObjectURL === "function") {
+        try { win.URL.revokeObjectURL(prev); } catch (_err) {}
+      }
+    }
+    objectUrlByHref.set(href, blobUrl);
+    while (objectUrlByHref.size > MAX_OBJECT_URL_CACHE) {
+      const oldestKey = objectUrlByHref.keys().next().value;
+      const oldestUrl = objectUrlByHref.get(oldestKey);
+      objectUrlByHref.delete(oldestKey);
+      loadedUrls.delete(oldestKey);
+      if (oldestUrl && win.URL && typeof win.URL.revokeObjectURL === "function") {
+        try { win.URL.revokeObjectURL(oldestUrl); } catch (_err) {}
+      }
+    }
+  }
+
+  function resolvedSrcForHref(href) {
+    return objectUrlByHref.get(href) || href;
+  }
+
+  function abortInflightHref(href) {
+    const controller = inflightControllers.get(href);
+    if (!controller) return;
+    inflightControllers.delete(href);
+    inflightUrls.delete(href);
+    try {
+      controller.abort();
+    } catch (_err) {}
+  }
+
+  function abortAllInflight() {
+    inflightControllers.forEach(function (controller) {
+      try {
+        controller.abort();
+      } catch (_err) {}
+    });
+    inflightControllers.clear();
+    inflightUrls.clear();
+  }
+
+  function pruneStalePendingAndInflight() {
+    if (pending.length > 0) {
+      const kept = [];
+      for (let i = 0; i < pending.length; i += 1) {
+        const item = pending[i];
+        if (
+          item &&
+          item.generation === generation &&
+          item.element &&
+          item.element.isConnected &&
+          readThumbnailHref(item.element) === item.href
+        ) {
+          kept.push(item);
+        } else if (item) {
+          queuedUrls.delete(item.href);
+        }
+      }
+      pending = kept;
+    }
+    if (inflightControllers.size > 0) {
+      const mountedHrefs = new Set();
+      const mountedTargets = collectThumbnailTargets(rootNode);
+      for (let i = 0; i < mountedTargets.length; i += 1) {
+        const href = readThumbnailHref(mountedTargets[i]);
+        if (href) mountedHrefs.add(href);
+      }
+      Array.from(inflightControllers.keys()).forEach(function (href) {
+        if (!mountedHrefs.has(href)) abortInflightHref(href);
+      });
+    }
+  }
+
+  function removePendingHref(href) {
+    if (!href || !queuedUrls.has(href)) return;
+    queuedUrls.delete(href);
+    pending = pending.filter(function (item) {
+      return item && item.href !== href;
+    });
+  }
 
   function clearPending() {
     pending = [];
@@ -46,7 +155,7 @@ export function initBrowseThumbnails(options) {
 
   function applyLoadedThumbnail(element, href) {
     if (!element || typeof element.setAttribute !== "function") return;
-    element.setAttribute("src", href);
+    element.setAttribute("src", resolvedSrcForHref(href));
     element.setAttribute("data-thumbnail-state", "loaded");
   }
 
@@ -58,13 +167,60 @@ export function initBrowseThumbnails(options) {
     });
   }
 
+  function finishLoadSuccess(nextItem) {
+    activeLoads = Math.max(0, activeLoads - 1);
+    inflightUrls.delete(nextItem.href);
+    inflightControllers.delete(nextItem.href);
+    loadedUrls.add(nextItem.href);
+    if (
+      nextItem.generation === generation &&
+      nextItem.element &&
+      nextItem.element.isConnected &&
+      readThumbnailHref(nextItem.element) === nextItem.href
+    ) {
+      applyLoadedThumbnail(nextItem.element, nextItem.href);
+    } else {
+      applyLoadedToMountedTargets(nextItem.href);
+    }
+    processQueue();
+  }
+
+  function finishLoadFailure(nextItem, aborted) {
+    activeLoads = Math.max(0, activeLoads - 1);
+    inflightUrls.delete(nextItem.href);
+    inflightControllers.delete(nextItem.href);
+    if (!aborted) {
+      failedUrls.add(nextItem.href);
+      if (
+        nextItem.generation === generation &&
+        nextItem.element &&
+        nextItem.element.isConnected &&
+        readThumbnailHref(nextItem.element) === nextItem.href &&
+        typeof nextItem.element.setAttribute === "function"
+      ) {
+        nextItem.element.setAttribute("data-thumbnail-state", "error");
+      }
+    } else if (
+      nextItem.generation === generation &&
+      nextItem.element &&
+      nextItem.element.isConnected &&
+      readThumbnailHref(nextItem.element) === nextItem.href &&
+      typeof nextItem.element.setAttribute === "function"
+    ) {
+      nextItem.element.setAttribute("data-thumbnail-state", "idle");
+    }
+    processQueue();
+  }
+
   function processQueue() {
+    if (paused) return;
     while (activeLoads < maxConcurrent && pending.length > 0) {
       const nextItem = pending.shift();
       if (!nextItem) continue;
       queuedUrls.delete(nextItem.href);
       if (nextItem.generation !== generation) continue;
       if (!nextItem.element || !nextItem.element.isConnected) continue;
+      if (readThumbnailHref(nextItem.element) !== nextItem.href) continue;
       if (failedUrls.has(nextItem.href)) continue;
       if (loadedUrls.has(nextItem.href)) {
         applyLoadedThumbnail(nextItem.element, nextItem.href);
@@ -76,40 +232,38 @@ export function initBrowseThumbnails(options) {
         nextItem.element.setAttribute("data-thumbnail-state", "loading");
       }
       activeLoads += 1;
-      const preload = new win.Image();
-      preload.decoding = "async";
-      preload.onload = function onload() {
-        activeLoads = Math.max(0, activeLoads - 1);
-        inflightUrls.delete(nextItem.href);
-        loadedUrls.add(nextItem.href);
-        if (
-          nextItem.generation === generation &&
-          nextItem.element &&
-          nextItem.element.isConnected &&
-          readThumbnailHref(nextItem.element) === nextItem.href
-        ) {
-          applyLoadedThumbnail(nextItem.element, nextItem.href);
-        } else {
-          applyLoadedToMountedTargets(nextItem.href);
-        }
-        processQueue();
-      };
-      preload.onerror = function onerror() {
-        activeLoads = Math.max(0, activeLoads - 1);
-        inflightUrls.delete(nextItem.href);
-        failedUrls.add(nextItem.href);
-        if (
-          nextItem.generation === generation &&
-          nextItem.element &&
-          nextItem.element.isConnected &&
-          readThumbnailHref(nextItem.element) === nextItem.href &&
-          typeof nextItem.element.setAttribute === "function"
-        ) {
-          nextItem.element.setAttribute("data-thumbnail-state", "error");
-        }
-        processQueue();
-      };
-      preload.src = nextItem.href;
+      if (useFetchObjectUrls) {
+        const controller = new win.AbortController();
+        inflightControllers.set(nextItem.href, controller);
+        win.fetch(nextItem.href, { signal: controller.signal })
+          .then(function (response) {
+            if (!response || !response.ok) throw new Error("Thumbnail request failed");
+            return response.blob();
+          })
+          .then(function (blob) {
+            if (nextItem.generation !== generation || controller.signal.aborted) {
+              finishLoadFailure(nextItem, true);
+              return;
+            }
+            const blobUrl = win.URL.createObjectURL(blob);
+            rememberObjectUrl(nextItem.href, blobUrl);
+            finishLoadSuccess(nextItem);
+          })
+          .catch(function (err) {
+            const isAbort = !!(controller.signal.aborted || (err && err.name === "AbortError"));
+            finishLoadFailure(nextItem, isAbort);
+          });
+      } else {
+        const preload = new win.Image();
+        preload.decoding = "async";
+        preload.onload = function onload() {
+          finishLoadSuccess(nextItem);
+        };
+        preload.onerror = function onerror() {
+          finishLoadFailure(nextItem, false);
+        };
+        preload.src = nextItem.href;
+      }
     }
   }
 
@@ -135,7 +289,13 @@ export function initBrowseThumbnails(options) {
     observer = new win.IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {
         if (!entry || !entry.target) return;
-        if (entry.isIntersecting || entry.intersectionRatio > 0) queueVisibleTarget(entry.target);
+        if (entry.isIntersecting || entry.intersectionRatio > 0) {
+          queueVisibleTarget(entry.target);
+        } else {
+          const href = readThumbnailHref(entry.target);
+          removePendingHref(href);
+          if (useFetchObjectUrls) abortInflightHref(href);
+        }
       });
     }, {
       root: null,
@@ -148,13 +308,43 @@ export function initBrowseThumbnails(options) {
   function resetPageState() {
     generation += 1;
     clearPending();
+    abortAllInflight();
+    revokeAllObjectUrls();
     failedUrls = new Set();
     loadedUrls = new Set();
     inflightUrls = new Set();
   }
 
-  function refresh() {
+  function refresh(changedRoots) {
+    if (Array.isArray(changedRoots)) {
+      pruneStalePendingAndInflight();
+      const targets = [];
+      for (let i = 0; i < changedRoots.length; i += 1) {
+        const subTargets = collectThumbnailTargets(changedRoots[i]);
+        for (let j = 0; j < subTargets.length; j += 1) {
+          targets.push(subTargets[j]);
+        }
+      }
+      if (targets.length === 0) return;
+      const activeObserver = ensureObserver();
+      for (let k = 0; k < targets.length; k += 1) {
+        const element = targets[k];
+        const href = readThumbnailHref(element);
+        if (loadedUrls.has(href)) {
+          applyLoadedThumbnail(element, href);
+          continue;
+        }
+        if (failedUrls.has(href)) continue;
+        if (!activeObserver) {
+          queueVisibleTarget(element);
+        } else {
+          activeObserver.observe(element);
+        }
+      }
+      return;
+    }
     clearPending();
+    if (useFetchObjectUrls) pruneStalePendingAndInflight();
     disconnectObserver();
     const targets = collectThumbnailTargets(rootNode);
     if (targets.length === 0) return;
@@ -172,6 +362,19 @@ export function initBrowseThumbnails(options) {
     });
   }
 
+  function setPaused(nextPaused) {
+    const flag = !!nextPaused;
+    if (paused === flag) return;
+    paused = flag;
+    if (paused) {
+      clearPending();
+      abortAllInflight();
+    } else {
+      refresh();
+      processQueue();
+    }
+  }
+
   function onBrowseFolderChanged() {
     resetPageState();
   }
@@ -182,7 +385,9 @@ export function initBrowseThumbnails(options) {
 
   return {
     refresh: refresh,
+    setPaused: setPaused,
     cleanup: function cleanup() {
+      paused = false;
       resetPageState();
       disconnectObserver();
       if (typeof win.removeEventListener === "function") {

@@ -36,6 +36,7 @@ from .foldercache_compute import (
     PRESENCE_UNSUPPORTED,
     enumerate_local_directory,
     parse_direct_listing,
+    parse_direct_listing_entries,
 )
 from .formatting import display_date, file_type, human_size, parse_rclone_time, status_class
 from .ignored import is_ignored_name
@@ -66,6 +67,9 @@ from .windows_names import (
 # reported as UNKNOWN_STATUS_LABEL rather than "Local Only".
 REMOTE_UNKNOWN_LISTING_SOURCES = frozenset({"local_only_after_remote_error"})
 UNKNOWN_STATUS_LABEL = "Unknown"
+# Folders with at least this many cached entries serve an uninvalidated TTL-expired
+# snapshot immediately while refreshing via rclone lsjson in the background.
+STALE_WHILE_REVALIDATE_MIN_ITEMS = 500
 
 
 def diff_label(status: str | None) -> str:
@@ -949,21 +953,212 @@ def _snapshot_from_cached_folder_record(
         )
     if not allow_stale_direct and not _is_folder_cache_direct_fresh_for_listing(app, cached_rec):
         return None
+    norm_entries = cached_rec.get("normalized_entries")
     direct_items = cached_rec.get("direct_items")
-    if isinstance(direct_items, list):
-        parsed_cached = parse_direct_listing(
-            [dict(i) for i in direct_items if isinstance(i, dict)],
-            adapter.target(rel_path),
-            rel_path=rel_path,
-        )
+    if isinstance(norm_entries, list) and (
+        (len(norm_entries) > 0 and isinstance(norm_entries[0], dict))
+        or (len(norm_entries) == 0 and isinstance(direct_items, list) and len(direct_items) == 0)
+    ):
         return BackendDirectorySnapshot(
             backend_id=adapter.backend_id,
             presence=PRESENCE_PRESENT,
-            entries=tuple(parsed_cached.normalized_entries),
+            entries=tuple(norm_entries),
+            cached_at=cached_rec.get("cached_at"),
+            listing_source="folder_cache_direct",
+        )
+    if isinstance(direct_items, list):
+        return BackendDirectorySnapshot(
+            backend_id=adapter.backend_id,
+            presence=PRESENCE_PRESENT,
+            entries=tuple(parse_direct_listing_entries(direct_items, rel_path=rel_path)),
             cached_at=cached_rec.get("cached_at"),
             listing_source="folder_cache_direct",
         )
     return None
+
+
+def _schedule_background_listing_refresh(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    rclone_client: Any,
+    target: str,
+    resolved_rel: str,
+    *,
+    cache_ns: str,
+    listing_gen: int | None,
+    folder_gen: int | None,
+    page_time: float | None,
+) -> bool:
+    """Kick off at most one background lsjson refresh per (backend, folder) for SWR."""
+    swr_lock = getattr(app, "_swr_refresh_lock", None)
+    swr_in_flight = getattr(app, "_swr_refresh_in_flight", None)
+    if swr_lock is None or swr_in_flight is None:
+        swr_lock = threading.Lock()
+        swr_in_flight = set()
+        try:
+            setattr(app, "_swr_refresh_lock", swr_lock)
+            setattr(app, "_swr_refresh_in_flight", swr_in_flight)
+        except Exception:
+            pass
+    flight_key = (adapter.fingerprint, resolved_rel)
+    with swr_lock:
+        if flight_key in swr_in_flight:
+            return False
+        swr_in_flight.add(flight_key)
+
+    fc = getattr(app, "folder_cache", None)
+
+    def _run_refresh() -> None:
+        started = time.perf_counter()
+        ok = False
+        err_msg: str | None = None
+        item_count = 0
+        try:
+            with _track_io_for_backend(fc, adapter.backend_id):
+                fresh_items = live_lsjson_with_retry(
+                    rclone_client,
+                    target,
+                    resolved_rel,
+                    retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
+                    flight_key=(adapter.fingerprint, listing_gen),
+                    bypass_singleflight=False,
+                    extra_args=rclone_lsjson_flags_for_adapter(adapter),
+                )
+            item_count = len(fresh_items)
+            published = _publish_namespaced_listing_cache(
+                app.listing_cache,
+                target,
+                fresh_items,
+                listing_gen,
+                namespace=cache_ns,
+            )
+            prime_fn = getattr(fc, "prime_direct_listing_for_backend", None)
+            if published and callable(prime_fn):
+                prime_fn(
+                    adapter.backend_id,
+                    resolved_rel,
+                    fresh_items,
+                    page_time,
+                    expected_generation=folder_gen,
+                )
+            ok = True
+        except Exception as exc:
+            err_msg = str(exc)[:300]
+        finally:
+            with swr_lock:
+                swr_in_flight.discard(flight_key)
+            workertrace.append(
+                "listing_swr_refresh_complete",
+                backend_id=adapter.backend_id,
+                rel_path=resolved_rel,
+                remote_path=target,
+                ok=ok,
+                item_count=item_count,
+                error=err_msg,
+                elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
+            )
+
+    thread = threading.Thread(
+        target=_run_refresh,
+        name=f"listing-swr-{adapter.backend_id}",
+        daemon=True,
+    )
+    thread.start()
+    return True
+
+
+def _try_stale_while_revalidate_snapshot(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    rclone_client: Any,
+    target: str,
+    rel_path: str,
+    resolved_rel: str,
+    *,
+    cache_ns: str,
+    cached_rec: dict[str, Any] | None,
+    page_time: float | None,
+) -> BackendDirectorySnapshot | None:
+    """Return an immediate snapshot for a large TTL-expired (uninvalidated) folder and refresh async."""
+    raw_min = getattr(app, "stale_while_revalidate_min_items", STALE_WHILE_REVALIDATE_MIN_ITEMS)
+    if raw_min is None:
+        return None
+    try:
+        min_items = int(raw_min)
+    except (TypeError, ValueError):
+        return None
+    if min_items <= 0:
+        return None
+
+    listing_cache = getattr(app, "listing_cache", None)
+    invalidated_at: float | None = None
+    if listing_cache is not None:
+        inv_fn = getattr(listing_cache, "_invalidated_at", None)
+        if callable(inv_fn):
+            try:
+                invalidated_at = inv_fn(target, namespace=cache_ns)
+            except Exception:
+                invalidated_at = None
+
+    entries: tuple[dict[str, Any], ...] | None = None
+    stale_cached_at: float | None = None
+
+    if isinstance(cached_rec, dict):
+        rec_presence = str(cached_rec.get("presence") or PRESENCE_PRESENT)
+        rec_cached_at = cached_rec.get("cached_at")
+        if rec_presence == PRESENCE_PRESENT and rec_cached_at is not None:
+            try:
+                rec_ts = float(rec_cached_at)
+            except (TypeError, ValueError):
+                rec_ts = None
+            if rec_ts is not None and (invalidated_at is None or rec_ts > invalidated_at):
+                norm_entries = cached_rec.get("normalized_entries")
+                direct_items = cached_rec.get("direct_items")
+                if isinstance(norm_entries, list) and len(norm_entries) >= min_items and isinstance(norm_entries[0], dict):
+                    entries = tuple(norm_entries)
+                    stale_cached_at = rec_ts
+                elif isinstance(direct_items, list) and len(direct_items) >= min_items:
+                    entries = tuple(parse_direct_listing_entries(direct_items, rel_path=rel_path))
+                    stale_cached_at = rec_ts
+
+    if entries is None and listing_cache is not None:
+        stale_fn = getattr(listing_cache, "get_uninvalidated_stale", None)
+        if callable(stale_fn):
+            stale_hit = stale_fn(target, namespace=cache_ns)
+            if stale_hit is not None:
+                stale_items, hit_ts = stale_hit
+                if len(stale_items) >= min_items:
+                    entries = tuple(parse_direct_listing_entries(stale_items, rel_path=rel_path))
+                    stale_cached_at = hit_ts
+
+    if entries is None:
+        return None
+
+    fc = getattr(app, "folder_cache", None)
+    listing_gen = _listing_cache_generation(listing_cache, target, namespace=cache_ns)
+    folder_gen = (
+        fc.generation_for_backend(adapter.backend_id, resolved_rel)
+        if fc is not None and hasattr(fc, "generation_for_backend")
+        else None
+    )
+    _schedule_background_listing_refresh(
+        app,
+        adapter,
+        rclone_client,
+        target,
+        resolved_rel,
+        cache_ns=cache_ns,
+        listing_gen=listing_gen,
+        folder_gen=folder_gen,
+        page_time=page_time,
+    )
+    return BackendDirectorySnapshot(
+        backend_id=adapter.backend_id,
+        presence=PRESENCE_PRESENT,
+        entries=entries,
+        cached_at=stale_cached_at,
+        listing_source="stale_while_revalidate",
+    )
 
 
 def _pause_bg_for_live_browse(fc: Any, backend_id: str):
@@ -1302,6 +1497,7 @@ def list_backend_directory(
         if items is not None:
             source = "listing_cache"
 
+    cached_rec: dict[str, Any] | None = None
     if items is None and not force_refresh and fc is not None:
         get_for_backend = getattr(fc, "get_for_backend", None)
         if callable(get_for_backend):
@@ -1317,6 +1513,21 @@ def list_backend_directory(
                 if snap is not None:
                     return snap
 
+    if items is None and not force_refresh and not cache_only:
+        swr_snap = _try_stale_while_revalidate_snapshot(
+            app,
+            adapter,
+            rclone_client,
+            target,
+            rel_path,
+            resolved_rel,
+            cache_ns=cache_ns,
+            cached_rec=cached_rec,
+            page_time=page_time,
+        )
+        if swr_snap is not None:
+            return swr_snap
+
     if items is None and cache_only:
         # Non-blocking progressive mode for inactive clouds: report cooldown error,
         # stale last-good (when refreshing), or unknown so caller enqueues background work.
@@ -1326,11 +1537,10 @@ def list_backend_directory(
                 last_good = _get_namespaced_last_good(app.listing_cache, target, namespace=cache_ns)
                 if last_good is not None:
                     stale_items, stale_cached_at = last_good
-                    parsed_stale = parse_direct_listing(stale_items, target, rel_path=rel_path)
                     return BackendDirectorySnapshot(
                         backend_id=adapter.backend_id,
                         presence=PRESENCE_STALE,
-                        entries=tuple(parsed_stale.normalized_entries),
+                        entries=tuple(parse_direct_listing_entries(stale_items, rel_path=rel_path)),
                         error=rec_err,
                         stale=True,
                         cached_at=stale_cached_at,
@@ -1379,11 +1589,10 @@ def list_backend_directory(
             last_good = _get_namespaced_last_good(app.listing_cache, target, namespace=cache_ns)
             if last_good is not None:
                 stale_items, stale_cached_at = last_good
-                parsed_stale = parse_direct_listing(stale_items, target, rel_path=rel_path)
                 return BackendDirectorySnapshot(
                     backend_id=adapter.backend_id,
                     presence=PRESENCE_STALE,
-                    entries=tuple(parsed_stale.normalized_entries),
+                    entries=tuple(parse_direct_listing_entries(stale_items, rel_path=rel_path)),
                     error=exc.message,
                     stale=True,
                     cached_at=stale_cached_at,
@@ -1414,11 +1623,10 @@ def list_backend_directory(
                     expected_generation=folder_gen,
                 )
 
-    parsed = parse_direct_listing(items, target, rel_path=rel_path)
     return BackendDirectorySnapshot(
         backend_id=adapter.backend_id,
         presence=PRESENCE_PRESENT,
-        entries=tuple(parsed.normalized_entries),
+        entries=tuple(parse_direct_listing_entries(items, rel_path=rel_path)),
         cached_at=time.time(),
         listing_source=source,
     )
