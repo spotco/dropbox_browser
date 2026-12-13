@@ -87,7 +87,7 @@ _APP_CONFIG_DEFAULTS: dict = {
         "photo-map": False,
     },
     "FolderCacheWorkers": 4,
-    "SyncJobWorkers": 4,
+    "SyncJobWorkers": 6,
     # Write rclone (rcat/copyto/mkdir) process timeout policy. Matches
     # dropbox_browser.rclone.DEFAULT_WRITE_RETRY_POLICY defaults.
     "RcloneWriteMaxAttempts": 25,

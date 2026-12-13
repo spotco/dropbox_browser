@@ -25,7 +25,7 @@
   "LogHttpRequests": true,
   "LocalhostOnlyAccess": false,
   "FolderCacheWorkers": 8,
-  "SyncJobWorkers": 8,
+  "SyncJobWorkers": 6,
   "FolderCacheTTLSeconds": 1209600,
   "ListingCacheTTLSeconds": 1800,
   "ThumbnailSize": 64
