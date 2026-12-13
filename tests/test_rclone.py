@@ -200,6 +200,14 @@ class RcloneLoggingTests(unittest.TestCase):
         self.assertEqual(policy.max_initial_timeout, defaults.max_initial_timeout)
         self.assertEqual(policy.timeout_multiplier, defaults.timeout_multiplier)
         self.assertEqual(policy.max_timeout, defaults.max_timeout)
+        self.assertEqual(policy.idle_timeout, defaults.idle_timeout)
+        self.assertEqual(policy.connect_timeout, defaults.connect_timeout)
+        # Small files (~5 MiB) fail fast on hangs (~69s); large files (~185 MiB, ~1.5 GiB)
+        # get generous attempt-1 headroom so healthy uploads are never killed prematurely.
+        self.assertLess(policy.timeout_for_attempt(1, 5 * 1024 * 1024), 90.0)
+        self.assertGreaterEqual(policy.timeout_for_attempt(1, 185 * 1024 * 1024), 350.0)
+        self.assertGreaterEqual(policy.timeout_for_attempt(1, int(1.5 * 1024 ** 3)), 2400.0)
+        self.assertEqual(policy.io_timeout_args(), ["--timeout", "90s", "--contimeout", "30s"])
 
     def test_write_retry_policy_from_config_applies_overrides(self) -> None:
         policy = write_retry_policy_from_config(
@@ -260,6 +268,10 @@ class RcloneLoggingTests(unittest.TestCase):
                 "rcat",
                 "--size",
                 "5",
+                "--timeout",
+                "90s",
+                "--contimeout",
+                "30s",
                 "--",
                 "dropbox:upload.mp3",
             ],
@@ -283,6 +295,10 @@ class RcloneLoggingTests(unittest.TestCase):
             [
                 "rclone.exe",
                 "copyto",
+                "--timeout",
+                "90s",
+                "--contimeout",
+                "30s",
                 "--",
                 "dropbox:track?.mp3",
                 "F:\\Dropbox\\music\\track？.mp3",
@@ -311,6 +327,10 @@ class RcloneLoggingTests(unittest.TestCase):
                 "rcat",
                 "--size",
                 "5",
+                "--timeout",
+                "90s",
+                "--contimeout",
+                "30s",
                 "--",
                 "dropbox:track？.mp3",
             ],

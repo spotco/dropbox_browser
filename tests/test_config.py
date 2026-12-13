@@ -152,11 +152,15 @@ class ConfigDefaultsTests(unittest.TestCase):
         config = dict(config_module._APP_CONFIG_DEFAULTS)
 
         self.assertEqual(config["RcloneWriteMaxAttempts"], 25)
-        self.assertEqual(config["RcloneWriteMinTimeoutSeconds"], 10.0)
-        self.assertEqual(config["RcloneWriteTimeoutPerGibSeconds"], 20.0)
-        self.assertEqual(config["RcloneWriteMaxInitialTimeoutSeconds"], 300.0)
+        self.assertEqual(config["RcloneWriteMinTimeoutSeconds"], 60.0)
+        self.assertEqual(config["RcloneWriteTimeoutPerGibSeconds"], 1800.0)
+        self.assertEqual(config["RcloneWriteMaxInitialTimeoutSeconds"], 3600.0)
         self.assertEqual(config["RcloneWriteTimeoutMultiplier"], 2.0)
-        self.assertEqual(config["RcloneWriteMaxTimeoutSeconds"], 600.0)
+        self.assertEqual(config["RcloneWriteMaxTimeoutSeconds"], 7200.0)
+        self.assertEqual(config["RcloneWriteIdleTimeoutSeconds"], 90.0)
+        self.assertEqual(config["RcloneWriteConnectTimeoutSeconds"], 30.0)
+        self.assertEqual(config["SyncLargeFileMinBytes"], 50 * 1024 * 1024)
+        self.assertEqual(config["SyncLargeFileMaxWorkers"], 3)
 
 
 class ThumbnailConfigTests(unittest.TestCase):

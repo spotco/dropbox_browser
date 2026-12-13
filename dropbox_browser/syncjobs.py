@@ -22,6 +22,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import heapq
 from http import HTTPStatus
 import inspect
 from pathlib import Path
@@ -191,12 +192,23 @@ class _SyncBackendPool:
         self.pool_id = pool_id
         self.queue: PriorityQueue = PriorityQueue()
         self.workers: list[threading.Thread] = []
+        self.large_running: int = 0
+        self.large_waiters: list[SyncJob] = []
 
 
 class SyncJobManager:
     DEFAULT_THROTTLE_RETRY_DELAYS = (2.0, 5.0) + (10.0,) * 18
+    DEFAULT_LARGE_FILE_MIN_BYTES = 50 * 1024 * 1024
+    DEFAULT_LARGE_FILE_MAX_WORKERS = 3
 
-    def __init__(self, app: "DropboxBrowser", workers: int):
+    def __init__(
+        self,
+        app: "DropboxBrowser",
+        workers: int,
+        *,
+        large_file_min_bytes: int = DEFAULT_LARGE_FILE_MIN_BYTES,
+        large_file_max_workers: int = DEFAULT_LARGE_FILE_MAX_WORKERS,
+    ):
         self.app = app
         self._lock = threading.Lock()
         self._submit_order = 0
@@ -209,6 +221,8 @@ class SyncJobManager:
         self.throttle_retry_delays = self.DEFAULT_THROTTLE_RETRY_DELAYS
         worker_count = max(1, workers)
         self.worker_count = worker_count
+        self.large_file_min_bytes = max(0, int(large_file_min_bytes))
+        self.large_file_max_workers = max(0, int(large_file_max_workers))
 
     @property
     def _workers(self) -> list[threading.Thread]:
@@ -285,6 +299,8 @@ class SyncJobManager:
                 for tok in group.active_tokens
             ]
             pools = list(self._pools.values())
+            for pool in pools:
+                pool.large_waiters.clear()
             timers = list(self._retry_timers)
             self._retry_timers.clear()
         for tok in tokens:
@@ -357,6 +373,10 @@ class SyncJobManager:
             tokens = list(group.active_tokens)
             group.dir_pending.clear()
             group.dir_waiters.clear()
+            for pool in self._pools.values():
+                if pool.large_waiters:
+                    pool.large_waiters = [w for w in pool.large_waiters if w.op_id != op_id]
+                    heapq.heapify(pool.large_waiters)
             if group.running == 0:
                 finalize = (
                     group,
@@ -399,6 +419,33 @@ class SyncJobManager:
             parent_rel=parent_rel,
         )
 
+    def _is_large_file_job(self, job: SyncJob) -> bool:
+        if (
+            self.large_file_min_bytes <= 0
+            or self.large_file_max_workers <= 0
+            or self.large_file_max_workers >= self.worker_count
+        ):
+            return False
+        if job.kind not in {"file_copy", "local_to_dropbox", "dropbox_to_local"}:
+            return False
+        raw_size = job.item.get("source_size")
+        if raw_size is None:
+            raw_size = job.item.get("size")
+        try:
+            size_bytes = int(raw_size or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        return size_bytes >= self.large_file_min_bytes
+
+    def _pop_next_large_waiter_locked(self, pool: _SyncBackendPool) -> SyncJob | None:
+        while pool.large_waiters:
+            candidate = heapq.heappop(pool.large_waiters)
+            group = self._groups.get(candidate.op_id)
+            if group is None or group.cancelled:
+                continue
+            return candidate
+        return None
+
     def _worker(self, pool: _SyncBackendPool) -> None:
         while True:
             job = pool.queue.get()
@@ -407,7 +454,7 @@ class SyncJobManager:
                     return
                 if not isinstance(job, SyncJob):
                     return
-                self._run_job(job)
+                self._run_job(job, pool)
             finally:
                 pool.queue.task_done()
 
@@ -432,9 +479,10 @@ class SyncJobManager:
                 return None, f"Parent folder creation failed for {prefix!r}: {dir_err}"
         return None, None
 
-    def _run_job(self, job: SyncJob) -> None:
+    def _run_job(self, job: SyncJob, pool: _SyncBackendPool | None = None) -> None:
         cancel_token = RcloneCancelToken()
         ancestor_error: str | None = None
+        acquired_large_slot = False
         with self._lock:
             group = self._groups.get(job.op_id)
             if group is None or group.cancelled:
@@ -445,6 +493,14 @@ class SyncJobManager:
                 # re-enqueue the file job when its ancestor dir_copy resolves.
                 group.dir_waiters.setdefault(pending_key, []).append(job)
                 return
+            if pool is not None and self._is_large_file_job(job):
+                if pool.large_running >= self.large_file_max_workers:
+                    # Non-blocking deferral: keep free workers available for small files
+                    # while capping concurrent large-file transfers per backend pool.
+                    heapq.heappush(pool.large_waiters, job)
+                    return
+                pool.large_running += 1
+                acquired_large_slot = True
             group.running += 1
             group.active_tokens.add(cancel_token)
             update_fields: dict[str, Any] = {
@@ -501,6 +557,15 @@ class SyncJobManager:
                 error_message = f"{prefix}{job.item['path']}: {exc}"
             else:
                 error_message = str(exc)
+        finally:
+            if acquired_large_slot and pool is not None:
+                next_large: SyncJob | None = None
+                with self._lock:
+                    pool.large_running = max(0, pool.large_running - 1)
+                    if not self._shutdown and pool.large_running < self.large_file_max_workers:
+                        next_large = self._pop_next_large_waiter_locked(pool)
+                if next_large is not None:
+                    self._enqueue_job(next_large)
 
         # Resolve destination canonical path outside self._lock so Path.resolve()
         # never holds the SyncJobManager lock across filesystem I/O.

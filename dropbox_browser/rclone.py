@@ -111,17 +111,27 @@ class RcloneCancelToken:
 @dataclass(frozen=True)
 class RcloneRetryPolicy:
     max_attempts: int = 25
-    min_timeout: float = 10.0
-    timeout_per_gib: float = 20.0
-    max_initial_timeout: float = 300.0
+    min_timeout: float = 60.0
+    timeout_per_gib: float = 1800.0
+    max_initial_timeout: float = 3600.0
     timeout_multiplier: float = 2.0
-    max_timeout: float = 600.0
+    max_timeout: float = 7200.0
     retry_sleep: tuple[float, ...] = (1.0, 2.0, 5.0)
+    idle_timeout: float = 90.0
+    connect_timeout: float = 30.0
 
     def timeout_for_attempt(self, attempt: int, size_bytes: int | None = None) -> float:
         size_gib = max(0, size_bytes or 0) / float(1024 ** 3)
         initial = min(self.max_initial_timeout, self.min_timeout + self.timeout_per_gib * size_gib)
         return min(self.max_timeout, initial * (self.timeout_multiplier ** max(0, attempt - 1)))
+
+    def io_timeout_args(self) -> list[str]:
+        args: list[str] = []
+        if self.idle_timeout > 0:
+            args.extend(["--timeout", f"{self.idle_timeout:g}s"])
+        if self.connect_timeout > 0:
+            args.extend(["--contimeout", f"{self.connect_timeout:g}s"])
+        return args
 
     def sleep_before_attempt(self, attempt: int) -> float:
         if attempt <= 1 or not self.retry_sleep:
@@ -186,6 +196,16 @@ def write_retry_policy_from_config(config: dict[str, Any] | None = None) -> Rclo
     if timeout_multiplier < 1.0:
         timeout_multiplier = 1.0
     max_timeout = _non_negative_float("RcloneWriteMaxTimeoutSeconds", defaults.max_timeout)
+    idle_timeout = _non_negative_float(
+        "RcloneWriteIdleTimeoutSeconds",
+        defaults.idle_timeout,
+        maximum=3600.0,
+    )
+    connect_timeout = _non_negative_float(
+        "RcloneWriteConnectTimeoutSeconds",
+        defaults.connect_timeout,
+        maximum=600.0,
+    )
     # Keep caps ordered so later attempts are never shorter than the initial budget.
     max_initial_timeout = max(min_timeout, max_initial_timeout)
     max_timeout = max(max_initial_timeout, max_timeout)
@@ -197,6 +217,8 @@ def write_retry_policy_from_config(config: dict[str, Any] | None = None) -> Rclo
         timeout_multiplier=timeout_multiplier,
         max_timeout=max_timeout,
         retry_sleep=defaults.retry_sleep,
+        idle_timeout=idle_timeout,
+        connect_timeout=connect_timeout,
     )
 
 
@@ -780,10 +802,12 @@ class RcloneClient:
                 except FileNotFoundError as exc:
                     raise BrowserError(HTTPStatus.NOT_FOUND, "Local file not found.") from exc
 
+            io_timeout_args = self.write_retry_policy.io_timeout_args()
             proc = self.run(
                 "rcat",
                 "--size",
                 str(upload_size),
+                *io_timeout_args,
                 *extra_args,
                 "--",
                 str(destination),
@@ -801,6 +825,7 @@ class RcloneClient:
         args = ["copyto"]
         if force_ignore_times:
             args.append("--ignore-times")
+        args.extend(self.write_retry_policy.io_timeout_args())
         if extra_args:
             args.extend(extra_args)
         args += ["--", str(source), str(destination)]

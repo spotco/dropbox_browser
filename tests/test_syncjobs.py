@@ -359,3 +359,199 @@ class SyncJobIntegrationTests(IsolatedPathsTestCase):
         })
         self.assertEqual(rclone.cat_data["dropbox:first.mp3"], b"first-audio")
         self.assertEqual(rclone.cat_data["dropbox:second.mp3"], b"second-audio")
+
+    def test_large_file_concurrency_capped_while_small_files_bypass(self) -> None:
+        """Large files cap at large_file_max_workers while small files use remaining workers."""
+        app = _FakeApp("")
+        manager = SyncJobManager(
+            app,  # type: ignore[arg-type]
+            workers=6,
+            large_file_min_bytes=50 * 1024 * 1024,
+            large_file_max_workers=2,
+        )
+        lock = threading.Lock()
+        active_large = 0
+        max_large = 0
+        small_done = 0
+        two_large_active = threading.Event()
+        all_small_done = threading.Event()
+        release_large = threading.Event()
+
+        def fake_execute(job, *, cancel_token=None):
+            nonlocal active_large, max_large, small_done
+            size = int(job.item.get("source_size") or 0)
+            if size >= 50 * 1024 * 1024:
+                with lock:
+                    active_large += 1
+                    max_large = max(max_large, active_large)
+                    if active_large == 2:
+                        two_large_active.set()
+                release_large.wait(timeout=5.0)
+                with lock:
+                    active_large -= 1
+            else:
+                with lock:
+                    small_done += 1
+                    if small_done == 6:
+                        all_small_done.set()
+
+        manager._execute_job_operation = fake_execute  # type: ignore[method-assign]
+        try:
+            ops = [
+                (
+                    "file_copy",
+                    {
+                        "path": f"anime/ep_{i}.mkv",
+                        "source_backend": "dropbox",
+                        "dest_backend": "gdrive",
+                        "source_target": f"dropbox:anime/ep_{i}.mkv",
+                        "dest_target": f"gdrive:anime/ep_{i}.mkv",
+                        "source_size": 185 * 1024 * 1024,
+                    },
+                )
+                for i in range(5)
+            ] + [
+                (
+                    "file_copy",
+                    {
+                        "path": f"spotco_programs/file_{i}.py",
+                        "source_backend": "dropbox",
+                        "dest_backend": "gdrive",
+                        "source_target": f"dropbox:spotco_programs/file_{i}.py",
+                        "dest_target": f"gdrive:spotco_programs/file_{i}.py",
+                        "source_size": 4096,
+                    },
+                )
+                for i in range(6)
+            ]
+            op_id = manager.submit("mixed", ops, batch=True, success_message="done")
+            # Both large slots fill, and ALL 6 small files complete while large files are still held!
+            self.assertTrue(two_large_active.wait(timeout=3.0))
+            self.assertTrue(all_small_done.wait(timeout=3.0))
+            with lock:
+                self.assertEqual(active_large, 2)
+                self.assertEqual(max_large, 2)
+            release_large.set()
+            result = wait_until(
+                lambda: syncstate.get(op_id)
+                if (syncstate.get(op_id) or {}).get("status") != "running"
+                else None,
+                description="mixed large+small sync completion",
+            )
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(max_large, 2)
+        finally:
+            release_large.set()
+            manager.shutdown()
+
+    def test_many_small_files_use_all_workers_without_large_cap(self) -> None:
+        """Many small files (spotco_programs workload) use all 6 workers in parallel."""
+        app = _FakeApp("")
+        manager = SyncJobManager(
+            app,  # type: ignore[arg-type]
+            workers=6,
+            large_file_min_bytes=50 * 1024 * 1024,
+            large_file_max_workers=3,
+        )
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        all_six = threading.Event()
+        release = threading.Event()
+
+        def fake_execute(job, *, cancel_token=None):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                if active == 6:
+                    all_six.set()
+            release.wait(timeout=3.0)
+            with lock:
+                active -= 1
+
+        manager._execute_job_operation = fake_execute  # type: ignore[method-assign]
+        try:
+            ops = [
+                (
+                    "file_copy",
+                    {
+                        "path": f"spotco_programs/src/mod_{i}.py",
+                        "source_backend": "dropbox",
+                        "dest_backend": "gdrive",
+                        "source_target": f"dropbox:spotco_programs/src/mod_{i}.py",
+                        "dest_target": f"gdrive:spotco_programs/src/mod_{i}.py",
+                        "source_size": 8192,
+                    },
+                )
+                for i in range(18)
+            ]
+            op_id = manager.submit("small_batch", ops, batch=True, success_message="done")
+            self.assertTrue(all_six.wait(timeout=3.0))
+            release.set()
+            result = wait_until(
+                lambda: syncstate.get(op_id)
+                if (syncstate.get(op_id) or {}).get("status") != "running"
+                else None,
+                description="many small files batch completion",
+            )
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(max_active, 6)
+        finally:
+            release.set()
+            manager.shutdown()
+
+    def test_cancel_prunes_queued_large_file_waiters_cleanly(self) -> None:
+        """Cancelling a large-file batch clears pool.large_waiters and releases slots."""
+        app = _FakeApp("")
+        manager = SyncJobManager(
+            app,  # type: ignore[arg-type]
+            workers=4,
+            large_file_min_bytes=50 * 1024 * 1024,
+            large_file_max_workers=1,
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_execute(job, *, cancel_token=None):
+            started.set()
+            release.wait(timeout=3.0)
+
+        manager._execute_job_operation = fake_execute  # type: ignore[method-assign]
+        try:
+            ops = [
+                (
+                    "file_copy",
+                    {
+                        "path": f"anime/movie_{i}.mkv",
+                        "source_backend": "dropbox",
+                        "dest_backend": "gdrive",
+                        "source_target": f"dropbox:anime/movie_{i}.mkv",
+                        "dest_target": f"gdrive:anime/movie_{i}.mkv",
+                        "source_size": 1000 * 1024 * 1024,
+                    },
+                )
+                for i in range(4)
+            ]
+            op_id = manager.submit("large_cancel", ops, batch=True, success_message="done")
+            self.assertTrue(started.wait(timeout=3.0))
+            # Give remaining workers a moment to defer jobs 2..4 into large_waiters
+            wait_until(
+                lambda: True if len(manager._pools["gdrive"].large_waiters) == 3 else None,
+                description="large waiters queued",
+            )
+            self.assertTrue(manager.cancel(op_id))
+            release.set()
+            result = wait_until(
+                lambda: syncstate.get(op_id)
+                if (syncstate.get(op_id) or {}).get("status") != "running"
+                else None,
+                description="large batch cancel completion",
+            )
+            self.assertEqual(result["status"], "cancelled")
+            pool = manager._pools["gdrive"]
+            self.assertEqual(pool.large_running, 0)
+            self.assertEqual(pool.large_waiters, [])
+        finally:
+            release.set()
+            manager.shutdown()

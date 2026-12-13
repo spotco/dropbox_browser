@@ -445,7 +445,12 @@ def main() -> int:
         0,
         int(app_config.get("VideoProbeAnalyzeDurationUs", 3_000_000) or 3_000_000),
     )
-    app.sync_jobs = SyncJobManager(app, workers=int(app_config["SyncJobWorkers"]))
+    app.sync_jobs = SyncJobManager(
+        app,
+        workers=int(app_config["SyncJobWorkers"]),
+        large_file_min_bytes=int(app_config.get("SyncLargeFileMinBytes", SyncJobManager.DEFAULT_LARGE_FILE_MIN_BYTES)),
+        large_file_max_workers=int(app_config.get("SyncLargeFileMaxWorkers", SyncJobManager.DEFAULT_LARGE_FILE_MAX_WORKERS)),
+    )
     http_servers: list[ThreadingHTTPServer] = []
     for bind_host in listen_hosts(args.host):
         try:
