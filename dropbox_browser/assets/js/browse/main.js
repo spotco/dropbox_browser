@@ -1,4 +1,5 @@
 import {buildBrowseListingEndpoint, buildBrowsePageHref, createBrowseClientId} from './api.js';
+import {initBrowseCellScroll} from './cell-scroll.js';
 import {initBrowseColumnResizing} from './columns.js';
 import {startFolderInfoPolling} from './folder-info.js';
 import {initBrowseHorizontalScrollbar} from './horizontal-scrollbar.js';
@@ -662,6 +663,9 @@ function renderRows(mount, state, virtualState, options) {
   var force = !!(options && options.force);
   updateFilterControls(state);
   if (sortedRows.length === 0) {
+    if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+      window.UIPopover.closeIfInside(mount);
+    }
     destroyBrowseVirtualRecycler(virtualState);
     mount.innerHTML = emptyRowHtml(
       Array.isArray(state.rows) && state.rows.length > 0
@@ -686,6 +690,9 @@ function renderRows(mount, state, virtualState, options) {
       if (typeof virtualState.createRecycler !== 'function') {
         throw new Error('browse virtual recycler factory is not installed');
       }
+      if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+        window.UIPopover.closeIfInside(mount);
+      }
       mount.innerHTML = '';
       virtualState.recycler = virtualState.createRecycler(mount);
     }
@@ -695,6 +702,9 @@ function renderRows(mount, state, virtualState, options) {
     var windowState = virtualState.recycler.render(force);
     setVirtualizationDataset(body, virtualState, windowState, windowState.endIndex - windowState.startIndex);
   } else {
+    if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+      window.UIPopover.closeIfInside(mount);
+    }
     destroyBrowseVirtualRecycler(virtualState);
     mount.innerHTML = renderBrowseRowsBody(sortedRows, browseRenderContext(state));
     virtualState.enabled = false;
@@ -757,6 +767,7 @@ function initBrowse() {
     },
   });
   initImageHoverPreview({document: document, window: window, root: mount});
+  initBrowseCellScroll({document: document, root: mount});
   var thumbnailLoader = initBrowseThumbnails({document: document, window: window, root: mount});
   var scrollPreview = document.getElementById('browse-scroll-preview');
   var scrollPreviewIndex = document.getElementById('browse-scroll-preview-index');
@@ -1093,6 +1104,12 @@ function initBrowse() {
       getViewport: function () { return readTableViewport(mount, virtualState.rowHeight); },
       createRow: createBrowseRow,
       mountRow: function (row) { insertBeforeChild(mount, row, bottomSpacer); },
+      hideRow: function (row, hidden) {
+        if (hidden && window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+          window.UIPopover.closeIfInside(row);
+        }
+        row.hidden = !!hidden;
+      },
       updateRow: function (element, row) { return updateBrowseRow(element, row, browseRenderContext(state)); },
       measureRowHeight: function (row) {
         if (!row || typeof row.getBoundingClientRect !== 'function') return 0;
@@ -1320,7 +1337,7 @@ function initBrowse() {
     if (statusPopoverEl) return statusPopoverEl;
     statusPopoverEl = document.createElement('div');
     statusPopoverEl.id = 'browse-status-popover';
-    statusPopoverEl.className = 'browse-status-popover hidden';
+    statusPopoverEl.className = 'ui-popover browse-status-popover hidden';
     statusPopoverEl.setAttribute('role', 'dialog');
     statusPopoverEl.setAttribute('aria-modal', 'false');
     statusPopoverEl.hidden = true;
@@ -1328,7 +1345,18 @@ function initBrowse() {
     return statusPopoverEl;
   }
 
+  function clearStatusPopoverContent() {
+    statusPopoverTrigger = null;
+    if (statusPopoverEl) {
+      statusPopoverEl.textContent = '';
+    }
+  }
+
   function closeStatusPopover() {
+    if (window.UIPopover && typeof window.UIPopover.close === 'function' && statusPopoverEl && window.UIPopover.isOpen(statusPopoverEl)) {
+      window.UIPopover.close(statusPopoverEl);
+      return;
+    }
     if (statusPopoverTrigger) {
       statusPopoverTrigger.setAttribute('aria-expanded', 'false');
       statusPopoverTrigger = null;
@@ -1340,9 +1368,14 @@ function initBrowse() {
     }
   }
 
-  function openStatusPopover(trigger, row) {
+  function openStatusPopover(trigger, row, focusPanel) {
     var popover = ensureStatusPopover();
-    if (statusPopoverTrigger === trigger && !popover.hidden) {
+    var alreadyOpenForTrigger = statusPopoverTrigger === trigger && (
+      (window.UIPopover && typeof window.UIPopover.isOpen === 'function')
+        ? window.UIPopover.isOpen(popover)
+        : !popover.hidden
+    );
+    if (alreadyOpenForTrigger) {
       closeStatusPopover();
       return;
     }
@@ -1415,29 +1448,31 @@ function initBrowse() {
     note.textContent = model.nonContentIdentityNote;
     popover.appendChild(note);
 
-    popover.hidden = false;
-    popover.classList.remove('hidden');
-    var rect = trigger.getBoundingClientRect();
-    var popRect = popover.getBoundingClientRect();
-    var logPanel = document.getElementById('log-panel');
-    var logPanelRect = logPanel && !logPanel.hidden ? logPanel.getBoundingClientRect() : null;
-    var bottomLimit = logPanelRect && logPanelRect.top > 120
-      ? Math.min(window.innerHeight - 12, logPanelRect.top - 8)
-      : (window.innerHeight - 12);
-    var top = rect.bottom + 6;
-    if (top + popRect.height > bottomLimit) {
-      var aboveTop = rect.top - popRect.height - 6;
-      top = aboveTop >= 12 ? aboveTop : Math.max(12, bottomLimit - popRect.height);
-    }
-    var left = Math.min(window.innerWidth - popRect.width - 12, Math.max(12, rect.left));
-    popover.style.top = String(Math.round(top)) + 'px';
-    popover.style.left = String(Math.round(left)) + 'px';
-    trigger.setAttribute('aria-expanded', 'true');
     statusPopoverTrigger = trigger;
+    if (window.UIPopover && typeof window.UIPopover.open === 'function') {
+      window.UIPopover.open({
+        panel: popover,
+        trigger: trigger,
+        align: 'start',
+        gap: 6,
+        margin: 8,
+        portal: true,
+        restoreOnClose: false,
+        focusPanel: !!focusPanel,
+        onClose: clearStatusPopoverContent,
+      });
+    } else {
+      popover.hidden = false;
+      popover.classList.remove('hidden');
+      trigger.setAttribute('aria-expanded', 'true');
+    }
   }
 
   function stopActiveWork() {
     closeStatusPopover();
+    if (window.UIPopover && typeof window.UIPopover.closeAll === 'function') {
+      window.UIPopover.closeAll();
+    }
     cancelFilterUrlTimer();
     previewScrollbarDragActive = false;
     hideScrollPreview();
@@ -1893,10 +1928,10 @@ function initBrowse() {
       event.stopPropagation();
       var rowId = statusTrigger.getAttribute('data-row-id') || '';
       var matchedRow = (state.rows || []).find(function (r) { return r && r.id === rowId; });
-      if (matchedRow) openStatusPopover(statusTrigger, matchedRow);
+      if (matchedRow) openStatusPopover(statusTrigger, matchedRow, event.detail === 0);
       return;
     }
-    if (statusPopoverEl && !statusPopoverEl.hidden && (!event.target || !event.target.closest || !event.target.closest('#browse-status-popover'))) {
+    if (!window.UIPopover && statusPopoverEl && !statusPopoverEl.hidden && (!event.target || !event.target.closest || !event.target.closest('#browse-status-popover'))) {
       closeStatusPopover();
     }
     var toggleButton = event.target && event.target.closest ? event.target.closest('#browse-filter-toggle') : null;
@@ -1954,7 +1989,7 @@ function initBrowse() {
   });
 
   document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape') closeStatusPopover();
+    if (!window.UIPopover && event.key === 'Escape') closeStatusPopover();
   });
 
   window.addEventListener('popstate', function (event) {

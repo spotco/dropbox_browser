@@ -32,7 +32,7 @@ test("client-render keeps virtualized browse rows single-line for long filenames
   expect(firstBox).not.toBeNull();
   expect(secondBox).not.toBeNull();
   expect(thirdBox).not.toBeNull();
-  expect(Math.round(firstBox.height)).toBe(49);
+  expect(Math.round(firstBox.height)).toBe(33);
   expect(firstBox.height).toBe(secondBox.height);
   expect(secondBox.height).toBe(thirdBox.height);
 

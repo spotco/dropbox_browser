@@ -1,4 +1,5 @@
 import {logicalBasename} from './api.js';
+import {setBrowseCellHtml} from './cell-scroll.js';
 import {renderStatusCellHtml} from './status.js';
 
 export function buildFolderInfoQuery(paths, currentPath, options) {
@@ -61,6 +62,18 @@ function findMountedRow(selectorPrefix, relPath) {
   return document.querySelector(selectorPrefix + CSS.escape(relPath) + '"]');
 }
 
+function hasOpenRowSyncPopover(syncCell) {
+  if (!syncCell || typeof syncCell.querySelector !== 'function') return false;
+  if (syncCell.querySelector('.row-sync-menu-popover.ui-popover-open, .row-sync-menu-popover:not(.hidden)')) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && window.UIPopover && typeof window.UIPopover.getActive === 'function') {
+    var active = window.UIPopover.getActive();
+    if (active && active.trigger && syncCell.contains && syncCell.contains(active.trigger)) return true;
+  }
+  return false;
+}
+
 function patchMountedFileStatusRow(row, relPath, label, stateRow, state) {
   if (!row) return;
   var statusCell = row.querySelector('.status');
@@ -70,7 +83,7 @@ function patchMountedFileStatusRow(row, relPath, label, stateRow, state) {
   }
   if (syncCell && window.SyncControls) {
     // Never clobber an open row sync menu popover during background polling.
-    if (syncCell.querySelector('.row-sync-menu-popover:not(.hidden)')) return;
+    if (hasOpenRowSyncPopover(syncCell)) return;
     var context = state ? {
       backends: state.backends || [],
       activeBackend: state.backend || '',
@@ -78,9 +91,7 @@ function patchMountedFileStatusRow(row, relPath, label, stateRow, state) {
       localBackend: state.localBackend || '',
     } : undefined;
     var nextHtml = window.SyncControls.renderCell(relPath, 'file', label, stateRow, context);
-    if (syncCell.innerHTML !== nextHtml) {
-      syncCell.innerHTML = nextHtml;
-    }
+    setBrowseCellHtml(syncCell, nextHtml);
   }
 }
 
@@ -145,7 +156,7 @@ function applyFolderResult(relPath, info, state) {
       stateRow.sort_status = info.status_label;
     }
     if (statusTd) {
-      statusTd.innerHTML = renderStatusCellHtml(stateRow, state.backends || [], state.backend || '');
+      setBrowseCellHtml(statusTd, renderStatusCellHtml(stateRow, state.backends || [], state.backend || ''));
     }
     affected.status = true;
   } else if (info.diff_complete) {
@@ -153,8 +164,8 @@ function applyFolderResult(relPath, info, state) {
     if (statusCell) {
       applyStatusCell(statusCell, label);
       var syncCell = findSyncCell(relPath);
-      if (syncCell && window.SyncControls && !syncCell.querySelector('.row-sync-menu-popover:not(.hidden)')) {
-        syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'folder', label);
+      if (syncCell && window.SyncControls && !hasOpenRowSyncPopover(syncCell)) {
+        setBrowseCellHtml(syncCell, window.SyncControls.renderCell(relPath, 'folder', label));
       }
     }
     if (stateRow) {
@@ -168,10 +179,10 @@ function applyFolderResult(relPath, info, state) {
   if (sizeCell) {
     var sizeText = info.size_display || '—';
     if (info.count_display) sizeText += ' (' + info.count_display + ')';
-    sizeCell.innerHTML = prefix + sizeText;
+    setBrowseCellHtml(sizeCell, prefix + sizeText);
   }
   if (dateCell) {
-    dateCell.innerHTML = prefix + (info.date_display || '');
+    setBrowseCellHtml(dateCell, prefix + (info.date_display || ''));
   }
   if (row) row.setAttribute('data-sort-date', String(info.date_sort_value || 0));
   if (stateRow) {

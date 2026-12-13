@@ -72,10 +72,14 @@ Other focused client/server commands include:
 ```powershell
 npm run test:js
 npm run test:e2e:client-render
+npm run test:e2e:mobile
+npm run test:e2e:mobile-webkit
 npm run test:e2e:music
 npm run test:e2e:video
 npm run test:all
 ```
+
+`npm run test:e2e:mobile` runs the Chromium touch-emulated mobile browse specs (`tests/e2e/client-render.mobile-browse-ux.spec.js` and `tests/e2e/client-render.mobile-overscroll.spec.js`), which are also discovered automatically by `npm run test:e2e` and `npm run test:e2e:client-render`. `npm run test:e2e:mobile-webkit` runs `client-render.mobile-browse-ux.spec.js` against Playwright's WebKit engine using `playwright.webkit.config.js` (isolated from Chromium executable/launch arguments; requires `npx playwright install webkit`).
 
 Run `npm install` once before the Node/Playwright commands. The Python suite
 does not require third-party runtime dependencies; the E2E suites require the
@@ -125,10 +129,12 @@ playback category, and interruption resume when `statechange` exists. The
 music playback tests cover user intent separately from a platform `pause`.
 `npm run test:e2e:music` includes `music-audio-session.integration.spec.js`,
 which drives that fake in Chromium. Playwright's bundled Chromium does not
-implement the real API. The suite has no WebKit project. Desktop Chromium,
-Firefox, WebKit, and mobile-device emulation do not simulate an iOS audio
-interruption, the silent switch, or lock-screen ownership, so those cases stay
-on the physical-iPhone checklist in [Music player](music-player.md).
+implement the real API. The default `playwright.config.js` suite has no WebKit
+project (focused mobile WebKit checks run separately via
+`npm run test:e2e:mobile-webkit` / `playwright.webkit.config.js`). Desktop
+Chromium, Firefox, WebKit, and mobile-device emulation do not simulate an iOS
+audio interruption, the silent switch, or lock-screen ownership, so those cases
+stay on the physical-iPhone checklist in [Music player](music-player.md).
 
 Browser integration tests live under `tests/e2e/` and use Playwright against a
 real Python server process:

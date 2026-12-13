@@ -79,7 +79,9 @@ async function scrollRowToMiddle(page, relPath) {
     const mount = document.getElementById("browse-rows");
     const mainRect = main.getBoundingClientRect();
     const tableTop = mount.getBoundingClientRect().top - mainRect.top + main.scrollTop;
-    main.scrollTop = tableTop + rowIndex * 48 - main.clientHeight / 2;
+    const sampleRow = mount.querySelector("tr[data-browse-row-id]");
+    const rowHeight = sampleRow ? sampleRow.getBoundingClientRect().height : 33;
+    main.scrollTop = tableTop + rowIndex * rowHeight - main.clientHeight / 2;
   }, index);
   await expect(row(page, relPath)).toHaveCount(1);
   const scrollTop = await page.evaluate((path) => {

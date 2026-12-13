@@ -300,6 +300,7 @@ def browse_script_tags(client_render: bool) -> str:
         # before browse modules replace the history entry.
         '<script>window.__dropboxBrowserInitialSearch=window.location.search;</script>',
         '<script src="/assets/js/settings.js"></script>',
+        '<script src="/assets/js/popover.js"></script>',
         '<script src="/assets/js/client-log.js"></script>',
         '<script src="/assets/js/bottom-pane.js"></script>',
         '<script src="/assets/js/log.js"></script>',
@@ -519,7 +520,7 @@ def _render_sync_toggles_html(app: Any, public_backends: dict[str, Any]) -> str:
         '<button type="button" id="sync-gates-overflow-toggle" class="sync-gates-overflow-toggle" '
         'aria-expanded="false" aria-controls="sync-gates-overflow-menu" '
         'title="Allow sync destinations">Allow Sync &#9662;</button>',
-        '<div id="sync-gates-overflow-menu" class="sync-gates-overflow-menu hidden" role="group" '
+        '<div id="sync-gates-overflow-menu" class="ui-popover sync-gates-overflow-menu hidden" role="group" '
         'aria-label="Allow sync destinations" hidden>'
         + "".join(gate_label_html(item) for item in writable)
         + "</div></div>",
@@ -550,7 +551,7 @@ def _render_generalized_batch_sync_html(public_backends: dict[str, Any], active_
         '<div class="gen-batch-sync" data-gen-batch-sync>'
         '<button type="button" id="gen-batch-sync-toggle" class="gen-batch-sync-toggle" '
         'aria-expanded="false" aria-controls="gen-batch-sync-menu">Sync Folder &#9662;</button>'
-        '<div id="gen-batch-sync-menu" class="gen-batch-sync-menu hidden" role="dialog" '
+        '<div id="gen-batch-sync-menu" class="ui-popover gen-batch-sync-menu hidden" role="dialog" '
         'aria-label="Sync current folder" hidden>'
         '<label class="gen-batch-field">Source '
         f'<select id="gen-batch-source">{source_options}</select></label>'
@@ -693,7 +694,7 @@ def _render_folder_open_dropdown_html(links: list[dict[str, str]]) -> str:
         f'<div class="folder-open-menu-wrap" data-folder-open-menu{hidden_attr}>'
         '<button type="button" id="folder-open-toggle" class="folder-open-toggle" '
         'aria-expanded="false" aria-controls="folder-open-menu">Open &#9662;</button>'
-        '<div id="folder-open-menu" class="folder-open-menu hidden" role="menu" '
+        '<div id="folder-open-menu" class="ui-popover folder-open-menu hidden" role="menu" '
         'aria-label="Open or copy folder location" hidden>'
         f'{"".join(items_html)}'
         '</div></div>'

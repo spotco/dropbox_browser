@@ -267,7 +267,7 @@
     return legacyHtml +
       '<div class="row-sync-menu" data-row-sync-menu>' +
       '<button type="button" class="row-sync-menu-trigger" aria-expanded="false" aria-haspopup="menu" title="Available sync targets">Sync &#9662;</button>' +
-      '<div class="row-sync-menu-popover hidden" role="menu" hidden>' + menuItems + '</div>' +
+      '<div class="ui-popover row-sync-menu-popover hidden" role="menu" hidden>' + menuItems + '</div>' +
       '</div>';
   }
 
@@ -418,68 +418,100 @@
 
   var overflowToggle = document.getElementById('sync-gates-overflow-toggle');
   var overflowMenu = document.getElementById('sync-gates-overflow-menu');
-  function setOverflowMenuOpen(open) {
-    if (!overflowToggle || !overflowMenu) return;
-    overflowToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    overflowMenu.hidden = !open;
-    overflowMenu.classList.toggle('hidden', !open);
-    if (open && typeof overflowToggle.getBoundingClientRect === 'function') {
-      var rect = overflowToggle.getBoundingClientRect();
-      var menuWidth = overflowMenu.offsetWidth || 180;
-      var menuHeight = overflowMenu.offsetHeight || 120;
-      var left = Math.max(8, Math.min(rect.right - menuWidth, (window.innerWidth || 1280) - menuWidth - 8));
-      var top = rect.bottom + 4;
-      if (top + menuHeight > (window.innerHeight || 800) - 8) {
-        top = Math.max(8, rect.top - menuHeight - 4);
-      }
-      overflowMenu.style.left = Math.round(left) + 'px';
-      overflowMenu.style.top = Math.round(top) + 'px';
+
+  function closePopover(panel) {
+    if (window.UIPopover && typeof window.UIPopover.close === 'function') {
+      window.UIPopover.close(panel);
+      return;
     }
+    if (!panel) return;
+    panel.hidden = true;
+    panel.classList.add('hidden');
+  }
+
+  function closeAllPopovers() {
+    if (window.UIPopover && typeof window.UIPopover.closeAll === 'function') {
+      window.UIPopover.closeAll();
+    }
+  }
+
+  function isPopoverOpen(panel) {
+    if (window.UIPopover && typeof window.UIPopover.isOpen === 'function') {
+      return window.UIPopover.isOpen(panel);
+    }
+    return !!(panel && !panel.hidden && !panel.classList.contains('hidden'));
+  }
+
+  function openPopover(options) {
+    if (!options || !options.panel || !options.trigger) return;
+    if (window.UIPopover && typeof window.UIPopover.open === 'function') {
+      window.UIPopover.open(options);
+      return;
+    }
+    options.panel.hidden = false;
+    options.panel.classList.remove('hidden');
+    options.trigger.setAttribute('aria-expanded', 'true');
+  }
+
+  function setOverflowMenuOpen(open, focusPanel) {
+    if (!overflowToggle || !overflowMenu) return;
+    if (!open) {
+      closePopover(overflowMenu);
+      overflowToggle.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    openPopover({
+      panel: overflowMenu,
+      trigger: overflowToggle,
+      align: 'end',
+      portal: true,
+      focusPanel: !!focusPanel,
+    });
   }
   if (overflowToggle && overflowMenu) {
     overflowToggle.addEventListener('click', function (event) {
       event.stopPropagation();
-      setOverflowMenuOpen(overflowMenu.hidden);
+      setOverflowMenuOpen(!isPopoverOpen(overflowMenu), event.detail === 0);
     });
   }
 
-  function setGenBatchMenuOpen(open) {
+  function setGenBatchMenuOpen(open, focusPanel) {
     if (!genBatchToggle || !genBatchMenu) return;
-    genBatchToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    genBatchMenu.hidden = !open;
-    genBatchMenu.classList.toggle('hidden', !open);
-    if (open) {
-      var active = currentActiveBackend();
-      if (genBatchSource && active) {
-        for (var i = 0; i < genBatchSource.options.length; i += 1) {
-          if (genBatchSource.options[i].value === active) {
-            genBatchSource.value = active;
-            break;
-          }
+    if (!open) {
+      closePopover(genBatchMenu);
+      genBatchToggle.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    var active = currentActiveBackend();
+    if (genBatchSource && active) {
+      for (var i = 0; i < genBatchSource.options.length; i += 1) {
+        if (genBatchSource.options[i].value === active) {
+          genBatchSource.value = active;
+          break;
         }
-      }
-      syncGeneralizedBatchDestStates();
-      if (typeof genBatchToggle.getBoundingClientRect === 'function') {
-        var rect = genBatchToggle.getBoundingClientRect();
-        var menuWidth = genBatchMenu.offsetWidth || 240;
-        var menuHeight = genBatchMenu.offsetHeight || 180;
-        var left = Math.max(8, Math.min(rect.left, (window.innerWidth || 1280) - menuWidth - 8));
-        var top = rect.bottom + 4;
-        if (top + menuHeight > (window.innerHeight || 800) - 8) {
-          top = Math.max(8, rect.top - menuHeight - 4);
-        }
-        genBatchMenu.style.left = Math.round(left) + 'px';
-        genBatchMenu.style.top = Math.round(top) + 'px';
       }
     }
+    syncGeneralizedBatchDestStates();
+    openPopover({
+      panel: genBatchMenu,
+      trigger: genBatchToggle,
+      align: 'start',
+      portal: true,
+      focusPanel: !!focusPanel,
+    });
   }
   if (genBatchToggle && genBatchMenu) {
     genBatchToggle.addEventListener('click', function (event) {
       event.stopPropagation();
-      setGenBatchMenuOpen(genBatchMenu.hidden);
+      setGenBatchMenuOpen(!isPopoverOpen(genBatchMenu), event.detail === 0);
     });
     if (genBatchSource) {
-      genBatchSource.addEventListener('change', syncGeneralizedBatchDestStates);
+      genBatchSource.addEventListener('change', function () {
+        syncGeneralizedBatchDestStates();
+        if (window.UIPopover && typeof window.UIPopover.reposition === 'function') {
+          window.UIPopover.reposition();
+        }
+      });
     }
     genBatchMenu.addEventListener('change', function (event) {
       if (event.target && event.target.classList && event.target.classList.contains('gen-batch-dest-checkbox')) {
@@ -489,6 +521,12 @@
   }
 
   function closeAllRowSyncMenus() {
+    if (window.UIPopover && typeof window.UIPopover.getActive === 'function') {
+      var active = window.UIPopover.getActive();
+      if (active && active.panel && active.panel.classList && active.panel.classList.contains('row-sync-menu-popover')) {
+        window.UIPopover.close(active.panel);
+      }
+    }
     document.querySelectorAll('.row-sync-menu-popover:not(.hidden)').forEach(function (popover) {
       popover.hidden = true;
       popover.classList.add('hidden');
@@ -497,28 +535,26 @@
     });
   }
 
-  function setFolderOpenMenuOpen(open) {
+  function setFolderOpenMenuOpen(open, focusPanel) {
     if (!folderOpenToggle || !folderOpenMenu) return;
-    folderOpenMenu.hidden = !open;
-    folderOpenMenu.classList.toggle('hidden', !open);
-    folderOpenToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (open && typeof folderOpenToggle.getBoundingClientRect === 'function') {
-      var rect = folderOpenToggle.getBoundingClientRect();
-      var menuWidth = folderOpenMenu.offsetWidth || 190;
-      var left = Math.max(8, Math.min(rect.left, (window.innerWidth || 1280) - menuWidth - 8));
-      folderOpenMenu.style.left = Math.round(left) + 'px';
-      folderOpenMenu.style.top = Math.round(rect.bottom + 4) + 'px';
+    if (!open) {
+      closePopover(folderOpenMenu);
+      folderOpenToggle.setAttribute('aria-expanded', 'false');
+      return;
     }
+    openPopover({
+      panel: folderOpenMenu,
+      trigger: folderOpenToggle,
+      align: 'start',
+      portal: true,
+      focusPanel: !!focusPanel,
+    });
   }
 
   if (folderOpenToggle && folderOpenMenu) {
     folderOpenToggle.addEventListener('click', function (event) {
       event.stopPropagation();
-      var opening = folderOpenMenu.hidden;
-      closeAllRowSyncMenus();
-      setOverflowMenuOpen(false);
-      setGenBatchMenuOpen(false);
-      setFolderOpenMenuOpen(opening);
+      setFolderOpenMenuOpen(!isPopoverOpen(folderOpenMenu), event.detail === 0);
     });
     folderOpenMenu.addEventListener('click', function (event) {
       var linkEl = event.target && event.target.closest ? event.target.closest('a.folder-open-item') : null;
@@ -543,51 +579,31 @@
     if (trigger) {
       event.preventDefault();
       event.stopPropagation();
+      // Check active popover by trigger first so toggling closed works even under
+      // body-portal fallback where the popover is temporarily outside `.row-sync-menu`.
+      if (window.UIPopover && typeof window.UIPopover.getActive === 'function') {
+        var active = window.UIPopover.getActive();
+        if (active && active.trigger === trigger) {
+          closePopover(active.panel);
+          return;
+        }
+      }
       var wrapper = trigger.closest('.row-sync-menu');
       var popover = wrapper && wrapper.querySelector('.row-sync-menu-popover');
       if (!popover) return;
-      var willOpen = popover.hidden;
-      closeAllRowSyncMenus();
-      if (willOpen) {
-        popover.hidden = false;
-        popover.classList.remove('hidden');
-        if (typeof trigger.getBoundingClientRect === 'function') {
-          var rect = trigger.getBoundingClientRect();
-          var popWidth = popover.offsetWidth || 220;
-          var popHeight = popover.offsetHeight || 120;
-          var left = Math.max(8, Math.min(rect.right - popWidth, (window.innerWidth || 1280) - popWidth - 8));
-          var top = rect.bottom + 4;
-          if (top + popHeight > (window.innerHeight || 800) - 8) {
-            top = Math.max(8, rect.top - popHeight - 4);
-          }
-          popover.style.left = Math.round(left) + 'px';
-          popover.style.top = Math.round(top) + 'px';
-        }
-        trigger.setAttribute('aria-expanded', 'true');
-        applyToggle();
+      if (isPopoverOpen(popover)) {
+        closePopover(popover);
+        return;
       }
+      applyToggle();
+      openPopover({
+        panel: popover,
+        trigger: trigger,
+        align: 'end',
+        portal: false,
+        focusPanel: event.detail === 0,
+      });
       return;
-    }
-    if (!event.target || !event.target.closest || !event.target.closest('.row-sync-menu')) {
-      closeAllRowSyncMenus();
-    }
-    if (overflowMenu && !overflowMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-sync-gates-overflow]'))) {
-      setOverflowMenuOpen(false);
-    }
-    if (genBatchMenu && !genBatchMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-gen-batch-sync]'))) {
-      setGenBatchMenuOpen(false);
-    }
-    if (folderOpenMenu && !folderOpenMenu.hidden && (!event.target || !event.target.closest || !event.target.closest('[data-folder-open-menu]'))) {
-      setFolderOpenMenuOpen(false);
-    }
-  });
-
-  document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape') {
-      closeAllRowSyncMenus();
-      setOverflowMenuOpen(false);
-      setGenBatchMenuOpen(false);
-      setFolderOpenMenuOpen(false);
     }
   });
 
@@ -867,6 +883,7 @@
           if (!data.plan || !data.plan_token) throw new Error('Batch plan response was incomplete');
           pendingBatch = Object.assign({}, fields, { plan_token: data.plan_token });
           pendingConfirmAction = confirmEndpoint || '/sync-batch';
+          closeAllPopovers();
           renderPlan(data.plan);
           batchConfirm.classList.remove('hidden');
           finishPopup(data.message || 'Batch plan complete', data.command || data.label || '', true);
@@ -1030,6 +1047,7 @@
                   _folder_path: folderPath,
                 });
                 pendingConfirmAction = '/sync';
+                closeAllPopovers();
                 renderPlan(info.parsed.plan);
                 batchConfirm.classList.remove('hidden');
                 finishPopup('Overwrite confirmation required', cmd, true);

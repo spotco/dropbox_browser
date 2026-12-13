@@ -12,6 +12,8 @@
     "test:e2e:music": "playwright test --project=music",
     "test:e2e:video": "playwright test --project=video",
     "test:e2e:client-render": "playwright test --project=client-render",
+    "test:e2e:mobile": "playwright test tests/e2e/client-render.mobile-browse-ux.spec.js tests/e2e/client-render.mobile-overscroll.spec.js --project=client-render",
+    "test:e2e:mobile-webkit": "playwright test --config=playwright.webkit.config.js",
     "test:all": "npm run test:js && npm run test:e2e"
   },
   "devDependencies": {

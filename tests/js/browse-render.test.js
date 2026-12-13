@@ -162,4 +162,152 @@ test("renderVirtualBrowseRowsBody renders spacer rows around the visible window"
   assert.doesNotMatch(html, /one\.txt/);
   assert.match(html, /two\.txt/);
   assert.doesNotMatch(html, /three\.txt/);
+  assert.match(html, /class="browse-cell-scroll browse-cell-scroll-name" data-cell-scroll="name"/);
+});
+
+test("cell-scroll helpers preserve offsets on same-row updates and reset on recycled rows", async () => {
+  const cellScroll = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/cell-scroll.js");
+  const scroller = {
+    scrollLeft: 72,
+    scrollWidth: 320,
+    clientWidth: 120,
+    innerHTML: "<span>old</span>",
+    getAttribute(attr) {
+      return attr === "data-cell-scroll" ? "name" : null;
+    },
+  };
+  const fakeRow = {
+    querySelectorAll() {
+      return [scroller];
+    },
+  };
+  const captured = cellScroll.captureRowCellScrollOffsets(fakeRow);
+  assert.deepEqual(captured, { name: 72 });
+
+  scroller.scrollLeft = 0;
+  cellScroll.restoreRowCellScrollOffsets(fakeRow, captured);
+  assert.equal(scroller.scrollLeft, 72);
+
+  cellScroll.resetRowCellScrollOffsets(fakeRow);
+  assert.equal(scroller.scrollLeft, 0);
+
+  scroller.scrollLeft = 55;
+  const fakeTd = {
+    querySelector() {
+      return scroller;
+    },
+  };
+  assert.equal(cellScroll.setBrowseCellHtml(fakeTd, "<span>old</span>"), false);
+  assert.equal(scroller.scrollLeft, 55);
+  assert.equal(cellScroll.setBrowseCellHtml(fakeTd, "<span>updated</span>"), true);
+  assert.equal(scroller.innerHTML, "<span>updated</span>");
+  assert.equal(scroller.scrollLeft, 55);
+});
+
+test("initBrowseCellScroll suppresses click after swipe, preserves deliberate tap, ignores .ui-popover, and handles keyboard/wheel", async () => {
+  const cellScroll = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/cell-scroll.js");
+  const listeners = new Map();
+  const root = {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+  };
+  const emit = (type, ev) => {
+    (listeners.get(type) || []).forEach((fn) => fn(ev));
+  };
+
+  const scroller = {
+    scrollLeft: 0,
+    scrollWidth: 320,
+    clientWidth: 100,
+    classList: { contains: (cls) => cls === "browse-cell-scroll" },
+    closest(sel) {
+      if (sel === ".browse-cell-scroll") return scroller;
+      return null;
+    },
+  };
+  const linkTarget = {
+    tagName: "A",
+    closest(sel) {
+      if (sel === ".browse-cell-scroll") return scroller;
+      return null;
+    },
+  };
+  const popoverItemTarget = {
+    tagName: "BUTTON",
+    closest(sel) {
+      if (sel === ".ui-popover") return {};
+      if (sel === ".browse-cell-scroll") return scroller;
+      return null;
+    },
+  };
+
+  const api = cellScroll.initBrowseCellScroll({ root });
+  try {
+    // 1. Horizontal swipe suppresses synthetic click.
+    emit("touchstart", { target: linkTarget, touches: [{ clientX: 90, clientY: 20 }] });
+    scroller.scrollLeft = 40;
+    emit("touchmove", { target: linkTarget, touches: [{ clientX: 50, clientY: 20 }] });
+    emit("touchend", { target: linkTarget });
+    let prevented = false;
+    let stopped = false;
+    emit("click", {
+      target: linkTarget,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+
+    // 2. Deliberate tap right after swipe is NOT suppressed.
+    emit("touchstart", { target: linkTarget, touches: [{ clientX: 50, clientY: 20 }] });
+    emit("touchend", { target: linkTarget });
+    prevented = false;
+    emit("click", {
+      target: linkTarget,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(prevented, false);
+
+    // 3. Events inside in-DOM .ui-popover are ignored by cell-scroll even with horizontal touch drift.
+    emit("touchstart", { target: popoverItemTarget, touches: [{ clientX: 90, clientY: 20 }] });
+    emit("touchmove", { target: popoverItemTarget, touches: [{ clientX: 60, clientY: 20 }] });
+    emit("touchend", { target: popoverItemTarget });
+    prevented = false;
+    emit("click", {
+      target: popoverItemTarget,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(prevented, false);
+
+    // 4. Shift+wheel and ArrowRight scroll horizontally.
+    let wheelPrevented = false;
+    emit("wheel", {
+      target: linkTarget,
+      shiftKey: true,
+      deltaX: 0,
+      deltaY: 30,
+      preventDefault() { wheelPrevented = true; },
+    });
+    assert.equal(wheelPrevented, true);
+    assert.equal(scroller.scrollLeft, 70);
+
+    let keyPrevented = false;
+    emit("keydown", {
+      target: linkTarget,
+      key: "ArrowRight",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      preventDefault() { keyPrevented = true; },
+    });
+    assert.equal(keyPrevented, true);
+    assert.equal(scroller.scrollLeft, 118);
+  } finally {
+    api.destroy();
+  }
 });

@@ -45,7 +45,19 @@ also persisted per folder through the `Settings` wrapper in
 
 The browse client includes several UI-only performance features:
 
-- virtualized rows for large listings, with overscan and measured row height;
+- virtualized rows for large listings, with overscan and measured compact row
+  height (~33px uniform across ordinary and thumbnail rows, 12px browse text
+  matching the bottom-pane selector);
+- per-cell horizontal scrolling (`.browse-cell-scroll` + `browse/cell-scroll.js`)
+  for clipped filenames, status chips, metadata, and actions without disturbing
+  fixed column layout or header alignment, with swipe-vs-tap click guards and
+  scroll-offset reset on row recycling (touch swipe, trackpad scroll, and
+  `Shift+wheel` work on all overflowing cells; keyboard `ArrowLeft`/`ArrowRight`
+  works on cells containing focusable controls);
+- a shared touch/mouse/keyboard popover primitive (`assets/js/popover.js`,
+  `UIPopover`) using body-level portaling and the native HTML Top Layer
+  (`popover="manual"`) for topbar menus (`Allow Sync`, `Open`, `Sync Folder`),
+  per-row `Sync` menus, and status details;
 - a synchronized horizontal scrollbar and drag preview;
 - resizable table columns whose preferred widths persist in local storage;
 - lazy image thumbnails;
