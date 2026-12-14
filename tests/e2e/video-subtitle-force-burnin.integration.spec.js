@@ -27,7 +27,7 @@ async function installHlsStub(page, { fragmentCount = 2 } = {}) {
   await page.addInitScript((count) => {
     window.__HLS_STUB_FRAGMENT_COUNT = count;
   }, fragmentCount);
-  await page.route("**/assets/js/vendor/hls.js", async (route) => {
+  await page.route("**/assets/**/js/vendor/hls.js", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "text/javascript",

@@ -35,6 +35,7 @@ class DirectoryRecord:
     invalidated_at: float | None = None
     dirty_write_epoch: int | None = None
     dirty_complete: bool = False
+    last_disk_mark_mono: float = 0.0
     cached_at: float = 0.0
 
     # Explicit lifecycle state

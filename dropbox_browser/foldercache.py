@@ -109,6 +109,9 @@ DEFAULT_LISTING_FAILURE_COOLDOWN_SECONDS = 10.0
 _FLUSH_REPLACE_BACKOFFS: tuple[float, ...] = (0.005, 0.01, 0.02)
 _DEFERRED_FLUSH_BASE_DELAY_SECONDS = 0.2
 _DEFERRED_FLUSH_MAX_DELAY_SECONDS = 5.0
+# Minimum interval between disk flushes of an incomplete ancestor during rapid
+# recursive child propagation; completion and abandonment always flush immediately.
+_INCOMPLETE_ANCESTOR_DISK_FLUSH_INTERVAL_SECONDS = 2.0
 
 # Bounded in-memory retention caps.
 _MAX_BROWSE_CLIENTS = 64
@@ -1149,6 +1152,28 @@ class FolderCacheManager:
         with self._lock:
             return self._revision
 
+    def record_signature_for_backend(self, backend_id: str, rel_path: str) -> tuple[object, ...]:
+        """Fast O(1) per-directory signature using in-memory state when loaded, else disk stat."""
+        key, _target, _adapter = self._key_for_backend(backend_id, rel_path)
+        has_local_diff = self._has_legacy_local_diff(key)
+        with self._lock:
+            record = self._records.get(key)
+            if record is not None and record.has_data:
+                return (
+                    "mem",
+                    record.generation,
+                    record.write_epoch,
+                    record.cached_at,
+                    record.size,
+                    record.count,
+                    record.is_complete(has_local_root=has_local_diff),
+                )
+        try:
+            st = self._cache_path_for_key(key).stat()
+            return ("disk", st.st_mtime_ns, st.st_size)
+        except OSError:
+            return ("none",)
+
     def _advance_revision_locked(self) -> None:
         self._revision += 1
 
@@ -1347,6 +1372,7 @@ class FolderCacheManager:
         record.write_epoch = self._alloc_write_epoch_locked(record.write_epoch)
         record.dirty_write_epoch = record.write_epoch
         record.dirty_complete = bool(complete or (record.dirty_complete and key in self._dirty_paths))
+        record.last_disk_mark_mono = time.monotonic()
         record.cached_at = self._next_cached_at_locked(key)
         self._dirty_paths.add(key)
         self._deferred_dirty_paths.discard(key)
@@ -3175,7 +3201,22 @@ class FolderCacheManager:
         if not apply_child_delta(parent, record):
             return
         parent_complete = parent.is_complete(has_local_root=self._has_legacy_local_diff(parent_key))
-        self._mark_cache_dirty_locked(parent_key, complete=parent_complete)
+        if parent_complete:
+            self._mark_cache_dirty_locked(parent_key, complete=True)
+        else:
+            # In-memory totals are already live for /folder-info polls. Avoid
+            # thrashing disk with overlapping partial ancestor writes on every
+            # leaf completion; persist immediately on completion, abandonment,
+            # or once the throttle window elapses with no flush already running.
+            now_mono = time.monotonic()
+            if (
+                self._flushing_counts.get(parent_key, 0) == 0
+                and (now_mono - parent.last_disk_mark_mono) >= _INCOMPLETE_ANCESTOR_DISK_FLUSH_INTERVAL_SECONDS
+            ):
+                self._mark_cache_dirty_locked(parent_key, complete=False)
+            else:
+                self._advance_revision_locked()
+                parent.cached_at = self._next_cached_at_locked(parent_key)
         self._propagate_upward_locked(parent_key)
 
     def _on_child_subtree_complete_locked(self, child_key: RecordKey) -> None:
@@ -3202,6 +3243,12 @@ class FolderCacheManager:
 
     def _note_diff_locked(self, key: RecordKey, reason: str, diff_status: str = DIFF_HAS_DIFFS) -> None:
         record = self._get_or_create_record_locked(key)
+        if (
+            record.diff_complete
+            and record.diff_status in {DIFF_HAS_DIFFS, DIFF_DROPBOX_ONLY}
+            and record.first_diff_path
+        ):
+            return
         for status in record.file_statuses.values():
             if status.get("diff_status") == DIFF_LOADING:
                 status["diff_status"] = diff_status

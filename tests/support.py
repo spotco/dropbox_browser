@@ -335,6 +335,7 @@ class TestServer:
 
     def __enter__(self) -> "TestServer":
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
+        self.server.daemon_threads = True
         self.server.app = self.app  # type: ignore[attr-defined]
         self.server.log_requests = False  # type: ignore[attr-defined]
         self.server.cache_static_assets = True  # type: ignore[attr-defined]

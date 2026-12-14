@@ -35,7 +35,7 @@ class BrowseListingResponseCache:
     def __init__(self, *, max_entries: int = DEFAULT_MAX_RESPONSE_CACHE_ENTRIES) -> None:
         self._max_entries = max(1, int(max_entries))
         self._cache_lock = threading.Lock()
-        self._cache: OrderedDict[tuple[object, ...], tuple[bytes, bytes | None, int]] = OrderedDict()
+        self._cache: OrderedDict[tuple[object, ...], tuple[bytes, bytes | None, int, str]] = OrderedDict()
         self._flight_lock = threading.Lock()
         self._in_flight: dict[tuple[object, ...], _InFlightCall[Any]] = {}
 
@@ -47,7 +47,7 @@ class BrowseListingResponseCache:
         active_only: bool,
         sort_key: str,
         direction: str,
-        use_compact: bool,
+        compact_version: int | bool,
     ) -> tuple[object, ...] | None:
         """Compute an exact stat/revision signature for the listing response, or None if uncacheable."""
         listing_cache = getattr(app, "listing_cache", None)
@@ -57,42 +57,68 @@ class BrowseListingResponseCache:
         get_sig = getattr(listing_cache, "get_cache_signature", None)
         if not callable(get_sig):
             return None
-        try:
-            fc_rev = folder_cache.revision
-            lc_seq = listing_cache.invalidation_seq
-        except Exception:
-            return None
-
         backend_sigs: list[object] = []
+        any_subfolders = False
+        fc_sig_fn = getattr(folder_cache, "record_signature_for_backend", None)
         for adapter in app.backend_registry.backends:
             if not adapter.capabilities.readable:
                 continue
             if adapter.is_local:
-                local_sig = _local_directory_signature(adapter.root_path, rel_path)
-                if local_sig is None:
+                local_res = _local_directory_signature(adapter.root_path, rel_path)
+                if local_res is None:
                     return None
+                local_sig, local_has_dirs = local_res
+                if local_has_dirs:
+                    any_subfolders = True
                 backend_sigs.append((adapter.backend_id, local_sig))
             else:
                 target = adapter.target(rel_path)
                 lsig = get_sig(target, namespace=adapter.cache_namespace)
                 if adapter.backend_id == active_id and lsig is None:
                     return None
-                fc_stat = _folder_cache_file_stat(folder_cache, adapter.backend_id, rel_path)
-                backend_sigs.append((adapter.backend_id, lsig, fc_stat))
+                if isinstance(lsig, tuple) and len(lsig) >= 4:
+                    if lsig[3]:
+                        any_subfolders = True
+                elif lsig is not None:
+                    # Unknown subfolder state on a stub cache: stay conservative.
+                    any_subfolders = True
+                if callable(fc_sig_fn):
+                    try:
+                        fc_sig: object = fc_sig_fn(adapter.backend_id, rel_path)
+                    except Exception:
+                        fc_sig = _folder_cache_file_stat(folder_cache, adapter.backend_id, rel_path)
+                else:
+                    fc_sig = _folder_cache_file_stat(folder_cache, adapter.backend_id, rel_path)
+                backend_sigs.append((adapter.backend_id, lsig, fc_sig))
 
+        # Only folders that actually contain child subfolders display child
+        # FolderCache rows; leaf/photo folders (e.g. Camera Uploads) must not
+        # be invalidated by unrelated background scans elsewhere in the tree.
+        child_fc_rev: int | None = None
+        if any_subfolders:
+            try:
+                child_fc_rev = folder_cache.revision
+            except Exception:
+                return None
+
+        compact_ver = int(compact_version) if not isinstance(compact_version, bool) else (1 if compact_version else 0)
         return (
             rel_path,
             active_id,
             active_only,
             sort_key,
             direction,
-            use_compact,
-            fc_rev,
-            lc_seq,
+            compact_ver,
+            child_fc_rev,
             tuple(backend_sigs),
         )
 
-    def get(self, key: tuple[object, ...]) -> tuple[bytes, bytes | None, int] | None:
+    @staticmethod
+    def etag_for_key(key: tuple[object, ...]) -> str:
+        digest = hashlib.blake2b(repr(key).encode("utf-8", "surrogateescape"), digest_size=8).hexdigest()
+        return f'W/"l-{digest}"'
+
+    def get(self, key: tuple[object, ...]) -> tuple[bytes, bytes | None, int, str] | None:
         with self._cache_lock:
             entry = self._cache.get(key)
             if entry is not None:
@@ -105,12 +131,14 @@ class BrowseListingResponseCache:
         raw_body: bytes,
         gzipped_body: bytes | None,
         row_count: int,
-    ) -> None:
+    ) -> str:
+        etag = self.etag_for_key(key)
         with self._cache_lock:
-            self._cache[key] = (raw_body, gzipped_body, row_count)
+            self._cache[key] = (raw_body, gzipped_body, row_count, etag)
             self._cache.move_to_end(key)
             while len(self._cache) > self._max_entries:
                 self._cache.popitem(last=False)
+        return etag
 
     def clear(self) -> None:
         with self._cache_lock:
@@ -170,9 +198,9 @@ def get_listing_response_cache(app: Any) -> BrowseListingResponseCache:
     return cache
 
 
-def _local_directory_signature(local_root: Any, rel_path: str) -> object | None:
+def _local_directory_signature(local_root: Any, rel_path: str) -> tuple[object, bool] | None:
     if local_root is None:
-        return "no_root"
+        return ("no_root", False)
     if rel_path:
         try:
             candidate = local_root.joinpath(*logical_segments(rel_path))
@@ -183,16 +211,19 @@ def _local_directory_signature(local_root: Any, rel_path: str) -> object | None:
     try:
         st = candidate.stat()
     except OSError:
-        return "missing"
+        return ("missing", False)
     if not candidate.is_dir():
         return None
     h = hashlib.blake2b(digest_size=16)
     entry_count = 0
+    has_dirs = False
     try:
         with os.scandir(candidate) as it:
             for entry in it:
                 try:
                     est = entry.stat(follow_symlinks=False)
+                    if entry.is_dir(follow_symlinks=False):
+                        has_dirs = True
                     h.update(
                         f"{entry.name}\x00{est.st_size}\x00{est.st_mtime_ns}\x00".encode(
                             "utf-8", "surrogateescape"
@@ -203,7 +234,7 @@ def _local_directory_signature(local_root: Any, rel_path: str) -> object | None:
                 entry_count += 1
     except OSError:
         return None
-    return (st.st_mtime_ns, entry_count, h.digest())
+    return ((st.st_mtime_ns, entry_count, h.digest()), has_dirs)
 
 
 def _folder_cache_file_stat(folder_cache: Any, backend_id: str, rel_path: str) -> tuple[int, int] | None:

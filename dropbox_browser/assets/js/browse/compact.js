@@ -51,6 +51,38 @@ export function pyQuotePlus(value) {
     .replace(/%20/g, '+');
 }
 
+var SIZE_UNITS = ['B', 'KB', 'MB', 'GB'];
+
+export function formatCompactSize(size) {
+  if (size === null || size === undefined || !isFinite(Number(size))) return '\u2014';
+  var value = Number(size);
+  for (var i = 0; i < SIZE_UNITS.length; i += 1) {
+    var unit = SIZE_UNITS[i];
+    if (value < 1024 || unit === 'GB') {
+      return unit === 'B' ? (String(Math.trunc(value)) + ' B') : (value.toFixed(1) + ' ' + unit);
+    }
+    value /= 1024;
+  }
+  return String(Math.trunc(Number(size))) + ' B';
+}
+
+function pad2(n) {
+  return n < 10 ? ('0' + String(n)) : String(n);
+}
+
+export function formatCompactDate(epochSeconds) {
+  if (!epochSeconds) return '';
+  var d = new Date(Number(epochSeconds) * 1000);
+  if (isNaN(d.getTime())) return '';
+  return (
+    String(d.getFullYear()) + '-' +
+    pad2(d.getMonth() + 1) + '-' +
+    pad2(d.getDate()) + ' ' +
+    pad2(d.getHours()) + ':' +
+    pad2(d.getMinutes())
+  );
+}
+
 function statusClassFromLabel(label) {
   return STATUS_CLASS_MAP[label] || '';
 }
@@ -138,19 +170,42 @@ function computeFileUrls(row) {
 }
 
 function materializeReplicas(row) {
-  var rawReplicas = row._cr;
-  if (!rawReplicas) return undefined;
+  var rawSpec = row._cr;
+  if (rawSpec === null || rawSpec === undefined) return undefined;
   var meta = row._cm;
+  var rawReplicas = typeof rawSpec === 'number' && Array.isArray(meta.replica_table)
+    ? meta.replica_table[rawSpec]
+    : rawSpec;
+  if (!Array.isArray(rawReplicas)) return undefined;
   var backendSpecs = meta.backends;
   var stateTable = meta.state_table;
   var rowIsDir = (row._cf & FLAG_IS_DIR) !== 0;
   var rowName = row.display_name;
+  var rowSortSize = row.sort_size;
+  var rowSortDate = row.sort_date;
   var out = {};
   for (var i = 0; i < rawReplicas.length; i += 1) {
     var spec = backendSpecs[i];
     var tup = rawReplicas[i];
-    if (!spec || !tup) continue;
-    var state = stateTable[tup[0]];
+    if (!spec || tup === null || tup === undefined) continue;
+    var stateIdx;
+    var repSize;
+    var repMtime;
+    var repEq;
+    var extra = null;
+    if (typeof tup === 'number') {
+      stateIdx = tup;
+      repSize = null;
+      repMtime = null;
+      repEq = null;
+    } else {
+      stateIdx = tup[0];
+      repSize = tup[1] === '=' ? rowSortSize : tup[1];
+      repMtime = tup[2] === '=' ? rowSortDate : tup[2];
+      repEq = tup[3];
+      if (tup.length > 4 && tup[4] && typeof tup[4] === 'object') extra = tup[4];
+    }
+    var state = stateTable[stateIdx];
     var presentLike = state === 'present' || state === 'stale';
     var rep = {
       backend_id: spec.backend_id,
@@ -159,11 +214,11 @@ function materializeReplicas(row) {
       state: state,
       is_dir: presentLike ? rowIsDir : null,
       exact_name: presentLike ? rowName : null,
-      size: tup[1],
-      mtime: tup[2],
+      size: repSize,
+      mtime: repMtime,
       provider_id: null,
       hashes: {},
-      equality_group: tup[3],
+      equality_group: repEq,
       complete: presentLike || state === 'missing',
       partial: false,
       error: null,
@@ -172,8 +227,7 @@ function materializeReplicas(row) {
       file_count: null,
       recursive_size: null,
     };
-    if (tup.length > 4 && tup[4] && typeof tup[4] === 'object') {
-      var extra = tup[4];
+    if (extra) {
       var extraKeys = Object.keys(extra);
       for (var k = 0; k < extraKeys.length; k += 1) {
         rep[extraKeys[k]] = extra[extraKeys[k]];
@@ -228,69 +282,121 @@ defineShadowableGetter(CompactRowProto, 'thumbnail_href', function () {
 defineShadowableGetter(CompactRowProto, 'video_thumbnail_href', function () {
   return computeFileUrls(this).video_thumbnail_href;
 });
+defineShadowableGetter(CompactRowProto, 'size_display', function () {
+  var val = this._csd !== null && this._csd !== undefined ? this._csd : formatCompactSize(this.sort_size);
+  Object.defineProperty(this, 'size_display', {
+    value: val,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  return val;
+});
+defineShadowableGetter(CompactRowProto, 'date_display', function () {
+  var val = this._cdd !== null && this._cdd !== undefined ? this._cdd : formatCompactDate(this.sort_date);
+  Object.defineProperty(this, 'date_display', {
+    value: val,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  return val;
+});
 defineShadowableGetter(CompactRowProto, 'replicas', function () {
   return materializeReplicas(this);
 });
 
 var EMPTY_SYNC = Object.freeze({allowed: false, directions: Object.freeze([])});
 
-function buildCompactRow(tuple, meta, relPrefix, localPathPrefix) {
-  var name = tuple[0];
-  var pathOverride = tuple[1];
-  var flags = tuple[2];
+function buildCompactRowFromFields(
+  name,
+  pathOverride,
+  flags,
+  typeIdx,
+  iconIdx,
+  statusIdx,
+  sourceIdx,
+  sizeDisplay,
+  countDisplay,
+  dateDisplay,
+  sortNameOverride,
+  sortSize,
+  sortDate,
+  rawLocal,
+  thumbSrcIdx,
+  syncDirsIdx,
+  compIdx,
+  metaSrcIdx,
+  readSrcIdx,
+  replicasSpec,
+  meta,
+  relPrefix,
+  localPathPrefix,
+) {
   var isDir = (flags & FLAG_IS_DIR) !== 0;
   var thumbnailable = (flags & FLAG_THUMBNAILABLE) !== 0;
   var videoThumbnailable = (flags & FLAG_VIDEO_THUMBNAILABLE) !== 0;
   var isMulti = (flags & FLAG_IS_MULTI_ROW) !== 0;
   var syncAllowed = (flags & FLAG_SYNC_ALLOWED) !== 0;
   var path = pathOverride !== null ? pathOverride : (relPrefix ? relPrefix + name : name);
-  var rawLocal = tuple[13];
   var localCopyPath = null;
   if (rawLocal !== null) {
     localCopyPath = rawLocal.charCodeAt(0) === 0 ? rawLocal.slice(1) : (localPathPrefix + rawLocal);
   }
-  var thumbSrc = tuple[14] === null ? null : meta.str_table[tuple[14]];
-  var syncDirs = meta.sync_dirs_table[tuple[15]];
+  var thumbSrc = thumbSrcIdx === null ? null : meta.str_table[thumbSrcIdx];
+  var syncDirs = meta.sync_dirs_table[syncDirsIdx];
   var row = Object.create(CompactRowProto);
   Object.defineProperties(row, {
     _cm: {value: meta, enumerable: false, configurable: true},
     _cf: {value: flags, enumerable: false, configurable: true},
-    _cr: {value: tuple[19], enumerable: false, configurable: true},
+    _cr: {value: replicasSpec, enumerable: false, configurable: true},
+    _csd: {value: sizeDisplay, enumerable: false, configurable: true},
+    _cdd: {value: dateDisplay, enumerable: false, configurable: true},
   });
   row.display_name = name;
   row.path = path;
   row.kind = isDir ? 'folder' : 'file';
   row.is_dir = isDir;
-  row.type_label = meta.type_table[tuple[3]];
-  row.icon_name = meta.icon_table[tuple[4]];
+  row.type_label = meta.type_table[typeIdx];
+  row.icon_name = meta.icon_table[iconIdx];
   row.thumbnailable = thumbnailable;
   row.thumbnail_source = thumbnailable ? thumbSrc : null;
   row.video_thumbnailable = videoThumbnailable;
   row.video_thumbnail_source = videoThumbnailable ? thumbSrc : null;
-  row.status_label = meta.status_table[tuple[5]];
+  row.status_label = meta.status_table[statusIdx];
   row.remote = (flags & FLAG_REMOTE) !== 0;
   row.local = (flags & FLAG_LOCAL) !== 0;
-  row.source = isDir || tuple[6] === null ? null : meta.str_table[tuple[6]];
-  row.size_display = tuple[7];
-  row.count_display = tuple[8];
-  row.date_display = tuple[9];
+  row.source = isDir || sourceIdx === null ? null : meta.str_table[sourceIdx];
+  if (sizeDisplay !== null && sizeDisplay !== undefined) row.size_display = sizeDisplay;
+  row.count_display = countDisplay;
+  if (dateDisplay !== null && dateDisplay !== undefined) row.date_display = dateDisplay;
   row.metadata_complete = (flags & FLAG_METADATA_COMPLETE) !== 0;
-  row.sort_name = tuple[10] !== null ? tuple[10] : name.toLowerCase();
-  row.sort_size = tuple[11];
-  row.sort_date = tuple[12];
+  row.sort_name = sortNameOverride !== null ? sortNameOverride : name.toLowerCase();
+  row.sort_size = sortSize;
+  row.sort_date = sortDate;
   row.local_copy_path = localCopyPath;
   row.sync = (!syncAllowed && syncDirs.length === 0) ? EMPTY_SYNC : {allowed: syncAllowed, directions: syncDirs};
   if ((flags & FLAG_AMBIGUOUS) !== 0) {
     row.ambiguous = true;
   }
   if (isMulti) {
-    row.comparison = tuple[16] === null ? null : meta.comparison_table[tuple[16]];
-    row.metadata_source = tuple[17] === null ? null : meta.str_table[tuple[17]];
+    row.comparison = compIdx === null ? null : meta.comparison_table[compIdx];
+    row.metadata_source = metaSrcIdx === null ? null : meta.str_table[metaSrcIdx];
     row.readable_in_active_view = (flags & FLAG_READABLE_IN_ACTIVE_VIEW) !== 0;
-    row.read_source = tuple[18] === null ? null : meta.str_table[tuple[18]];
+    row.read_source = readSrcIdx === null ? null : meta.str_table[readSrcIdx];
     row.type_conflict = (flags & FLAG_TYPE_CONFLICT) !== 0;
   }
   return row;
+}
+
+function buildCompactRow(tuple, meta, relPrefix, localPathPrefix) {
+  return buildCompactRowFromFields(
+    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4],
+    tuple[5], tuple[6], tuple[7], tuple[8], tuple[9],
+    tuple[10], tuple[11], tuple[12], tuple[13], tuple[14],
+    tuple[15], tuple[16], tuple[17], tuple[18], tuple[19],
+    meta, relPrefix, localPathPrefix,
+  );
 }
 
 export function materializeBrowseRow(row) {
@@ -344,20 +450,78 @@ export function materializeBrowseRow(row) {
   return out;
 }
 
+function colValue(col, index) {
+  return Array.isArray(col) ? col[index] : col;
+}
+
 export function hydrateBrowseListingPayload(payload) {
-  if (!payload || payload.compact_schema !== 1 || !payload.compact_meta || !Array.isArray(payload.rows)) {
-    return payload;
-  }
+  if (!payload || !payload.compact_meta) return payload;
   var meta = payload.compact_meta;
   var relPath = (payload.page && typeof payload.page.path === 'string') ? payload.page.path : '';
   var relPrefix = relPath ? relPath + '/' : '';
   var localPathPrefix = typeof meta.local_path_prefix === 'string' ? meta.local_path_prefix : '';
-  var rawRows = payload.rows;
-  var hydrated = new Array(rawRows.length);
-  for (var i = 0; i < rawRows.length; i += 1) {
-    hydrated[i] = buildCompactRow(rawRows[i], meta, relPrefix, localPathPrefix);
+
+  if (payload.compact_schema === 1 && Array.isArray(payload.rows)) {
+    var rawRows = payload.rows;
+    var hydrated = new Array(rawRows.length);
+    for (var i = 0; i < rawRows.length; i += 1) {
+      hydrated[i] = buildCompactRow(rawRows[i], meta, relPrefix, localPathPrefix);
+    }
+    payload.rows = hydrated;
+    return payload;
   }
-  payload.rows = hydrated;
+
+  if (payload.compact_schema === 2 && Array.isArray(payload.compact_columns)) {
+    var cols = payload.compact_columns;
+    var count = Number(payload.row_count) || 0;
+    var hydratedV2 = new Array(count);
+    var prevDate = 0;
+    var c0 = cols[0], c1 = cols[1], c2 = cols[2], c3 = cols[3], c4 = cols[4];
+    var c5 = cols[5], c6 = cols[6], c7 = cols[7], c8 = cols[8], c9 = cols[9];
+    var c10 = cols[10], c11 = cols[11], c12 = cols[12], c13 = cols[13], c14 = cols[14];
+    var c15 = cols[15], c16 = cols[16], c17 = cols[17], c18 = cols[18], c19 = cols[19];
+    for (var idx = 0; idx < count; idx += 1) {
+      var rawDate = colValue(c12, idx);
+      var sortDate = 0;
+      if (rawDate !== null && rawDate !== undefined) {
+        if (Array.isArray(rawDate)) {
+          sortDate = Number(rawDate[0]) || 0;
+        } else {
+          prevDate += Number(rawDate) || 0;
+          sortDate = prevDate;
+        }
+      }
+      hydratedV2[idx] = buildCompactRowFromFields(
+        colValue(c0, idx),
+        colValue(c1, idx),
+        colValue(c2, idx),
+        colValue(c3, idx),
+        colValue(c4, idx),
+        colValue(c5, idx),
+        colValue(c6, idx),
+        colValue(c7, idx),
+        colValue(c8, idx),
+        colValue(c9, idx),
+        colValue(c10, idx),
+        colValue(c11, idx),
+        sortDate,
+        colValue(c13, idx),
+        colValue(c14, idx),
+        colValue(c15, idx),
+        colValue(c16, idx),
+        colValue(c17, idx),
+        colValue(c18, idx),
+        colValue(c19, idx),
+        meta,
+        relPrefix,
+        localPathPrefix,
+      );
+    }
+    payload.rows = hydratedV2;
+    delete payload.compact_columns;
+    return payload;
+  }
+
   return payload;
 }
 

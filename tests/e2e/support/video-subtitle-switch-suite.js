@@ -139,7 +139,7 @@ async function installHlsStub(page, {
     fragmentLoadDelayMs,
     fragmentLoadIntervalMs,
   });
-  await page.route("**/assets/js/vendor/hls.js", async (route) => {
+  await page.route("**/assets/**/js/vendor/hls.js", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "text/javascript",

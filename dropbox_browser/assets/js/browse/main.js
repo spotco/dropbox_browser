@@ -5,6 +5,7 @@ import {hydrateBrowseListingPayload, materializeBrowseRow} from './compact.js';
 import {startFolderInfoPolling} from './folder-info.js';
 import {initBrowseHorizontalScrollbar} from './horizontal-scrollbar.js';
 import {initImageHoverPreview} from './image-hover-preview.js';
+import {createBrowseListingCache, listingCacheKeyForRequest} from './listing-cache.js';
 import {listingWarningMessage} from './listing-warning.js';
 import {readBrowseHref, readBrowseLocation, shouldInterceptBrowseLink} from './navigation.js';
 import {
@@ -847,6 +848,7 @@ function initBrowse() {
   var initialSortState = persistedBrowseSortState(state.path);
   state.sort = initialSortState.key;
   state.dir = initialSortState.direction;
+  var browseListingCache = createBrowseListingCache();
   var requestVersion = 0;
   var currentController = null;
   var currentListingPromise = null;
@@ -1656,19 +1658,39 @@ function initBrowse() {
       renderLoading(normalized);
     }
     currentController = typeof AbortController === 'function' ? new AbortController() : null;
-    var fetchOptions = {headers: {'X-Browse-Compact': '1'}};
+    var cacheKey = listingCacheKeyForRequest(normalized);
+    if (normalized.refresh || inPlace) {
+      browseListingCache.invalidatePath(normalized.path);
+    }
+    var cachedListing = (!normalized.refresh && !inPlace) ? browseListingCache.get(cacheKey) : null;
+    var reqHeaders = {'X-Browse-Compact': '2'};
+    if (cachedListing && cachedListing.etag) {
+      reqHeaders['If-None-Match'] = cachedListing.etag;
+    }
+    var fetchOptions = {headers: reqHeaders};
     if (currentController) fetchOptions.signal = currentController.signal;
     var listingPromise = fetch(
       buildBrowseListingEndpoint(normalized, {clientId: state.clientId, navSeq: version}),
       fetchOptions,
     )
       .then(function (response) {
+        if (response.status === 304 && cachedListing && cachedListing.payload) {
+          return {payload: cachedListing.payload, etag: cachedListing.etag, fromCache: true};
+        }
         if (!response.ok) throw new Error('Could not load folder listing.');
-        return response.json();
+        var responseEtag = response.headers && typeof response.headers.get === 'function'
+          ? (response.headers.get('ETag') || '')
+          : '';
+        return response.json().then(function (rawPayload) {
+          return {payload: rawPayload, etag: responseEtag, fromCache: false};
+        });
       })
-      .then(function (rawPayload) {
+      .then(function (fetched) {
         if (version !== requestVersion) return false;
-        var payload = hydrateBrowseListingPayload(rawPayload);
+        var payload = fetched.fromCache ? fetched.payload : hydrateBrowseListingPayload(fetched.payload);
+        if (!fetched.fromCache && fetched.etag && cacheKey) {
+          browseListingCache.set(cacheKey, fetched.etag, payload);
+        }
         currentController = null;
         var openRowSyncMenuPath = null;
         if (inPlace) {

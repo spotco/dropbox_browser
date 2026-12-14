@@ -365,6 +365,240 @@ class ListingResponseCacheAndSwrTests(IsolatedPathsTestCase):
                 urlopen(f"{server.base_url}/assets/v/not-a-valid-token/app.css", timeout=5)
             self.assertEqual(ctx_bad.exception.code, HTTPStatus.NOT_FOUND)
 
+    def test_unrelated_background_crawl_does_not_bust_leaf_response_cache_or_thrash_ancestor_flushes(self) -> None:
+        from collections import Counter
+        from dropbox_browser import workertrace
+
+        local_root = self.create_local_root({})
+        responses: dict[str, list[SimulatedLsjsonResponse]] = {
+            "dropbox:": [
+                SimulatedLsjsonResponse(
+                    items=[
+                        {"Name": "Camera Uploads", "Path": "Camera Uploads", "IsDir": True, "Size": 0},
+                        {"Name": "backups", "Path": "backups", "IsDir": True, "Size": 0},
+                    ]
+                )
+            ],
+            "dropbox:Camera Uploads": [SimulatedLsjsonResponse(items=_make_items(80))],
+            "dropbox:backups": [
+                SimulatedLsjsonResponse(
+                    items=[{"Name": f"b{i}", "Path": f"b{i}", "IsDir": True, "Size": 0} for i in range(4)]
+                )
+            ],
+        }
+        for i in range(4):
+            responses[f"dropbox:backups/b{i}"] = [
+                SimulatedLsjsonResponse(
+                    items=[{"Name": f"sub{j}", "Path": f"sub{j}", "IsDir": True, "Size": 0} for j in range(4)]
+                )
+            ]
+            for j in range(4):
+                responses[f"dropbox:backups/b{i}/sub{j}"] = [
+                    SimulatedLsjsonResponse(
+                        items=[{"Name": f"f{k}.txt", "Path": f"f{k}.txt", "IsDir": False, "Size": 50 + k} for k in range(2)],
+                        delay=0.015,
+                    )
+                ]
+
+        rclone = SimulatedRclone(responses)
+        lc = ListingCacheManager(ttl_seconds=1800.0)
+        fc = FolderCacheManager(
+            rclone,
+            workers=4,
+            ttl_seconds=86400.0,
+            listing_cache=lc,
+            local_root=local_root,
+            remote="dropbox:",
+        )
+        app = DropboxBrowser(rclone, "dropbox:", local_root, folder_cache=fc, listing_cache=lc)
+        self.addCleanup(app.shutdown)
+
+        events: list[str] = []
+        orig_trace = workertrace.append
+
+        def rec_trace(event: str, **fields):
+            events.append(event)
+            return orig_trace(event, **fields)
+
+        disk_writes_by_path: dict[str, int] = {}
+        orig_write = fc._write_cache_record
+
+        def counting_write(remote_path: str, data: dict, target_path):
+            disk_writes_by_path[remote_path] = disk_writes_by_path.get(remote_path, 0) + 1
+            time.sleep(0.01)
+            return orig_write(remote_path, data, target_path)
+
+        cu_builds = 0
+        orig_build = app.build_browse_snapshot
+
+        def counting_build(rel_path: str, *args, **kwargs):
+            nonlocal cu_builds
+            if rel_path == "Camera Uploads":
+                cu_builds += 1
+            return orig_build(rel_path, *args, **kwargs)
+
+        app.build_browse_snapshot = counting_build  # type: ignore[method-assign]
+        fc._write_cache_record = counting_write  # type: ignore[method-assign]
+
+        with patch.object(workertrace, "append", side_effect=rec_trace):
+            with TestServer(app) as server:
+                def fetch_cu(nav: int) -> dict:
+                    req = Request(
+                        f"{server.base_url}/browse/endpoints/listing?path=Camera+Uploads&sort=date&dir=desc&path_schema=2&client_id=t1&nav_seq={nav}",
+                        headers={"X-Browse-Compact": "1"},
+                    )
+                    with urlopen(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # Warm Camera Uploads and let its own FolderCache record finish.
+                body1 = fetch_cu(1)
+                self.assertEqual(len(body1["rows"]), 80)
+                self.assertTrue(
+                    wait_until(
+                        lambda: (fc.get_for_backend("dropbox", "Camera Uploads") or {}).get("complete") is True,
+                        timeout=5.0,
+                    )
+                )
+                fetch_cu(2)
+                builds_after_warm = cu_builds
+
+                # Visit root / to trigger a multi-worker recursive crawl of unrelated backups/.
+                with urlopen(
+                    f"{server.base_url}/browse/endpoints/listing?path=&sort=name&dir=asc&path_schema=2&client_id=t2&nav_seq=1",
+                    timeout=10,
+                ) as resp:
+                    resp.read()
+                self.assertTrue(
+                    wait_until(
+                        lambda: (fc.get_for_backend("dropbox", "") or {}).get("complete") is True,
+                        timeout=10.0,
+                    )
+                )
+                root_disk_path = fc._cache_path_for_key(fc._key_for_backend("dropbox", "")[0])
+                backups_disk_path = fc._cache_path_for_key(fc._key_for_backend("dropbox", "backups")[0])
+                self.assertTrue(
+                    wait_until(
+                        lambda: root_disk_path.exists()
+                        and backups_disk_path.exists()
+                        and json.loads(root_disk_path.read_text(encoding="utf-8")).get("complete") is True
+                        and json.loads(backups_disk_path.read_text(encoding="utf-8")).get("complete") is True,
+                        timeout=5.0,
+                    )
+                )
+
+                # Revisiting Camera Uploads MUST hit BrowseListingResponseCache (0 extra rebuilds!).
+                fetch_cu(3)
+                self.assertEqual(cu_builds, builds_after_warm)
+
+                # Local modification inside Camera Uploads MUST still bust its cache cleanly.
+                (local_root / "Camera Uploads").mkdir(parents=True, exist_ok=True)
+                (local_root / "Camera Uploads" / "local_new.jpg").write_bytes(b"123")
+                body4 = fetch_cu(4)
+                self.assertEqual(cu_builds, builds_after_warm + 1)
+                self.assertEqual(len(body4["rows"]), 81)
+
+        ev_counts = Counter(events)
+        # Ancestor propagation must not thrash stale temp writes or duplicate diff logs.
+        self.assertLessEqual(ev_counts["cache_write_skipped_stale"], 2)
+        self.assertLessEqual(disk_writes_by_path.get("dropbox:", 0), 3)
+        self.assertLessEqual(disk_writes_by_path.get("dropbox:backups", 0), 3)
+        self.assertLessEqual(ev_counts["subtree_diff_marked"], 23)
+
+    def test_compact_v2_etag_304_and_http11_keep_alive(self) -> None:
+        import gzip
+        import http.client
+        from urllib.parse import urlparse
+
+        local_root = self.create_local_root({})
+        items = _make_items(80)
+        rclone = SimulatedRclone({
+            "dropbox:": [SimulatedLsjsonResponse(items=[{"Name": "Camera", "Path": "Camera", "IsDir": True, "Size": 0}])],
+            "dropbox:Camera": [SimulatedLsjsonResponse(items=items)],
+        })
+        lc = ListingCacheManager(ttl_seconds=1800.0)
+        fc = FolderCacheManager(
+            rclone,
+            workers=1,
+            ttl_seconds=86400.0,
+            listing_cache=lc,
+            local_root=local_root,
+            remote="dropbox:",
+        )
+        app = DropboxBrowser(rclone, "dropbox:", local_root, folder_cache=fc, listing_cache=lc)
+        self.addCleanup(app.shutdown)
+
+        with TestServer(app) as server:
+            parsed = urlparse(server.base_url)
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+            self.addCleanup(conn.close)
+
+            # 1. Request compact v1 and compact v2 over the SAME HTTP/1.1 keep-alive connection.
+            url = "/browse/endpoints/listing?path=Camera&sort=date&dir=desc&path_schema=2"
+            conn.request("GET", url, headers={"Accept-Encoding": "gzip", "X-Browse-Compact": "1"})
+            r1 = conn.getresponse()
+            raw_v1_gz = r1.read()
+            self.assertEqual(r1.version, 11)
+            self.assertEqual(r1.status, HTTPStatus.OK)
+            sock_after_1 = conn.sock
+
+            conn.request("GET", url, headers={"Accept-Encoding": "gzip", "X-Browse-Compact": "2"})
+            r2 = conn.getresponse()
+            raw_v2_gz = r2.read()
+            self.assertEqual(r2.status, HTTPStatus.OK)
+            # Same TCP socket reused via HTTP/1.1 keep-alive!
+            self.assertIs(conn.sock, sock_after_1)
+            etag_v2 = r2.getheader("ETag")
+            self.assertTrue(etag_v2)
+
+            v2_payload = json.loads(gzip.decompress(raw_v2_gz).decode("utf-8"))
+            self.assertEqual(v2_payload["compact_schema"], 2)
+            self.assertEqual(v2_payload["row_count"], 80)
+            self.assertEqual(len(v2_payload["compact_columns"]), 20)
+            self.assertLess(len(raw_v2_gz), len(raw_v1_gz))
+
+            # 2. Revisit with If-None-Match returns 304 Not Modified with 0 bytes over the same socket!
+            conn.request(
+                "GET",
+                url,
+                headers={"Accept-Encoding": "gzip", "X-Browse-Compact": "2", "If-None-Match": etag_v2},
+            )
+            r3 = conn.getresponse()
+            body_304 = r3.read()
+            self.assertEqual(r3.status, HTTPStatus.NOT_MODIFIED)
+            self.assertEqual(body_304, b"")
+            self.assertEqual(r3.getheader("ETag"), etag_v2)
+            self.assertIs(conn.sock, sock_after_1)
+
+            # 3. Local edit busts ETag -> server returns 200 with a fresh ETag and 81 rows.
+            (local_root / "Camera").mkdir(parents=True, exist_ok=True)
+            (local_root / "Camera" / "added.jpg").write_bytes(b"hello")
+            conn.request(
+                "GET",
+                url,
+                headers={"Accept-Encoding": "gzip", "X-Browse-Compact": "2", "If-None-Match": etag_v2},
+            )
+            r4 = conn.getresponse()
+            raw_v4_gz = r4.read()
+            self.assertEqual(r4.status, HTTPStatus.OK)
+            etag_v4 = r4.getheader("ETag")
+            self.assertTrue(etag_v4)
+            self.assertNotEqual(etag_v4, etag_v2)
+            v4_payload = json.loads(gzip.decompress(raw_v4_gz).decode("utf-8"))
+            self.assertEqual(v4_payload["row_count"], 81)
+
+            # 4. Client sending Connection: close MUST receive Connection: close
+            # in the HTTP/1.1 response (RFC 9112 §9.6; required for ffmpeg HTTP seeks).
+            conn.request(
+                "GET",
+                url,
+                headers={"Accept-Encoding": "gzip", "X-Browse-Compact": "2", "Connection": "close"},
+            )
+            r5 = conn.getresponse()
+            r5.read()
+            self.assertEqual(r5.status, HTTPStatus.OK)
+            self.assertEqual((r5.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r5.will_close)
+
 
 if __name__ == "__main__":
     unittest.main()

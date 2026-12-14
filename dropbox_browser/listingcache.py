@@ -67,8 +67,8 @@ class ListingCacheManager:
         # (namespace, remote_path) -> (items, cached_at); most recently used last.
         self._last_good: OrderedDict[ScopedListingKey, tuple[list[dict], float]] = OrderedDict()
         self._mem_cache_lock = threading.Lock()
-        # (namespace, remote_path) -> (items, cached_at, mtime_ns, size_bytes); bounded LRU.
-        self._mem_cache: OrderedDict[ScopedListingKey, tuple[list[dict], float, int, int]] = OrderedDict()
+        # (namespace, remote_path) -> (items, cached_at, mtime_ns, size_bytes, has_subfolders); bounded LRU.
+        self._mem_cache: OrderedDict[ScopedListingKey, tuple[list[dict], float, int, int, bool]] = OrderedDict()
         # (namespace, remote_path) -> (mtime_ns, size_bytes, siblings_by_name); bounded LRU for O(1) file lookups.
         self._siblings_cache: OrderedDict[ScopedListingKey, tuple[int, int, dict[str, list[dict]]]] = OrderedDict()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -245,8 +245,9 @@ class ListingCacheManager:
         mtime_ns: int,
         size_bytes: int,
     ) -> None:
+        has_subfolders = any(isinstance(item, dict) and bool(item.get("IsDir")) for item in items)
         with self._mem_cache_lock:
-            self._mem_cache[key] = (items, cached_at, mtime_ns, size_bytes)
+            self._mem_cache[key] = (items, cached_at, mtime_ns, size_bytes, has_subfolders)
             self._mem_cache.move_to_end(key)
             self._siblings_cache.pop(key, None)
             while len(self._mem_cache) > 32:
@@ -282,8 +283,8 @@ class ListingCacheManager:
             ]:
                 self._siblings_cache.pop(key, None)
 
-    def get_cache_signature(self, remote_path: str, *, namespace: str | None = None) -> tuple[int, int, float] | None:
-        """Fast stat-backed signature (mtime_ns, size_bytes, cached_at) for a fresh entry, or None."""
+    def get_cache_signature(self, remote_path: str, *, namespace: str | None = None) -> tuple[int, int, float, bool] | None:
+        """Fast stat-backed signature (mtime_ns, size_bytes, cached_at, has_subfolders) for a fresh entry, or None."""
         ns = _normalize_namespace(namespace)
         key = (ns, remote_path)
         p = self._cache_path(remote_path, namespace=ns)
@@ -301,7 +302,7 @@ class ListingCacheManager:
                 return None
             if time.time() - cached_at > self.ttl_seconds:
                 return None
-            return (st.st_mtime_ns, st.st_size, cached_at)
+            return (st.st_mtime_ns, st.st_size, cached_at, mem_entry[4])
         return None
 
     def get_siblings_map(self, remote_path: str, *, namespace: str | None = None) -> dict[str, list[dict]] | None:
@@ -385,7 +386,7 @@ class ListingCacheManager:
                 if mem_entry is not None:
                     self._mem_cache.move_to_end(key)
             if mem_entry is not None:
-                mem_items, mem_cached_at, mem_mtime_ns, mem_size = mem_entry
+                mem_items, mem_cached_at, mem_mtime_ns, mem_size = mem_entry[:4]
                 if mem_mtime_ns == st.st_mtime_ns and mem_size == st.st_size:
                     invalidated_at = self._invalidated_at(remote_path, namespace=ns)
                     if invalidated_at is not None and mem_cached_at <= invalidated_at:

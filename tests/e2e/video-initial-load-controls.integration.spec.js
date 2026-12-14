@@ -38,7 +38,7 @@ async function installDelayedHlsStub(page) {
   await page.addInitScript(() => {
     window.__HLS_STUB_MANIFEST_LOAD_DELAY_MS = 1500;
   });
-  await page.route("**/assets/js/vendor/hls.js", async (route) => {
+  await page.route("**/assets/**/js/vendor/hls.js", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "text/javascript",
