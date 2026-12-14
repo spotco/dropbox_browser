@@ -114,7 +114,12 @@ test("batch confirmation copies the confirmed file once and reaches a terminal s
     await page.locator("#sync-gates-overflow-toggle").click();
   }
   await page.locator("#enable-write-dropbox").check();
-  await page.locator(".batch-sync[data-batch-action='local_to_dropbox_all']").click();
+  await page.keyboard.press("Escape");
+  await page.locator("#gen-batch-sync-toggle").click();
+  await expect(page.locator("#gen-batch-sync-menu")).toBeVisible();
+  await page.locator("#gen-batch-source").selectOption("local");
+  await page.locator('#gen-batch-sync-menu .gen-batch-dest-checkbox[value="dropbox"]').check();
+  await page.locator("#gen-batch-sync-plan-btn").click();
   await expect(page.locator("#batch-confirm")).toBeVisible();
   await expect(page.locator("#batch-confirm")).toContainText("local-only.txt");
   await expect(page.locator("#batch-confirm")).not.toContainText("alpha/note.txt");
@@ -123,7 +128,7 @@ test("batch confirmation copies the confirmed file once and reaches a terminal s
   // The integration rclone records the copy but does not rewrite scripted
   // listings, so the row stays Local Only. The popup and call log are the
   // confirmation and terminal-status evidence.
-  await expect(page.locator("#sync-popup-message")).toContainText("Batch sync complete");
+  await expect(page.locator("#sync-popup-message")).toContainText(/Sync complete/i);
 
   const response = await request.get(`${baseURL}/__integration/calls`);
   const payload = await response.json();
