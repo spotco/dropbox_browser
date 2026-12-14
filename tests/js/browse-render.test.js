@@ -74,6 +74,10 @@ test("renderBrowseRowsBody renders canonical folder and file row markup", async 
   assert.match(html, /href="\/\?path=folder" title="folder"/);
   assert.match(html, /href="\/file\?path=remote-only\.txt&amp;source=remote"/);
   assert.match(html, /href="\/download\?path=remote-only\.txt&amp;source=remote"/);
+  assert.match(html, /class="view-action-link view-action-preview" data-view-action="preview"[^>]*title="Preview"/);
+  assert.match(html, /src="\/assets\/icons\/material-icon-theme\/browse-preview\.svg"/);
+  assert.match(html, /class="view-action-link view-action-download" data-view-action="download"[^>]*title="Download"/);
+  assert.match(html, /src="\/assets\/icons\/material-icon-theme\/browse-download\.svg"/);
   assert.match(html, /class="col-name"/);
   assert.match(html, /class="file-icon-slot"/);
   assert.match(html, /class="file-icon file-icon-thumbnail"/);

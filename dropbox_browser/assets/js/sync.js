@@ -185,9 +185,11 @@
   function renderGeneralizedMenuItem(relPath, item) {
     var gateOk = typeof item.gateEnabled === 'boolean' ? item.gateEnabled : isDestinationGateEnabled(item.destId);
     var disabledAttr = gateOk ? '' : ' disabled data-base-disabled="1"';
-    var titleText = gateOk
-      ? (item.destUnresolved ? 'Destination state is ' + item.destState + '; will verify live before writing' : item.label)
-      : ('Enable sync to ' + item.destLabel + ' first');
+    var enabledTitle = item.destUnresolved
+      ? 'Destination state is ' + item.destState + '; will verify live before writing'
+      : item.label;
+    var disabledTitle = 'Enable sync to ' + item.destLabel + ' first';
+    var titleText = gateOk ? enabledTitle : disabledTitle;
     return '<form class="sync-form row-sync-menu-form" data-sync-mode="generalized" ' +
       'data-sync-source="' + esc(item.sourceId) + '" ' +
       'data-sync-dest="' + esc(item.destId) + '" ' +
@@ -199,7 +201,10 @@
       '<input type="hidden" name="kind" value="file">' +
       '<input type="hidden" name="source_backend" value="' + esc(item.sourceId) + '">' +
       '<input type="hidden" name="dest_backend" value="' + esc(item.destId) + '">' +
-      '<button type="submit" class="row-sync-menu-item"' + disabledAttr + ' title="' + esc(titleText) + '">' +
+      '<button type="submit" class="row-sync-menu-item"' + disabledAttr +
+      ' data-enabled-title="' + esc(enabledTitle) + '"' +
+      ' data-disabled-title="' + esc(disabledTitle) + '"' +
+      ' title="' + esc(titleText) + '">' +
       esc(item.label) + '</button></form>';
   }
 
@@ -222,9 +227,9 @@
         return typeof it.gateEnabled === 'boolean' ? it.gateEnabled : isDestinationGateEnabled(it.destId);
       });
       var disabledAttr = allGatesOk ? '' : ' disabled data-base-disabled="1"';
-      var titleText = allGatesOk
-        ? ('Copy ' + group.sourceLabel + ' to ' + destLabels.join(', '))
-        : ('Enable write gates for ' + destLabels.join(' & ') + ' first');
+      var enabledTitle = 'Copy ' + group.sourceLabel + ' to ' + destLabels.join(', ');
+      var disabledTitle = 'Enable write gates for ' + destLabels.join(' & ') + ' first';
+      var titleText = allGatesOk ? enabledTitle : disabledTitle;
       var destInputs = destIds.map(function (did) {
         return '<input type="hidden" name="dest_backend" value="' + esc(did) + '">';
       }).join('');
@@ -238,7 +243,10 @@
         '<input type="hidden" name="kind" value="file">' +
         '<input type="hidden" name="source_backend" value="' + esc(srcId) + '">' +
         destInputs +
-        '<button type="submit" class="row-sync-menu-item"' + disabledAttr + ' title="' + esc(titleText) + '">' +
+        '<button type="submit" class="row-sync-menu-item"' + disabledAttr +
+        ' data-enabled-title="' + esc(enabledTitle) + '"' +
+        ' data-disabled-title="' + esc(disabledTitle) + '"' +
+        ' title="' + esc(titleText) + '">' +
         esc('Copy ' + group.sourceLabel + ' -> All (' + destLabels.join(' + ') + ')') + '</button></form>';
     });
     return html;
@@ -262,20 +270,10 @@
         return renderLegacySyncForms(relPath, kind, legacyOnlyDirs);
       }
     }
-    var legacyDirs = actions
-      .filter(function (item) { return item.legacyDirection && !item.destUnresolved; })
-      .map(function (item) { return item.legacyDirection; });
-    var legacyHtml = renderLegacySyncForms(relPath, kind, legacyDirs);
-    var menuActions = legacyHtml
-      ? actions.filter(function (item) { return !item.legacyDirection || item.destUnresolved; })
-      : actions;
-    var multiHtml = renderMultiTargetMenuItems(relPath, actions);
-    if (!menuActions.length && !multiHtml) return legacyHtml;
-    var menuItems = menuActions.map(function (item) {
+    var menuItems = actions.map(function (item) {
       return renderGeneralizedMenuItem(relPath, item);
-    }).join('') + multiHtml;
-    return legacyHtml +
-      '<div class="row-sync-menu" data-row-sync-menu>' +
+    }).join('') + renderMultiTargetMenuItems(relPath, actions);
+    return '<div class="row-sync-menu" data-row-sync-menu>' +
       '<button type="button" class="row-sync-menu-trigger" aria-expanded="false" aria-haspopup="menu" title="Available sync targets">Sync &#9662;</button>' +
       '<div class="ui-popover row-sync-menu-popover hidden" role="menu" hidden>' + menuItems + '</div>' +
       '</div>';
@@ -411,6 +409,8 @@
       }
       btn.setAttribute('data-base-disabled', gateOk ? '0' : '1');
       btn.disabled = syncBusyCount > 0 || !gateOk;
+      var nextTitle = btn.getAttribute(gateOk ? 'data-enabled-title' : 'data-disabled-title');
+      if (nextTitle) btn.setAttribute('title', nextTitle);
     });
     syncGeneralizedBatchDestStates();
   }

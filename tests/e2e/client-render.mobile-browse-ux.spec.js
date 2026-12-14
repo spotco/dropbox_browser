@@ -465,6 +465,38 @@ test("Part A: mobile touch popovers (Allow Sync, Open, Sync Folder, Row Sync, St
       await page.locator("#sync-gates-overflow-toggle").tap();
       await expect(page.locator("#sync-gates-overflow-menu")).toBeHidden();
 
+      // 5b. Enable To Local on mobile: dropbox-only.txt keeps Copy Dropbox -> Local inside Sync menu (no extra inline button) and executes on tap.
+      await scrollContainerToReveal(page, ".browse-topbar-title-row", "#sync-gates-overflow-toggle");
+      await page.locator("#sync-gates-overflow-toggle").tap();
+      await page.locator("#enable-to-local").check();
+      await page.locator("#sync-gates-overflow-toggle").tap();
+      await expect(page.locator("#sync-gates-overflow-menu")).toBeHidden();
+
+      const dropboxOnlyRow = page.locator('tr[data-row-path="dropbox-only.txt"]');
+      await dropboxOnlyRow.scrollIntoViewIfNeeded();
+      await expect(dropboxOnlyRow).toBeVisible();
+      await expect(dropboxOnlyRow.locator('form[data-sync-direction="dropbox_to_local"]')).toHaveCount(0);
+      await dropboxOnlyRow.locator(".row-sync-menu-trigger").tap();
+      const toLocalInfo = await inspectPopoverGeometryAndHitTest(
+        page,
+        'tr[data-row-path="dropbox-only.txt"] .row-sync-menu-popover',
+        'form[data-sync-source="dropbox"][data-sync-dest="local"] button.row-sync-menu-item',
+      );
+      assertPopoverUsable(toLocalInfo, "Row Sync popover with Copy Dropbox -> Local (390x664 portrait)");
+      const toLocalBtn = dropboxOnlyRow.locator(
+        'form[data-sync-source="dropbox"][data-sync-dest="local"] button.row-sync-menu-item',
+      );
+      await expect(toLocalBtn).toBeEnabled();
+      await toLocalBtn.tap();
+      await expect(page.locator("#sync-popup-message")).toContainText(/Sync complete/i, { timeout: 15000 });
+      await expect(dropboxOnlyRow.locator(".row-sync-menu-popover")).toBeHidden();
+      // Reset To Local gate back off before remaining tests.
+      await scrollContainerToReveal(page, ".browse-topbar-title-row", "#sync-gates-overflow-toggle");
+      await page.locator("#sync-gates-overflow-toggle").tap();
+      await page.locator("#enable-to-local").uncheck();
+      await page.locator("#sync-gates-overflow-toggle").tap();
+      await expect(page.locator("#sync-gates-overflow-menu")).toBeHidden();
+
       // 6. Short landscape viewport (664x340 with expanded bottom log panel): Allow Sync MUST NOT hide behind #log-panel!
       await page.setViewportSize({ width: 664, height: 340 });
       await page.waitForTimeout(100);

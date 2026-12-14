@@ -100,14 +100,23 @@ function renderViewCell(row, context) {
   var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
   var readSource = row.read_source ? String(row.read_source) : '';
   var readLabel = backendLabel(context, readSource);
-  var readTitle = readLabel ? (' title="Read from ' + esc(readLabel) + '"') : '';
+  var previewTitle = readLabel ? ('Preview (Read from ' + readLabel + ')') : 'Preview';
+  var downloadTitle = readLabel ? ('Download (Read from ' + readLabel + ')') : 'Download';
   var readBadge = '';
   if (readSource && activeBackend && readSource !== activeBackend) {
     readBadge = ' <span class="read-source-badge" data-read-source="' + esc(readSource) + '" title="Fallback read from ' + esc(readLabel || readSource) + '">via ' + esc(readLabel || readSource) + '</span>';
   }
-  var preview = '<a href="' + esc(row.preview_href) + '"' + readTitle + '>Preview</a>';
-  var download = '<a href="' + esc(row.download_href) + '"' + readTitle + '>Download</a>';
-  return '<td class="view-actions">' + renderCellScrollWrap('view', preview + ' ' + download + readBadge) + '</td>';
+  var preview =
+    '<a class="view-action-link view-action-preview" data-view-action="preview" href="' + esc(row.preview_href) + '" title="' + esc(previewTitle) + '">' +
+    '<img class="view-action-icon" src="/assets/icons/material-icon-theme/browse-preview.svg" alt="" aria-hidden="true" loading="lazy" decoding="async">' +
+    '<span class="sr-only">Preview</span>' +
+    '</a>';
+  var download =
+    '<a class="view-action-link view-action-download" data-view-action="download" href="' + esc(row.download_href) + '" title="' + esc(downloadTitle) + '">' +
+    '<img class="view-action-icon" src="/assets/icons/material-icon-theme/browse-download.svg" alt="" aria-hidden="true" loading="lazy" decoding="async">' +
+    '<span class="sr-only">Download</span>' +
+    '</a>';
+  return '<td class="view-actions">' + renderCellScrollWrap('view', preview + download + readBadge) + '</td>';
 }
 
 function metadataSourceAttr(row, context) {

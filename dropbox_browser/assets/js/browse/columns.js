@@ -22,7 +22,7 @@ var BROWSE_COLUMN_DEFAULT_WEIGHTS = {
   status: 1.3,
   size: 1.1,
   date: 1.8,
-  view: 0.8,
+  view: 0.65,
   sync: 1.4,
 };
 

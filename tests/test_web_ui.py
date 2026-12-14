@@ -1832,6 +1832,11 @@ class WebUiTests(AppTestCase):
             with urlopen(server.base_url + "/assets/js/browse/type-icons.js", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertIn("resolveTypeIcon", resp.read().decode("utf-8"))
+            for icon_name in ("browse-preview.svg", "browse-download.svg"):
+                with urlopen(server.base_url + f"/assets/icons/material-icon-theme/{icon_name}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(resp.headers.get("Content-Type", "").startswith("image/svg+xml"))
+                    self.assertIn('viewBox="0 0 24 24"', resp.read().decode("utf-8"))
             for blocked in ("LICENSE", "README.md"):
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(server.base_url + f"/assets/icons/file-type-icons/{blocked}", timeout=5)

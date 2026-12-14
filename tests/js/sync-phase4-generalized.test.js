@@ -133,3 +133,36 @@ test("computeRowSyncActions blocks ambiguous and type_conflict rows", () => {
     [],
   );
 });
+
+test("renderCell keeps To Local inside the Sync menu in multi-backend mode without an extra inline button", () => {
+  const { SyncControls } = loadSyncControls({ gates: { local: true, dropbox: false, gdrive: false } });
+  const backends = [
+    { id: "local", label: "Local", capabilities: { readable: true, writable: true } },
+    { id: "dropbox", label: "Dropbox", capabilities: { readable: true, writable: true } },
+    { id: "gdrive", label: "GDrive", capabilities: { readable: true, writable: true } },
+  ];
+  const row = {
+    kind: "file",
+    path: "photo.jpg",
+    replicas: {
+      local: { state: "missing" },
+      dropbox: { state: "present", equality_group: "A" },
+      gdrive: { state: "present", equality_group: "A" },
+    },
+    comparison: { equality_groups: { A: ["dropbox", "gdrive"] } },
+  };
+  const html = SyncControls.renderCell("photo.jpg", "file", "Dropbox Only", row, {
+    backends,
+    defaultBackend: "dropbox",
+    localBackend: "local",
+  });
+
+  // No standalone inline legacy button beside the Sync menu.
+  assert.doesNotMatch(html, /data-sync-direction="dropbox_to_local"/);
+  assert.match(html, /class="row-sync-menu-trigger"/);
+  // Copy Dropbox -> Local is inside the Sync menu popover and enabled when the local gate is checked.
+  assert.match(html, /data-sync-source="dropbox" data-sync-dest="local"/);
+  assert.match(html, /Copy Dropbox -&gt; Local/);
+  assert.match(html, /data-sync-source="gdrive" data-sync-dest="local"/);
+  assert.match(html, /Copy GDrive -&gt; Local/);
+});
