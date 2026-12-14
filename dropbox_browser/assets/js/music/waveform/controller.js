@@ -470,8 +470,10 @@ export function initWaveformController(ctx, options) {
     dpr = typeof window !== 'undefined' && Number(window.devicePixelRatio) > 0
       ? Number(window.devicePixelRatio)
       : 1;
-    canvas.width = Math.max(1, Math.round(width * dpr));
-    canvas.height = Math.max(1, Math.round(height * dpr));
+    var targetWidth = Math.max(1, Math.round(width * dpr));
+    var targetHeight = Math.max(1, Math.round(height * dpr));
+    if (canvas.width !== targetWidth) canvas.width = targetWidth;
+    if (canvas.height !== targetHeight) canvas.height = targetHeight;
     context = canvas.getContext('2d');
     if (!context) return;
     context.setTransform(dpr, 0, 0, dpr, 0, 0);

@@ -79,6 +79,15 @@ def stage_json_temp_file(path: Path, data: Any) -> Path | None:
 
 def write_json_atomic(path: Path, data: Any) -> None:
     """Write JSON by replacing the cache file only after a full temp write."""
+    if path.name.endswith(".tmp"):
+        # Caller already allocated a unique staged temp file and will perform the atomic replace.
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8") as handle:
+                json.dump(data, handle, separators=(",", ":"))
+        except FileNotFoundError:
+            return
+        return
     tmp_path: Path | None = None
     try:
         tmp_path = stage_json_temp_file(path, data)

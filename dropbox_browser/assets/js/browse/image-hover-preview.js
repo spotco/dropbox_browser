@@ -142,7 +142,25 @@ export function initImageHoverPreview(options) {
     elements.root.dataset.hasThumbnail = "0";
   }
 
+  let moveFrame = 0;
+
+  function schedulePositionUpdate() {
+    if (moveFrame) return;
+    if (typeof win.requestAnimationFrame === "function") {
+      moveFrame = win.requestAnimationFrame(function () {
+        moveFrame = 0;
+        updatePosition();
+      });
+    } else {
+      updatePosition();
+    }
+  }
+
   function hidePreview() {
+    if (moveFrame && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
+    }
     state.activeLink = null;
     state.requestToken += 1;
     elements.root.classList.add("hidden");
@@ -192,7 +210,7 @@ export function initImageHoverPreview(options) {
 
   function previewLinkForTarget(target) {
     if (!target || !target.closest) return null;
-    const link = target.closest('a.name[href*="/file?"], a.name[href^="/file?"], a.name');
+    const link = target.closest('a.name');
     if (!link || !rootNode.contains(link)) return null;
     const href = link.href || link.getAttribute("href") || "";
     if (!isPreviewableImageHref(href, win.location && win.location.href)) return null;
@@ -215,7 +233,7 @@ export function initImageHoverPreview(options) {
     if (!state.activeLink) return;
     state.pointerX = event.clientX;
     state.pointerY = event.clientY;
-    updatePosition();
+    schedulePositionUpdate();
   }
 
   function onPointerOut(event) {

@@ -2,6 +2,7 @@ import {
   PLAYLIST_EXPORT_VERSION,
   SUPPORTED_PLAYLIST_EXPORT_VERSIONS,
   PlaylistStore,
+  parseCachedBackendsJson,
   playlistAbsolutePathKey,
 } from './playlist-store.js';
 
@@ -18,14 +19,7 @@ export var UPLOAD_UNVERIFIED_MESSAGE = 'Dropbox upload failed. The remote file w
 export function resolvePlaylistSyncBackend(doc) {
   var targetDoc = doc || (typeof document !== 'undefined' ? document : null);
   var dataset = targetDoc && targetDoc.body && targetDoc.body.dataset ? targetDoc.body.dataset : {};
-  var parsed = null;
-  if (dataset.backendsJson) {
-    try {
-      parsed = JSON.parse(dataset.backendsJson);
-    } catch (_err) {
-      parsed = null;
-    }
-  }
+  var parsed = parseCachedBackendsJson(dataset.backendsJson);
   var backends = parsed && Array.isArray(parsed.backends) ? parsed.backends : [];
   var configuredId = String(
     (parsed && parsed.playlist_sync_backend)
@@ -328,8 +322,4 @@ export function summarizePlaylistChanges(beforePlaylists, afterPlaylists) {
     hasChanges: lines[0] !== NO_PLAYLIST_CHANGES,
     text: lines.join('\n')
   };
-}
-
-export function syncConfirmationText(notice, summaryText) {
-  return String(notice || '') + '\n\n' + String(summaryText || '');
 }

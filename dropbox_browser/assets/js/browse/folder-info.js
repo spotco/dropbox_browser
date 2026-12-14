@@ -35,17 +35,9 @@ function labelForDiff(status) {
   return 'Loading';
 }
 
-function classForLabel(label) {
-  if (label === 'Synced') return 'status both';
-  if (label === 'Has Diffs') return 'status diff';
-  if (label === 'Dropbox Only') return 'status remote';
-  if (label === 'Local Only') return 'status local';
-  return 'status loading';
-}
-
 function applyStatusCell(cell, label) {
   if (!cell) return;
-  cell.className = classForLabel(label);
+  cell.className = 'status ' + statusClassFromLabel(label);
   cell.textContent = label;
 }
 
@@ -163,10 +155,6 @@ function applyFolderResult(relPath, info, state) {
     var label = labelForDiff(info.diff_status);
     if (statusCell) {
       applyStatusCell(statusCell, label);
-      var syncCell = findSyncCell(relPath);
-      if (syncCell && window.SyncControls && !hasOpenRowSyncPopover(syncCell)) {
-        setBrowseCellHtml(syncCell, window.SyncControls.renderCell(relPath, 'folder', label));
-      }
     }
     if (stateRow) {
       stateRow.status_label = label;

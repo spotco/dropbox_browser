@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-from collections import OrderedDict
 from contextlib import nullcontext
 import gzip
-import hashlib
 import json as _json
 import ipaddress
 import mimetypes
-import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,7 +19,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlparse
 
 from . import logoutput, logstore, syncstate, workertrace
-from .backends import BackendConfigError, RcloneBackendAdapter, rclone_flags_for_adapter, rclone_lsjson_flags_for_adapter
+from .backends import RcloneBackendAdapter, rclone_flags_for_adapter, rclone_lsjson_flags_for_adapter
 from .browse_compact import serialize_browse_rows_compact
 from .cacheio import replace_file_atomic
 from .rclone import _kill_process_tree
@@ -37,7 +35,6 @@ from .paths import (
     AmbiguousPathError,
     CanonicalPathError,
     ResolutionStatus,
-    UnsupportedPathError,
     canonical_basename,
     canonical_path,
     child_canonical_path,
@@ -126,9 +123,7 @@ TAGGED_INPUT_COPY_BUFFER_SIZE = 2 * 1024 * 1024
 PHOTO_MAP_MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 LOCAL_FILE_MAX_BODY_BYTES = 8 * 1024 * 1024
 STATIC_ASSET_CACHE_MAX_AGE_SECONDS = 60 * 60
-
-
-_FirstByteTimingReader = StallGuardedReader
+_RESOLVED_ASSET_DIR = ASSET_DIR.resolve()
 
 
 _EPHEMERAL_READ_PINS_LOCK = threading.Lock()
@@ -331,6 +326,25 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw_body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self._send_raw_json_bytes(status, raw_body)
 
+    def _send_json_response(
+        self,
+        status: HTTPStatus,
+        payload: Any,
+        *,
+        content_type: str = "application/json",
+        ensure_ascii: bool = True,
+        close_if_unread: bool = False,
+    ) -> None:
+        body = _json.dumps(payload, separators=(",", ":"), ensure_ascii=ensure_ascii).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self._send_no_store_headers()
+        if close_if_unread:
+            self._close_if_unread_request_body()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_json_error(self, status: HTTPStatus, message: str, details: dict[str, object] | None = None) -> None:
         payload: dict[str, object] = {
             "status": "error",
@@ -338,14 +352,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         }
         if details:
             payload.update(details)
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self._close_if_unread_request_body()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(status, payload, close_if_unread=True)
+
+    @staticmethod
+    def _wrap_json_error(exc: BrowserError) -> BrowserError:
+        details = dict(exc.details) if isinstance(exc.details, dict) else {}
+        details["json_error"] = True
+        return BrowserError(exc.status, exc.message, details)
 
     @property
     def app(self) -> DropboxBrowser:
@@ -718,13 +731,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 for key, value in exc.details.items():
                     if key != "json_error":
                         payload[key] = value
-                body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-                self.send_response(exc.status)
-                self.send_header("Content-Type", "application/json")
-                self._send_no_store_headers()
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json_response(exc.status, payload)
             else:
                 self.render_error(exc.status, exc.message)
         except Exception as exc:
@@ -869,9 +876,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             head_only=head_only,
         )
 
-    def render_preview(self, query: str, head_only: bool = False) -> None:
-        params = parse_qs(query, keep_blank_values=True)
-        rel_path = http_path_param(params, remote=self.app.remote)
+    def _parse_read_request_params(
+        self,
+        params: dict[str, list[str]],
+    ) -> tuple[str | None, str | None, str | None, bool, str | None]:
         backend_id = self._parse_single_backend_param(params, "backend")
         pinned_backend_id = self._parse_single_backend_param(params, "pinned_backend")
         raw_pinned_ver = self._parse_single_optional_param(params, "pinned_version")
@@ -881,6 +889,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw_source = self._parse_single_optional_param(params, "source")
         if raw_source is not None and raw_source not in {"remote", "local"}:
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {raw_source!r}.")
+        return backend_id, pinned_backend_id, pinned_version, strict_source, raw_source
+
+    def render_preview(self, query: str, head_only: bool = False) -> None:
+        params = parse_qs(query, keep_blank_values=True)
+        rel_path = http_path_param(params, remote=self.app.remote)
+        backend_id, pinned_backend_id, pinned_version, strict_source, raw_source = (
+            self._parse_read_request_params(params)
+        )
         default_backend = self.app.backend_registry.default_backend
         source = raw_source if raw_source is not None else ("local" if default_backend.is_local else "remote")
         if backend_id is None and pinned_backend_id is None and not default_backend.is_local and source != "remote":
@@ -926,37 +942,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             head_only=head_only,
         )
 
-    def _resolve_remote_file(self, rel_path: str) -> tuple[str, int]:
-        # Directory listings prove identity. A stat is only a size fallback
-        # when the unique sibling row does not include one, because a stat
-        # can resolve a normalized spelling that lsjson still lists twice.
-        resolved_rel_path, siblings = self.app.validate_remote_path(rel_path)
-        name = canonical_basename(resolved_rel_path)
-        chosen = siblings.get(name, [])
-        if len(chosen) > 1:
-            raise AmbiguousPathError("Remote file match is ambiguous.")
-        if not chosen:
-            raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
-        entry = chosen[0]
-        if bool(entry.get("IsDir")):
-            raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
-        size = entry.get("Size")
-        if size is not None:
-            return resolved_rel_path, int(size)
-        remote_path = remote_target(self.app.remote, resolved_rel_path)
-        try:
-            item = self.app.rclone.stat(remote_path)
-        except BrowserError as exc:
-            if exc.status != HTTPStatus.BAD_GATEWAY:
-                raise
-            raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing did not include the remote file size.") from exc
-        if item.get("IsDir"):
-            raise BrowserError(HTTPStatus.NOT_FOUND, "Remote file not found.")
-        stat_size = item.get("Size")
-        if stat_size is None:
-            raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing did not include the remote file size.")
-        return resolved_rel_path, int(stat_size)
-
     def _send_file_headers(
         self,
         *,
@@ -990,16 +975,9 @@ class RequestHandler(BaseHTTPRequestHandler):
     def serve_file(self, query: str, inline: bool, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
         rel_path = http_path_param(params, remote=self.app.remote)
-        backend_id = self._parse_single_backend_param(params, "backend")
-        pinned_backend_id = self._parse_single_backend_param(params, "pinned_backend")
-        raw_pinned_ver = self._parse_single_optional_param(params, "pinned_version")
-        pinned_version = (raw_pinned_ver or "").strip() or None
-        raw_strict = self._parse_single_optional_param(params, "strict")
-        strict_source = (raw_strict or "").strip().lower() in {"1", "true", "yes"}
-        raw_source = self._parse_single_optional_param(params, "source")
-        if raw_source is not None and raw_source not in {"remote", "local"}:
-            raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {raw_source!r}.")
-        legacy_source = raw_source
+        backend_id, pinned_backend_id, pinned_version, strict_source, legacy_source = (
+            self._parse_read_request_params(params)
+        )
         video_session_id = (self._parse_single_optional_param(params, "video_session_id") or "").strip() or None
         default_backend = self.app.backend_registry.default_backend
         tagged_fast_path_eligible = (
@@ -1091,7 +1069,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             ctx = ReadRequestContext(
                 rel_path=rel_path,
                 requested_backend_id=backend_id,
-                legacy_source=raw_source,  # type: ignore[arg-type]
+                legacy_source=legacy_source,  # type: ignore[arg-type]
                 strict_source=strict_source,
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
@@ -1249,7 +1227,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
         assert proc.stdout is not None
         stream_idle_timeout = float(getattr(rclone_client, "STREAM_IDLE_TIMEOUT_SECONDS", 30.0))
-        timed_stdout = _FirstByteTimingReader(
+        timed_stdout = StallGuardedReader(
             proc.stdout,
             started_at=open_cat_started,
             on_first_read=_release_pause_bg,
@@ -1351,71 +1329,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                 ahead_seconds=stream_stats.last_ahead_seconds,
             )
 
-    def _validate_legacy_pin_params(
-        self,
-        params: dict[str, list[str]],
-        *,
-        rel_path: str,
-        source: str,
-        operation: str,
-        allow_local_pin: bool = False,
-    ) -> tuple[str | None, str | None, str | None, ResolvedReadSource | None]:
-        if source not in {"remote", "local"}:
-            raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {source!r}.")
-        backend_id = self._parse_single_backend_param(params, "backend")
-        pinned_backend_id = self._parse_single_backend_param(params, "pinned_backend")
-        raw_pinned_ver = self._parse_single_optional_param(params, "pinned_version")
-        pinned_version = (raw_pinned_ver or "").strip() or None
-        default_id = self.app.backend_registry.default_backend_id
-        if backend_id is not None and pinned_backend_id is None:
-            backend_adapter = self.app.backend_registry.get(backend_id)
-            if source == "local" and not backend_adapter.is_local:
-                raise BrowserError(
-                    HTTPStatus.BAD_REQUEST,
-                    f"Conflicting parameters: source='local' cannot be combined with non-local backend {backend_id!r}.",
-                )
-            if source == "remote" and backend_adapter.is_local:
-                raise BrowserError(
-                    HTTPStatus.BAD_REQUEST,
-                    f"Conflicting parameters: source='remote' cannot be combined with local backend {backend_id!r}.",
-                )
-        if pinned_backend_id is not None:
-            pinned_adapter = self.app.backend_registry.get(pinned_backend_id)
-            if pinned_adapter.is_local:
-                if not allow_local_pin or source != "local":
-                    raise BrowserError(
-                        HTTPStatus.NOT_IMPLEMENTED,
-                        f"{operation} is not yet supported for pinned backend {pinned_backend_id!r}.",
-                    )
-            elif pinned_backend_id != default_id:
-                raise BrowserError(
-                    HTTPStatus.NOT_IMPLEMENTED,
-                    f"{operation} is not yet supported for pinned backend {pinned_backend_id!r}.",
-                )
-            elif source == "local":
-                raise BrowserError(
-                    HTTPStatus.BAD_REQUEST,
-                    f"Conflicting parameters: source='local' cannot be combined with non-local pinned backend {pinned_backend_id!r}.",
-                )
-        resolved: ResolvedReadSource | None = None
-        if pinned_version is not None:
-            effective_pinned_backend = pinned_backend_id
-            if effective_pinned_backend is None:
-                if source == "local" and self.app.backend_registry.local_backend is not None:
-                    effective_pinned_backend = self.app.backend_registry.local_backend.backend_id
-                else:
-                    effective_pinned_backend = default_id
-            ctx = ReadRequestContext(
-                rel_path=rel_path,
-                requested_backend_id=backend_id,
-                legacy_source=None if (backend_id is not None or pinned_backend_id is not None) else source,  # type: ignore[arg-type]
-                strict_source=True,
-                pinned_backend_id=effective_pinned_backend,
-                pinned_version=pinned_version,
-            )
-            resolved = self.app.resolve_read_source(ctx)
-        return backend_id, pinned_backend_id, pinned_version, resolved
-
     def _resolve_media_read_source(
         self,
         params: dict[str, list[str]],
@@ -1435,15 +1348,9 @@ class RequestHandler(BaseHTTPRequestHandler):
           default backend (legacy strict-remote when default is remote; local when default is local).
         """
         del operation
-        backend_id = self._parse_single_backend_param(params, "backend")
-        pinned_backend_id = self._parse_single_backend_param(params, "pinned_backend")
-        raw_pinned_ver = self._parse_single_optional_param(params, "pinned_version")
-        pinned_version = (raw_pinned_ver or "").strip() or None
-        raw_strict = self._parse_single_optional_param(params, "strict")
-        strict_source = (raw_strict or "").strip().lower() in {"1", "true", "yes"}
-        raw_source = self._parse_single_optional_param(params, "source")
-        if raw_source is not None and raw_source not in {"remote", "local"}:
-            raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported source: {raw_source!r}.")
+        backend_id, pinned_backend_id, pinned_version, strict_source, raw_source = (
+            self._parse_read_request_params(params)
+        )
 
         default_adapter = self.app.backend_registry.default_backend
         if backend_id is not None or pinned_backend_id is not None:
@@ -1492,9 +1399,43 @@ class RequestHandler(BaseHTTPRequestHandler):
             return None
         return str(adapter.cache_namespace)
 
+    def _thumbnail_pause_ctx(self, descriptor: Any, backend_id: str):
+        pause_bg = (
+            getattr(self.app.folder_cache, "pause_background_for_thumbnails", None)
+            if self.app.folder_cache is not None and descriptor is not None and not descriptor.cache_path.exists()
+            else None
+        )
+        return pause_bg(backend_id=backend_id) if callable(pause_bg) else nullcontext()
+
+    def _send_thumbnail_bytes(
+        self,
+        result: ThumbnailResult | VideoThumbnailResult,
+        *,
+        content_type: str,
+        label: str,
+        head_only: bool = False,
+    ) -> None:
+        if result.ok:
+            assert result.path is not None
+            body = None if head_only else result.path.read_bytes()
+            body_size = result.path.stat().st_size if body is None else len(body)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self._send_no_store_headers()
+            self.send_header("Content-Length", str(body_size))
+            self.end_headers()
+            if body is not None:
+                self.wfile.write(body)
+            return
+        if result.status == "unsupported":
+            raise BrowserError(HTTPStatus.NOT_FOUND, f"{label} is not available for this file type.")
+        if result.status in {"disabled", "failed", "timeout", "oversized"}:
+            raise BrowserError(HTTPStatus.NOT_FOUND, result.error_message or f"{label} is unavailable.")
+        raise BrowserError(HTTPStatus.NOT_FOUND, result.error_message or f"{label} was not found.")
+
     def serve_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/thumbnail")
+        _backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/thumbnail")
         path_remote = None if active_adapter.is_local else active_adapter.root
         rel_path = http_path_param(params, remote=path_remote)
         resolved, resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
@@ -1519,50 +1460,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             if isinstance(resolved_adapter, RcloneBackendAdapter)
             else ()
         )
-        pause_bg = (
-            getattr(self.app.folder_cache, "pause_background_for_thumbnails", None)
-            if self.app.folder_cache is not None and descriptor is not None and not descriptor.cache_path.exists()
-            else None
-        )
-        if callable(pause_bg):
-            try:
-                thumb_pause_ctx = pause_bg(backend_id=resolved.resolved_backend_id)
-            except TypeError:
-                thumb_pause_ctx = pause_bg()
-            with thumb_pause_ctx:
-                try:
-                    result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client, extra_args=thumb_extra_args)
-                except TypeError:
-                    result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
-        else:
+        with self._thumbnail_pause_ctx(descriptor, resolved.resolved_backend_id):
             try:
                 result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client, extra_args=thumb_extra_args)
             except TypeError:
                 result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
-        self._send_thumbnail_result(result, head_only=head_only)
-
-    def _send_thumbnail_result(self, result: ThumbnailResult, *, head_only: bool = False) -> None:
-        if result.ok:
-            assert result.path is not None
-            body_size = result.path.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "image/png")
-            self._send_no_store_headers()
-            self.send_header("Content-Length", str(body_size))
-            self.end_headers()
-            if head_only:
-                return
-            self.wfile.write(result.path.read_bytes())
-            return
-        if result.status == "unsupported":
-            raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail is not available for this file type.")
-        if result.status in {"disabled", "failed", "timeout", "oversized"}:
-            raise BrowserError(HTTPStatus.NOT_FOUND, result.error_message or "Thumbnail is unavailable.")
-        raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail was not found.")
+        self._send_thumbnail_bytes(result, content_type="image/png", label="Thumbnail", head_only=head_only)
 
     def serve_video_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
-        backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/video/endpoints/thumbnail")
+        _backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/video/endpoints/thumbnail")
         path_remote = None if active_adapter.is_local else active_adapter.root
         rel_path = http_path_param(params, remote=path_remote)
         resolved, _resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
@@ -1591,20 +1498,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "loopback_pin": pin_token,
             }
             input_url = self._internal_http_base_url() + "/file?" + urlencode(input_params)
-        pause_bg = (
-            getattr(self.app.folder_cache, "pause_background_for_thumbnails", None)
-            if self.app.folder_cache is not None and descriptor is not None and not descriptor.cache_path.exists()
-            else None
-        )
         try:
-            if callable(pause_bg):
-                try:
-                    vthumb_pause_ctx = pause_bg(backend_id=resolved.resolved_backend_id)
-                except TypeError:
-                    vthumb_pause_ctx = pause_bg()
-                with vthumb_pause_ctx:
-                    result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
-            else:
+            with self._thumbnail_pause_ctx(descriptor, resolved.resolved_backend_id):
                 result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         finally:
             if pin_token:
@@ -1612,32 +1507,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._send_video_thumbnail_result(result, head_only=head_only)
 
     def _send_video_thumbnail_result(self, result: VideoThumbnailResult, *, head_only: bool = False) -> None:
-        if result.ok:
-            assert result.path is not None
-            body_size = result.path.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "image/jpeg")
-            self._send_no_store_headers()
-            self.send_header("Content-Length", str(body_size))
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(result.path.read_bytes())
-            return
-        if result.status == "unsupported":
-            raise BrowserError(HTTPStatus.NOT_FOUND, "Video thumbnail is not available for this file type.")
-        raise BrowserError(HTTPStatus.NOT_FOUND, result.error_message or "Video thumbnail is unavailable.")
+        self._send_thumbnail_bytes(result, content_type="image/jpeg", label="Video thumbnail", head_only=head_only)
 
     def serve_logs(self, query: str) -> None:
         params = parse_qs(query)
         since = int(params.get("since", ["0"])[0])
         since_upd = int(params.get("since_upd", ["0"])[0])
-        body = _json.dumps(logstore.entries_since(since, since_upd)).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.OK, logstore.entries_since(since, since_upd))
 
     def _browse_route_query_extras(
         self,
@@ -1744,16 +1620,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
         local_copy_path = None
         if self.app.local_root and row.get("local"):
-            local_copy_path = row.get("local_path")
-            if not local_copy_path:
-                try:
-                    display_path = self.app.local_display_path(
-                        child_path,
-                        backend_id=active_backend_id,
-                        cache_only=True,
-                    )
-                except TypeError:
-                    display_path = self.app.local_display_path(child_path)
+            raw_lp = row.get("local_path")
+            if raw_lp:
+                local_copy_path = str(raw_lp)
+            else:
+                display_path = self.app.local_display_path(
+                    child_path,
+                    backend_id=active_backend_id,
+                    cache_only=True,
+                )
                 local_copy_path = str(display_path) if display_path is not None else None
 
         if is_dir:
@@ -2143,14 +2018,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         local_root_prefix = None
         local_root_name = None
         if self.app.local_root:
-            try:
-                display_path = self.app.local_display_path(
-                    snapshot.rel_path,
-                    backend_id=active_adapter.backend_id,
-                    cache_only=True,
-                )
-            except TypeError:
-                display_path = self.app.local_display_path(snapshot.rel_path)
+            display_path = self.app.local_display_path(
+                snapshot.rel_path,
+                backend_id=active_adapter.backend_id,
+                cache_only=True,
+            )
             current_local_folder = str(display_path) if display_path is not None else None
             local_note = f"Comparing with {self.app.local_root}"
             parent = str(self.app.local_root.parent)
@@ -2368,26 +2240,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             sort_elapsed_ms=snapshot.timings_ms["sort"],
             total_elapsed_ms=json_elapsed_ms,
         )
-        workertrace.append(
-            "browse_listing_endpoint_complete",
-            rel_path=snapshot.rel_path,
-            remote_path=snapshot.remote_path,
-            force_refresh=snapshot.force_refresh,
-            listing_source=snapshot.listing_source,
-            row_count=len(snapshot.entries),
-            remote_folder_count=snapshot.remote_folder_count,
-            folder_cache_hits=snapshot.folder_cache_hits,
-            folder_cache_missing=snapshot.folder_cache_missing,
-            folder_cache_requests=snapshot.folder_cache_requests,
-            client_render=bool(getattr(self.app, "client_render", False)),
-            notify_elapsed_ms=snapshot.timings_ms["notify"],
-            list_elapsed_ms=snapshot.timings_ms["list"],
-            current_cache_elapsed_ms=snapshot.timings_ms["current_cache"],
-            folder_map_elapsed_ms=snapshot.timings_ms["folder_map"],
-            status_elapsed_ms=snapshot.timings_ms["status"],
-            sort_elapsed_ms=snapshot.timings_ms["sort"],
-            total_elapsed_ms=json_elapsed_ms,
-        )
         raw_body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         gz_body: bytes | None = None
         etag: str | None = None
@@ -2423,9 +2275,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             gz_body = gzip.compress(raw_body, compresslevel=1)
         return raw_body, gz_body, len(snapshot.entries), etag
 
-    def _serve_search_session_payload(self, payload: dict, *, started: float) -> None:
-        result_serialization_started = time.perf_counter()
-        serialized_results = [
+    def _serialize_search_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
             dict(
                 self._serialize_browse_row(
                     parent_canonical_path(str(row["path"])),
@@ -2439,8 +2290,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 ),
                 relative_path=str(row.get("relative_path") or ""),
             )
-            for row in payload.get("results", [])
+            for row in rows
         ]
+
+    def _serve_search_session_payload(self, payload: dict, *, started: float) -> None:
+        result_serialization_started = time.perf_counter()
+        serialized_results = self._serialize_search_rows(payload.get("results", []))
         result_serialization_elapsed_ms = round((time.perf_counter() - result_serialization_started) * 1000, 3)
         payload["results"] = serialized_results
         status = payload.get("status")
@@ -2527,22 +2382,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         root_label = canonical_basename(snapshot.rel_path) or str(getattr(active_adapter.config, "label", "") or active_adapter.backend_id or "Dropbox")
         result_serialization_started = time.perf_counter()
-        serialized_results = [
-            dict(
-                self._serialize_browse_row(
-                    parent_canonical_path(str(row["path"])),
-                    row,
-                    current_folder_cache=None,
-                    folder_cache_map=(
-                        {str(row["name"]): row.get("search_child_folder_cache")}
-                        if bool(row.get("is_dir"))
-                        else None
-                    ),
-                ),
-                relative_path=str(row.get("relative_path") or ""),
-            )
-            for row in snapshot.entries
-        ]
+        serialized_results = self._serialize_search_rows(snapshot.entries)
         result_serialization_elapsed_ms = round((time.perf_counter() - result_serialization_started) * 1000, 3)
         payload = {
             "root": {
@@ -2590,37 +2430,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             "results": serialized_results,
         }
         elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
-        if elapsed_ms >= workertrace.SLOW_OPERATION_THRESHOLD_MS:
-            workertrace.record_diagnostic(
-                "slow_browse_search_endpoint",
-                rel_path=snapshot.rel_path,
-                remote_path=snapshot.remote_path,
-                recursive=True,
-                query=snapshot.query,
-                cache_status=snapshot.cache_status,
-                complete=snapshot.complete,
-                pending=snapshot.pending,
-                result_count=len(snapshot.entries),
-                scanned_folder_count=snapshot.scanned_folder_count,
-                queued_folder_count=snapshot.queued_folder_count,
-                pending_folder_count=snapshot.pending_folder_count,
-                missing_folder_count=snapshot.missing_folder_count,
-                missing_listing_count=snapshot.missing_listing_count,
-                scanned_direct_item_count=snapshot.scanned_direct_item_count,
-                hydrated_row_count=snapshot.hydrated_row_count,
-                first_batch_result_count=len(serialized_results),
-                folder_cache_record_read_count=snapshot.folder_cache_record_read_count,
-                planning_elapsed_ms=snapshot.planning_elapsed_ms,
-                candidate_scan_elapsed_ms=snapshot.candidate_scan_elapsed_ms,
-                row_hydration_elapsed_ms=snapshot.row_hydration_elapsed_ms,
-                response_serialization_elapsed_ms=result_serialization_elapsed_ms,
-                snapshot_cache_hit=snapshot.snapshot_cache_hit,
-                snapshot_cache_entry_count=len(getattr(self.app, "_search_snapshot_cache", [])),
-                client_render=bool(getattr(self.app, "client_render", False)),
-                total_elapsed_ms=elapsed_ms,
-            )
-        workertrace.append(
-            "browse_search_endpoint",
+        search_trace = dict(
             rel_path=snapshot.rel_path,
             remote_path=snapshot.remote_path,
             recursive=True,
@@ -2647,6 +2457,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             client_render=bool(getattr(self.app, "client_render", False)),
             total_elapsed_ms=elapsed_ms,
         )
+        if elapsed_ms >= workertrace.SLOW_OPERATION_THRESHOLD_MS:
+            workertrace.record_diagnostic("slow_browse_search_endpoint", **search_trace)
+        workertrace.append("browse_search_endpoint", **search_trace)
         self._send_json(HTTPStatus.OK, payload)
 
     def serve_sync_status(self, query: str) -> None:
@@ -2655,13 +2468,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         op = syncstate.get(op_id)
         if op is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Sync operation not found.")
-        body = _json.dumps(op).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.OK, op)
 
     def serve_folder_info(self, query: str) -> None:
         started = time.perf_counter()
@@ -2706,20 +2513,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 stale_nav=poll["stale_nav"],
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
             )
-            body = _json.dumps({
-                "results": poll["results"],
-                "selection": {
-                    "active_backend": active_adapter.backend_id,
-                    "comparison_policy": "name_type_size",
-                    "content_identity": False,
+            self._send_json_response(
+                HTTPStatus.OK,
+                {
+                    "results": poll["results"],
+                    "selection": {
+                        "active_backend": active_adapter.backend_id,
+                        "comparison_policy": "name_type_size",
+                        "content_identity": False,
+                    },
                 },
-            }).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json")
-            self._send_no_store_headers()
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            )
             return
         cache = self.app.folder_cache
         request_page_time: float | None = None
@@ -2815,13 +2619,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             stale_nav=stale_nav,
             elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
         )
-        body = _json.dumps({"results": results}).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.OK, {"results": results})
 
     def serve_music_endpoint(self, path: str, query: str) -> None:
         started = time.perf_counter()
@@ -2856,13 +2654,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 client_poll_refresh=params.get("poll_refresh", [""])[0],
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
             )
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(status, payload)
 
     def _video_resolve_kwargs(
         self,
@@ -2966,24 +2758,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                     base_url=base_url,
                     **vkw,
                 )
-            body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self._send_no_store_headers()
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json_response(HTTPStatus.OK, payload, content_type="application/json; charset=utf-8")
             return
         elif endpoint == "subtitles":
             params = parse_qs(query, keep_blank_values=True)
             vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles")
-            track_raw = params.get("track", [""])[0].strip()
-            if not track_raw:
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track is required.")
-            try:
-                subtitle_stream_index = int(track_raw)
-            except ValueError as exc:
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track must be an integer stream index.") from exc
+            subtitle_stream_index = self._parse_subtitle_track_index(params)
             base_url = self._internal_http_base_url()
             with self._pause_background_io("video_subtitles", backend_id=self._video_pause_backend_id(vkw)):
                 body, language = extract_remote_subtitles_to_webvtt(
@@ -3004,13 +2784,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif endpoint == "subtitles/window":
             params = parse_qs(query, keep_blank_values=True)
             vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/subtitles/window")
-            track_raw = params.get("track", [""])[0].strip()
-            if not track_raw:
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track is required.")
-            try:
-                subtitle_stream_index = int(track_raw)
-            except ValueError as exc:
-                raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track must be an integer stream index.") from exc
+            subtitle_stream_index = self._parse_subtitle_track_index(params)
             window_start_seconds = parse_video_start_seconds(params.get("start", [""])[0])
             window_duration_seconds = parse_subtitle_window_duration_seconds(params.get("duration", [""])[0])
             window_status = params.get("window_status", ["requested"])[0].strip() or "requested"
@@ -3027,13 +2801,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     playback_sync_token=playback_sync_token,
                     **vkw,
                 )
-            body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self._send_no_store_headers()
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json_response(HTTPStatus.OK, payload, content_type="application/json; charset=utf-8")
             return
         elif endpoint == "session/file":
             params = parse_qs(query, keep_blank_values=True)
@@ -3069,13 +2837,17 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         else:
             status, payload = handle_video_get(self.app, path, query)
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(status, payload)
+
+    @staticmethod
+    def _parse_subtitle_track_index(params: dict[str, list[str]]) -> int:
+        track_raw = params.get("track", [""])[0].strip()
+        if not track_raw:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track is required.")
+        try:
+            return int(track_raw)
+        except ValueError as exc:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track must be an integer stream index.") from exc
 
     def serve_video_endpoint_post(self, path: str) -> None:
         try:
@@ -3167,13 +2939,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         except BrowserError as exc:
             self._send_json_error(exc.status, exc.message, exc.details)
             return
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(status, payload)
 
     def serve_open_remote(self, query: str) -> None:
         params = parse_qs(query, keep_blank_values=True)
@@ -3224,12 +2990,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def handle_open_local_folder(self) -> None:
-        client_host = str(self.client_address[0] or "") if self.client_address else ""
-        try:
-            is_loopback = ipaddress.ip_address(client_host).is_loopback
-        except ValueError:
-            is_loopback = client_host in {"localhost", "127.0.0.1", "::1"}
-        if not is_loopback:
+        if not self._client_is_loopback():
             raise BrowserError(
                 HTTPStatus.FORBIDDEN,
                 "Opening a local folder is only allowed from localhost.",
@@ -3252,10 +3013,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 {"json_error": True},
             )
         target_dir: Path | None = None
-        try:
-            display_path = self.app.local_display_path(rel_path, cache_only=True)
-        except TypeError:
-            display_path = self.app.local_display_path(rel_path)
+        display_path = self.app.local_display_path(rel_path, cache_only=True)
         if display_path is not None:
             candidate = Path(display_path).resolve()
             try:
@@ -3303,13 +3061,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             "playback_mode": params.get("playback_mode", [""])[0],
             "current_time": params.get("current_time", [""])[0],
         })
-        body = _json.dumps({"status": "ok", "logged": logged}).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.OK, {"status": "ok", "logged": logged})
 
     def _resolve_photo_map_folder_content_ids(
         self,
@@ -3393,7 +3145,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                             if target_paths is not None and cand_rel not in target_paths:
                                 continue
                             ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, cand_rel, ver)
-                            cid = identity_store.resolve_content_id(ref)
+                            cid = identity_store.resolve_content_id(ref, persist=False)
                             if cid is None and compute_local_hash and 0 <= int(st.st_size) <= 64 * 1024 * 1024:
                                 if local_sha256 is None:
                                     hasher = _hashlib.sha256()
@@ -3404,13 +3156,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                                                 break
                                             hasher.update(chunk)
                                     local_sha256 = hasher.hexdigest()
-                                cid = identity_store.resolve_content_id(ref, hashes={"sha256": local_sha256})
+                                cid = identity_store.resolve_content_id(ref, hashes={"sha256": local_sha256}, persist=False)
                             if cid:
                                 results[cand_rel] = (cid, int(st.st_size), float(st.st_mtime))
                     except Exception:
                         continue
             except Exception:
                 return results
+            finally:
+                identity_store.flush()
             return results
 
         raw_items: list[dict[str, Any]] | None = None
@@ -3455,11 +3209,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                     f"{item_id}|{mod_time}",
                 )
                 ref = BackendVersionRef(active_adapter.backend_id, active_adapter.fingerprint, child_rel, ver)
-                cid = identity_store.resolve_content_id(ref, hashes=raw_item.get("Hashes"))
+                cid = identity_store.resolve_content_id(ref, hashes=raw_item.get("Hashes"), persist=False)
                 if cid:
                     results[child_rel] = (cid, int(size_val), _parse_mod_time_seconds(mod_time))
             except Exception:
                 continue
+        identity_store.flush()
         return results
 
     def serve_photo_map_endpoint(self, path: str, query: str) -> None:
@@ -3498,7 +3253,12 @@ class RequestHandler(BaseHTTPRequestHandler):
         response: dict[str, object] = {"status": "ok", "path": folder_path, "entries": entries}
         if req_backend_id is not None or backend_ns is not None:
             response["backend"] = active_adapter.backend_id
-        self._send_photo_map_json(response)
+        self._send_json_response(
+            HTTPStatus.OK,
+            response,
+            content_type="application/json; charset=utf-8",
+            ensure_ascii=False,
+        )
 
     def handle_photo_map_endpoint(self, path: str) -> None:
         endpoint = path.removeprefix(PHOTO_MAP_ENDPOINT_PREFIX)
@@ -3535,6 +3295,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             target_paths=written_paths or None,
         )
         if isinstance(entries, list):
+            wrote_any_content = False
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
@@ -3545,22 +3306,21 @@ class RequestHandler(BaseHTTPRequestHandler):
                 cid = folder_cids[entry_path][0] if entry_path in folder_cids else ""
                 if cid:
                     try:
-                        self.app.photo_map_cache.write_by_content_id(cid, entry)
+                        if self.app.photo_map_cache.write_by_content_id(cid, entry, prune=False):
+                            wrote_any_content = True
                     except BrowserError:
                         pass
+            if wrote_any_content:
+                self.app.photo_map_cache.prune_content_cache()
         response: dict[str, object] = {"status": "ok", "path": folder_path, "written": written}
         if req_backend_id is not None or backend_ns is not None:
             response["backend"] = active_adapter.backend_id
-        self._send_photo_map_json(response)
-
-    def _send_photo_map_json(self, payload: dict[str, object]) -> None:
-        body = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(
+            HTTPStatus.OK,
+            response,
+            content_type="application/json; charset=utf-8",
+            ensure_ascii=False,
+        )
 
     def _read_json_body(self) -> object:
         raw_length = self.headers.get("Content-Length") or "0"
@@ -3613,14 +3373,14 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         path = ASSET_DIR.joinpath(*parts)
         try:
-            path.resolve().relative_to(ASSET_DIR.resolve())
+            path.resolve().relative_to(_RESOLVED_ASSET_DIR)
         except ValueError:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         try:
             st = path.stat()
         except OSError:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
-        if not path.is_file():
+        if not stat.S_ISREG(st.st_mode):
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
         if self._etag_matches_if_none_match(etag):
@@ -3629,11 +3389,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_html_asset_cache_headers()
             self.end_headers()
             return
-        body = path.read_bytes()
         compressible = content_type.startswith(("text/", "application/javascript", "image/svg+xml"))
         compressed = False
-        if compressible:
-            body, compressed = self._maybe_gzip_body(body)
+        if head_only and not (compressible and st.st_size >= 1024 and self._client_accepts_gzip()):
+            body = None
+            content_length = st.st_size
+        else:
+            body = path.read_bytes()
+            if compressible:
+                body, compressed = self._maybe_gzip_body(body)
+            content_length = len(body)
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("ETag", etag)
@@ -3642,9 +3407,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         if compressed:
             self.send_header("Content-Encoding", "gzip")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(content_length))
         self.end_headers()
-        if head_only:
+        if head_only or body is None:
             return
         try:
             self.wfile.write(body)
@@ -3693,13 +3458,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         local_adapter = getattr(self.app.backend_registry, "local_backend", None)
         if identity_store is not None and local_adapter is not None:
             identity_store.invalidate_path(local_adapter.backend_id, rel_path)
-        body = _json.dumps({"bytes": length, "path": rel_path}).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(HTTPStatus.OK, {"bytes": length, "path": rel_path})
 
     @staticmethod
     def _single_form_value(params: dict[str, list[str]], key: str, *, json_error: bool = False) -> str:
@@ -3761,9 +3520,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         try:
             source_adapter, dest_adapters = self.app.generalized_sync.validate_endpoints(source_id, dest_ids)
         except BrowserError as exc:
-            details = dict(exc.details) if isinstance(exc.details, dict) else {}
-            details["json_error"] = True
-            raise BrowserError(exc.status, exc.message, details) from exc
+            raise self._wrap_json_error(exc) from exc
 
         registry = self.app.backend_registry
         for dest in dest_adapters:
@@ -3780,15 +3537,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                     {"json_error": True, "code": "write_gate_disabled", "backend": dest.backend_id},
                 )
         return source_adapter.backend_id, tuple(d.backend_id for d in dest_adapters)
-
-    def _send_json_response(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-        body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
     def handle_sync(self, query_params: dict[str, list[str]] | None = None) -> None:
         params = self._read_form(skip_backend_guard=True)
@@ -3836,9 +3584,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         )
                     operations = [(op.kind, op.to_dict()) for op in snapshot.operations]
             except BrowserError as exc:
-                details = dict(exc.details) if isinstance(exc.details, dict) else {}
-                details["json_error"] = True
-                raise BrowserError(exc.status, exc.message, details) from exc
+                raise self._wrap_json_error(exc) from exc
 
             label = f"copy {source_id} -> {', '.join(dest_ids)}: {rel_path or '/'}"
             op_id = self.sync_jobs.submit(
@@ -3943,9 +3689,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     kind=kind,
                 )
             except BrowserError as exc:
-                details = dict(exc.details) if isinstance(exc.details, dict) else {}
-                details["json_error"] = True
-                raise BrowserError(exc.status, exc.message, details) from exc
+                raise self._wrap_json_error(exc) from exc
             self._send_json_response(HTTPStatus.ACCEPTED, {"id": op_id})
             return
 
@@ -3998,9 +3742,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
                 operations = self.app.generalized_sync.revalidate_plan(snapshot)
             except BrowserError as exc:
-                details = dict(exc.details) if isinstance(exc.details, dict) else {}
-                details["json_error"] = True
-                raise BrowserError(exc.status, exc.message, details) from exc
+                raise self._wrap_json_error(exc) from exc
             label = f"copy {source_id} -> {', '.join(dest_ids)}: {rel_path or '/'}"
             op_id = self.sync_jobs.submit(
                 label,
@@ -4153,19 +3895,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                             cache.request(full_target, page_time)
                     else:
                         cache.request(full_target, page_time)
-        body = _json.dumps({
-            "status": "refreshing",
-            "backend": active_adapter.backend_id,
-            "path": rel_path,
-            "recursive": recursive,
-            "invalidated": sorted(set(invalidated), key=str.casefold),
-        }).encode("utf-8")
-        self.send_response(HTTPStatus.ACCEPTED)
-        self.send_header("Content-Type", "application/json")
-        self._send_no_store_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json_response(
+            HTTPStatus.ACCEPTED,
+            {
+                "status": "refreshing",
+                "backend": active_adapter.backend_id,
+                "path": rel_path,
+                "recursive": recursive,
+                "invalidated": sorted(set(invalidated), key=str.casefold),
+            },
+        )
 
     def send_html(self, status: HTTPStatus, body: str, head_only: bool = False) -> None:
         encoded, compressed = self._maybe_gzip_body(body.encode("utf-8"))

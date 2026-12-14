@@ -24,11 +24,9 @@ from urllib.parse import quote
 from .errors import BrowserError
 from .namekeys import filename_compare_key
 from .paths import (
-    CanonicalPathError,
     logical_segments,
     parent_canonical_path,
     remote_target,
-    safe_join_local,
 )
 
 BackendType = Literal["local", "rclone"]
@@ -135,6 +133,21 @@ class BackendCapabilities:
         }
 
 
+def _infer_provider_kind(backend_id: str, root: str, encoding: str = "") -> str | None:
+    enc = (encoding or "").strip().casefold()
+    if enc == "dropbox":
+        return "dropbox"
+    if enc == "drive":
+        return "gdrive"
+    bid = backend_id.casefold()
+    prefix = root.split(":", 1)[0].casefold() if ":" in root else ""
+    if bid == "dropbox" or prefix == "dropbox":
+        return "dropbox"
+    if bid in {"gdrive", "drive"} or prefix in {"gdrive", "drive"}:
+        return "gdrive"
+    return None
+
+
 def _default_capabilities_for(backend_id: str, backend_type: BackendType, root: str) -> BackendCapabilities:
     if backend_type == "local":
         return BackendCapabilities(
@@ -148,8 +161,8 @@ def _default_capabilities_for(backend_id: str, backend_type: BackendType, root: 
             allows_duplicate_names=False,
             encoding="native",
         )
-    remote_prefix = root.split(":", 1)[0].casefold()
-    if backend_id == "dropbox" or remote_prefix == "dropbox":
+    kind = _infer_provider_kind(backend_id, root)
+    if kind == "dropbox":
         return BackendCapabilities(
             readable=True,
             writable=True,
@@ -161,7 +174,7 @@ def _default_capabilities_for(backend_id: str, backend_type: BackendType, root: 
             allows_duplicate_names=False,
             encoding="dropbox",
         )
-    if backend_id in {"gdrive", "drive"} or remote_prefix in {"gdrive", "drive"}:
+    if kind == "gdrive":
         return BackendCapabilities(
             readable=True,
             writable=True,
@@ -371,10 +384,6 @@ class LocalBackendAdapter(BaseBackendAdapter):
         super().__init__(config)
         self.root_path = root_path.resolve()
 
-    def join_canonical(self, rel_path: str) -> Path:
-        """Map one canonical path safely under ``root_path`` using ``safe_join_local``."""
-        return safe_join_local(self.root_path, rel_path)
-
 
 class RcloneBackendAdapter(BaseBackendAdapter):
     """Generic rclone backend adapter bound to one validated remote root."""
@@ -385,18 +394,7 @@ class RcloneBackendAdapter(BaseBackendAdapter):
 
     @property
     def provider_kind(self) -> str | None:
-        encoding = (self.capabilities.encoding or "").strip().casefold()
-        if encoding == "dropbox":
-            return "dropbox"
-        if encoding == "drive":
-            return "gdrive"
-        bid = self.backend_id.casefold()
-        prefix = self.root.split(":", 1)[0].casefold() if ":" in self.root else ""
-        if bid == "dropbox" or prefix == "dropbox":
-            return "dropbox"
-        if bid in {"gdrive", "drive"} or prefix in {"gdrive", "drive"}:
-            return "gdrive"
-        return None
+        return _infer_provider_kind(self.backend_id, self.root, self.capabilities.encoding or "")
 
     def web_folder_url(
         self,
@@ -611,6 +609,41 @@ class BackendRegistry:
         }
 
 
+def _make_backend_adapter(
+    *,
+    backend_id: str,
+    backend_type: BackendType,
+    label: str,
+    short_label: str,
+    root: str,
+    raw_capabilities: Any = None,
+    root_path: Path | None = None,
+    rclone: Any = None,
+) -> BaseBackendAdapter:
+    base_caps = _default_capabilities_for(backend_id, backend_type, root)
+    caps = _merge_capabilities(base_caps, raw_capabilities)
+    cfg = BackendConfig(
+        backend_id=backend_id,
+        backend_type=backend_type,
+        label=label,
+        short_label=short_label,
+        root=root,
+        capabilities=caps,
+        fingerprint=_backend_fingerprint(
+            backend_id,
+            backend_type,
+            root,
+            caps.encoding,
+            skip_native_docs=caps.skip_native_docs,
+            skip_shortcuts=caps.skip_shortcuts,
+        ),
+    )
+    if backend_type == "local":
+        assert root_path is not None
+        return LocalBackendAdapter(cfg, root_path)
+    return RcloneBackendAdapter(cfg, rclone=rclone)
+
+
 def build_legacy_backend_registry(
     *,
     remote: str = "dropbox:",
@@ -626,44 +659,28 @@ def build_legacy_backend_registry(
     local_id: str | None = None
     if local_root is not None:
         resolved_local = local_root.resolve()
-        local_caps = _default_capabilities_for("local", "local", str(resolved_local))
-        local_cfg = BackendConfig(
-            backend_id="local",
-            backend_type="local",
-            label="Local",
-            short_label="L",
-            root=str(resolved_local),
-            capabilities=local_caps,
-            fingerprint=_backend_fingerprint(
-                "local",
-                "local",
-                str(resolved_local),
-                local_caps.encoding,
-                skip_native_docs=local_caps.skip_native_docs,
-                skip_shortcuts=local_caps.skip_shortcuts,
-            ),
+        adapters.append(
+            _make_backend_adapter(
+                backend_id="local",
+                backend_type="local",
+                label="Local",
+                short_label="L",
+                root=str(resolved_local),
+                root_path=resolved_local,
+            )
         )
-        adapters.append(LocalBackendAdapter(local_cfg, resolved_local))
         local_id = "local"
 
-    dropbox_caps = _default_capabilities_for("dropbox", "rclone", normalized_remote)
-    dropbox_cfg = BackendConfig(
-        backend_id="dropbox",
-        backend_type="rclone",
-        label="Dropbox",
-        short_label="D",
-        root=normalized_remote,
-        capabilities=dropbox_caps,
-        fingerprint=_backend_fingerprint(
-            "dropbox",
-            "rclone",
-            normalized_remote,
-            dropbox_caps.encoding,
-            skip_native_docs=dropbox_caps.skip_native_docs,
-            skip_shortcuts=dropbox_caps.skip_shortcuts,
-        ),
+    adapters.append(
+        _make_backend_adapter(
+            backend_id="dropbox",
+            backend_type="rclone",
+            label="Dropbox",
+            short_label="D",
+            root=normalized_remote,
+            rclone=rclone,
+        )
     )
-    adapters.append(RcloneBackendAdapter(dropbox_cfg, rclone=rclone))
     return BackendRegistry(
         tuple(adapters),
         default_backend_id="dropbox",
@@ -716,6 +733,7 @@ def build_backend_registry_from_config(
         label = str(raw_def.get("Label", raw_def.get("label", "")) or "").strip() or backend_id.capitalize()
         raw_short = str(raw_def.get("ShortLabel", raw_def.get("short_label", "")) or "").strip()
         short_label = raw_short[:4] if raw_short else _default_short_label(backend_id, label)
+        raw_caps = raw_def.get("Capabilities", raw_def.get("capabilities"))
 
         if backend_type == "local":
             if local_backend_id is not None:
@@ -727,50 +745,34 @@ def build_backend_registry_from_config(
                 if (cli_local_root_explicit and cli_local_root is not None)
                 else validate_local_root(raw_root, base_dir=base_dir)
             )
-            base_caps = _default_capabilities_for(backend_id, "local", str(resolved_local))
-            caps = _merge_capabilities(base_caps, raw_def.get("Capabilities", raw_def.get("capabilities")))
-            cfg = BackendConfig(
-                backend_id=backend_id,
-                backend_type="local",
-                label=label,
-                short_label=short_label,
-                root=str(resolved_local),
-                capabilities=caps,
-                fingerprint=_backend_fingerprint(
-                    backend_id,
-                    "local",
-                    str(resolved_local),
-                    caps.encoding,
-                    skip_native_docs=caps.skip_native_docs,
-                    skip_shortcuts=caps.skip_shortcuts,
-                ),
+            adapters.append(
+                _make_backend_adapter(
+                    backend_id=backend_id,
+                    backend_type="local",
+                    label=label,
+                    short_label=short_label,
+                    root=str(resolved_local),
+                    raw_capabilities=raw_caps,
+                    root_path=resolved_local,
+                )
             )
-            adapters.append(LocalBackendAdapter(cfg, resolved_local))
             local_backend_id = backend_id
         else:
             root_value = raw_root
             if cli_remote_explicit and cli_remote and backend_id == "dropbox":
                 root_value = cli_remote
             normalized_root = validate_rclone_root(root_value)
-            base_caps = _default_capabilities_for(backend_id, "rclone", normalized_root)
-            caps = _merge_capabilities(base_caps, raw_def.get("Capabilities", raw_def.get("capabilities")))
-            cfg = BackendConfig(
-                backend_id=backend_id,
-                backend_type="rclone",
-                label=label,
-                short_label=short_label,
-                root=normalized_root,
-                capabilities=caps,
-                fingerprint=_backend_fingerprint(
-                    backend_id,
-                    "rclone",
-                    normalized_root,
-                    caps.encoding,
-                    skip_native_docs=caps.skip_native_docs,
-                    skip_shortcuts=caps.skip_shortcuts,
-                ),
+            adapters.append(
+                _make_backend_adapter(
+                    backend_id=backend_id,
+                    backend_type="rclone",
+                    label=label,
+                    short_label=short_label,
+                    root=normalized_root,
+                    raw_capabilities=raw_caps,
+                    rclone=rclone,
+                )
             )
-            adapters.append(RcloneBackendAdapter(cfg, rclone=rclone))
 
     # If CLI passed --local-root explicitly and config had no local backend, attach one.
     if cli_local_root_explicit and cli_local_root is not None and local_backend_id is None:
@@ -778,24 +780,17 @@ def build_backend_registry_from_config(
         local_id = "local"
         if local_id in seen_casefold:
             raise BackendConfigError("Cannot attach CLI --local-root: backend ID 'local' is already used by a non-local backend.")
-        local_caps = _default_capabilities_for(local_id, "local", str(resolved_local))
-        local_cfg = BackendConfig(
-            backend_id=local_id,
-            backend_type="local",
-            label="Local",
-            short_label="L",
-            root=str(resolved_local),
-            capabilities=local_caps,
-            fingerprint=_backend_fingerprint(
-                local_id,
-                "local",
-                str(resolved_local),
-                local_caps.encoding,
-                skip_native_docs=local_caps.skip_native_docs,
-                skip_shortcuts=local_caps.skip_shortcuts,
+        adapters.insert(
+            0,
+            _make_backend_adapter(
+                backend_id=local_id,
+                backend_type="local",
+                label="Local",
+                short_label="L",
+                root=str(resolved_local),
+                root_path=resolved_local,
             ),
         )
-        adapters.insert(0, LocalBackendAdapter(local_cfg, resolved_local))
         local_backend_id = local_id
 
     raw_default = str(app_config.get("DefaultBackend", "") or "").strip()
@@ -838,10 +833,10 @@ def rclone_flags_for_adapter(adapter: BaseBackendAdapter) -> tuple[str, ...]:
         flags.append("--drive-skip-shortcuts")
     enc = (caps.encoding or "").strip()
     if enc and enc.casefold() not in _BUILTIN_ENCODING_LABELS:
-        remote_prefix = adapter.root.split(":", 1)[0].casefold()
-        if adapter.backend_id == "dropbox" or remote_prefix == "dropbox":
+        kind = _infer_provider_kind(adapter.backend_id, adapter.root)
+        if kind == "dropbox":
             flags.extend(["--dropbox-encoding", enc])
-        elif adapter.backend_id in {"gdrive", "drive"} or remote_prefix in {"gdrive", "drive"}:
+        elif kind == "gdrive":
             flags.extend(["--drive-encoding", enc])
     return tuple(flags)
 

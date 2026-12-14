@@ -9,7 +9,9 @@ import {activeBrowseBackendId, classifyMediaHttpStatus} from '../media-library/b
 export function initProbe(ctx) {
 function probeStorageEntrySize(path, entry) {
   if (!entry || !entry.payload) return path.length + 32;
-  return path.length + JSON.stringify(entry.payload).length + 32;
+  if (Number.isFinite(entry.size) && entry.size > 0) return entry.size;
+  entry.size = path.length + JSON.stringify(entry.payload).length + 32;
+  return entry.size;
 }
 
 function readProbeStorageIndex() {
@@ -38,48 +40,52 @@ function writeProbeStorageIndex(index) {
 
 function evictProbeStorageForSize(index) {
   var paths = Object.keys(index.entries || {});
+  var totalBytes = 0;
   var rows = paths.map(function (path) {
     var entry = index.entries[path];
+    var size = probeStorageEntrySize(path, entry);
+    totalBytes += size;
     return {
       path: path,
       accessedAt: entry && entry.accessedAt ? entry.accessedAt : 0,
-      size: probeStorageEntrySize(path, entry),
+      size: size,
     };
   });
-  rows.sort(function (left, right) {
-    return left.accessedAt - right.accessedAt;
-  });
-  var totalBytes = rows.reduce(function (sum, row) { return sum + row.size; }, 0);
-  while (totalBytes > PROBE_STORAGE_MAX_BYTES && rows.length) {
-    var oldest = rows.shift();
-    if (!oldest) break;
-    delete index.entries[oldest.path];
-    totalBytes -= oldest.size;
+  var evicted = false;
+  if (totalBytes > PROBE_STORAGE_MAX_BYTES) {
+    rows.sort(function (left, right) { return left.accessedAt - right.accessedAt; });
+    while (totalBytes > PROBE_STORAGE_MAX_BYTES && rows.length) {
+      var oldest = rows.shift();
+      if (!oldest) break;
+      delete index.entries[oldest.path];
+      totalBytes -= oldest.size;
+      evicted = true;
+    }
   }
   index.totalBytes = totalBytes;
+  return evicted;
 }
 
 function pruneExpiredProbeStorage(index) {
   var now = Date.now();
-  var totalBytes = 0;
+  var changed = false;
   Object.keys(index.entries || {}).forEach(function (path) {
     var entry = index.entries[path];
     if (!entry || !entry.cachedAt || now - entry.cachedAt > PROBE_STORAGE_TTL_MS) {
       delete index.entries[path];
-      return;
+      changed = true;
     }
-    totalBytes += probeStorageEntrySize(path, entry);
   });
-  index.totalBytes = totalBytes;
-  evictProbeStorageForSize(index);
+  if (evictProbeStorageForSize(index)) changed = true;
+  return changed;
 }
 
 function getProbeFromSessionStorage(path) {
   var index = readProbeStorageIndex();
-  pruneExpiredProbeStorage(index);
+  var pruned = pruneExpiredProbeStorage(index);
   var entry = index.entries[path];
   if (!entry || !entry.payload) {
-    writeProbeStorageIndex(index);
+    if (pruned) writeProbeStorageIndex(index);
     return null;
   }
   entry.accessedAt = Date.now();
@@ -88,21 +94,18 @@ function getProbeFromSessionStorage(path) {
 }
 
 function setProbeInSessionStorage(path, payload) {
+  var serialized = JSON.stringify(payload);
+  if (typeof serialized !== 'string') return;
   var index = readProbeStorageIndex();
   pruneExpiredProbeStorage(index);
-  if (index.entries[path]) {
-    index.totalBytes = Math.max(
-      0,
-      (index.totalBytes || 0) - probeStorageEntrySize(path, index.entries[path])
-    );
-  }
+  var now = Date.now();
   var entry = {
     payload: payload,
-    cachedAt: Date.now(),
-    accessedAt: Date.now(),
+    cachedAt: now,
+    accessedAt: now,
+    size: path.length + serialized.length + 32,
   };
   index.entries[path] = entry;
-  index.totalBytes = (index.totalBytes || 0) + probeStorageEntrySize(path, entry);
   evictProbeStorageForSize(index);
   writeProbeStorageIndex(index);
 }

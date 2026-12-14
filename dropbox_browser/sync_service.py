@@ -22,7 +22,6 @@ from .namekeys import filename_compare_key
 from .paths import (
     AmbiguousPathError,
     MissingPathError,
-    ResolutionStatus,
     UnsupportedPathError,
     canonical_basename,
     canonical_path,
@@ -33,17 +32,10 @@ from .paths import (
     safe_join_local,
 )
 from .rclone import RcloneCancelToken, is_directory_not_found_message
-from .sync_generalized import (
-    GeneralizedSyncEngine,
-    GeneralizedSyncOp,
-    GeneralizedSyncPlanSnapshot,
-    StoredGeneralizedPlan,
-)
+from .sync_generalized import GeneralizedSyncEngine
 from .windows_names import (
     decode_rclone_literal_escapes,
-    decode_rclone_literal_escapes_path,
     match_sibling_names,
-    resolve_local_source,
 )
 
 BATCH_PLAN_TTL_SECONDS = 15 * 60
@@ -395,87 +387,6 @@ class SyncService:
             "remote_path": remote_target(self.app.remote, binding.path),
         }
 
-    def _sync_local_path(self, child_path: str, row: dict[str, Any]) -> str:
-        if row.get("ambiguous"):
-            raise AmbiguousPathError(f"Sibling name match is ambiguous for {row.get('name')!r}.")
-        stored = row.get("local_path")
-        if stored:
-            return str(stored)
-        if self.app.local_root is None:
-            raise UnsupportedPathError("Path cannot be represented as a local file name.")
-        source = resolve_local_source(self.app.local_root, child_path)
-        if source.status in {ResolutionStatus.EXACT, ResolutionStatus.COMPATIBILITY} and isinstance(source.physical_path, Path):
-            return str(source.physical_path)
-        if source.status == ResolutionStatus.MISSING:
-            return str(safe_join_local(self.app.local_root, child_path))
-        raise UnsupportedPathError("Path cannot be represented as a local file name.")
-
-    def _batch_remote_path(self, child_path: str, *, from_local: bool) -> str:
-        remote_rel_path = decode_rclone_literal_escapes_path(child_path) if from_local else child_path
-        return remote_target(self.app.remote, remote_rel_path)
-
-    def _optional_sync_local_path(self, child_path: str, row: dict[str, Any]) -> tuple[str | None, bool]:
-        try:
-            return self._sync_local_path(child_path, row), False
-        except UnsupportedPathError:
-            return None, True
-
-    def _direct_batch_rows_from_entries(self, rel_path: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for row in entries:
-            name = row["name"]
-            child_path = child_canonical_path(rel_path, name)
-            if row["is_dir"]:
-                if not row["remote"]:
-                    rows.append({
-                        "status": "local_only_dir",
-                        "path": child_path,
-                        "local_path": self._sync_local_path(child_path, row),
-                        "remote_path": self._batch_remote_path(child_path, from_local=True),
-                    })
-                elif not row["local"]:
-                    local_path, unsupported_local = self._optional_sync_local_path(child_path, row)
-                    rows.append({
-                        "status": "dropbox_only_dir",
-                        "path": child_path,
-                        "local_path": local_path,
-                        "remote_path": self._batch_remote_path(child_path, from_local=False),
-                        "unsupported_local": unsupported_local,
-                    })
-                continue
-            if not row["remote"]:
-                rows.append({
-                    "status": "local_only",
-                    "path": child_path,
-                    "local_path": self._sync_local_path(child_path, row),
-                    "remote_path": self._batch_remote_path(child_path, from_local=True),
-                    "size": row.get("local_size") or 0,
-                })
-            elif not row["local"]:
-                local_path, unsupported_local = self._optional_sync_local_path(child_path, row)
-                rows.append({
-                    "status": "dropbox_only",
-                    "path": child_path,
-                    "local_path": local_path,
-                    "remote_path": self._batch_remote_path(child_path, from_local=False),
-                    "size": row.get("remote_size") or 0,
-                    "unsupported_local": unsupported_local,
-                })
-            elif (row.get("remote_size") or 0) != (row.get("local_size") or 0):
-                rows.append({
-                    "status": "has_diffs",
-                    "path": child_path,
-                    "local_path": self._sync_local_path(child_path, row),
-                    "remote_path": remote_target(self.app.remote, child_path),
-                    "local_size": row.get("local_size") or 0,
-                    "remote_size": row.get("remote_size") or 0,
-                })
-        return rows
-
-    def _direct_batch_rows(self, rel_path: str) -> list[dict[str, Any]]:
-        entries = self.app.list_entries(rel_path, force_refresh=True)
-        return self._direct_batch_rows_from_entries(rel_path, entries)
-
     def _is_confirmed_synced_subtree(self, rel_path: str) -> bool:
         if not self.app.folder_cache:
             return False
@@ -486,32 +397,6 @@ class SyncService:
             and cached.get("diff_complete")
             and cached.get("diff_status") == "synced"
         )
-
-    def _batch_scan(
-        self,
-        rel_path: str,
-        progress: BatchPlanProgress | None = None,
-        status_id: str | None = None,
-    ) -> tuple[list[str], list[dict[str, Any]]]:
-        if self._is_confirmed_synced_subtree(rel_path):
-            return [], []
-        remote = remote_target(self.app.remote, rel_path)
-        local_folder = local_directory(self.app, rel_path)
-        try:
-            remote_items = self._planning_lsjson(remote, progress, status_id=status_id)
-        except BrowserError:
-            if not (local_folder and local_folder.exists() and local_folder.is_dir()):
-                raise
-            remote_items = []
-        entries = entries_from_remote_items(remote_items, local_folder)
-        children = []
-        for row in entries:
-            if not row["is_dir"]:
-                continue
-            child_path = child_canonical_path(rel_path, row["name"])
-            if not self._is_confirmed_synced_subtree(child_path):
-                children.append(child_path)
-        return sorted(dict.fromkeys(children), key=str.casefold), self._direct_batch_rows_from_entries(rel_path, entries)
 
     def _batch_sync_scan(
         self,
@@ -585,7 +470,7 @@ class SyncService:
 
     def _batch_rows(
         self,
-        folder: str | SyncPath,
+        folder: SyncPath,
         recursive: bool,
         workers: int = 1,
         status_id: str | None = None,
@@ -594,14 +479,12 @@ class SyncService:
     ) -> list[dict[str, Any]]:
         if recursive:
             return self._batch_rows_parallel(folder, workers, status_id=status_id, from_local=from_local)
-        if isinstance(folder, SyncPath):
-            _, rows = self._batch_sync_scan(folder, recursive=False, from_local=from_local, status_id=status_id)
-            return rows
-        return self._direct_batch_rows(folder)
+        _, rows = self._batch_sync_scan(folder, recursive=False, from_local=from_local, status_id=status_id)
+        return rows
 
     def _batch_rows_parallel(
         self,
-        folder: str | SyncPath,
+        folder: SyncPath,
         workers: int,
         status_id: str | None = None,
         *,
@@ -609,16 +492,13 @@ class SyncService:
     ) -> list[dict[str, Any]]:
         progress = BatchPlanProgress()
 
-        def scan(target: str | SyncPath) -> tuple[str, list[str] | list[SyncPath], list[dict[str, Any]]]:
-            if isinstance(target, SyncPath):
-                children, rows = self._batch_sync_scan(
-                    target, recursive=True, from_local=from_local, progress=progress, status_id=status_id,
-                )
-                return target.path, children, rows
-            children, rows = self._batch_scan(target, progress, status_id=status_id)
-            return target, children, rows
+        def scan(target: SyncPath) -> tuple[str, list[SyncPath], list[dict[str, Any]]]:
+            children, rows = self._batch_sync_scan(
+                target, recursive=True, from_local=from_local, progress=progress, status_id=status_id,
+            )
+            return target.path, children, rows
 
-        rel_path = folder.path if isinstance(folder, SyncPath) else folder
+        rel_path = folder.path
         results: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
         scheduled = {rel_path}
         progress.dispatch()
@@ -628,7 +508,7 @@ class SyncService:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     path, children, rows = future.result()
-                    child_paths = [child.path if isinstance(child, SyncPath) else child for child in children]
+                    child_paths = [child.path for child in children]
                     results[path] = (child_paths, rows)
                     for child, child_path in zip(children, child_paths):
                         if child_path in scheduled:
@@ -1028,8 +908,15 @@ class SyncService:
     def consume_batch_plan(self, token: str, rel_path: str, action: str, recursive: bool) -> dict[str, Any]:
         return self.consume_batch_plan_snapshot(token, rel_path, action, recursive).to_public_dict()
 
-    def start_batch_plan(self, rel_path: str, action: str, recursive: bool) -> str:
-        label = f"batch plan {action.replace('_', ' ')}: {rel_path or '/'}"
+    def _spawn_batch_plan(
+        self,
+        *,
+        label: str,
+        initial_command: str,
+        thread_name: str,
+        pause_backend_ids: list[str] | None,
+        run_fn: Any,
+    ) -> str:
         op_id = syncstate.start(label)
         syncstate.update(
             op_id,
@@ -1037,34 +924,83 @@ class SyncService:
             current=0,
             total=0,
             message="Batch planning",
-            command=f"Preparing recursive scan for {rel_path or '/'}",
+            command=initial_command,
         )
 
         def run_plan() -> None:
             fc = getattr(self.app, "folder_cache", None)
             pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
-            default_bid = getattr(getattr(self.app, "backend_registry", None), "default_backend_id", None)
-            plan_bids = [bid for bid in (default_bid, "local") if bid]
-            if callable(pause_bg_fn):
-                try:
-                    pause_bg = pause_bg_fn(reason="sync_plan", backend_ids=plan_bids or None)
-                except TypeError:
-                    pause_bg = pause_bg_fn(reason="sync_plan")
-            else:
-                pause_bg = nullcontext()
+            pause_bg = (
+                pause_bg_fn(reason="sync_plan", backend_ids=pause_backend_ids or None)
+                if callable(pause_bg_fn)
+                else nullcontext()
+            )
             try:
                 with pause_bg:
-                    snapshot = self.build_batch_plan_snapshot(rel_path, action, recursive, status_id=op_id)
-                token = self.store_batch_plan(rel_path, action, recursive, snapshot)
-                public_plan = snapshot.to_public_dict()
-                syncstate.update(op_id, plan=public_plan, plan_token=token, total=snapshot.total, command="")
+                    public_plan, token, total = run_fn(op_id)
+                syncstate.update(op_id, plan=public_plan, plan_token=token, total=total, command="")
                 syncstate.complete(op_id, "Batch plan complete")
             except Exception as exc:
                 syncstate.fail(op_id, str(exc))
 
-        thread = threading.Thread(target=run_plan, daemon=True, name="sync-batch-plan")
+        thread = threading.Thread(target=run_plan, daemon=True, name=thread_name)
         thread.start()
         return op_id
+
+    def start_batch_plan(self, rel_path: str, action: str, recursive: bool) -> str:
+        default_bid = getattr(getattr(self.app, "backend_registry", None), "default_backend_id", None)
+        plan_bids = [bid for bid in (default_bid, "local") if bid]
+
+        def _run(op_id: str) -> tuple[dict[str, Any], str, int]:
+            snapshot = self.build_batch_plan_snapshot(rel_path, action, recursive, status_id=op_id)
+            token = self.store_batch_plan(rel_path, action, recursive, snapshot)
+            return snapshot.to_public_dict(), token, snapshot.total
+
+        return self._spawn_batch_plan(
+            label=f"batch plan {action.replace('_', ' ')}: {rel_path or '/'}",
+            initial_command=f"Preparing recursive scan for {rel_path or '/'}",
+            thread_name="sync-batch-plan",
+            pause_backend_ids=plan_bids,
+            run_fn=_run,
+        )
+
+    @staticmethod
+    def _verify_absent_local_segment(
+        *,
+        role: str,
+        op_path: str,
+        remote_seg: str,
+        local_seg: str,
+        expected_step_path: Path,
+        pairing: Any,
+        locals_by_name: dict[str, Path],
+        paired_locals: set[str],
+    ) -> None:
+        if local_seg != remote_seg:
+            raise BrowserError(
+                HTTPStatus.CONFLICT,
+                f"{role} binding changed since planning for {op_path!r}. Please replan and confirm again.",
+            )
+        try:
+            expected_step_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AmbiguousPathError(
+                f"{role} {local_seg!r} aliases an existing entry. Please replan and confirm again."
+            )
+        seg_key = filename_compare_key(remote_seg)
+        if (
+            sum(1 for name in pairing.unmatched_remote if filename_compare_key(name) == seg_key) > 1
+            or any(
+                filename_compare_key(name) == seg_key
+                for name in locals_by_name
+                if name not in paired_locals
+            )
+        ):
+            raise AmbiguousPathError(
+                f"{role} sibling collision appeared for {op_path!r}. Please replan and confirm again."
+            )
 
     def _local_dir_entries(
         self,
@@ -1334,31 +1270,16 @@ class SyncService:
                                 f"Local parent appeared under another spelling since planning for {op.path!r}. "
                                 "Please replan and confirm again.",
                             )
-                        if local_seg != remote_seg:
-                            raise BrowserError(
-                                HTTPStatus.CONFLICT,
-                                f"Local parent binding changed since planning for {op.path!r}. Please replan and confirm again.",
-                            )
-                        try:
-                            expected_step_path.lstat()
-                        except FileNotFoundError:
-                            pass
-                        else:
-                            raise AmbiguousPathError(
-                                f"Local parent {local_seg!r} aliases an existing entry. Please replan and confirm again."
-                            )
-                        seg_key = filename_compare_key(remote_seg)
-                        if (
-                            sum(1 for name in pairing.unmatched_remote if filename_compare_key(name) == seg_key) > 1
-                            or any(
-                                filename_compare_key(name) == seg_key
-                                for name in locals_by_name
-                                if name not in paired_locals
-                            )
-                        ):
-                            raise AmbiguousPathError(
-                                f"Local parent sibling collision appeared for {op.path!r}. Please replan and confirm again."
-                            )
+                        self._verify_absent_local_segment(
+                            role="Local parent",
+                            op_path=op.path,
+                            remote_seg=remote_seg,
+                            local_seg=local_seg,
+                            expected_step_path=expected_step_path,
+                            pairing=pairing,
+                            locals_by_name=locals_by_name,
+                            paired_locals=paired_locals,
+                        )
                         current_local_dir = None
                 else:
                     if existing_child is not None or remote_seg in matches:
@@ -1366,31 +1287,16 @@ class SyncService:
                             HTTPStatus.CONFLICT,
                             f"Local destination appeared since planning for {op.path!r}. Please replan and confirm again.",
                         )
-                    if local_seg != remote_seg:
-                        raise BrowserError(
-                            HTTPStatus.CONFLICT,
-                            f"Local destination binding changed since planning for {op.path!r}. Please replan and confirm again.",
-                        )
-                    try:
-                        expected_step_path.lstat()
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise AmbiguousPathError(
-                            f"Local destination {local_seg!r} aliases an existing entry. Please replan and confirm again."
-                        )
-                    seg_key = filename_compare_key(remote_seg)
-                    if (
-                        sum(1 for name in pairing.unmatched_remote if filename_compare_key(name) == seg_key) > 1
-                        or any(
-                            filename_compare_key(name) == seg_key
-                            for name in locals_by_name
-                            if name not in paired_locals
-                        )
-                    ):
-                        raise AmbiguousPathError(
-                            f"Local destination sibling collision appeared for {op.path!r}. Please replan and confirm again."
-                        )
+                    self._verify_absent_local_segment(
+                        role="Local destination",
+                        op_path=op.path,
+                        remote_seg=remote_seg,
+                        local_seg=local_seg,
+                        expected_step_path=expected_step_path,
+                        pairing=pairing,
+                        locals_by_name=locals_by_name,
+                        paired_locals=paired_locals,
+                    )
 
             parent_rel = child_canonical_path(parent_rel, remote_seg)
 
@@ -1577,7 +1483,9 @@ class SyncService:
             mkdir_accepts_cancel = self._accepts_kwarg(mkdir_fn, "cancel_token")
             for index in range(1, len(segments) + 1):
                 target = remote_target(self.app.remote, canonical_path(segments[:index]))
-                if cancel_token is not None and mkdir_accepts_cancel:
+                if callable(ensure_remote_mkdir):
+                    ensure_remote_mkdir("dropbox", target, cancel_token=cancel_token)
+                elif cancel_token is not None and mkdir_accepts_cancel:
                     mkdir_fn(target, cancel_token=cancel_token)
                 else:
                     mkdir_fn(target)
@@ -1646,48 +1554,26 @@ class SyncService:
         # Validate endpoints synchronously before spawning the background planner.
         self.generalized.validate_endpoints(source_backend_id, dest_backend_ids)
         dest_list = tuple(dest_backend_ids)
-        label = f"sync plan {source_backend_id} -> {', '.join(dest_list)}: {rel_path or '/'}"
-        op_id = syncstate.start(label)
-        syncstate.update(
-            op_id,
-            percent=0,
-            current=0,
-            total=0,
-            message="Batch planning",
-            command=f"Preparing live scan for {rel_path or '/'}",
+
+        def _run(op_id: str) -> tuple[dict[str, Any], str, int]:
+            snapshot = self.generalized.build_batch_plan_snapshot(
+                rel_path,
+                source_backend_id,
+                dest_list,
+                recursive=recursive,
+                kind=kind,
+                status_id=op_id,
+            )
+            token = self.generalized.store_plan(snapshot)
+            return snapshot.to_public_dict(self.app.backend_registry), token, snapshot.total
+
+        return self._spawn_batch_plan(
+            label=f"sync plan {source_backend_id} -> {', '.join(dest_list)}: {rel_path or '/'}",
+            initial_command=f"Preparing live scan for {rel_path or '/'}",
+            thread_name="sync-generalized-plan",
+            pause_backend_ids=[source_backend_id, *dest_list],
+            run_fn=_run,
         )
-
-        def run_plan() -> None:
-            fc = getattr(self.app, "folder_cache", None)
-            pause_bg_fn = getattr(fc, "pause_background_for_foreground_io", None) if fc is not None else None
-            plan_bids = [source_backend_id, *dest_list]
-            if callable(pause_bg_fn):
-                try:
-                    pause_bg = pause_bg_fn(reason="sync_plan", backend_ids=plan_bids)
-                except TypeError:
-                    pause_bg = pause_bg_fn(reason="sync_plan")
-            else:
-                pause_bg = nullcontext()
-            try:
-                with pause_bg:
-                    snapshot = self.generalized.build_batch_plan_snapshot(
-                        rel_path,
-                        source_backend_id,
-                        dest_list,
-                        recursive=recursive,
-                        kind=kind,
-                        status_id=op_id,
-                    )
-                token = self.generalized.store_plan(snapshot)
-                public_plan = snapshot.to_public_dict(self.app.backend_registry)
-                syncstate.update(op_id, plan=public_plan, plan_token=token, total=snapshot.total, command="")
-                syncstate.complete(op_id, "Batch plan complete")
-            except Exception as exc:
-                syncstate.fail(op_id, str(exc))
-
-        thread = threading.Thread(target=run_plan, daemon=True, name="sync-generalized-plan")
-        thread.start()
-        return op_id
 
     def invalidate_sync_targets(
         self,

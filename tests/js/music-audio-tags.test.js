@@ -5,7 +5,12 @@ const path = require("node:path");
 
 async function importModuleFromWorkspace(relativePath) {
   const absolutePath = path.resolve(__dirname, "..", "..", relativePath);
-  const source = await fs.readFile(absolutePath, "utf8");
+  let source = await fs.readFile(absolutePath, "utf8");
+  if (relativePath.endsWith("coverart.js")) {
+    const tagsSource = await fs.readFile(path.resolve(path.dirname(absolutePath), "audio-tags.js"), "utf8");
+    const tagsUrl = `data:text/javascript;base64,${Buffer.from(tagsSource, "utf8").toString("base64")}`;
+    source = source.replace("'./audio-tags.js'", `'${tagsUrl}'`);
+  }
   return import(`data:text/javascript;base64,${Buffer.from(source, "utf8").toString("base64")}`);
 }
 

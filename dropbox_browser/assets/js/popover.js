@@ -16,7 +16,16 @@
   var activeEntry = null;
   var globalListenersInstalled = false;
   var repositionFrame = 0;
-  var portalRecords = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var portalRecords = new WeakMap();
+
+  function focusWithoutScroll(el) {
+    if (!el || !el.isConnected || typeof el.focus !== 'function') return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch (_err) {
+      el.focus();
+    }
+  }
 
   function toFinite(value, fallback) {
     var num = Number(value);
@@ -158,21 +167,16 @@
       placeholder = doc.createComment('ui-popover-anchor');
       parent.insertBefore(placeholder, panel);
     }
-    if (portalRecords) {
-      portalRecords.set(panel, { parent: parent, placeholder: placeholder });
-    } else {
-      panel.__uiPopoverPortalRecord = { parent: parent, placeholder: placeholder };
-    }
+    portalRecords.set(panel, { parent: parent, placeholder: placeholder });
     host.appendChild(panel);
     return true;
   }
 
   function restorePortaledPanel(panel) {
     if (!panel) return;
-    var record = portalRecords ? portalRecords.get(panel) : panel.__uiPopoverPortalRecord;
+    var record = portalRecords.get(panel);
     if (!record) return;
-    if (portalRecords) portalRecords.delete(panel);
-    else delete panel.__uiPopoverPortalRecord;
+    portalRecords.delete(panel);
     if (record.placeholder && record.placeholder.parentNode) {
       record.placeholder.parentNode.insertBefore(panel, record.placeholder);
       record.placeholder.parentNode.removeChild(record.placeholder);
@@ -273,16 +277,7 @@
     positionEntry(activeEntry, !!closeIfAnchorHidden);
   }
 
-  function onDocumentPointerDown(event) {
-    if (!activeEntry) return;
-    var target = event && event.target;
-    if (!target) return;
-    if (activeEntry.panel && activeEntry.panel.contains(target)) return;
-    if (activeEntry.trigger && activeEntry.trigger.contains(target)) return;
-    close(activeEntry.panel);
-  }
-
-  function onDocumentClick(event) {
+  function onDocumentOutsideInteraction(event) {
     if (!activeEntry) return;
     var target = event && event.target;
     if (!target) return;
@@ -295,14 +290,8 @@
     if (!activeEntry) return;
     if (event && event.key === 'Escape') {
       var triggerToFocus = activeEntry.trigger;
-      close(activeEntry.panel, { restoreFocus: true });
-      if (triggerToFocus && triggerToFocus.isConnected && typeof triggerToFocus.focus === 'function') {
-        try {
-          triggerToFocus.focus({ preventScroll: true });
-        } catch (_err) {
-          triggerToFocus.focus();
-        }
-      }
+      close(activeEntry.panel, { restoreFocus: false });
+      focusWithoutScroll(triggerToFocus);
     }
   }
 
@@ -330,8 +319,8 @@
     globalListenersInstalled = true;
     // Listen to pointerdown in addition to click: iOS WebKit does not dispatch
     // document click events when tapping non-interactive background elements.
-    document.addEventListener('pointerdown', onDocumentPointerDown, { capture: true, passive: true });
-    document.addEventListener('click', onDocumentClick, false);
+    document.addEventListener('pointerdown', onDocumentOutsideInteraction, { capture: true, passive: true });
+    document.addEventListener('click', onDocumentOutsideInteraction, false);
     document.addEventListener('keydown', onDocumentKeyDown, false);
     document.addEventListener('scroll', onDocumentScroll, { capture: true, passive: true });
     window.addEventListener('resize', onViewportChange, { passive: true });
@@ -387,18 +376,8 @@
         entry.onClose(entry.panel, entry.trigger, options || {});
       } catch (_err) {}
     }
-    if (
-      focusWasInsidePanel &&
-      !(options && options.restoreFocus === false) &&
-      entry.trigger &&
-      entry.trigger.isConnected &&
-      typeof entry.trigger.focus === 'function'
-    ) {
-      try {
-        entry.trigger.focus({ preventScroll: true });
-      } catch (_err) {
-        entry.trigger.focus();
-      }
+    if (focusWasInsidePanel && !(options && options.restoreFocus === false)) {
+      focusWithoutScroll(entry.trigger);
     }
     return true;
   }
@@ -498,11 +477,7 @@
     positionEntry(activeEntry, false);
     if (opts.focusPanel && typeof panel.focus === 'function') {
       if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
-      try {
-        panel.focus({ preventScroll: true });
-      } catch (_err) {
-        panel.focus();
-      }
+      focusWithoutScroll(panel);
     }
     return true;
   }

@@ -105,22 +105,6 @@ export function sampleIndicesForRound(sampleCount, resolution, samplesPerBucket)
   return result;
 }
 
-export function computeCombinedWaveformSummarySampled(channels, resolution, samplesPerBucket) {
-  var sampleCount = sampleCountForChannels(channels);
-  var channelLengths = channelLengthsForChannels(channels);
-  var indices;
-  var summary = createSummary(resolution);
-  if (!Array.isArray(channels) || !Number.isInteger(resolution) || resolution < 1 || !sampleCount) {
-    return finalizeSummary(summary);
-  }
-  indices = sampleIndicesForRound(sampleCount, resolution, samplesPerBucket);
-  for (var index = 0; index < indices.length; index += 1) {
-    addSample(summary, Math.floor(index / (Number.isInteger(samplesPerBucket) && samplesPerBucket > 0
-      ? samplesPerBucket : WAVEFORM_PREVIEW_SAMPLES_PER_BUCKET)), channels, channelLengths, indices[index]);
-  }
-  return finalizeSummary(summary);
-}
-
 export function computeCombinedWaveformSummary(channels, resolution) {
   var sampleCount = sampleCountForChannels(channels);
   var channelLengths = channelLengthsForChannels(channels);

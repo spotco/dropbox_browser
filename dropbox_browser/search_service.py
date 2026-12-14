@@ -180,11 +180,7 @@ def cached_direct_items_for_search(
             if backend_adapter.is_local:
                 return folder_data, None
             target = backend_adapter.target(rel_path or "")
-            ns = backend_adapter.cache_namespace
-            try:
-                direct_items = app.listing_cache.get(target, namespace=ns)
-            except TypeError:
-                direct_items = None
+            direct_items = app.listing_cache.get(target, namespace=backend_adapter.cache_namespace)
             if direct_items is None and backend_adapter.backend_id == app.backend_registry.default_backend_id:
                 direct_items = app.listing_cache.get(target)
             if direct_items is not None:
@@ -195,12 +191,7 @@ def cached_direct_items_for_search(
             if getattr(app, "backend_registry", None) is not None and not app.backend_registry.default_backend.is_local
             else None
         )
-        direct_items = None
-        if default_ns is not None:
-            try:
-                direct_items = app.listing_cache.get(remote_path, namespace=default_ns)
-            except TypeError:
-                direct_items = None
+        direct_items = app.listing_cache.get(remote_path, namespace=default_ns) if default_ns is not None else None
         if direct_items is None:
             direct_items = app.listing_cache.get(remote_path)
         if direct_items is not None:
@@ -535,7 +526,15 @@ def build_cached_recursive_search(
             scanned_folder_count += 1
             scanned_direct_item_count += len(direct_items)
             candidate_started = time.perf_counter()
-            local_folder = local_directory(app, current_rel_path) if include_local_fallback else None
+            if include_local_fallback:
+                local_display = getattr(app, "local_display_path", None)
+                local_folder = (
+                    local_display(current_rel_path, backend_id=active_backend_id, cache_only=True)
+                    if callable(local_display)
+                    else local_directory(app, current_rel_path)
+                )
+            else:
+                local_folder = None
             candidate_remote_names, candidate_local_names = search_candidate_names(
                 current_rel_path,
                 direct_items,
@@ -543,73 +542,78 @@ def build_cached_recursive_search(
                 query_tokens,
                 rel_path,
             )
-            listing_metadata = parse_direct_listing(direct_items, current_remote_path)
+            remote_child_paths = (
+                {
+                    str(folder.get("name")): str(folder.get("remote_path"))
+                    for folder in parse_direct_listing(direct_items, current_remote_path).direct_folders
+                    if folder.get("name") and folder.get("remote_path")
+                }
+                if recursive
+                else {}
+            )
             candidate_scan_elapsed += (time.perf_counter() - candidate_started) * 1000
 
             hydration_started = time.perf_counter()
-            entries = entries_from_remote_items(
-                direct_items,
-                local_folder,
-                candidate_remote_names=candidate_remote_names,
-                candidate_local_names=candidate_local_names,
-            )
-            entries = sort_entries(entries, "name", "asc")
-            current_folder_cache = dict(folder_data) if folder_data is not None else {}
-            if include_local_fallback:
-                current_folder_cache["file_statuses"] = file_statuses_for_entries(
-                    entries,
-                    has_local_root=True,
-                )
-
+            entries: list[dict[str, Any]] = []
             folder_cache_map: dict[str, Any] = {}
-            for entry in entries:
-                if active_is_local:
-                    entry["remote"] = False
-                    entry["local"] = True
-                    entry["local_size"] = entry.get("remote_size")
-                    entry["local_mtime"] = entry.get("remote_mtime")
-                    entry["remote_size"] = None
-                    entry["remote_mtime"] = None
-                if entry["is_dir"] and (entry["remote"] or active_is_local):
-                    child_rel_path = child_canonical_path(current_rel_path, entry["name"])
-                    if use_backend_cache and active_backend_id is not None:
-                        child_folder_data = record_lookup(child_rel_path)
-                    else:
-                        try:
-                            child_remote_path = _search_target_for_backend(app, active_adapter, child_rel_path)
-                        except UnsupportedPathError:
-                            child_remote_path = ""
-                        child_folder_data = record_lookup(child_remote_path) if child_remote_path else None
-                    folder_cache_map[entry["name"]] = child_folder_data
-                    entry["cached_size"] = child_folder_data.get("size") if isinstance(child_folder_data, dict) else None
-                    entry["cached_mtime"] = child_folder_data.get("newest_mtime") if isinstance(child_folder_data, dict) else None
-                if active_is_local:
-                    entry["status_label"] = "Local Only"
-                else:
-                    entry["status_label"] = status_label_for_entry(
-                        entry,
-                        has_local_root=include_local_fallback,
-                        folder_cache_map=folder_cache_map,
-                        current_folder_cache=current_folder_cache,
-                        remote_label=(active_adapter.label or "Dropbox"),
+            if candidate_remote_names or candidate_local_names:
+                entries = entries_from_remote_items(
+                    direct_items,
+                    local_folder,
+                    candidate_remote_names=candidate_remote_names,
+                    candidate_local_names=candidate_local_names,
+                )
+                entries = sort_entries(entries, "name", "asc")
+                current_folder_cache = dict(folder_data) if folder_data is not None else {}
+                if include_local_fallback:
+                    current_folder_cache["file_statuses"] = file_statuses_for_entries(
+                        entries,
+                        has_local_root=True,
                     )
-                if backend_id is not None or active_is_local:
-                    entry["active_backend_id"] = active_backend_id
+
+                for entry in entries:
                     if active_is_local:
-                        entry["read_source"] = active_backend_id
-                    elif entry.get("remote"):
-                        entry["read_source"] = active_backend_id
-                    elif entry.get("local") and local_adapter is not None:
-                        entry["read_source"] = local_adapter.backend_id
-                    entry["readable_in_active_view"] = not bool(entry.get("ambiguous"))
+                        entry["remote"] = False
+                        entry["local"] = True
+                        entry["local_size"] = entry.get("remote_size")
+                        entry["local_mtime"] = entry.get("remote_mtime")
+                        entry["remote_size"] = None
+                        entry["remote_mtime"] = None
+                    if entry["is_dir"] and (entry["remote"] or active_is_local):
+                        child_rel_path = child_canonical_path(current_rel_path, entry["name"])
+                        if use_backend_cache and active_backend_id is not None:
+                            child_folder_data = record_lookup(child_rel_path)
+                        else:
+                            try:
+                                child_remote_path = _search_target_for_backend(app, active_adapter, child_rel_path)
+                            except UnsupportedPathError:
+                                child_remote_path = ""
+                            child_folder_data = record_lookup(child_remote_path) if child_remote_path else None
+                        folder_cache_map[entry["name"]] = child_folder_data
+                        entry["cached_size"] = child_folder_data.get("size") if isinstance(child_folder_data, dict) else None
+                        entry["cached_mtime"] = child_folder_data.get("newest_mtime") if isinstance(child_folder_data, dict) else None
+                    if active_is_local:
+                        entry["status_label"] = "Local Only"
+                    else:
+                        entry["status_label"] = status_label_for_entry(
+                            entry,
+                            has_local_root=include_local_fallback,
+                            folder_cache_map=folder_cache_map,
+                            current_folder_cache=current_folder_cache,
+                            remote_label=(active_adapter.label or "Dropbox"),
+                        )
+                    if backend_id is not None or active_is_local:
+                        entry["active_backend_id"] = active_backend_id
+                        if active_is_local:
+                            entry["read_source"] = active_backend_id
+                        elif entry.get("remote"):
+                            entry["read_source"] = active_backend_id
+                        elif entry.get("local") and local_adapter is not None:
+                            entry["read_source"] = local_adapter.backend_id
+                        entry["readable_in_active_view"] = not bool(entry.get("ambiguous"))
             hydrated_row_count += len(entries)
             row_hydration_elapsed += (time.perf_counter() - hydration_started) * 1000
 
-            remote_child_paths = {
-                str(folder.get("name")): str(folder.get("remote_path"))
-                for folder in listing_metadata.direct_folders
-                if folder.get("name") and folder.get("remote_path")
-            }
             for entry in entries:
                 child_rel_path = child_canonical_path(current_rel_path, entry["name"])
                 result_key = (bool(entry["is_dir"]), child_rel_path)

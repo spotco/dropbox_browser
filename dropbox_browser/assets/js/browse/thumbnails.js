@@ -348,17 +348,19 @@ export function initBrowseThumbnails(options) {
     disconnectObserver();
     const targets = collectThumbnailTargets(rootNode);
     if (targets.length === 0) return;
+    const activeObserver = ensureObserver();
     targets.forEach(function (element) {
       const href = readThumbnailHref(element);
-      if (loadedUrls.has(href)) applyLoadedThumbnail(element, href);
-    });
-    const activeObserver = ensureObserver();
-    if (!activeObserver) {
-      targets.forEach(queueVisibleTarget);
-      return;
-    }
-    targets.forEach(function (element) {
-      activeObserver.observe(element);
+      if (loadedUrls.has(href)) {
+        applyLoadedThumbnail(element, href);
+        return;
+      }
+      if (failedUrls.has(href)) return;
+      if (!activeObserver) {
+        queueVisibleTarget(element);
+      } else {
+        activeObserver.observe(element);
+      }
     });
   }
 

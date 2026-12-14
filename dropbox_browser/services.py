@@ -20,15 +20,13 @@ from .browse_service import (
     build_multi_backend_browse_snapshot as _build_multi_backend_browse_snapshot,
     diff_label,
     file_statuses_for_entries as _file_statuses_for_entries,
+    _is_unmodified_legacy_dropbox_adapter,
     list_entries_with_state as _list_entries_with_state,
     live_lsjson_with_retry as _live_lsjson_with_retry,
     local_directory as _local_directory,
     poll_folder_info_for_backend as _poll_folder_info_for_backend,
     publish_listing_cache as _publish_listing_cache,
     remote_siblings as _remote_siblings,
-    representable_local_path as _representable_local_path,
-    sort_entries as _sort_entries,
-    status_label_for_entry as _status_label_for_entry,
     validate_remote_path as _validate_remote_path,
 )
 from .config import (
@@ -38,7 +36,7 @@ from .config import (
     ThumbnailConfig,
     VideoToolsConfig,
 )
-from .artifact_identity import ArtifactIdentityStore, ref_from_resolved_source
+from .artifact_identity import ArtifactIdentityStore
 from .errors import BrowserError
 from .listing_response_cache import BrowseListingResponseCache
 from .listingcache import ListingCacheManager
@@ -47,7 +45,6 @@ from .paths import (
     MissingPathError,
     PhysicalSource,
     ResolutionStatus,
-    UnsupportedPathError,
     canonical_path,
     logical_segments,
     remote_target,
@@ -231,14 +228,7 @@ class DropboxBrowser:
         )
         if default_adapter is None:
             return None, False
-        caps = default_adapter.capabilities
-        allow_legacy = (
-            default_adapter.backend_id == "dropbox"
-            and caps.encoding == "dropbox"
-            and not caps.skip_native_docs
-            and not caps.skip_shortcuts
-        )
-        return default_adapter.cache_namespace, allow_legacy
+        return default_adapter.cache_namespace, _is_unmodified_legacy_dropbox_adapter(default_adapter)
 
     def fresh_directory_listing(
         self,
@@ -258,12 +248,7 @@ class DropboxBrowser:
         remote = remote_target(self.remote, rel_path)
         default_ns, allow_legacy = self._default_rclone_namespace()
         if not bypass_cache and self.listing_cache is not None:
-            cached = None
-            try:
-                if default_ns is not None:
-                    cached = self.listing_cache.get(remote, namespace=default_ns)
-            except TypeError:
-                cached = self.listing_cache.get(remote)
+            cached = self.listing_cache.get(remote, namespace=default_ns) if default_ns is not None else None
             if cached is None and (default_ns is None or allow_legacy):
                 cached = self.listing_cache.get(remote)
             if cached is not None:
@@ -272,19 +257,13 @@ class DropboxBrowser:
         listing_gen = None
         legacy_gen = None
         if publish_cache and self.listing_cache is not None and hasattr(self.listing_cache, "generation"):
-            try:
-                listing_gen = (
-                    self.listing_cache.generation(remote, namespace=default_ns)
-                    if default_ns is not None
-                    else self.listing_cache.generation(remote)
-                )
-            except TypeError:
-                listing_gen = self.listing_cache.generation(remote)
+            listing_gen = (
+                self.listing_cache.generation(remote, namespace=default_ns)
+                if default_ns is not None
+                else self.listing_cache.generation(remote)
+            )
             if default_ns is not None and allow_legacy:
-                try:
-                    legacy_gen = self.listing_cache.generation(remote, namespace=None)
-                except TypeError:
-                    legacy_gen = None
+                legacy_gen = self.listing_cache.generation(remote, namespace=None)
         default_adapter = (
             self.backend_registry.default_backend
             if getattr(self, "backend_registry", None) is not None and not self.backend_registry.default_backend.is_local
@@ -307,32 +286,15 @@ class DropboxBrowser:
         )
         self.live_identity_listings += 1
         if publish_cache and self.listing_cache is not None:
-            stored = True
-            try:
-                if default_ns is not None:
-                    if listing_gen is not None:
-                        stored = bool(
-                            self.listing_cache.set(
-                                remote,
-                                items,
-                                expected_generation=listing_gen,
-                                namespace=default_ns,
-                            )
-                        )
-                    else:
-                        self.listing_cache.set(remote, items, namespace=default_ns)
-                else:
-                    stored = _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
-            except TypeError:
-                stored = _publish_listing_cache(self.listing_cache, remote, items, listing_gen)
+            stored = _publish_listing_cache(
+                self.listing_cache,
+                remote,
+                items,
+                listing_gen,
+                namespace=default_ns,
+            )
             if stored and default_ns is not None and allow_legacy:
-                try:
-                    if legacy_gen is not None:
-                        self.listing_cache.set(remote, items, expected_generation=legacy_gen, namespace=None)
-                    else:
-                        self.listing_cache.set(remote, items, namespace=None)
-                except TypeError:
-                    pass
+                _publish_listing_cache(self.listing_cache, remote, items, legacy_gen, namespace=None)
         return items
 
     def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
@@ -357,11 +319,7 @@ class DropboxBrowser:
             return None
         items: list[dict[str, Any]] | None = None
         if self.listing_cache is not None:
-            target = adapter.target(parent_rel)
-            try:
-                items = self.listing_cache.get(target, namespace=adapter.cache_namespace)
-            except TypeError:
-                items = self.listing_cache.get(target)
+            items = self.listing_cache.get(adapter.target(parent_rel), namespace=adapter.cache_namespace)
         if items is None and self.folder_cache is not None:
             get_direct = getattr(self.folder_cache, "get_direct_listing_for_backend", None)
             if callable(get_direct):
@@ -483,29 +441,19 @@ class DropboxBrowser:
             if not adapter.is_local
             else f"{adapter.backend_id}:{rel_path}"
         )
+        _, allow_legacy_default = self._default_rclone_namespace()
+        invalidate_legacy = allow_legacy_default and backend_id == self.backend_registry.default_backend_id
         if invalidate_listing and self.listing_cache is not None and not adapter.is_local:
             cache_ns = adapter.cache_namespace
             if recursive and hasattr(self.listing_cache, "invalidate_tree"):
-                try:
-                    invalidated.extend(self.listing_cache.invalidate_tree(full_target, namespace=cache_ns))
-                except TypeError:
-                    invalidated.extend(self.listing_cache.invalidate_tree(full_target))
+                invalidated.extend(self.listing_cache.invalidate_tree(full_target, namespace=cache_ns))
+                if invalidate_legacy:
+                    self.listing_cache.invalidate_tree(full_target, namespace="legacy")
             else:
-                try:
-                    self.listing_cache.invalidate(full_target, namespace=cache_ns)
-                except TypeError:
-                    self.listing_cache.invalidate(full_target)
+                self.listing_cache.invalidate(full_target, namespace=cache_ns)
                 invalidated.append(full_target)
-            # Only invalidate unscoped legacy entry for unmodified default Dropbox.
-            _, allow_legacy = self._default_rclone_namespace()
-            if allow_legacy and backend_id == self.backend_registry.default_backend_id:
-                try:
-                    if recursive and hasattr(self.listing_cache, "invalidate_tree"):
-                        self.listing_cache.invalidate_tree(full_target, namespace="legacy")
-                    else:
-                        self.listing_cache.invalidate(full_target, namespace="legacy")
-                except TypeError:
-                    pass
+                if invalidate_legacy:
+                    self.listing_cache.invalidate(full_target, namespace="legacy")
         if self.folder_cache is not None:
             if recursive and hasattr(self.folder_cache, "invalidate_tree_for_backend"):
                 invalidated.extend(self.folder_cache.invalidate_tree_for_backend(backend_id, rel_path))
@@ -523,16 +471,9 @@ class DropboxBrowser:
                 ancestor = canonical_path(segments[:index])
                 if invalidate_ancestor_listings and self.listing_cache is not None and not adapter.is_local:
                     anc_target = remote_target(adapter.root, ancestor)
-                    try:
-                        self.listing_cache.invalidate(anc_target, namespace=adapter.cache_namespace)
-                    except TypeError:
-                        self.listing_cache.invalidate(anc_target)
-                    _, allow_legacy = self._default_rclone_namespace()
-                    if allow_legacy and backend_id == self.backend_registry.default_backend_id:
-                        try:
-                            self.listing_cache.invalidate(anc_target, namespace="legacy")
-                        except TypeError:
-                            pass
+                    self.listing_cache.invalidate(anc_target, namespace=adapter.cache_namespace)
+                    if invalidate_legacy:
+                        self.listing_cache.invalidate(anc_target, namespace="legacy")
                 if self.folder_cache is not None:
                     if hasattr(self.folder_cache, "invalidate_for_backend"):
                         self.folder_cache.invalidate_for_backend(backend_id, ancestor)
@@ -623,22 +564,6 @@ class DropboxBrowser:
             active_only=active_only,
             client_id=client_id,
             nav_seq=nav_seq,
-        )
-
-    def sort_entries(self, entries: list[dict[str, Any]], sort_key: str, direction: str) -> list[dict[str, Any]]:
-        return _sort_entries(entries, sort_key, direction)
-
-    def status_label_for_entry(
-        self,
-        row: dict[str, Any],
-        folder_cache_map: dict | None = None,
-        current_folder_cache: dict | None = None,
-    ) -> str:
-        return _status_label_for_entry(
-            row,
-            has_local_root=bool(self.local_root),
-            folder_cache_map=folder_cache_map,
-            current_folder_cache=current_folder_cache,
         )
 
     def file_statuses_for_entries(self, entries: list[dict[str, Any]]) -> dict[str, dict[str, str]]:

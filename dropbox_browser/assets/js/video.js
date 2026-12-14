@@ -261,8 +261,6 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
       playlistRenderDirty: false,
       playlistSelectionDirty: false,
       pendingPlaylistFocusRemotePath: null,
-      libraryItems: [],
-      selectedLibraryPaths: Object.create(null),
       queue: [],
       selectedQueueIndex: -1,
       activeQueueIndex: -1,
@@ -338,7 +336,6 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
       subtitleWindowCacheByPath: Object.create(null),
       subtitleWindowInFlightByPath: Object.create(null),
       subtitleCoverageByPath: Object.create(null),
-      subtitleBackgroundCoverageByPath: Object.create(null),
       subtitleMountedWindowByPath: Object.create(null),
       subtitleObjectUrls: [],
       subtitleMountState: {
@@ -461,23 +458,10 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
   initMediaLibrary(ctx);
   initPane(ctx);
 
-  // Compatibility shims for modules still calling renderQueue / loadLibrary.
+  // Compatibility shims for modules still calling renderQueue / renderLibrary.
   ctx.renderQueue = function () {
     if (ctx.playlistApi && typeof ctx.playlistApi.renderPlaylist === 'function') {
       ctx.playlistApi.renderPlaylist();
-    }
-  };
-  ctx.loadLibrary = function (path) {
-    if (path != null && path !== '') ctx.state.libraryRoot = path;
-    else ctx.state.libraryRoot = ctx.state.currentFolder || ctx.currentFolderPath() || '';
-    ctx.state.libraryRequested = true;
-    ctx.state.librarySnapshot = null;
-    ctx.state.libraryPollSequence = 0;
-    if (ctx.libraryApi && typeof ctx.libraryApi.startLibraryPollingUi === 'function') {
-      ctx.libraryApi.startLibraryPollingUi();
-    }
-    if (ctx.libraryApi && typeof ctx.libraryApi.fetchLibrary === 'function') {
-      ctx.libraryApi.fetchLibrary(false, 0);
     }
   };
   ctx.renderLibrary = function () {

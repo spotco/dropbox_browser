@@ -131,6 +131,15 @@ class DirectoryRecord:
             "normalized_entries": [dict(item) for item in self.normalized_entries],
         }
 
+    def reset_subtree_progress(self) -> None:
+        """Clear partial/complete recursive child aggregation state before recomputing."""
+        self.direct_done = False
+        self.pending_children.clear()
+        self.child_contribs.clear()
+        self.child_digests.clear()
+        self.child_flags.clear()
+        self.subtree_digest = None
+
     def reset_for_invalidation(
         self,
         invalidated_at: float,
@@ -228,15 +237,6 @@ class DemandTracker:
 
     def has_holders(self, path_key: Hashable) -> bool:
         return bool(self._by_path.get(path_key))
-
-    def paths_for_consumer(self, consumer: str) -> frozenset[Any]:
-        return frozenset(self._by_consumer.get(consumer, ()))
-
-    def consumer_count(self) -> int:
-        return len(self._by_consumer)
-
-    def path_count(self) -> int:
-        return len(self._by_path)
 
     def clear_path(self, path_key: Hashable) -> None:
         self._scheduler_path_seen.pop(path_key, None)

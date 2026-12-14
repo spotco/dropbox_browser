@@ -22,27 +22,6 @@ var FLAG_TYPE_CONFLICT = 256;
 var FLAG_IS_MULTI_ROW = 512;
 var FLAG_SYNC_ALLOWED = 1024;
 
-var REPLICA_KNOWN_KEYS = [
-  'backend_id',
-  'label',
-  'short_label',
-  'state',
-  'is_dir',
-  'exact_name',
-  'size',
-  'mtime',
-  'provider_id',
-  'hashes',
-  'equality_group',
-  'complete',
-  'partial',
-  'error',
-  'reason',
-  'cached_at',
-  'file_count',
-  'recursive_size',
-];
-
 export function pyQuotePlus(value) {
   return encodeURIComponent(String(value))
     .replace(/[!'()*]/g, function (ch) {
@@ -264,43 +243,30 @@ defineShadowableGetter(CompactRowProto, 'sort_status', function () {
 defineShadowableGetter(CompactRowProto, 'media_kind', function () {
   return this.video_thumbnailable ? 'video' : (this.thumbnailable ? 'photo' : null);
 });
-defineShadowableGetter(CompactRowProto, 'folder_href', function () {
-  return computeFileUrls(this).folder_href;
-});
-defineShadowableGetter(CompactRowProto, 'original_file_href', function () {
-  return computeFileUrls(this).original_file_href;
-});
-defineShadowableGetter(CompactRowProto, 'download_href', function () {
-  return computeFileUrls(this).download_href;
-});
-defineShadowableGetter(CompactRowProto, 'preview_href', function () {
-  return computeFileUrls(this).preview_href;
-});
-defineShadowableGetter(CompactRowProto, 'thumbnail_href', function () {
-  return computeFileUrls(this).thumbnail_href;
-});
-defineShadowableGetter(CompactRowProto, 'video_thumbnail_href', function () {
-  return computeFileUrls(this).video_thumbnail_href;
-});
-defineShadowableGetter(CompactRowProto, 'size_display', function () {
-  var val = this._csd !== null && this._csd !== undefined ? this._csd : formatCompactSize(this.sort_size);
-  Object.defineProperty(this, 'size_display', {
-    value: val,
-    writable: true,
-    enumerable: true,
-    configurable: true,
+function defineMemoizedGetter(proto, prop, compute) {
+  defineShadowableGetter(proto, prop, function () {
+    var val = compute(this);
+    Object.defineProperty(this, prop, {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    return val;
   });
-  return val;
-});
-defineShadowableGetter(CompactRowProto, 'date_display', function () {
-  var val = this._cdd !== null && this._cdd !== undefined ? this._cdd : formatCompactDate(this.sort_date);
-  Object.defineProperty(this, 'date_display', {
-    value: val,
-    writable: true,
-    enumerable: true,
-    configurable: true,
+}
+
+['folder_href', 'original_file_href', 'download_href', 'preview_href', 'thumbnail_href', 'video_thumbnail_href']
+  .forEach(function (prop) {
+    defineShadowableGetter(CompactRowProto, prop, function () {
+      return computeFileUrls(this)[prop];
+    });
   });
-  return val;
+defineMemoizedGetter(CompactRowProto, 'size_display', function (row) {
+  return row._csd !== null && row._csd !== undefined ? row._csd : formatCompactSize(row.sort_size);
+});
+defineMemoizedGetter(CompactRowProto, 'date_display', function (row) {
+  return row._cdd !== null && row._cdd !== undefined ? row._cdd : formatCompactDate(row.sort_date);
 });
 defineShadowableGetter(CompactRowProto, 'replicas', function () {
   return materializeReplicas(this);
@@ -401,51 +367,11 @@ function buildCompactRow(tuple, meta, relPrefix, localPathPrefix) {
 
 export function materializeBrowseRow(row) {
   if (!row || typeof row !== 'object' || !row._cm) return row;
-  var out = {
-    id: row.id,
-    display_name: row.display_name,
-    path: row.path,
-    kind: row.kind,
-    is_dir: row.is_dir,
-    type_label: row.type_label,
-    icon_name: row.icon_name,
-    icon_href: row.icon_href,
-    thumbnailable: row.thumbnailable,
-    thumbnail_source: row.thumbnail_source,
-    thumbnail_href: row.thumbnail_href,
-    video_thumbnailable: row.video_thumbnailable,
-    video_thumbnail_source: row.video_thumbnail_source,
-    video_thumbnail_href: row.video_thumbnail_href,
-    media_kind: row.media_kind,
-    status_label: row.status_label,
-    status_class: row.status_class,
-    remote: row.remote,
-    local: row.local,
-    source: row.source,
-    size_display: row.size_display,
-    count_display: row.count_display,
-    date_display: row.date_display,
-    metadata_complete: row.metadata_complete,
-    sort_name: row.sort_name,
-    sort_type: row.sort_type,
-    sort_status: row.sort_status,
-    sort_size: row.sort_size,
-    sort_date: row.sort_date,
-    local_copy_path: row.local_copy_path,
-    preview_href: row.preview_href,
-    original_file_href: row.original_file_href,
-    download_href: row.download_href,
-    folder_href: row.folder_href,
-    sync: row.sync,
-  };
-  if (row.ambiguous) out.ambiguous = true;
-  if ((row._cf & FLAG_IS_MULTI_ROW) !== 0) {
-    out.replicas = row.replicas;
-    out.comparison = row.comparison;
-    out.metadata_source = row.metadata_source;
-    out.readable_in_active_view = row.readable_in_active_view;
-    out.read_source = row.read_source;
-    out.type_conflict = row.type_conflict;
+  var isMulti = (row._cf & FLAG_IS_MULTI_ROW) !== 0;
+  var out = {};
+  for (var key in row) {
+    if (key === 'replicas' && !isMulti) continue;
+    out[key] = row[key];
   }
   return out;
 }
@@ -524,5 +450,3 @@ export function hydrateBrowseListingPayload(payload) {
 
   return payload;
 }
-
-export {REPLICA_KNOWN_KEYS};

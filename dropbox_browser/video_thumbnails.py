@@ -1,12 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 from http import HTTPStatus
-import hashlib
-import json
 from pathlib import Path, PurePosixPath
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -15,8 +11,10 @@ from typing import Any, Callable
 from .cacheio import copy_file_atomic
 from .config import TEMP_DIR, VideoToolsConfig
 from .errors import BrowserError
+from .formatting import parse_rclone_time
 from .paths import CanonicalPathError, PhysicalSource, canonical_basename, clean_rel_path, remote_target
 from .rclone import RcloneClient
+from .thumbnails import build_thumbnail_cache_key, thumbnail_source_for_row
 from .windows_names import ResolutionStatus, resolve_local_source
 from . import workertrace
 
@@ -78,19 +76,7 @@ def is_video_thumbnailable(path: str, is_dir: bool = False) -> bool:
     return name[idx:].casefold() in VIDEO_THUMBNAIL_EXTENSIONS
 
 
-def video_thumbnail_source_for_row(row: dict[str, Any], status_label: str | None = None) -> str | None:
-    if bool(row.get("is_dir")):
-        return None
-    status = status_label or str(row.get("status_label") or "")
-    has_remote = bool(row.get("remote"))
-    has_local = bool(row.get("local"))
-    if has_remote and has_local and status == "Has Diffs":
-        return "local"
-    if has_remote:
-        return "remote"
-    if has_local:
-        return "local"
-    return None
+video_thumbnail_source_for_row = thumbnail_source_for_row
 
 
 def build_video_thumbnail_cache_key(
@@ -105,42 +91,18 @@ def build_video_thumbnail_cache_key(
     backend_scope: str | None = None,
     content_id: str | None = None,
 ) -> str:
-    if content_id:
-        shared_payload: dict[str, Any] = {
-            "content_id": str(content_id),
-            "frame_seconds": VIDEO_THUMBNAIL_FRAME_SECONDS,
-            "output_format": str(output_format).casefold(),
-            "thumbnail_size": int(thumbnail_size),
-            "thumbnailer_version": str(thumbnailer_version),
-        }
-        encoded = json.dumps(shared_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-    payload: dict[str, Any] = {
-        "frame_seconds": VIDEO_THUMBNAIL_FRAME_SECONDS,
-        "modified_time": None if modified_time is None else round(float(modified_time), 6),
-        "output_format": str(output_format).casefold(),
-        "rel_path": clean_rel_path(rel_path),
-        "size_bytes": None if size_bytes is None else int(size_bytes),
-        "source": str(source),
-        "thumbnail_size": int(thumbnail_size),
-        "thumbnailer_version": str(thumbnailer_version),
-    }
-    if backend_scope:
-        payload["backend_scope"] = str(backend_scope)
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _modified_time(value: object) -> float | None:
-    if value is None:
-        return None
-    try:
-        text = str(value).strip()
-        if not text:
-            return None
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError, OverflowError):
-        return None
+    return build_thumbnail_cache_key(
+        source=source,
+        rel_path=rel_path,
+        size_bytes=size_bytes,
+        modified_time=modified_time,
+        thumbnail_size=thumbnail_size,
+        output_format=output_format,
+        thumbnailer_version=thumbnailer_version,
+        backend_scope=backend_scope,
+        content_id=content_id,
+        extra_fields={"frame_seconds": VIDEO_THUMBNAIL_FRAME_SECONDS},
+    )
 
 
 class VideoThumbnailService:
@@ -243,7 +205,7 @@ class VideoThumbnailService:
         name = str(stat.get("Name") or stat.get("Path") or rel_path)
         if not is_video_thumbnailable(name):
             return None
-        return self._descriptor("remote", rel_path, None, stat.get("Size"), _modified_time(stat.get("ModTime")))
+        return self._descriptor("remote", rel_path, None, stat.get("Size"), parse_rclone_time(stat.get("ModTime")))
 
     def descriptor_for_resolved_source(
         self,
@@ -391,10 +353,6 @@ class VideoThumbnailService:
                     )
                     self._trace("video_thumbnail_generation_failure", descriptor, error_message=error)
                     return VideoThumbnailResult("failed", descriptor, None, False, error)
-            if not has_output(proc):
-                error = proc.stderr.decode("utf-8", "replace").strip() or "FFmpeg did not produce a video thumbnail."
-                self._trace("video_thumbnail_generation_failure", descriptor, error_message=error)
-                return VideoThumbnailResult("failed", descriptor, None, False, error)
             if local_stat_before is not None and descriptor.local_path is not None:
                 try:
                     st_after = descriptor.local_path.stat()

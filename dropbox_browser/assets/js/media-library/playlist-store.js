@@ -3,6 +3,21 @@ export var PLAYLIST_STORAGE_KEY = 'music-playlists';
 export var PLAYLIST_EXPORT_VERSION = 2;
 export var SUPPORTED_PLAYLIST_EXPORT_VERSIONS = [1, 2];
 var DEFAULT_KNOWN_REMOTES = ['dropbox'];
+var _cachedBackendsJsonRaw = null;
+var _cachedBackendsJsonParsed = null;
+
+export function parseCachedBackendsJson(rawJson) {
+  if (!rawJson) return null;
+  var text = String(rawJson);
+  if (text === _cachedBackendsJsonRaw) return _cachedBackendsJsonParsed;
+  _cachedBackendsJsonRaw = text;
+  try {
+    _cachedBackendsJsonParsed = JSON.parse(text);
+  } catch (_err) {
+    _cachedBackendsJsonParsed = null;
+  }
+  return _cachedBackendsJsonParsed;
+}
 
 function normalizeM3uLine(line) {
   return String(line || '').replace(/[\r\n]/g, '');
@@ -21,19 +36,15 @@ function knownRemoteSet(options) {
       if (id && id.indexOf(':') < 0 && id.indexOf('/') < 0 && id.indexOf('\\') < 0) set[id] = true;
     });
     if (document.body.dataset.backendsJson) {
-      try {
-        var parsedBackends = JSON.parse(document.body.dataset.backendsJson);
-        var list = parsedBackends && Array.isArray(parsedBackends.backends) ? parsedBackends.backends : [];
-        list.forEach(function (item) {
-          var id = String(item && item.id || '').trim();
-          if (id && id.indexOf(':') < 0 && id.indexOf('/') < 0 && id.indexOf('\\') < 0) set[id] = true;
-        });
-        if (parsedBackends && parsedBackends.playlist_sync_backend) {
-          var psb = String(parsedBackends.playlist_sync_backend).trim();
-          if (psb && psb.indexOf(':') < 0 && psb.indexOf('/') < 0 && psb.indexOf('\\') < 0) set[psb] = true;
-        }
-      } catch (_err) {
-        // Ignore malformed dataset JSON.
+      var parsedBackends = parseCachedBackendsJson(document.body.dataset.backendsJson);
+      var list = parsedBackends && Array.isArray(parsedBackends.backends) ? parsedBackends.backends : [];
+      list.forEach(function (item) {
+        var id = String(item && item.id || '').trim();
+        if (id && id.indexOf(':') < 0 && id.indexOf('/') < 0 && id.indexOf('\\') < 0) set[id] = true;
+      });
+      if (parsedBackends && parsedBackends.playlist_sync_backend) {
+        var psb = String(parsedBackends.playlist_sync_backend).trim();
+        if (psb && psb.indexOf(':') < 0 && psb.indexOf('/') < 0 && psb.indexOf('\\') < 0) set[psb] = true;
       }
     }
   }

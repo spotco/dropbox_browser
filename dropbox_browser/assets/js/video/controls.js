@@ -1198,22 +1198,12 @@ async function toggleFullWindowMode() {
         ctx.state.progressSliderActive = false;
         ctx.state.controlsScrubReveal = true;
         revealControlsOverlay();
-        if (ctx.state.seekRestartInProgress) {
-          ctx.reportCompatibilitySeekTiming('seek_queued_during_restart', {
-            queued_requested_time: nextTime,
-            prior_requested_time: ctx.state.requestedSeekSeconds,
+        if (!ctx.state.seekRestartInProgress) {
+          ctx.reportCompatibilitySeekTiming('scrub_restart_requested', {
+            target_seconds: nextTime,
           });
-          ctx.state.requestedSeekSeconds = nextTime;
-          if (ctx.els.elapsedTimeEl) {
-            ctx.els.elapsedTimeEl.textContent = ctx.formatNativePlaybackTime(nextTime);
-          }
-          syncPlaybackProgress();
-          return;
         }
-        ctx.reportCompatibilitySeekTiming('scrub_restart_requested', {
-          target_seconds: nextTime,
-        });
-        void ctx.restartCompatibilityAt(nextTime, 'scrub');
+        requestVideoSeekRestart(nextTime, 'scrub');
         return;
       }
       ctx.state.progressSliderActive = false;

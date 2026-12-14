@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import syncstate
 from .errors import BrowserError
-from .paths import canonical_basename, canonical_from_remote_path, canonical_path, logical_segments, parent_canonical_path, remote_target
+from .paths import canonical_basename, canonical_from_remote_path, canonical_path, logical_segments, parent_canonical_path
 from .priorityqueue import PriorityQueue
 from .rclone import (
     RcloneCancelToken,
@@ -223,16 +223,6 @@ class SyncJobManager:
         self.worker_count = worker_count
         self.large_file_min_bytes = max(0, int(large_file_min_bytes))
         self.large_file_max_workers = max(0, int(large_file_max_workers))
-
-    @property
-    def _workers(self) -> list[threading.Thread]:
-        with self._lock:
-            return [worker for pool in self._pools.values() for worker in pool.workers]
-
-    @property
-    def pool_ids(self) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(self._pools.keys())
 
     def _is_local_backend(self, backend_id: str) -> bool:
         if not backend_id:
@@ -605,7 +595,7 @@ class SyncJobManager:
                 retry_job = None
 
             # Record touched parents even on cancel/partial failure so cache invalidation stays accurate.
-            if job.parent_rel or job.parent_rel == "":
+            if job.parent_rel is not None:
                 group.touched_parents.add(job.parent_rel)
                 if dest_bid:
                     group.touched_targets.add((dest_bid, job.parent_rel))
@@ -850,12 +840,17 @@ class SyncJobManager:
         timer.start()
 
     def _enqueue_retry_job(self, job: SyncJob) -> None:
+        current_thread = threading.current_thread()
         with self._lock:
-            self._retry_timers = {timer for timer in self._retry_timers if timer.is_alive()}
+            self._retry_timers = {
+                timer for timer in self._retry_timers if timer is not current_thread and timer.is_alive()
+            }
             group = self._groups.get(job.op_id)
             if group is None or group.cancelled or self._shutdown:
                 return
-            group.retry_timers = {timer for timer in group.retry_timers if timer.is_alive()}
+            group.retry_timers = {
+                timer for timer in group.retry_timers if timer is not current_thread and timer.is_alive()
+            }
             group.pending_retries = max(0, group.pending_retries - 1)
         self._enqueue_job(job)
 
@@ -870,49 +865,30 @@ class SyncJobManager:
         return names, has_var_kw
 
     def _execute_job_operation(self, job: SyncJob, *, cancel_token: RcloneCancelToken | None = None) -> None:
-        if job.kind != "local_dir_to_dropbox":
-            executor = self.app.execute_sync_operation
-            names, has_var_kw = self._supported_executor_kwargs(executor)
-            kwargs: dict[str, Any] = {}
-            if "attempt" in names or has_var_kw:
-                kwargs["attempt"] = job.attempt
-            if "cancel_token" in names or has_var_kw:
-                kwargs["cancel_token"] = cancel_token
-            if "ensure_remote_mkdir" in names or has_var_kw:
-                kwargs["ensure_remote_mkdir"] = (
-                    lambda bid, target, cancel_token=None, before_attempt=None, extra_args=(): self._ensure_remote_mkdir_once(
-                        job.op_id,
-                        target,
-                        backend_id=bid,
-                        cancel_token=cancel_token,
-                        before_attempt=before_attempt,
-                        extra_args=extra_args,
-                    )
+        executor = self.app.execute_sync_operation
+        names, has_var_kw = self._supported_executor_kwargs(executor)
+        kwargs: dict[str, Any] = {}
+        if "attempt" in names or has_var_kw:
+            kwargs["attempt"] = job.attempt
+        if "cancel_token" in names or has_var_kw:
+            kwargs["cancel_token"] = cancel_token
+        if "ensure_remote_mkdir" in names or has_var_kw:
+            kwargs["ensure_remote_mkdir"] = (
+                lambda bid, target, cancel_token=None, before_attempt=None, extra_args=(): self._ensure_remote_mkdir_once(
+                    job.op_id,
+                    target,
+                    backend_id=bid,
+                    cancel_token=cancel_token,
+                    before_attempt=before_attempt,
+                    extra_args=extra_args,
                 )
-            if "ancestor_cache" in names or has_var_kw:
-                with self._lock:
-                    group = self._groups.get(job.op_id)
-                    if group is not None and group.batch:
-                        kwargs["ancestor_cache"] = (group.ancestor_cache, group.ancestor_cache_lock)
-            executor(job.kind, job.item, **kwargs)
-            return
-
-        rel_path = str(job.item.get("path") or "")
-        local_path = Path(job.item["local_path"])
-        verifier = getattr(self.app, "verify_execution_local_path", None)
-        if callable(verifier):
-            local_path = verifier(local_path, rel_path)
-        if local_path.is_symlink() or not local_path.is_dir():
-            raise BrowserError(HTTPStatus.NOT_FOUND, "Local folder not found.")
-        segments = logical_segments(rel_path) if rel_path else []
-        for index in range(1, len(segments) + 1):
-            prefix = canonical_path(segments[:index])
-            self._ensure_remote_mkdir_once(
-                job.op_id,
-                remote_target(self.app.remote, prefix),
-                backend_id="dropbox",
-                cancel_token=cancel_token,
             )
+        if "ancestor_cache" in names or has_var_kw:
+            with self._lock:
+                group = self._groups.get(job.op_id)
+                if group is not None and group.batch:
+                    kwargs["ancestor_cache"] = (group.ancestor_cache, group.ancestor_cache_lock)
+        executor(job.kind, job.item, **kwargs)
 
     def _global_mkdir_lock_for(self, key: tuple[str, str]) -> threading.Lock:
         with self._global_mkdir_lock:

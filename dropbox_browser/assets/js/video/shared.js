@@ -294,8 +294,6 @@ function syncProcessedProgressTrack(duration) {
     sessionStartSeconds: ctx.state.compatibilityStartSeconds,
     seekableRanges: ctx.compatibilitySeekableRanges(),
   });
-  var bufferAheadSeconds = Math.max(0, mediaRange.endSeconds - currentGlobalPlaybackSeconds());
-  var backpressureState = currentVideoBackpressureState();
   var processedRange = {
     startSeconds: mediaRange.startSeconds,
     endSeconds: mediaRange.endSeconds,
@@ -476,19 +474,6 @@ function updateCurrentFolder(path) {
   if (ctx.els.pathEl) ctx.els.pathEl.textContent = ctx.state.currentFolder || '/';
 }
 
-function parentFolderPath(path) {
-  if (!path) return '';
-  var parts = path.split('/').filter(Boolean);
-  parts.pop();
-  return parts.join('/');
-}
-
-function selectedLibraryItems() {
-  return ctx.state.libraryItems.filter(function (item) {
-    return item.type === 'file' && ctx.state.selectedLibraryPaths[item.path];
-  });
-}
-
 function activeQueueItem() {
   if (ctx.state.activeQueueIndex < 0 || ctx.state.activeQueueIndex >= ctx.state.queue.length) return null;
   return ctx.state.queue[ctx.state.activeQueueIndex];
@@ -609,15 +594,6 @@ function playbackSyncTokenIsCurrent(syncToken) {
   return !Number.isFinite(syncToken) || syncToken === ctx.state.playbackSyncToken;
 }
 
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
   ctx.setControlIcon = setControlIcon;
   ctx.setControlButtonState = setControlButtonState;
   ctx.formatNativePlaybackTime = formatNativePlaybackTime;
@@ -637,8 +613,6 @@ function escapeHtml(value) {
   ctx.showLoadingOverlay = showLoadingOverlay;
   ctx.hideLoadingOverlay = hideLoadingOverlay;
   ctx.updateCurrentFolder = updateCurrentFolder;
-  ctx.parentFolderPath = parentFolderPath;
-  ctx.selectedLibraryItems = selectedLibraryItems;
   ctx.activeQueueItem = activeQueueItem;
   ctx.activeItemPath = activeItemPath;
   ctx.setStageLayerVisibility = setStageLayerVisibility;
@@ -655,7 +629,6 @@ function escapeHtml(value) {
   ctx.compatibilityNeededMeta = compatibilityNeededMeta;
   ctx.loadingOverlayCopy = loadingOverlayCopy;
   ctx.playbackSyncTokenIsCurrent = playbackSyncTokenIsCurrent;
-  ctx.escapeHtml = escapeHtml;
   ctx.clearSubtitleFailureState = clearSubtitleFailureState;
   ctx.showSubtitleFailureState = showSubtitleFailureState;
 }

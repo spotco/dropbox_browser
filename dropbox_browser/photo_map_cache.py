@@ -10,6 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+from .cacheio import replace_file_atomic
 from .config import PHOTO_MAP_CACHE_BATCH_LIMIT, PHOTO_MAP_CACHE_DIR
 from .errors import BrowserError
 from .paths import (
@@ -81,17 +82,7 @@ def normalize_listing_identity(size: object, modified_time: object) -> tuple[int
     if normalized_size < 0 or normalized_size != size:
         raise _bad("Photo Map listing size must be a non-negative integer.")
 
-    if modified_time is None:
-        normalized_time = None
-    elif isinstance(modified_time, bool):
-        raise _bad("Photo Map modification time must be finite or null.")
-    else:
-        try:
-            normalized_time = float(modified_time)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise _bad("Photo Map modification time must be finite or null.") from exc
-        if not math.isfinite(normalized_time):
-            raise _bad("Photo Map modification time must be finite or null.")
+    normalized_time = _finite_optional(modified_time, "Photo Map modification time must be finite or null.")
     return normalized_size, normalized_time
 
 
@@ -250,7 +241,7 @@ def _write_payload(path: Path, payload: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        Path(temp_name).replace(path)
+        replace_file_atomic(Path(temp_name), path)
     finally:
         try:
             Path(temp_name).unlink(missing_ok=True)
@@ -360,7 +351,13 @@ class PhotoMapCache:
                 pass
             return dict(raw["metadata"])
 
-    def write_by_content_id(self, content_id: str, record: dict[str, Any]) -> bool:
+    def write_by_content_id(
+        self,
+        content_id: str,
+        record: dict[str, Any],
+        *,
+        prune: bool = True,
+    ) -> bool:
         """Store validated Photo Map GPS/capture metadata under a verified ``content_id``."""
         cid = str(content_id or "").strip()
         if not cid or not isinstance(record, dict):
@@ -407,8 +404,14 @@ class PhotoMapCache:
         }
         with _CACHE_LOCK:
             _write_payload(self._content_cache_path(cid), payload)
-            self._prune_content_cache_locked()
+            if prune:
+                self._prune_content_cache_locked()
         return True
+
+    def prune_content_cache(self) -> int:
+        """Evict oldest shared content-cache entries above ``MAX_CONTENT_CACHE_ENTRIES``."""
+        with _CACHE_LOCK:
+            return self._prune_content_cache_locked()
 
     def _prune_content_cache_locked(self) -> int:
         max_entries = max(1, int(MAX_CONTENT_CACHE_ENTRIES))
@@ -433,19 +436,4 @@ class PhotoMapCache:
                 removed += 1
             except OSError:
                 pass
-        return removed
-
-    def clear_content_cache(self) -> int:
-        """Remove all shared content-addressed Photo Map metadata files."""
-        root = CACHE_DIR / "by_content"
-        removed = 0
-        with _CACHE_LOCK:
-            if not root.is_dir():
-                return 0
-            for item in list(root.rglob("*.json")):
-                try:
-                    item.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
         return removed

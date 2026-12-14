@@ -23,6 +23,7 @@ from datetime import datetime
 import hashlib
 from http import HTTPStatus
 from pathlib import Path
+import stat
 from typing import Any, Literal
 
 from .backends import (
@@ -45,7 +46,6 @@ from .paths import (
     MissingPathError,
     ResolutionStatus,
     UnsupportedPathError,
-    canonical_basename,
     canonical_path,
     child_canonical_path,
     logical_segments,
@@ -132,15 +132,6 @@ def _compute_source_version(
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
-def listing_cache_key_for_backend(
-    registry: BackendRegistry,
-    adapter: RcloneBackendAdapter,
-    remote_path: str,
-) -> tuple[str, str]:
-    """Return the unified ``(remote_path, cache_namespace)`` pair for one rclone backend."""
-    return (remote_path, adapter.cache_namespace)
-
-
 def _fresh_backend_directory_listing(
     app: Any,
     adapter: RcloneBackendAdapter,
@@ -160,29 +151,17 @@ def _fresh_backend_directory_listing(
     cache_ns = adapter.cache_namespace
     listing_cache = getattr(app, "listing_cache", None)
     if not bypass_cache and listing_cache is not None:
-        try:
-            cached = listing_cache.get(target, namespace=cache_ns)
-        except TypeError:
-            cached = listing_cache.get(target)
+        cached = listing_cache.get(target, namespace=cache_ns)
         if cached is not None:
             app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
             return cached
     listing_gen = None
     if publish_cache and listing_cache is not None and hasattr(listing_cache, "generation"):
-        try:
-            listing_gen = listing_cache.generation(target, namespace=cache_ns)
-        except TypeError:
-            listing_gen = listing_cache.generation(target)
+        listing_gen = listing_cache.generation(target, namespace=cache_ns)
     rclone = adapter.rclone or app.rclone
     fc = getattr(app, "folder_cache", None)
     track_io = getattr(fc, "track_io", None) if fc is not None else None
-    if callable(track_io):
-        try:
-            io_ctx = track_io(backend_id=adapter.backend_id)
-        except TypeError:
-            io_ctx = track_io()
-    else:
-        io_ctx = nullcontext()
+    io_ctx = track_io(backend_id=adapter.backend_id) if callable(track_io) else nullcontext()
     with io_ctx:
         items = live_lsjson_with_retry(
             rclone,
@@ -195,13 +174,7 @@ def _fresh_backend_directory_listing(
         )
     app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
     if publish_cache and listing_cache is not None:
-        try:
-            if listing_gen is not None:
-                listing_cache.set(target, items, expected_generation=listing_gen, namespace=cache_ns)
-            else:
-                listing_cache.set(target, items, namespace=cache_ns)
-        except TypeError:
-            publish_listing_cache(listing_cache, target, items, listing_gen)
+        publish_listing_cache(listing_cache, target, items, listing_gen, namespace=cache_ns)
     return items
 
 
@@ -231,10 +204,7 @@ def _resolve_rclone_file(
             get_sibs = getattr(listing_cache, "get_siblings_map", None) if listing_cache is not None else None
             if callable(get_sibs):
                 target_parent = adapter.target(parent)
-                try:
-                    cached_siblings = get_sibs(target_parent, namespace=adapter.cache_namespace)
-                except TypeError:
-                    cached_siblings = None
+                cached_siblings = get_sibs(target_parent, namespace=adapter.cache_namespace)
                 if cached_siblings is not None:
                     app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
         if cached_siblings is not None:
@@ -390,10 +360,7 @@ def _backend_sibling_names_for_parent(
         items: list[dict[str, Any]] | None = None
         if listing_cache is not None:
             target = adapter.target(parent_rel)
-            try:
-                items = listing_cache.get(target, namespace=adapter.cache_namespace)
-            except TypeError:
-                items = listing_cache.get(target)
+            items = listing_cache.get(target, namespace=adapter.cache_namespace)
         if items is None:
             fc = getattr(app, "folder_cache", None)
             get_direct = getattr(fc, "get_direct_listing_for_backend", None) if fc is not None else None
@@ -469,9 +436,12 @@ def _resolve_local_file(
         raise UnsupportedPathError("Local path escapes the configured local folder.") from exc
     if rel_parts:
         safe_join_local(adapter.root_path, canonical_path(rel_parts))
-    if not resolved_path.exists() or not resolved_path.is_file():
+    try:
+        st = resolved_path.stat()
+    except OSError as exc:
+        raise MissingPathError("Local file not found.") from exc
+    if not stat.S_ISREG(st.st_mode):
         raise MissingPathError("Local file not found.")
-    st = resolved_path.stat()
     size_int = int(st.st_size)
     version = _compute_source_version(
         adapter.backend_id,

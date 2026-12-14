@@ -772,7 +772,6 @@ def page_html(
         rows_html = server_browse_rows_html(app, rel_path, entries, folder_cache_map, current_folder_cache)
         tbody_attrs = ""
     browse_filter_html = client_browse_filter_html() if client_render else ""
-    crumbs = breadcrumbs(rel_path)
     registry = getattr(app, "backend_registry", None)
     title_adapter = None
     if registry is not None:
@@ -793,21 +792,14 @@ def page_html(
     if effective_backend_id != default_backend_id:
         refresh_params["backend"] = effective_backend_id
     refresh_href = "/?" + urlencode(refresh_params)
-    local_note = (
-        f"Comparing with {html.escape(str(app.local_root))}"
-        if app.local_root
-        else "Local comparison disabled"
-    )
     header_meta = header_meta_html(app, rel_path)
-    up_level_href = parent_folder_href(rel_path) or "/"
-    up_level_state = "" if parent_folder_href(rel_path) else ' aria-disabled="true" tabindex="-1"'
+    parent_href = parent_folder_href(rel_path)
+    up_level_href = parent_href or "/"
+    up_level_state = "" if parent_href else ' aria-disabled="true" tabindex="-1"'
     msg_html = f'<p class="notice">{html.escape(msg)}</p>' if msg else ""
     current_local_folder = ""
     if app.local_root:
-        try:
-            display_path = app.local_display_path(rel_path, backend_id=effective_backend_id, cache_only=True)
-        except TypeError:
-            display_path = app.local_display_path(rel_path)
+        display_path = app.local_display_path(rel_path, backend_id=effective_backend_id, cache_only=True)
         current_local_folder = str(display_path) if display_path is not None else ""
     backend_controls = _render_backend_controls_html(
         public_backends,
@@ -860,7 +852,6 @@ def page_html(
         up_level_state=up_level_state,
         backend_controls=backend_controls,
         sync_toggles=sync_toggles,
-        crumbs=crumbs,
         refresh_href=html.escape(refresh_href, quote=True),
         topbar_actions=topbar_actions,
         msg_html=msg_html,

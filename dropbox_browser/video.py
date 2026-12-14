@@ -25,15 +25,14 @@ from .config import TEMP_DIR
 from .artifact_identity import BackendVersionRef
 from .errors import BrowserError
 from .namekeys import filename_compare_key
-from .paths import PATH_SCHEMA_CANONICAL, clean_rel_path, http_path_param, remote_target
+from .paths import PATH_SCHEMA_CANONICAL, clean_rel_path, remote_target
 from .streaming import StallGuardedReader, copy_exact
-from .videocache import DiskCacheStore
+from .videocache import DiskCacheStore, get_cached_disk_store
 
 
 VIDEO_ENDPOINT_PREFIX = "/video/endpoints/"
 SUPPORTED_VIDEO_EXTENSIONS = (".mkv", ".mp4", ".m4v", ".webm", ".mov", ".avi", ".ts", ".m2ts", ".wmv")
 COMPATIBILITY_EXPECTED_EXTENSIONS = (".mkv", ".avi", ".ts", ".m2ts", ".wmv")
-VIDEO_SESSION_DIR = TEMP_DIR / "video_sessions"
 SUBTITLE_CACHE_DIR = TEMP_DIR / "subtitle_cache"
 HEADER_CACHE_SUBDIR = "video_header_cache"
 PROBE_CACHE_SUBDIR = "probe_cache"
@@ -816,59 +815,50 @@ def _format_ffmpeg_seconds(seconds: float) -> str:
     return f"{max(0.0, seconds):.3f}".rstrip("0").rstrip(".")
 
 
-def parse_video_start_seconds(raw: str) -> float:
-    if not raw.strip():
+def _parse_non_negative_seconds(raw: object, *, label: str, required: bool = False) -> float:
+    text = str(raw or "").strip()
+    if not text:
+        if required:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} are required.")
         return 0.0
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Start time must be a number of seconds.") from exc
-    if not math.isfinite(value):
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Start time must be finite.")
-    if value < 0:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Start time must not be negative.")
-    return value
-
-
-def parse_playback_sync_token(raw: object) -> int | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    try:
-        value = int(text)
-    except (TypeError, ValueError) as exc:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Playback sync token must be an integer.") from exc
-    if value < 0:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Playback sync token must not be negative.")
-    return value
-
-
-def parse_video_transition_token(raw: object) -> int | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    try:
-        value = int(text)
-    except (TypeError, ValueError) as exc:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Video transition token must be an integer.") from exc
-    if value < 0:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Video transition token must not be negative.")
-    return value
-
-
-def parse_video_playback_seconds(raw: object) -> float:
-    text = str(raw or "").strip()
-    if not text:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Playback seconds are required.")
     try:
         value = float(text)
     except (TypeError, ValueError) as exc:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Playback seconds must be a number of seconds.") from exc
+        raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} must be a number of seconds.") from exc
     if not math.isfinite(value):
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Playback seconds must be finite.")
+        raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} must be finite.")
     if value < 0:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Playback seconds must not be negative.")
+        raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} must not be negative.")
     return value
+
+
+def _parse_non_negative_int(raw: object, *, label: str) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        value = int(text)
+    except (TypeError, ValueError) as exc:
+        raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} must be an integer.") from exc
+    if value < 0:
+        raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} must not be negative.")
+    return value
+
+
+def parse_video_start_seconds(raw: str) -> float:
+    return _parse_non_negative_seconds(raw, label="Start time")
+
+
+def parse_playback_sync_token(raw: object) -> int | None:
+    return _parse_non_negative_int(raw, label="Playback sync token")
+
+
+def parse_video_transition_token(raw: object) -> int | None:
+    return _parse_non_negative_int(raw, label="Video transition token")
+
+
+def parse_video_playback_seconds(raw: object) -> float:
+    return _parse_non_negative_seconds(raw, label="Playback seconds", required=True)
 
 
 def parse_optional_video_playback_seconds(raw: object) -> float | None:
@@ -1365,7 +1355,7 @@ def subtitle_cache_path(
 
 def _subtitle_cache_store(app: Any, *, cache_dir: Path | None = None) -> DiskCacheStore:
     cache_root = (_active_temp_dir() / "subtitle_cache") if cache_dir is None else cache_dir
-    return DiskCacheStore(
+    return get_cached_disk_store(
         cache_root,
         ttl_seconds=_subtitle_cache_ttl_seconds(app),
         max_bytes=_subtitle_cache_max_bytes(app),
@@ -1909,12 +1899,15 @@ def build_ffmpeg_hls_command(
         # Burned-in styling currently supports stroke and shadow toggles only.
         # Subtitle size and vertical offset are WebVTT overlay controls and are
         # not yet applied to the ffmpeg overlay filter graph.
-        if subtitle_stroke_enabled and subtitle_shadow_enabled:
+        if subtitle_stroke_enabled:
+            shadow_src = "[sub_shadow_src]" if subtitle_shadow_enabled else ""
+            split_count = 6 if subtitle_shadow_enabled else 5
+            shadow_color = "[sub_shadow_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.85[sub_shadow];" if subtitle_shadow_enabled else ""
+            shadow_overlay = "[tmp4][sub_shadow]overlay=2:2[tmp5];[tmp5]" if subtitle_shadow_enabled else "[tmp4]"
             subtitle_filter = (
-                f"[0:{subtitle_stream_index}]format=rgba,split=6"
-                "[sub_main][sub_shadow_src][sub_stroke_left_src][sub_stroke_right_src]"
-                "[sub_stroke_up_src][sub_stroke_down_src];"
-                "[sub_shadow_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.85[sub_shadow];"
+                f"[0:{subtitle_stream_index}]format=rgba,split={split_count}"
+                f"[sub_main]{shadow_src}[sub_stroke_left_src][sub_stroke_right_src]"
+                f"[sub_stroke_up_src][sub_stroke_down_src];{shadow_color}"
                 "[sub_stroke_left_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_left];"
                 "[sub_stroke_right_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_right];"
                 "[sub_stroke_up_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_up];"
@@ -1923,23 +1916,7 @@ def build_ffmpeg_hls_command(
                 "[tmp1][sub_stroke_right]overlay=1:0[tmp2];"
                 "[tmp2][sub_stroke_up]overlay=0:-1[tmp3];"
                 "[tmp3][sub_stroke_down]overlay=0:1[tmp4];"
-                "[tmp4][sub_shadow]overlay=2:2[tmp5];"
-                "[tmp5][sub_main]overlay[vout]"
-            )
-        elif subtitle_stroke_enabled:
-            subtitle_filter = (
-                f"[0:{subtitle_stream_index}]format=rgba,split=5"
-                "[sub_main][sub_stroke_left_src][sub_stroke_right_src]"
-                "[sub_stroke_up_src][sub_stroke_down_src];"
-                "[sub_stroke_left_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_left];"
-                "[sub_stroke_right_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_right];"
-                "[sub_stroke_up_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_up];"
-                "[sub_stroke_down_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_down];"
-                "[0:v:0][sub_stroke_left]overlay=-1:0[tmp1];"
-                "[tmp1][sub_stroke_right]overlay=1:0[tmp2];"
-                "[tmp2][sub_stroke_up]overlay=0:-1[tmp3];"
-                "[tmp3][sub_stroke_down]overlay=0:1[tmp4];"
-                "[tmp4][sub_main]overlay[vout]"
+                f"{shadow_overlay}[sub_main]overlay[vout]"
             )
         elif subtitle_shadow_enabled:
             subtitle_filter = (
@@ -2020,34 +1997,6 @@ def build_ffmpeg_hls_command(
         str(playlist_path),
     ])
     return command
-
-
-def _display_name_for_root(rel_path: str) -> str:
-    from .media_library import display_name_for_root
-
-    return display_name_for_root(rel_path)
-
-
-def _is_supported_video(name: str) -> bool:
-    from .media_library import is_supported_media
-
-    return is_supported_media(name, SUPPORTED_VIDEO_EXTENSIONS)
-
-
-def _compatibility_expected(extension: str) -> bool:
-    return extension in COMPATIBILITY_EXPECTED_EXTENSIONS
-
-
-def _sort_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    folders = sorted(
-        (row for row in rows if row.get("type") == "folder"),
-        key=lambda row: filename_compare_key(str(row.get("display_name") or "")),
-    )
-    files = sorted(
-        (row for row in rows if row.get("type") == "file"),
-        key=lambda row: filename_compare_key(str(row.get("display_name") or "")),
-    )
-    return folders + files
 
 
 @dataclass
@@ -2239,24 +2188,15 @@ class VideoSessionManager:
                 force_audio_transcode=force_audio_transcode,
             )
             session_id = uuid.uuid4().hex
-            if local_path is not None:
-                input_url = _local_file_input_url(local_path)
-            elif backend_id or pinned_backend_id or pinned_version:
-                input_url = build_internal_file_url(
-                    base_url,
-                    rel_path,
-                    backend_id=backend_id,
-                    pinned_backend_id=pinned_backend_id,
-                    pinned_version=pinned_version,
-                    video_session_id=session_id,
-                )
-            else:
-                input_url = base_url + "/file?" + urlencode({
-                    "path": rel_path,
-                    "source": "remote",
-                    "path_schema": PATH_SCHEMA_CANONICAL,
-                    "video_session_id": session_id,
-                })
+            input_url = _media_input_url(
+                base_url,
+                rel_path,
+                local_path=local_path,
+                backend_id=backend_id,
+                pinned_backend_id=pinned_backend_id,
+                pinned_version=pinned_version,
+                video_session_id=session_id,
+            )
             create_started_at = time.monotonic()
             session_dir = self.root_dir / session_id
             session_dir.mkdir(parents=True, exist_ok=True)
@@ -2287,22 +2227,14 @@ class VideoSessionManager:
                     # The extraction runs before this session is registered, so
                     # it must NOT use the tagged input URL: tagged requests are
                     # cancelled while their session is unknown to the manager.
-                    if local_path is not None:
-                        extraction_url = _local_file_input_url(local_path)
-                    elif backend_id or pinned_backend_id or pinned_version:
-                        extraction_url = build_internal_file_url(
-                            base_url,
-                            rel_path,
-                            backend_id=backend_id,
-                            pinned_backend_id=pinned_backend_id,
-                            pinned_version=pinned_version,
-                        )
-                    else:
-                        extraction_url = base_url + "/file?" + urlencode({
-                            "path": rel_path,
-                            "source": "remote",
-                            "path_schema": PATH_SCHEMA_CANONICAL,
-                        })
+                    extraction_url = _media_input_url(
+                        base_url,
+                        rel_path,
+                        local_path=local_path,
+                        backend_id=backend_id,
+                        pinned_backend_id=pinned_backend_id,
+                        pinned_version=pinned_version,
+                    )
                     scaled_font_size = scale_burnin_font_size(
                         subtitle_font_size_px,
                         subtitle_display_height_px,
@@ -2656,17 +2588,6 @@ class VideoSessionManager:
                 **playlist_info,
             )
         return asset_path, content_type
-
-    def active_session_payload(self) -> dict[str, object] | None:
-        with self._lock:
-            self._cleanup_expired_locked()
-            session = self._active_session_locked()
-            if session is None:
-                payload = None
-            else:
-                payload = self._session_summary_payload(session)
-        self._drain_deferred_session_stops()
-        return payload
 
     def session_status_payload(self, session_id: str | None = None) -> dict[str, object]:
         with self._lock:
@@ -3279,11 +3200,6 @@ def _playlist_ready_for_playback(
     return all((session.session_dir / name).is_file() for name in segment_names[:min_segments])
 
 
-def _first_ready_playlist_segment(playlist_path: Path) -> str | None:
-    names = _playlist_segment_names(playlist_path)
-    return names[0] if names else None
-
-
 def _playlist_info(playlist_path: Path) -> dict[str, object]:
     try:
         text = playlist_path.read_text(encoding="utf-8")
@@ -3444,71 +3360,45 @@ def probe_cache_path(cache_key: str) -> Path:
     return _active_temp_dir() / PROBE_CACHE_SUBDIR / "files" / f"{cache_key}.json"
 
 
-def _probe_cache_ttl_seconds(app: Any) -> float:
-    configured = getattr(app, "video_probe_cache_ttl_seconds", DEFAULT_PROBE_CACHE_TTL_SECONDS)
+def _app_number(app: Any, attr: str, default: float | int, *, cast: type = int) -> Any:
+    configured = getattr(app, attr, default)
     try:
-        ttl_seconds = float(configured)
+        value = cast(configured)
     except (TypeError, ValueError):
-        ttl_seconds = DEFAULT_PROBE_CACHE_TTL_SECONDS
-    return max(0.0, ttl_seconds)
+        value = cast(default)
+    return max(cast(0), value)
+
+
+def _probe_cache_ttl_seconds(app: Any) -> float:
+    return _app_number(app, "video_probe_cache_ttl_seconds", DEFAULT_PROBE_CACHE_TTL_SECONDS, cast=float)
 
 
 def _probe_cache_max_bytes(app: Any) -> int:
-    configured = getattr(app, "video_probe_cache_max_bytes", DEFAULT_PROBE_CACHE_MAX_BYTES)
-    try:
-        max_bytes = int(configured)
-    except (TypeError, ValueError):
-        max_bytes = DEFAULT_PROBE_CACHE_MAX_BYTES
-    return max(0, max_bytes)
+    return _app_number(app, "video_probe_cache_max_bytes", DEFAULT_PROBE_CACHE_MAX_BYTES, cast=int)
 
 
 def _subtitle_cache_ttl_seconds(app: Any) -> float:
-    configured = getattr(app, "video_subtitle_cache_ttl_seconds", DEFAULT_SUBTITLE_CACHE_TTL_SECONDS)
-    try:
-        ttl_seconds = float(configured)
-    except (TypeError, ValueError):
-        ttl_seconds = DEFAULT_SUBTITLE_CACHE_TTL_SECONDS
-    return max(0.0, ttl_seconds)
+    return _app_number(app, "video_subtitle_cache_ttl_seconds", DEFAULT_SUBTITLE_CACHE_TTL_SECONDS, cast=float)
 
 
 def _subtitle_cache_max_bytes(app: Any) -> int:
-    configured = getattr(app, "video_subtitle_cache_max_bytes", DEFAULT_SUBTITLE_CACHE_MAX_BYTES)
-    try:
-        max_bytes = int(configured)
-    except (TypeError, ValueError):
-        max_bytes = DEFAULT_SUBTITLE_CACHE_MAX_BYTES
-    return max(0, max_bytes)
+    return _app_number(app, "video_subtitle_cache_max_bytes", DEFAULT_SUBTITLE_CACHE_MAX_BYTES, cast=int)
 
 
 def _header_cache_ttl_seconds(app: Any) -> float:
-    configured = getattr(app, "video_header_cache_ttl_seconds", DEFAULT_HEADER_CACHE_TTL_SECONDS)
-    try:
-        ttl_seconds = float(configured)
-    except (TypeError, ValueError):
-        ttl_seconds = DEFAULT_HEADER_CACHE_TTL_SECONDS
-    return max(0.0, ttl_seconds)
+    return _app_number(app, "video_header_cache_ttl_seconds", DEFAULT_HEADER_CACHE_TTL_SECONDS, cast=float)
 
 
 def _header_cache_max_bytes(app: Any) -> int:
-    configured = getattr(app, "video_header_cache_max_bytes", DEFAULT_HEADER_CACHE_MAX_BYTES)
-    try:
-        max_bytes = int(configured)
-    except (TypeError, ValueError):
-        max_bytes = DEFAULT_HEADER_CACHE_MAX_BYTES
-    return max(0, max_bytes)
+    return _app_number(app, "video_header_cache_max_bytes", DEFAULT_HEADER_CACHE_MAX_BYTES, cast=int)
 
 
 def _header_cache_bytes(app: Any) -> int:
-    configured = getattr(app, "video_header_cache_bytes", DEFAULT_HEADER_CACHE_BYTES)
-    try:
-        header_bytes = int(configured)
-    except (TypeError, ValueError):
-        header_bytes = DEFAULT_HEADER_CACHE_BYTES
-    return max(0, header_bytes)
+    return _app_number(app, "video_header_cache_bytes", DEFAULT_HEADER_CACHE_BYTES, cast=int)
 
 
 def _probe_cache_store(app: Any) -> DiskCacheStore:
-    return DiskCacheStore(
+    return get_cached_disk_store(
         _active_temp_dir() / PROBE_CACHE_SUBDIR,
         ttl_seconds=_probe_cache_ttl_seconds(app),
         max_bytes=_probe_cache_max_bytes(app),
@@ -3516,7 +3406,7 @@ def _probe_cache_store(app: Any) -> DiskCacheStore:
 
 
 def _header_cache_store(app: Any) -> DiskCacheStore:
-    return DiskCacheStore(
+    return get_cached_disk_store(
         _active_temp_dir() / HEADER_CACHE_SUBDIR,
         ttl_seconds=_header_cache_ttl_seconds(app),
         max_bytes=_header_cache_max_bytes(app),
@@ -3749,11 +3639,9 @@ def build_internal_file_url(
     video_session_id: str | None = None,
 ) -> str:
     """Build an internal loopback ``/file`` URL pinned to one exact backend/version."""
-    params: dict[str, Any] = {
-        "path": rel_path,
-        "path_schema": PATH_SCHEMA_CANONICAL,
-    }
+    params: dict[str, Any] = {"path": rel_path}
     if backend_id or pinned_backend_id:
+        params["path_schema"] = PATH_SCHEMA_CANONICAL
         if backend_id:
             params["backend"] = backend_id
         if pinned_backend_id:
@@ -3763,25 +3651,31 @@ def build_internal_file_url(
             params["pinned_version"] = pinned_version
     else:
         params["source"] = "remote"
+        params["path_schema"] = PATH_SCHEMA_CANONICAL
     if video_session_id:
         params["video_session_id"] = video_session_id
     return base_url + "/file?" + urlencode(params)
 
 
-def build_remote_file_probe_url(
+def _media_input_url(
     base_url: str,
     rel_path: str,
     *,
+    local_path: Path | None = None,
     backend_id: str | None = None,
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
+    video_session_id: str | None = None,
 ) -> str:
+    if local_path is not None:
+        return _local_file_input_url(local_path)
     return build_internal_file_url(
         base_url,
         rel_path,
         backend_id=backend_id,
         pinned_backend_id=pinned_backend_id,
         pinned_version=pinned_version,
+        video_session_id=video_session_id,
     )
 
 
@@ -3816,7 +3710,7 @@ def resolve_probe_input_url(
         )
         if header_path is not None and header_path.is_file():
             return str(header_path.resolve())
-    return build_remote_file_probe_url(
+    return build_internal_file_url(
         base_url,
         rel_path,
         backend_id=backend_id,
@@ -3982,55 +3876,41 @@ def probe_remote_media(
         rclone_target=rclone_target,
         local_path=local_path,
     )
-    file_input_url = (
-        _local_file_input_url(local_path)
-        if local_path is not None
-        else build_remote_file_probe_url(
-            base_url,
-            rel_path,
-            backend_id=backend_id,
-            pinned_backend_id=pinned_backend_id,
-            pinned_version=pinned_version,
-        )
+    file_input_url = _media_input_url(
+        base_url,
+        rel_path,
+        local_path=local_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
     )
     header_bytes = _header_cache_bytes(app)
     used_header_input = local_path is None and header_input_url != file_input_url
-    try:
-        raw_payload = _run_ffprobe_json(
+
+    def _probe_once(url: str) -> tuple[dict[str, object], dict[str, object]]:
+        raw = _run_ffprobe_json(
             ffprobe_exe,
-            header_input_url,
+            url,
             probe_size_bytes=probe_size_bytes,
             analyze_duration_us=analyze_duration_us,
         )
-        response_payload = _probe_payload_from_ffprobe_output(
+        return raw, _probe_payload_from_ffprobe_output(
             rel_path,
-            input_url=header_input_url,
-            raw_payload=raw_payload,
+            input_url=url,
+            raw_payload=raw,
             source_kind=source_kind,
             resolved_backend_id=resolved_backend_id,
             source_version=effective_version,
             fallback_used=fallback_used,
             redact_probe_url=(local_path is not None),
         )
+
+    try:
+        raw_payload, response_payload = _probe_once(header_input_url)
     except BrowserError:
         if not used_header_input:
             raise
-        raw_payload = _run_ffprobe_json(
-            ffprobe_exe,
-            file_input_url,
-            probe_size_bytes=probe_size_bytes,
-            analyze_duration_us=analyze_duration_us,
-        )
-        response_payload = _probe_payload_from_ffprobe_output(
-            rel_path,
-            input_url=file_input_url,
-            raw_payload=raw_payload,
-            source_kind=source_kind,
-            resolved_backend_id=resolved_backend_id,
-            source_version=effective_version,
-            fallback_used=fallback_used,
-            redact_probe_url=(local_path is not None),
-        )
+        raw_payload, response_payload = _probe_once(file_input_url)
         used_header_input = False
     needs_full_file_probe = used_header_input and (
         probe_payload_is_incomplete(response_payload)
@@ -4041,22 +3921,7 @@ def probe_remote_media(
         )
     )
     if needs_full_file_probe:
-        raw_payload = _run_ffprobe_json(
-            ffprobe_exe,
-            file_input_url,
-            probe_size_bytes=probe_size_bytes,
-            analyze_duration_us=analyze_duration_us,
-        )
-        response_payload = _probe_payload_from_ffprobe_output(
-            rel_path,
-            input_url=file_input_url,
-            raw_payload=raw_payload,
-            source_kind=source_kind,
-            resolved_backend_id=resolved_backend_id,
-            source_version=effective_version,
-            fallback_used=fallback_used,
-            redact_probe_url=(local_path is not None),
-        )
+        raw_payload, response_payload = _probe_once(file_input_url)
     if local_path is None or _local_stat_signature(local_path) == local_stat_before:
         _write_probe_cache(app, cache_key, response_payload)
     return response_payload
@@ -4071,37 +3936,34 @@ def _subtitle_input_url(
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
 ) -> str:
-    if local_path is not None:
-        return _local_file_input_url(local_path)
-    if backend_id or pinned_backend_id or pinned_version:
-        return build_internal_file_url(
-            base_url,
-            rel_path,
-            backend_id=backend_id,
-            pinned_backend_id=pinned_backend_id,
-            pinned_version=pinned_version,
-        )
-    return base_url + "/file?" + urlencode({"path": rel_path, "source": "remote", "path_schema": PATH_SCHEMA_CANONICAL})
+    return _media_input_url(
+        base_url,
+        rel_path,
+        local_path=local_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+    )
 
 
-def extract_remote_subtitles_to_webvtt(
+def _prepare_subtitle_extraction(
     app: Any,
     *,
     rel_path: str,
-    subtitle_stream_index: int,
     base_url: str,
-    file_size: int | None = None,
-    backend_id: str | None = None,
-    pinned_backend_id: str | None = None,
-    pinned_version: str | None = None,
-    source_version: str | None = None,
-    backend_fingerprint: str | None = None,
-    local_path: Path | None = None,
-    fallback_used: bool = False,
-    rclone_client: Any = None,
-    rclone_target: str | None = None,
-    preserve_legacy_key: bool = False,
-) -> tuple[bytes, str]:
+    file_size: int | None,
+    backend_id: str | None,
+    pinned_backend_id: str | None,
+    pinned_version: str | None,
+    source_version: str | None,
+    backend_fingerprint: str | None,
+    local_path: Path | None,
+    fallback_used: bool,
+    rclone_client: Any,
+    rclone_target: str | None,
+    preserve_legacy_key: bool,
+    subtitle_stream_index: int | None = None,
+) -> tuple[Path, str, dict[str, object], list[dict[str, object]], dict[str, object] | None]:
     video_config = getattr(app, "video_tools_config", None)
     ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
     ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
@@ -4136,26 +3998,64 @@ def extract_remote_subtitles_to_webvtt(
         preserve_legacy_key=preserve_legacy_key,
     )
     subtitle_streams = probe_payload.get("subtitle_streams") if isinstance(probe_payload, dict) else None
-    subtitle_rows = subtitle_streams if isinstance(subtitle_streams, list) else []
-    track_info = next(
-        (
-            row for row in subtitle_rows
-            if isinstance(row, dict) and _stream_index_value(row.get("index")) == subtitle_stream_index
-        ),
-        None,
-    )
-    if track_info is None:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track was not found in probe metadata.")
-    if not subtitle_codec_supports_webvtt(track_info.get("codec_name")):
-        _log_subtitle_conversion_debug(
-            app,
-            event="subtitle_track_rejected_for_webvtt",
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            codec_name=track_info.get("codec_name"),
-            reason="subtitle_track_cannot_be_converted_to_webvtt",
+    track_rows = [row for row in (subtitle_streams if isinstance(subtitle_streams, list) else []) if isinstance(row, dict)]
+    track_info: dict[str, object] | None = None
+    if subtitle_stream_index is not None:
+        track_info = next(
+            (row for row in track_rows if _stream_index_value(row.get("index")) == subtitle_stream_index),
+            None,
         )
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track cannot be converted to WebVTT.")
+        if track_info is None:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track was not found in probe metadata.")
+        if not subtitle_codec_supports_webvtt(track_info.get("codec_name")):
+            _log_subtitle_conversion_debug(
+                app,
+                event="subtitle_track_rejected_for_webvtt",
+                rel_path=rel_path,
+                subtitle_stream_index=subtitle_stream_index,
+                codec_name=track_info.get("codec_name"),
+                reason="subtitle_track_cannot_be_converted_to_webvtt",
+            )
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track cannot be converted to WebVTT.")
+    return ffmpeg_exe, backend_scope, probe_payload, track_rows, track_info
+
+
+def extract_remote_subtitles_to_webvtt(
+    app: Any,
+    *,
+    rel_path: str,
+    subtitle_stream_index: int,
+    base_url: str,
+    file_size: int | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    source_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
+) -> tuple[bytes, str]:
+    ffmpeg_exe, backend_scope, _probe_payload, _track_rows, track_info = _prepare_subtitle_extraction(
+        app,
+        rel_path=rel_path,
+        base_url=base_url,
+        file_size=file_size,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+        source_version=source_version,
+        backend_fingerprint=backend_fingerprint,
+        local_path=local_path,
+        fallback_used=fallback_used,
+        rclone_client=rclone_client,
+        rclone_target=rclone_target,
+        preserve_legacy_key=preserve_legacy_key,
+        subtitle_stream_index=subtitle_stream_index,
+    )
+    assert track_info is not None
     cache_key = build_subtitle_cache_key(
         rel_path=rel_path,
         subtitle_stream_index=subtitle_stream_index,
@@ -4213,24 +4113,7 @@ def extract_remote_subtitle_window_to_webvtt(
 ) -> dict[str, object]:
     request_started_at = time.perf_counter()
     requested_window_status = str(window_status or "requested")
-    video_config = getattr(app, "video_tools_config", None)
-    ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
-    ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
-    if ffmpeg_exe is None:
-        raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffmpeg is not available.")
-    if ffprobe_exe is None:
-        raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
-    backend_scope = _video_backend_scope(
-        backend_id=backend_id,
-        pinned_backend_id=pinned_backend_id,
-        backend_fingerprint=backend_fingerprint,
-        pinned_version=pinned_version,
-        source_version=source_version,
-        preserve_legacy_key=preserve_legacy_key,
-        app=app,
-        rel_path=rel_path,
-    )
-    probe_payload = probe_remote_media(
+    ffmpeg_exe, backend_scope, probe_payload, _track_rows, track_info = _prepare_subtitle_extraction(
         app,
         rel_path=rel_path,
         base_url=base_url,
@@ -4245,33 +4128,14 @@ def extract_remote_subtitle_window_to_webvtt(
         rclone_client=rclone_client,
         rclone_target=rclone_target,
         preserve_legacy_key=preserve_legacy_key,
+        subtitle_stream_index=subtitle_stream_index,
     )
+    assert track_info is not None
     media_duration_seconds = (
         float(probe_payload.get("duration_seconds"))
         if isinstance(probe_payload, dict) and probe_payload.get("duration_seconds") is not None
         else None
     )
-    subtitle_streams = probe_payload.get("subtitle_streams") if isinstance(probe_payload, dict) else None
-    subtitle_rows = subtitle_streams if isinstance(subtitle_streams, list) else []
-    track_info = next(
-        (
-            row for row in subtitle_rows
-            if isinstance(row, dict) and _stream_index_value(row.get("index")) == subtitle_stream_index
-        ),
-        None,
-    )
-    if track_info is None:
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track was not found in probe metadata.")
-    if not subtitle_codec_supports_webvtt(track_info.get("codec_name")):
-        _log_subtitle_conversion_debug(
-            app,
-            event="subtitle_track_rejected_for_webvtt",
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            codec_name=track_info.get("codec_name"),
-            reason="subtitle_track_cannot_be_converted_to_webvtt",
-        )
-        raise BrowserError(HTTPStatus.BAD_REQUEST, "Subtitle track cannot be converted to WebVTT.")
     language = str(track_info.get("language") or "")
     window_request = build_subtitle_window_request(
         rel_path=rel_path,
@@ -4318,10 +4182,15 @@ def extract_remote_subtitle_window_to_webvtt(
         backend_scope=backend_scope,
     )
     clean_path = clean_rel_path(rel_path)
-    if cached_window_body is not None:
-        cached_window_text = cached_window_body.decode("utf-8", "replace")
-        coverage_ranges = manifest.get("coverage_ranges", [])
-        return_payload = _subtitle_window_payload(
+
+    def _finalize_window(
+        vtt_text: str,
+        coverage_ranges: list[dict[str, float]],
+        *,
+        cache_hit: bool,
+        inflight_waited: bool,
+    ) -> dict[str, object]:
+        payload = _subtitle_window_payload(
             rel_path=clean_path,
             subtitle_stream_index=subtitle_stream_index,
             file_size=file_size,
@@ -4329,8 +4198,8 @@ def extract_remote_subtitle_window_to_webvtt(
             window_request=window_request,
             media_duration_seconds=media_duration_seconds,
             coverage_ranges=coverage_ranges,
-            vtt_text=cached_window_text,
-            cache_hit=True,
+            vtt_text=vtt_text,
+            cache_hit=cache_hit,
         )
         backfill_scheduled = _maybe_schedule_subtitle_window_backfill(
             app,
@@ -4340,7 +4209,7 @@ def extract_remote_subtitle_window_to_webvtt(
             file_size=file_size,
             media_duration_seconds=media_duration_seconds,
             window_request=window_request,
-            response_payload=return_payload,
+            response_payload=payload,
             window_status=str(window_request.get("window_status") or ""),
             backend_id=backend_id,
             pinned_backend_id=pinned_backend_id,
@@ -4360,13 +4229,21 @@ def extract_remote_subtitle_window_to_webvtt(
             subtitle_stream_index=subtitle_stream_index,
             requested_window_status=requested_window_status,
             window_request=window_request,
-            cache_hit=True,
-            inflight_waited=False,
+            cache_hit=cache_hit,
+            inflight_waited=inflight_waited,
             request_started_at=request_started_at,
-            response_payload=return_payload,
+            response_payload=payload,
             background_backfill_scheduled=backfill_scheduled,
         )
-        return return_payload
+        return payload
+
+    if cached_window_body is not None:
+        return _finalize_window(
+            cached_window_body.decode("utf-8", "replace"),
+            manifest.get("coverage_ranges", []),
+            cache_hit=True,
+            inflight_waited=False,
+        )
     owner, inflight_entry = _acquire_subtitle_window_inflight(app, cached_window_key)
     if not owner:
         event = inflight_entry.get("event")
@@ -4403,58 +4280,12 @@ def extract_remote_subtitle_window_to_webvtt(
                     file_size=file_size,
                     backend_scope=backend_scope,
                 )
-        cached_window_text = cached_window_body.decode("utf-8", "replace")
-        coverage_ranges = manifest.get("coverage_ranges", [])
-        return_payload = _subtitle_window_payload(
-            rel_path=clean_path,
-            subtitle_stream_index=subtitle_stream_index,
-            file_size=file_size,
-            language=language,
-            window_request=window_request,
-            media_duration_seconds=media_duration_seconds,
-            coverage_ranges=coverage_ranges,
-            vtt_text=cached_window_text,
-            cache_hit=True,
-        )
-        backfill_scheduled = _maybe_schedule_subtitle_window_backfill(
-            app,
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            base_url=base_url,
-            file_size=file_size,
-            media_duration_seconds=media_duration_seconds,
-            window_request=window_request,
-            response_payload=return_payload,
-            window_status=str(window_request.get("window_status") or ""),
-            backend_id=backend_id,
-            pinned_backend_id=pinned_backend_id,
-            pinned_version=pinned_version,
-            source_version=source_version,
-            backend_fingerprint=backend_fingerprint,
-            local_path=local_path,
-            fallback_used=fallback_used,
-            rclone_client=rclone_client,
-            rclone_target=rclone_target,
-            preserve_legacy_key=preserve_legacy_key,
-            backend_scope=backend_scope,
-        )
-        _log_subtitle_window_request(
-            app,
-            rel_path=clean_path,
-            subtitle_stream_index=subtitle_stream_index,
-            requested_window_status=requested_window_status,
-            window_request=window_request,
+        return _finalize_window(
+            cached_window_body.decode("utf-8", "replace"),
+            manifest.get("coverage_ranges", []),
             cache_hit=True,
             inflight_waited=True,
-            request_started_at=request_started_at,
-            response_payload=return_payload,
-            background_backfill_scheduled=backfill_scheduled,
         )
-        return return_payload
-        error = inflight_entry.get("error")
-        if isinstance(error, BaseException):
-            raise error
-        raise BrowserError(HTTPStatus.BAD_GATEWAY, "Subtitle window extraction did not produce a cache entry.")
     local_stat_before = _local_stat_signature(local_path)
     input_url = _subtitle_input_url(
         base_url,
@@ -4503,52 +4334,12 @@ def extract_remote_subtitle_window_to_webvtt(
                 body=windowed_text.encode("utf-8"),
                 backend_scope=backend_scope,
             )
-        response_payload = _subtitle_window_payload(
-            rel_path=clean_path,
-            subtitle_stream_index=subtitle_stream_index,
-            file_size=file_size,
-            language=language,
-            window_request=window_request,
-            media_duration_seconds=media_duration_seconds,
-            coverage_ranges=manifest.get("coverage_ranges", []),
-            vtt_text=windowed_text,
-            cache_hit=False,
-        )
-        backfill_scheduled = _maybe_schedule_subtitle_window_backfill(
-            app,
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            base_url=base_url,
-            file_size=file_size,
-            media_duration_seconds=media_duration_seconds,
-            window_request=window_request,
-            response_payload=response_payload,
-            window_status=str(window_request.get("window_status") or ""),
-            backend_id=backend_id,
-            pinned_backend_id=pinned_backend_id,
-            pinned_version=pinned_version,
-            source_version=source_version,
-            backend_fingerprint=backend_fingerprint,
-            local_path=local_path,
-            fallback_used=fallback_used,
-            rclone_client=rclone_client,
-            rclone_target=rclone_target,
-            preserve_legacy_key=preserve_legacy_key,
-            backend_scope=backend_scope,
-        )
-        _log_subtitle_window_request(
-            app,
-            rel_path=clean_path,
-            subtitle_stream_index=subtitle_stream_index,
-            requested_window_status=requested_window_status,
-            window_request=window_request,
+        return _finalize_window(
+            windowed_text,
+            manifest.get("coverage_ranges", []),
             cache_hit=False,
             inflight_waited=False,
-            request_started_at=request_started_at,
-            response_payload=response_payload,
-            background_backfill_scheduled=backfill_scheduled,
         )
-        return response_payload
     except BaseException as exc:
         inflight_entry["error"] = exc
         raise
@@ -4821,7 +4612,38 @@ def _convert_subtitle_file_to_webvtt(
 ) -> bytes:
     suffix = subtitle_path.suffix.casefold()
     raw_body = subtitle_path.read_bytes()
+    raw_text: str | None = None
     if raw_body.lstrip().startswith(b"WEBVTT"):
+        conversion_mode = "webvtt_passthrough"
+        converted = raw_body
+    elif suffix == ".vtt":
+        conversion_mode = "vtt_suffix_passthrough"
+        converted = raw_body
+    elif suffix in {".ass", ".ssa"}:
+        conversion_mode = "ass_parser"
+        raw_text = raw_body.decode("utf-8", "replace")
+        converted = convert_ass_text_to_webvtt(raw_text)
+    else:
+        conversion_mode = "ffmpeg_text_to_webvtt"
+        command = [
+            str(ffmpeg_exe),
+            "-v",
+            "error",
+            "-i",
+            str(subtitle_path),
+            "-f",
+            "webvtt",
+            "-",
+        ]
+        converted = _run_subprocess_capture(
+            command,
+            not_found_message="ffmpeg was not found",
+            failure_message="ffmpeg failed to convert subtitles to WebVTT.",
+        )
+    if getattr(app, "video_debug_logs", False):
+        if raw_text is None:
+            raw_text = raw_body.decode("utf-8", "replace")
+        converted_text = raw_text if converted is raw_body else converted.decode("utf-8", "replace")
         _log_subtitle_conversion_debug(
             app,
             event="subtitle_conversion_debug",
@@ -4829,72 +4651,12 @@ def _convert_subtitle_file_to_webvtt(
             subtitle_stream_index=subtitle_stream_index,
             codec_name=codec_name,
             subtitle_path=subtitle_path,
-            conversion_mode="webvtt_passthrough",
+            conversion_mode=conversion_mode,
             start_time_seconds=start_time_seconds,
             duration_seconds=duration_seconds,
-            raw_subtitle_text=raw_body.decode("utf-8", "replace"),
-            converted_webvtt_text=raw_body.decode("utf-8", "replace"),
+            raw_subtitle_text=raw_text,
+            converted_webvtt_text=converted_text,
         )
-        return raw_body
-    if suffix == ".vtt":
-        _log_subtitle_conversion_debug(
-            app,
-            event="subtitle_conversion_debug",
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            codec_name=codec_name,
-            subtitle_path=subtitle_path,
-            conversion_mode="vtt_suffix_passthrough",
-            start_time_seconds=start_time_seconds,
-            duration_seconds=duration_seconds,
-            raw_subtitle_text=raw_body.decode("utf-8", "replace"),
-            converted_webvtt_text=raw_body.decode("utf-8", "replace"),
-        )
-        return raw_body
-    if suffix in {".ass", ".ssa"}:
-        converted = convert_ass_text_to_webvtt(raw_body.decode("utf-8", "replace"))
-        _log_subtitle_conversion_debug(
-            app,
-            event="subtitle_conversion_debug",
-            rel_path=rel_path,
-            subtitle_stream_index=subtitle_stream_index,
-            codec_name=codec_name,
-            subtitle_path=subtitle_path,
-            conversion_mode="ass_parser",
-            start_time_seconds=start_time_seconds,
-            duration_seconds=duration_seconds,
-            raw_subtitle_text=raw_body.decode("utf-8", "replace"),
-            converted_webvtt_text=converted.decode("utf-8", "replace"),
-        )
-        return converted
-    command = [
-        str(ffmpeg_exe),
-        "-v",
-        "error",
-        "-i",
-        str(subtitle_path),
-        "-f",
-        "webvtt",
-        "-",
-    ]
-    converted = _run_subprocess_capture(
-        command,
-        not_found_message="ffmpeg was not found",
-        failure_message="ffmpeg failed to convert subtitles to WebVTT.",
-    )
-    _log_subtitle_conversion_debug(
-        app,
-        event="subtitle_conversion_debug",
-        rel_path=rel_path,
-        subtitle_stream_index=subtitle_stream_index,
-        codec_name=codec_name,
-        subtitle_path=subtitle_path,
-        conversion_mode="ffmpeg_text_to_webvtt",
-        start_time_seconds=start_time_seconds,
-        duration_seconds=duration_seconds,
-        raw_subtitle_text=raw_body.decode("utf-8", "replace"),
-        converted_webvtt_text=converted.decode("utf-8", "replace"),
-    )
     return converted
 
 
@@ -5087,24 +4849,7 @@ def extract_all_remote_subtitles_to_webvtt(
     rclone_target: str | None = None,
     preserve_legacy_key: bool = False,
 ) -> dict[str, object]:
-    video_config = getattr(app, "video_tools_config", None)
-    ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
-    ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
-    if ffmpeg_exe is None:
-        raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffmpeg is not available.")
-    if ffprobe_exe is None:
-        raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
-    backend_scope = _video_backend_scope(
-        backend_id=backend_id,
-        pinned_backend_id=pinned_backend_id,
-        backend_fingerprint=backend_fingerprint,
-        pinned_version=pinned_version,
-        source_version=source_version,
-        preserve_legacy_key=preserve_legacy_key,
-        app=app,
-        rel_path=rel_path,
-    )
-    probe_payload = probe_remote_media(
+    ffmpeg_exe, backend_scope, _probe_payload, track_rows, _track_info = _prepare_subtitle_extraction(
         app,
         rel_path=rel_path,
         base_url=base_url,
@@ -5120,9 +4865,6 @@ def extract_all_remote_subtitles_to_webvtt(
         rclone_target=rclone_target,
         preserve_legacy_key=preserve_legacy_key,
     )
-    subtitle_streams = probe_payload.get("subtitle_streams") if isinstance(probe_payload, dict) else None
-    subtitle_rows = subtitle_streams if isinstance(subtitle_streams, list) else []
-    track_rows = [row for row in subtitle_rows if isinstance(row, dict)]
     compatible_rows = [
         row for row in track_rows
         if subtitle_codec_supports_webvtt(row.get("codec_name"))
@@ -5233,15 +4975,9 @@ def handle_video_get(app: Any, path: str, query: str) -> tuple[HTTPStatus, dict]
     params = parse_qs(query, keep_blank_values=True)
 
     if endpoint == "library":
-        raw_backend = params.get("backend", [""])[0].strip() if "backend" in params else ""
-        backend_id = raw_backend or None
-        active_only = params.get("active_only", [""])[0].strip().lower() in {"1", "true", "yes"}
-        path_remote = app.remote
-        registry = getattr(app, "backend_registry", None)
-        if registry is not None:
-            adapter = registry.get(backend_id) if backend_id is not None else registry.default_backend
-            path_remote = None if adapter.is_local else adapter.root
-        rel_path = http_path_param(params, remote=path_remote)
+        from .media_library import parse_library_query
+
+        rel_path, backend_id, active_only = parse_library_query(app, params)
         return HTTPStatus.OK, video_library_payload(
             app,
             rel_path=rel_path,

@@ -160,5 +160,3 @@ export function groupPhotoMapItems(items, radiusMeters) {
   return outputRecords.sort(function (left, right) { return left.firstIndex - right.firstIndex; })
     .map(function (entry) { return entry.item; });
 }
-
-export {distanceMeters as photoMapDistanceMeters};

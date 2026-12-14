@@ -430,11 +430,6 @@ class FolderCacheManager:
         for pool in pools:
             pool.set_io_limit(limit)
 
-    @property
-    def pool_ids(self) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(self._pools.keys())
-
     def shutdown(self, timeout: float = 5.0) -> None:
         timer: threading.Timer | None = None
         cancel_tokens: list[RcloneCancelToken] = []
@@ -544,11 +539,6 @@ class FolderCacheManager:
         with self._lock:
             pools = list(self._pools.values())
         return sum(pool.in_flight_io_count for pool in pools)
-
-    def in_flight_io_count_for_backend(self, backend_id: str) -> int:
-        with self._lock:
-            pool = self._pools.get(backend_id)
-        return pool.in_flight_io_count if pool is not None else 0
 
     @property
     def peak_in_flight_io_count(self) -> int:
@@ -686,6 +676,17 @@ class FolderCacheManager:
         ):
             yield
 
+    @staticmethod
+    def _extract_sibling_names(items: list[dict[str, Any]]) -> list[str]:
+        names: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("Name") or item.get("Path") or ""
+            if isinstance(name, str) and name and "/" not in name and "\\" not in name:
+                names.append(name)
+        return names
+
     def _merged_cloud_sibling_names(self, parent_rel: str) -> list[str] | None:
         """Return cached non-local sibling names for exact-first local reservation (zero network I/O)."""
         names: list[str] = []
@@ -704,12 +705,7 @@ class FolderCacheManager:
                 items = self.get_direct_listing_for_backend(adapter.backend_id, parent_rel)
             if items is not None:
                 found_any = True
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    name = item.get("Name") or item.get("Path") or ""
-                    if isinstance(name, str) and name and "/" not in name:
-                        names.append(name)
+                names.extend(self._extract_sibling_names(items))
         return list(dict.fromkeys(names)) if found_any else None
 
     @staticmethod
@@ -845,18 +841,19 @@ class FolderCacheManager:
             return False
         return True
 
-    def generation_for_backend(self, backend_id: str, rel_path: str) -> int:
-        key, _, _ = self._key_for_backend(backend_id, rel_path)
+    def _generation_for_key(self, key: RecordKey) -> int:
         with self._lock:
             record = self._records.get(key)
             return record.generation if record is not None else self._generation_floor
 
+    def generation_for_backend(self, backend_id: str, rel_path: str) -> int:
+        key, _, _ = self._key_for_backend(backend_id, rel_path)
+        return self._generation_for_key(key)
+
     def generation(self, remote_path: str) -> int:
         """Return the current invalidation generation for one folder path."""
         key, _, _ = self._resolve_legacy_remote_path(remote_path)
-        with self._lock:
-            record = self._records.get(key)
-            return record.generation if record is not None else self._generation_floor
+        return self._generation_for_key(key)
 
     def demand_holders_for_backend(self, backend_id: str, rel_path: str) -> frozenset[str]:
         key, _, _ = self._key_for_backend(backend_id, rel_path)
@@ -869,29 +866,23 @@ class FolderCacheManager:
         with self._lock:
             return self._demand.holders(key)
 
-    def record_state_for_backend(self, backend_id: str, rel_path: str) -> str:
-        key, _, _ = self._key_for_backend(backend_id, rel_path)
+    def _record_state_for_key(self, key: RecordKey) -> str:
         with self._lock:
             record = self._records.get(key)
             return record.state if record is not None else STATE_IDLE
+
+    def record_state_for_backend(self, backend_id: str, rel_path: str) -> str:
+        key, _, _ = self._key_for_backend(backend_id, rel_path)
+        return self._record_state_for_key(key)
 
     def record_state(self, remote_path: str) -> str:
         """Return the lifecycle state of ``remote_path`` ('idle' if unknown)."""
         key, _, _ = self._resolve_legacy_remote_path(remote_path)
-        with self._lock:
-            record = self._records.get(key)
-            return record.state if record is not None else STATE_IDLE
-
-    def cancel_active_job_for_backend(self, backend_id: str, rel_path: str) -> bool:
-        key, _, _ = self._key_for_backend(backend_id, rel_path)
-        return self._cancel_active_job_key(key)
+        return self._record_state_for_key(key)
 
     def cancel_active_job(self, remote_path: str) -> bool:
         """Cancel a currently running listing for ``remote_path`` if present."""
         key, _, _ = self._resolve_legacy_remote_path(remote_path)
-        return self._cancel_active_job_key(key)
-
-    def _cancel_active_job_key(self, key: RecordKey) -> bool:
         with self._lock:
             record = self._records.get(key)
             if record is None or record.active_job is None:
@@ -899,12 +890,6 @@ class FolderCacheManager:
             token = record.active_job.cancel_token
         token.cancel()
         return True
-
-    def _active_job_count_locked(self) -> int:
-        return self._active_job_count
-
-    def _in_progress_count_locked(self) -> int:
-        return self._in_progress_count
 
     # ------------------------------------------------------------------
     # Cache file helpers
@@ -943,14 +928,7 @@ class FolderCacheManager:
             items = self.listing_cache.get(remote)
         if items is None:
             return None
-        names: list[str] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("Name") or item.get("Path") or ""
-            if isinstance(name, str) and name and "/" not in name:
-                names.append(name)
-        return names
+        return self._extract_sibling_names(items)
 
     def _local_folder_for_remote(self, remote_path: str) -> Path | None:
         if self.local_root is None:
@@ -1069,7 +1047,8 @@ class FolderCacheManager:
                 invalidated_at = self._invalidated_at_locked(key)
                 if record is not None and record.has_data:
                     cached_at = record.cached_at
-                    if invalidated_at is None or cached_at > invalidated_at:
+                    now = time.time()
+                    if (invalidated_at is None or cached_at > invalidated_at) and (now - cached_at <= self.ttl_seconds):
                         complete = record.is_complete(has_local_root=has_local_diff)
                         snapshot = build_cache_record(
                             record.remote_path,
@@ -1085,7 +1064,7 @@ class FolderCacheManager:
                             snapshot,
                             expected_local_root=expected_local_root,
                             ttl_seconds=self.ttl_seconds,
-                            now=time.time(),
+                            now=now,
                             expected_backend_id=key[0],
                             expected_backend_fingerprint=key[1],
                             expected_rel_path=key[2],
@@ -1127,8 +1106,8 @@ class FolderCacheManager:
         key, target, _ = self._resolve_legacy_remote_path(remote_path)
         return self._get_for_key(key, target)
 
-    def get_direct_listing_for_backend(self, backend_id: str, rel_path: str) -> list[dict] | None:
-        data = self.get_for_backend(backend_id, rel_path)
+    @staticmethod
+    def _extract_direct_items(data: dict | None) -> list[dict] | None:
         if data is None:
             return None
         direct_items = data.get("direct_items")
@@ -1136,15 +1115,12 @@ class FolderCacheManager:
             return None
         return [dict(item) for item in direct_items]
 
+    def get_direct_listing_for_backend(self, backend_id: str, rel_path: str) -> list[dict] | None:
+        return self._extract_direct_items(self.get_for_backend(backend_id, rel_path))
+
     def get_direct_listing(self, remote_path: str) -> list[dict] | None:
         """Return cached direct lsjson items for one folder, or None on miss."""
-        data = self.get(remote_path)
-        if data is None:
-            return None
-        direct_items = data.get("direct_items")
-        if not isinstance(direct_items, list) or not all(isinstance(item, dict) for item in direct_items):
-            return None
-        return [dict(item) for item in direct_items]
+        return self._extract_direct_items(self.get(remote_path))
 
     @property
     def revision(self) -> int:
@@ -1341,7 +1317,8 @@ class FolderCacheManager:
     def _write_cache_record(self, remote_path: str | RecordKey, data: dict[str, Any], target_path: Path | None = None) -> None:
         if target_path is not None:
             write_json_atomic(target_path, data)
-            self._evict_disk_read_cache(target_path)
+            if not target_path.name.endswith(".tmp"):
+                self._evict_disk_read_cache(target_path)
             return
         if isinstance(remote_path, tuple):
             path = self._cache_path_for_key(remote_path)
@@ -1551,12 +1528,22 @@ class FolderCacheManager:
         *,
         expected_generation: int | None = None,
     ) -> None:
-        direct_listing = parse_direct_listing(items, remote_path, rel_path=key[2])
         if page_time is None:
             page_time = time.time()
+        # Fast pre-check before allocating and parsing direct_listing.
+        with self._lock:
+            if self._shutdown:
+                return
+            existing = self._records.get(key)
+            if existing is not None:
+                if expected_generation is not None and existing.generation != expected_generation:
+                    return
+                if existing.direct_done or existing.state == STATE_RUNNING:
+                    return
         current = self._get_for_key(key, remote_path)
         if current is not None and current.get("complete"):
             return
+        direct_listing = parse_direct_listing(items, remote_path, rel_path=key[2])
         has_local_diff = self._has_legacy_local_diff(key)
         with self._lock:
             if self._shutdown:
@@ -1603,8 +1590,8 @@ class FolderCacheManager:
     def _trace_locked(self, event: str, remote_path: str | None = None, **details: object) -> None:
         payload: dict[str, object] = {
             "queue_size": sum(pool.qsize() for pool in self._pools.values()),
-            "active_jobs": self._active_job_count_locked(),
-            "in_progress": self._in_progress_count_locked(),
+            "active_jobs": self._active_job_count,
+            "in_progress": self._in_progress_count,
             "page_completed": self._page_completed,
             "page_dispatched": self._page_dispatched,
         }
@@ -1646,22 +1633,6 @@ class FolderCacheManager:
         if sanitized:
             return f"browse:{sanitized}:{page_key}"
         return f"browse:{page_key}"
-
-    @staticmethod
-    def operation_consumer(
-        operation: str,
-        owner_id: str,
-        *,
-        backend_id: str | None = None,
-        root: str = "",
-    ) -> str:
-        """Build a lease-isolated consumer ID scoped by operation, owner, backend, and root."""
-        parts = [operation, owner_id]
-        if backend_id:
-            parts.append(backend_id)
-        if root:
-            parts.append(root)
-        return ":".join(parts)
 
     def _prune_idle_clients_locked(self, now: float) -> None:
         expired_clients = [
@@ -1730,9 +1701,24 @@ class FolderCacheManager:
             if page_key is not None:
                 self._demand.touch(self.browse_consumer(page_key, sanitized, backend_id=backend_id), now)
 
+    def _status_for_key(self, key: RecordKey, remote_path: str) -> str:
+        has_local_diff = self._has_legacy_local_diff(key)
+        with self._lock:
+            record = self._records.get(key)
+            if record is not None and record.has_data:
+                inv_at = self._invalidated_at_locked(key)
+                if (inv_at is None or record.cached_at > inv_at) and (time.time() - record.cached_at <= self.ttl_seconds):
+                    is_complete = record.is_complete(has_local_root=has_local_diff)
+                    if not (record.abandoned and not is_complete):
+                        return "complete" if is_complete else "partial"
+                    if record.state in {STATE_QUEUED, STATE_RUNNING}:
+                        return "calculating"
+                    return "pending"
+        return self._status_and_record_for_key(key, remote_path)[0]
+
     def status_for_backend(self, backend_id: str, rel_path: str) -> str:
         key, target, _ = self._key_for_backend(backend_id, rel_path)
-        return self._status_and_record_for_key(key, target)[0]
+        return self._status_for_key(key, target)
 
     def get_status_and_record_for_backend(self, backend_id: str, rel_path: str) -> tuple[str, dict[str, Any] | None]:
         """Return ``(status, record_snapshot)`` in a single cache lookup."""
@@ -1742,7 +1728,7 @@ class FolderCacheManager:
     def status(self, remote_path: str) -> str:
         """Return 'complete', 'partial', 'calculating', or 'pending'."""
         key, target, _ = self._resolve_legacy_remote_path(remote_path)
-        return self._status_and_record_for_key(key, target)[0]
+        return self._status_for_key(key, target)
 
     def _status_and_record_for_key(self, key: RecordKey, remote_path: str) -> tuple[str, dict[str, Any] | None]:
         data = self._get_for_key(key, remote_path)
@@ -2028,12 +2014,7 @@ class FolderCacheManager:
                     rec.pending_children.discard(child_key)
                     continue
                 if child.is_complete(has_local_root=self._has_legacy_local_diff(child_key)):
-                    child.direct_done = False
-                    child.pending_children.clear()
-                    child.child_contribs.clear()
-                    child.child_digests.clear()
-                    child.child_flags.clear()
-                    child.subtree_digest = None
+                    child.reset_subtree_progress()
                     self._set_record_state_locked(child, STATE_IDLE)
                 if child.direct_done:
                     child.abandoned = False
@@ -2107,12 +2088,7 @@ class FolderCacheManager:
                 self._trace_locked("request_skipped_cached", remote_path, backend_id=key[0], page_epoch=page_time)
                 return False
             if record.is_complete(has_local_root=has_local_diff):
-                record.direct_done = False
-                record.pending_children.clear()
-                record.child_contribs.clear()
-                record.child_digests.clear()
-                record.child_flags.clear()
-                record.subtree_digest = None
+                record.reset_subtree_progress()
                 self._set_record_state_locked(record, STATE_IDLE)
 
             self._retain_locked(key, consumer_id)
@@ -2297,16 +2273,20 @@ class FolderCacheManager:
             nav_seq=nav_seq,
         )
 
-    def ensure_known_subtree(
+    def _ensure_known_subtree_core(
         self,
-        remote_path: str,
+        root_item: str,
         page_epoch: float,
         *,
-        record_lookup=None,
+        record_lookup: Any,
+        default_get: Any,
+        default_status: Any,
+        resolve_key_target: Any,
+        extract_children: Any,
+        consumer: str,
         trace_dedup: bool = True,
-        consumer: str | None = None,
+        priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
     ) -> dict[str, int | float]:
-        """Queue known missing or incomplete subtree records without blocking."""
         result: dict[str, int | float] = {
             "page_epoch": page_epoch,
             "queued_folder_count": 0,
@@ -2314,26 +2294,35 @@ class FolderCacheManager:
             "missing_folder_count": 0,
         }
         seen: set[str] = set()
-        queue: list[tuple[str, int]] = [(remote_path, 0)]
+        queue: list[tuple[str, int]] = [(root_item, 0)]
         index = 0
-
         while index < len(queue):
-            current_path, breadth_depth = queue[index]
+            current, breadth_depth = queue[index]
             index += 1
-            if current_path in seen:
+            if current in seen:
                 continue
-            seen.add(current_path)
+            seen.add(current)
 
-            current_data = record_lookup(current_path) if record_lookup is not None else self.get(current_path)
+            current_data = record_lookup(current) if record_lookup is not None else default_get(current)
             if current_data is not None:
                 current_status = "complete" if current_data.get("complete") else "partial"
+            elif record_lookup is not None:
+                current_status = default_status(current)
             else:
-                current_status = self.status(current_path)
+                # default_get already checked both memory and disk and missed; only check live queue state.
+                ckey_chk, _ = resolve_key_target(current)
+                with self._lock:
+                    rec_chk = self._records.get(ckey_chk)
+                    current_status = (
+                        "calculating"
+                        if rec_chk is not None and rec_chk.state in {STATE_QUEUED, STATE_RUNNING}
+                        else "pending"
+                    )
             if current_status != "complete":
                 result["pending_folder_count"] += 1
                 if current_data is None:
                     result["missing_folder_count"] += 1
-                ckey, ctarget, _ = self._resolve_legacy_remote_path(current_path)
+                ckey, ctarget = resolve_key_target(current)
                 if self._request_key_with_depth(
                     ckey,
                     ctarget,
@@ -2342,7 +2331,8 @@ class FolderCacheManager:
                     cached_data=current_data,
                     cached_data_provided=record_lookup is not None,
                     trace_dedup=trace_dedup,
-                    consumer=consumer or f"media:{remote_path}",
+                    consumer=consumer,
+                    priority_tier=priority_tier,
                 ):
                     result["queued_folder_count"] += 1
 
@@ -2353,14 +2343,44 @@ class FolderCacheManager:
             if not isinstance(direct_folders, list):
                 continue
             child_depth = min(breadth_depth + 1, BREADTH_FIRST_DEPTH_CAP)
-            for child in direct_folders:
-                if not isinstance(child, dict):
-                    continue
-                child_remote_path = child.get("remote_path")
-                if isinstance(child_remote_path, str) and child_remote_path:
-                    queue.append((child_remote_path, child_depth))
-
+            for child_item in extract_children(current, direct_folders):
+                queue.append((child_item, child_depth))
         return result
+
+    def ensure_known_subtree(
+        self,
+        remote_path: str,
+        page_epoch: float,
+        *,
+        record_lookup=None,
+        trace_dedup: bool = True,
+        consumer: str | None = None,
+    ) -> dict[str, int | float]:
+        """Queue known missing or incomplete subtree records without blocking."""
+        def _resolve(path: str) -> tuple[RecordKey, str]:
+            ckey, ctarget, _ = self._resolve_legacy_remote_path(path)
+            return ckey, ctarget
+
+        def _children(_current: str, direct_folders: list[Any]) -> list[str]:
+            out: list[str] = []
+            for child in direct_folders:
+                if isinstance(child, dict):
+                    child_remote = child.get("remote_path")
+                    if isinstance(child_remote, str) and child_remote:
+                        out.append(child_remote)
+            return out
+
+        return self._ensure_known_subtree_core(
+            remote_path,
+            page_epoch,
+            record_lookup=record_lookup,
+            default_get=self.get,
+            default_status=self.status,
+            resolve_key_target=_resolve,
+            extract_children=_children,
+            consumer=consumer or f"media:{remote_path}",
+            trace_dedup=trace_dedup,
+        )
 
     def ensure_known_subtree_for_backend(
         self,
@@ -2374,64 +2394,29 @@ class FolderCacheManager:
         priority_tier: int = PRIORITY_TIER_ACTIVE_RECURSIVE,
     ) -> dict[str, int | float]:
         """Queue known missing or incomplete subtree records for one backend without blocking."""
-        result: dict[str, int | float] = {
-            "page_epoch": page_epoch,
-            "queued_folder_count": 0,
-            "pending_folder_count": 0,
-            "missing_folder_count": 0,
-        }
         if self.backend_registry is None:
-            return result
+            return {
+                "page_epoch": page_epoch,
+                "queued_folder_count": 0,
+                "pending_folder_count": 0,
+                "missing_folder_count": 0,
+            }
         adapter = self.backend_registry.get(backend_id)
         if not adapter.capabilities.readable:
-            return result
+            return {
+                "page_epoch": page_epoch,
+                "queued_folder_count": 0,
+                "pending_folder_count": 0,
+                "missing_folder_count": 0,
+            }
         root_rel = clean_rel_path(rel_path)
-        seen: set[str] = set()
-        queue: list[tuple[str, int]] = [(root_rel, 0)]
-        index = 0
 
-        while index < len(queue):
-            current_rel, breadth_depth = queue[index]
-            index += 1
-            if current_rel in seen:
-                continue
-            seen.add(current_rel)
+        def _resolve(cur_rel: str) -> tuple[RecordKey, str]:
+            ckey = (adapter.backend_id, adapter.fingerprint, cur_rel)
+            return ckey, self._provider_target_for_key(ckey)
 
-            current_data = (
-                record_lookup(current_rel)
-                if record_lookup is not None
-                else self.get_for_backend(backend_id, current_rel)
-            )
-            if current_data is not None:
-                current_status = "complete" if current_data.get("complete") else "partial"
-            else:
-                current_status = self.status_for_backend(backend_id, current_rel)
-            if current_status != "complete":
-                result["pending_folder_count"] += 1
-                if current_data is None:
-                    result["missing_folder_count"] += 1
-                ckey = (adapter.backend_id, adapter.fingerprint, current_rel)
-                ctarget = self._provider_target_for_key(ckey)
-                if self._request_key_with_depth(
-                    ckey,
-                    ctarget,
-                    page_epoch,
-                    breadth_depth,
-                    cached_data=current_data,
-                    cached_data_provided=record_lookup is not None,
-                    trace_dedup=trace_dedup,
-                    consumer=consumer or f"media:{backend_id}:{root_rel}",
-                    priority_tier=priority_tier,
-                ):
-                    result["queued_folder_count"] += 1
-
-            if current_data is None:
-                continue
-
-            direct_folders = current_data.get("direct_folders", [])
-            if not isinstance(direct_folders, list):
-                continue
-            child_depth = min(breadth_depth + 1, BREADTH_FIRST_DEPTH_CAP)
+        def _children(cur_rel: str, direct_folders: list[Any]) -> list[str]:
+            out: list[str] = []
             for child in direct_folders:
                 if not isinstance(child, dict):
                     continue
@@ -2439,12 +2424,23 @@ class FolderCacheManager:
                 if not isinstance(child_name, str) or not child_name:
                     continue
                 try:
-                    child_rel = child_canonical_path(current_rel, child_name)
+                    out.append(child_canonical_path(cur_rel, child_name))
                 except CanonicalPathError:
                     continue
-                queue.append((child_rel, child_depth))
+            return out
 
-        return result
+        return self._ensure_known_subtree_core(
+            root_rel,
+            page_epoch,
+            record_lookup=record_lookup,
+            default_get=lambda p: self.get_for_backend(backend_id, p),
+            default_status=lambda p: self.status_for_backend(backend_id, p),
+            resolve_key_target=_resolve,
+            extract_children=_children,
+            consumer=consumer or f"media:{backend_id}:{root_rel}",
+            trace_dedup=trace_dedup,
+            priority_tier=priority_tier,
+        )
 
     # ------------------------------------------------------------------
     # Per-backend isolated worker loop
@@ -2655,12 +2651,7 @@ class FolderCacheManager:
                             record.reschedule_priority = None
                             record.reschedule_tier = None
                             record.abandoned = False
-                            record.direct_done = False
-                            record.pending_children.clear()
-                            record.child_contribs.clear()
-                            record.child_digests.clear()
-                            record.child_flags.clear()
-                            record.subtree_digest = None
+                            record.reset_subtree_progress()
                             self._set_record_state_locked(record, STATE_QUEUED)
                             record.priority_epoch = reschedule_epoch
                             record.priority_tier = reschedule_tier
@@ -3002,15 +2993,22 @@ class FolderCacheManager:
             direct_diff_status = direct_diff.diff_status
             file_statuses = direct_diff.file_statuses
 
-        # Capture each child's generation before reading pre-lock disk snapshots.
+        # Capture each child's generation before reading pre-lock disk snapshots,
+        # skipping disk reads for children already fresh-complete or actively running/queued in memory.
+        sf_need_disk: list[tuple[RecordKey, str]] = []
         with self._lock:
-            sf_pre_gen: dict[RecordKey, int] = {
-                sf_key: (self._records[sf_key].generation if sf_key in self._records else self._generation_floor)
-                for sf_key, _ in subfolders
-            }
+            sf_pre_gen: dict[RecordKey, int] = {}
+            for sf_key, sf_remote in subfolders:
+                existing_sf = self._records.get(sf_key)
+                sf_pre_gen[sf_key] = existing_sf.generation if existing_sf is not None else self._generation_floor
+                if existing_sf is None or (
+                    existing_sf.state not in {STATE_QUEUED, STATE_RUNNING}
+                    and not self._is_record_fresh_complete_locked(existing_sf)
+                ):
+                    sf_need_disk.append((sf_key, sf_remote))
         sf_disk: dict[RecordKey, dict | None] = {
             sf_key: self._read_disk_record_for_key(sf_key, sf_remote)
-            for sf_key, sf_remote in subfolders
+            for sf_key, sf_remote in sf_need_disk
         }
 
         jobs_to_enqueue: list[tuple[FolderJob, str]] = []
@@ -3067,12 +3065,7 @@ class FolderCacheManager:
                 memory_complete = child.is_complete(has_local_root=self._has_legacy_local_diff(sf_key))
                 if memory_complete and not self._is_record_fresh_complete_locked(child):
                     memory_complete = False
-                    child.direct_done = False
-                    child.pending_children.clear()
-                    child.child_contribs.clear()
-                    child.child_digests.clear()
-                    child.child_flags.clear()
-                    child.subtree_digest = None
+                    child.reset_subtree_progress()
                     self._set_record_state_locked(child, STATE_IDLE)
 
                 disk_cached = sf_disk.get(sf_key)

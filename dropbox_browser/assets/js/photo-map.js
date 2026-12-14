@@ -200,30 +200,15 @@ export function initPhotoMap(options) {
           generation: runId,
         });
         if (!stored || (previous && previous.state === stored.state && previous.url === stored.url)) return;
-        diagnostics.logEvent('thumbnail-state', {
-          path: path,
-          mediaKind: item && (item.mediaKind || item.photoMapMediaKind) || 'photo',
-          state: state,
-          reason: details && details.reason || '',
-          grouped: isActiveGroupedMemberPath(item),
-          selectedPath: selectedGroupedPath() || selectedThumbnailPath,
-        });
         if (!mapController) return;
-        var path = item.path || item.photoMapSourcePath;
+        var itemPath = item.path || item.photoMapSourcePath;
         var grouped = typeof mapController.setGroupedMemberThumbnailState === 'function' &&
-          mapController.setGroupedMemberThumbnailState(path, state);
+          mapController.setGroupedMemberThumbnailState(itemPath, state);
         if (!grouped && typeof mapController.setMarkerThumbnailState === 'function') {
-          mapController.setMarkerThumbnailState(path, state);
+          mapController.setMarkerThumbnailState(itemPath, state);
         }
       },
       onResult: function (item, result) {
-        diagnostics.logEvent('thumbnail-result', {
-          path: itemSourcePath(item),
-          mediaKind: item && (item.mediaKind || item.photoMapMediaKind) || 'photo',
-          status: result && result.status || 'unknown',
-          reason: result && result.reason || '',
-          grouped: isActiveGroupedMemberPath(item),
-        });
         if (result && result.status === 'loaded') {
           diagnostics.increment('thumbnailCompleted');
           if (isActiveGroupedMemberPath(item)) diagnostics.increment('groupedThumbnailCompleted');
@@ -609,6 +594,22 @@ export function initPhotoMap(options) {
         return readCurrentListing(signal, false);
       });
     }
+    function fetchListingSnapshot() {
+      return fetchImpl(buildPhotoMapListingEndpoint(expectedPath, false, activeBackendId()), {signal: signal})
+        .then(function (response) {
+          if (!response.ok) throw new Error('Could not load the current folder listing.');
+          return response.json();
+        })
+        .then(function (payload) {
+          var page = payload && payload.page ? payload.page : {};
+          return {
+            path: typeof page.path === 'string' ? page.path : expectedPath,
+            rows: Array.isArray(payload && payload.rows) ? payload.rows : [],
+            loading: false,
+            error: null,
+          };
+        });
+    }
     if (browseClient && typeof browseClient.getCurrentListing === 'function') {
       var snapshot = browseClient.getCurrentListing();
       if (snapshot && snapshot.path === expectedPath && !snapshot.loading && Array.isArray(snapshot.rows)) {
@@ -622,36 +623,12 @@ export function initPhotoMap(options) {
             var readySnapshot = browseClient.getCurrentListing();
             if (readySnapshot && readySnapshot.path === expectedPath && !readySnapshot.loading &&
                 Array.isArray(readySnapshot.rows)) return readySnapshot;
-            return fetchImpl(buildPhotoMapListingEndpoint(expectedPath, false, activeBackendId()), {signal: signal})
-              .then(function (response) {
-                if (!response.ok) throw new Error('Could not load Photo Map listing.');
-                return response.json();
-              })
-              .then(function (payload) {
-                return {
-                  path: payload && payload.page ? payload.page.path : expectedPath,
-                  rows: payload && Array.isArray(payload.rows) ? payload.rows : [],
-                  loading: false,
-                };
-              });
+            return fetchListingSnapshot();
           });
         }
       }
     }
-    return fetchImpl(buildPhotoMapListingEndpoint(expectedPath, false, activeBackendId()), {signal: signal})
-      .then(function (response) {
-        if (!response.ok) throw new Error('Could not load the current folder listing.');
-        return response.json();
-      })
-      .then(function (payload) {
-        var page = payload && payload.page ? payload.page : {};
-        return {
-          path: typeof page.path === 'string' ? page.path : expectedPath,
-          rows: Array.isArray(payload && payload.rows) ? payload.rows : [],
-          loading: false,
-          error: null,
-        };
-      });
+    return fetchListingSnapshot();
   }
 
   function paintCandidates(snapshot) {
@@ -813,11 +790,6 @@ export function initPhotoMap(options) {
     var path = String(item.path || item.photoMapSourcePath || '');
     var storedResult = thumbnailStore.setResult(item, result);
     if (!storedResult) return;
-    diagnostics.logEvent('thumbnail-applied', {
-      path: path,
-      url: result.url,
-      grouped: isActiveGroupedMemberPath(item),
-    });
     if (mapController) {
       var grouped = typeof mapController.setGroupedMemberThumbnail === 'function' &&
         mapController.setGroupedMemberThumbnail(path, storedResult);
@@ -842,12 +814,6 @@ export function initPhotoMap(options) {
       scrollTop: null,
       popupLayoutVersion: 0,
     };
-    diagnostics.logEvent('group-popup-open', {
-      path: groupPath,
-      memberCount: memberPaths.length,
-      visibleMemberCount: visibleMemberPaths.length,
-      selectedMemberPath: selectedGroupedPath(),
-    });
     refreshThumbnailDemand(undefined, 'group-popup-open');
   }
 
@@ -857,21 +823,11 @@ export function initPhotoMap(options) {
       ? visibleMembers.map(itemSourcePath) : [];
     activeGroupedPopup.scrollTop = mapController && typeof mapController.getDebugState === 'function'
       ? mapController.getDebugState().gridScrollTop : activeGroupedPopup.scrollTop;
-    diagnostics.logEvent('group-popup-viewport', {
-      path: itemSourcePath(group),
-      visibleMemberCount: activeGroupedPopup.visibleMemberPaths.length,
-      selectedMemberPath: selectedGroupedPath(),
-    });
     refreshThumbnailDemand(undefined, 'group-popup-scroll');
   }
 
   function closeGroupedPopup(group) {
     if (!activeGroupedPopup || !group || activeGroupedPopupPath() !== itemSourcePath(group)) return;
-    diagnostics.logEvent('group-popup-close', {
-      path: itemSourcePath(group),
-      selectedMemberPath: selectedGroupedPath(),
-      visibleMemberCount: activeGroupedPopup.visibleMemberPaths.length,
-    });
     activeGroupedPopup = null;
     refreshThumbnailDemand(undefined, 'popup-closed');
   }
@@ -880,26 +836,12 @@ export function initPhotoMap(options) {
     if (!activeGroupedPopup || activeGroupedPopupPath() !== itemSourcePath(group)) {
       openGroupedPopup(group, [member].filter(Boolean));
     }
-    var previousPath = selectedGroupedPath();
     setSelectedGroupedPath(member ? itemSourcePath(member) : '');
-    diagnostics.logEvent('group-member-select', {
-      groupPath: itemSourcePath(group),
-      previousMemberPath: previousPath,
-      selectedMemberPath: selectedGroupedPath(),
-      mediaKind: member && (member.mediaKind || member.photoMapMediaKind) || '',
-    });
     refreshThumbnailDemand(undefined, 'group-member-selection');
   }
 
   function handleMarkerSelection(item) {
     if (!active || !item) return;
-    diagnostics.logEvent('marker-select', {
-      path: itemSourcePath(item),
-      grouped: !!item.photoMapGrouped,
-      mediaKind: item.mediaKind || item.photoMapMediaKind || '',
-      selectedThumbnailPath: selectedThumbnailPath,
-      selectedGroupedMemberPath: selectedGroupedPath(),
-    });
     if (item.photoMapGrouped) {
       openGroupedPopup(item);
       return;
@@ -920,7 +862,7 @@ export function initPhotoMap(options) {
     var map = mapController && mapController.map;
     var center = map && typeof map.getCenter === 'function' ? map.getCenter() : null;
     var popupGrid = doc.querySelector('.photo-map-group-grid');
-    var context = {
+    return {
       center: center && Number.isFinite(Number(center.lat)) && Number.isFinite(Number(center.lng))
         ? {lat: Number(center.lat), lng: Number(center.lng)} : null,
       zoom: map && typeof map.getZoom === 'function' ? map.getZoom() : null,
@@ -930,18 +872,10 @@ export function initPhotoMap(options) {
       selectedGroupedMemberPath: selectedGroupedPath(),
       groupScrollTop: popupGrid ? popupGrid.scrollTop : null,
     };
-    diagnostics.logEvent('preview-context-capture', context);
-    return context;
   }
 
   function restorePreviewContext(context) {
     if (!context) return;
-    diagnostics.logEvent('preview-context-restore-start', {
-      popupPath: context.popupPath,
-      contextSelectedMemberPath: context.selectedGroupedMemberPath,
-      currentSelectedMemberPath: selectedGroupedPath(),
-      selectedThumbnailPath: context.selectedThumbnailPath,
-    });
     var map = mapController && mapController.map;
     var currentCenter = map && typeof map.getCenter === 'function' ? map.getCenter() : null;
     var restoreZoom = map && typeof map.getZoom === 'function' ? map.getZoom() : null;
@@ -962,12 +896,6 @@ export function initPhotoMap(options) {
     var groupedMemberPathBeforeRestore = selectedGroupedPath();
     var hasNewerGroupedSelection = !!activeGroupedPopup &&
       groupedMemberPathBeforeRestore !== contextGroupedMemberPath;
-    diagnostics.logEvent('preview-context-restore-selection-check', {
-      popupPath: context.popupPath,
-      contextSelectedMemberPath: contextGroupedMemberPath,
-      currentSelectedMemberPath: groupedMemberPathBeforeRestore,
-      preservedNewerSelection: hasNewerGroupedSelection,
-    });
     selectedThumbnailPath = String(context.selectedThumbnailPath || '');
     if (!hasNewerGroupedSelection) setSelectedGroupedPath(contextGroupedMemberPath);
     if (context.popupPath && mapController && typeof mapController.openPopupForPath === 'function') {
@@ -1010,11 +938,6 @@ export function initPhotoMap(options) {
         if (typeof mapController.fitOpenPopupIntoView === 'function') {
           mapController.fitOpenPopupIntoView(context.popupPath);
         }
-        diagnostics.logEvent('preview-context-restore-applied', {
-          popupPath: context.popupPath,
-          selectedMemberPath: selectedGroupedPath(),
-          preservedNewerSelection: hasNewerGroupedSelection,
-        });
       };
       if (!popupIsMounted) mapController.openPopupForPath(context.popupPath);
       if (typeof win.requestAnimationFrame === 'function') win.requestAnimationFrame(restorePopupState);

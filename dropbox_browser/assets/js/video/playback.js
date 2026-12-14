@@ -41,7 +41,26 @@ function clearVideoSource() {
   resetPlaybackSurface(true);
 }
 
-var SUBTITLE_PREVIEW_MAX_CHARS = 120;
+function trySkipUnavailablePlaylistVideo(active, effectiveRequestedBackend, skipState) {
+  if (!Array.isArray(ctx.state.playlist) || ctx.state.playlist.length <= 1) return false;
+  var tracker = skipState || createBoundedSkipState(ctx.state.playlist.length);
+  tracker.markTried(ctx.state.currentPlaylistIndex);
+  var nextIdx = (ctx.state.currentPlaylistIndex + 1) % ctx.state.playlist.length;
+  if (!tracker.canTry(nextIdx)) return false;
+  if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+    ctx.playlistApi.showPlaylistErrorToast(
+      '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + effectiveRequestedBackend + ' or Local. Skipping.'
+    );
+  }
+  ctx.state.currentPlaylistIndex = nextIdx;
+  ctx.state.activeQueueIndex = nextIdx;
+  ctx.state.selectedQueueIndex = nextIdx;
+  if (ctx.playlistApi && typeof ctx.playlistApi.renderPlaylist === 'function') {
+    ctx.playlistApi.renderPlaylist();
+  }
+  void syncPlaybackForActiveItem({skipState: tracker});
+  return true;
+}
 
 async function syncPlaybackForActiveItem(options) {
   var opts = options || {};
@@ -150,29 +169,8 @@ async function syncPlaybackForActiveItem(options) {
     });
     if (syncToken !== ctx.state.playbackSyncToken || ctx.state.activeVideoPin !== activePin) return;
     if (!headPin.ok || !headPin.pin) {
-      if (
-        headPin.kind === 'unavailable'
-        && Array.isArray(ctx.state.playlist)
-        && ctx.state.playlist.length > 1
-      ) {
-        var headTracker = opts.skipState || createBoundedSkipState(ctx.state.playlist.length);
-        headTracker.markTried(ctx.state.currentPlaylistIndex);
-        var headNextIdx = (ctx.state.currentPlaylistIndex + 1) % ctx.state.playlist.length;
-        if (headTracker.canTry(headNextIdx)) {
-          if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
-            ctx.playlistApi.showPlaylistErrorToast(
-              '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + effectiveRequestedBackend + ' or Local. Skipping.'
-            );
-          }
-          ctx.state.currentPlaylistIndex = headNextIdx;
-          ctx.state.activeQueueIndex = headNextIdx;
-          ctx.state.selectedQueueIndex = headNextIdx;
-          if (ctx.playlistApi && typeof ctx.playlistApi.renderPlaylist === 'function') {
-            ctx.playlistApi.renderPlaylist();
-          }
-          void syncPlaybackForActiveItem({skipState: headTracker});
-          return;
-        }
+      if (headPin.kind === 'unavailable' && trySkipUnavailablePlaylistVideo(active, effectiveRequestedBackend, opts.skipState)) {
+        return;
       }
       ctx.state.pendingAutoplay = false;
       ctx.state.transportWantsPlay = false;
@@ -212,25 +210,9 @@ async function syncPlaybackForActiveItem(options) {
       && probeErr
       && probeErr.path === activePath
       && probeErr.kind === 'unavailable'
-      && Array.isArray(ctx.state.playlist)
-      && ctx.state.playlist.length > 1
+      && trySkipUnavailablePlaylistVideo(active, effectiveRequestedBackend, opts.skipState)
     ) {
-      var tracker = opts.skipState || createBoundedSkipState(ctx.state.playlist.length);
-      tracker.markTried(ctx.state.currentPlaylistIndex);
-      var nextIdx = (ctx.state.currentPlaylistIndex + 1) % ctx.state.playlist.length;
-      if (tracker.canTry(nextIdx)) {
-        if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
-          ctx.playlistApi.showPlaylistErrorToast(
-            '"' + ctx.activeItemTitle(active) + '" is unavailable on ' + effectiveRequestedBackend + ' or Local. Skipping.'
-          );
-        }
-        ctx.state.currentPlaylistIndex = nextIdx;
-        ctx.state.activeQueueIndex = nextIdx;
-        ctx.state.selectedQueueIndex = nextIdx;
-        if (ctx.playlistApi && typeof ctx.playlistApi.renderPlaylist === 'function') ctx.playlistApi.renderPlaylist();
-        void syncPlaybackForActiveItem({skipState: tracker});
-        return;
-      }
+      return;
     }
     ctx.state.pendingAutoplay = false;
     ctx.state.transportWantsPlay = false;

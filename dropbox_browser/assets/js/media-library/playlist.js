@@ -18,7 +18,6 @@ import {
   PULL_NOTICE,
   PUSH_HEADING,
   PUSH_NOTICE,
-  REMOTE_MISSING_MESSAGE,
   REMOTE_READ_ERROR_MESSAGE,
   UPLOAD_UNVERIFIED_MESSAGE,
   collectionContentSignature,
@@ -37,6 +36,9 @@ import {
   uploadUnverifiedMessageForBackend,
   writePlaylistSyncState
 } from './playlist-sync.js';
+import {nextRecentSort, normalizeRecentSort} from './recent-store.js';
+
+export {nextRecentSort};
 
 function copySelectedRemotePathMap(selectedRemotePaths) {
   var copied = Object.create(null);
@@ -209,24 +211,6 @@ export function normalizePlaylistLoadSort(savedSort) {
 
 export function normalizePlaylistLoadFilter(filterText) {
   return String(filterText || '').trim();
-}
-
-export function nextRecentSort(currentSortKey, currentSortDirection, requestedSortKey) {
-  var key = requestedSortKey === 'filename' || requestedSortKey === 'playlist_name'
-    ? requestedSortKey
-    : 'played_at';
-  if (key === currentSortKey) {
-    return {key: key, direction: currentSortDirection === 'desc' ? 'asc' : 'desc'};
-  }
-  return {key: key, direction: key === 'played_at' ? 'desc' : 'asc'};
-}
-
-export function recentRestorationDecision(record, persistedPlaylist) {
-  var targetKey = playlistAbsolutePathKey(record && record.item);
-  if (!persistedPlaylist) return 'fallback';
-  return (persistedPlaylist.songs || []).some(function (song) {
-    return targetKey && playlistAbsolutePathKey(song) === targetKey;
-  }) ? 'play-saved' : 'load-missing';
 }
 
 export function playlistMatchesLoadFilter(playlist, filterText) {
@@ -493,17 +477,12 @@ export function initPlaylist(ctx) {
 
   function restoreRecentSort() {
     var saved = {};
-    var restoredKey;
-    var restoredDirection;
     if (typeof Settings !== 'undefined' && Settings && typeof Settings.get === 'function') {
       saved = Settings.get(state.recentSortSettingKey, {});
     }
-    restoredKey = saved && (saved.key === 'filename' || saved.key === 'playlist_name') ? saved.key : 'played_at';
-    restoredDirection = saved && (saved.direction === 'asc' || saved.direction === 'desc')
-      ? saved.direction
-      : (restoredKey === 'played_at' ? 'desc' : 'asc');
-    state.recentSortKey = restoredKey;
-    state.recentSortDirection = restoredDirection;
+    var restored = normalizeRecentSort(saved);
+    state.recentSortKey = restored.key;
+    state.recentSortDirection = restored.direction;
   }
 
   function recentItems() {

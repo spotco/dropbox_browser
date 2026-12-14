@@ -381,9 +381,10 @@ export function initBrowseColumnResizing(options) {
     win.addEventListener('pointercancel', activeDrag.end);
   }
 
-  table.addEventListener('pointerdown', onPointerDown, true);
   if (headTable && typeof headTable.addEventListener === 'function') {
     headTable.addEventListener('pointerdown', onPointerDown, true);
+  } else {
+    table.addEventListener('pointerdown', onPointerDown, true);
   }
 
   // A resize that lands mid-drag must not refit from the pre-drag preferred

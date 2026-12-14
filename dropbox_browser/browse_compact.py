@@ -28,12 +28,13 @@ _BASE_REP_KEYS = frozenset((
     "complete", "partial", "error", "reason", "cached_at",
     "file_count", "recursive_size",
 ))
-_COMP_KNOWN_KEYS = (
+_COMP_KNOWN_KEYS = frozenset((
     "policy", "content_identity", "complete", "partial",
     "all_equal", "known_diff", "type_conflict", "ambiguous",
-    "pending_backends", "error_backends", "ambiguous_backends",
-    "unsupported_backends", "equality_groups",
-)
+    "pending_backends", "error_backends", "missing_backends",
+    "unsupported_backends", "ambiguous_backends", "stale_backends",
+    "equality_groups",
+))
 _PRESENT_STATES = ("present", "stale")
 _EMPTY_DICT: dict[str, object] = {}
 
@@ -143,7 +144,7 @@ def serialize_browse_rows_compact(
         return idx
 
     def intern_comp(comp: dict[str, object]) -> int:
-        if len(comp) <= 13:
+        if len(comp) == len(_COMP_KNOWN_KEYS) and _COMP_KNOWN_KEYS.issubset(comp):
             try:
                 eq_groups = comp.get("equality_groups")
                 eq_key = (
@@ -162,12 +163,12 @@ def serialize_browse_rows_compact(
                     comp.get("ambiguous"),
                     tuple(comp.get("pending_backends") or ()),
                     tuple(comp.get("error_backends") or ()),
-                    tuple(comp.get("ambiguous_backends") or ()),
+                    tuple(comp.get("missing_backends") or ()),
                     tuple(comp.get("unsupported_backends") or ()),
+                    tuple(comp.get("ambiguous_backends") or ()),
+                    tuple(comp.get("stale_backends") or ()),
                     eq_key,
                 )
-                if len(comp) != sum(1 for k in _COMP_KNOWN_KEYS if k in comp):
-                    key = _json.dumps(comp, sort_keys=True, separators=(",", ":"))
             except TypeError:
                 key = _json.dumps(comp, sort_keys=True, separators=(",", ":"))
         else:
@@ -217,14 +218,11 @@ def serialize_browse_rows_compact(
             if raw_lp:
                 local_copy_path = str(raw_lp)
             else:
-                try:
-                    display_path = app.local_display_path(
-                        child_path,
-                        backend_id=active_backend_id,
-                        cache_only=True,
-                    )
-                except TypeError:
-                    display_path = app.local_display_path(child_path)
+                display_path = app.local_display_path(
+                    child_path,
+                    backend_id=active_backend_id,
+                    cache_only=True,
+                )
                 local_copy_path = str(display_path) if display_path is not None else None
 
         size_display_override: str | None = None

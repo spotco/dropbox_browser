@@ -76,32 +76,20 @@ def media_file_id(remote_path: str, *, id_prefix: str = "item") -> str:
     return prefix + ":" + remote_path
 
 
-def _folder_cache_data(
-    app: Any,
-    remote_path: str,
-    record_lookup: Callable[[str], dict[str, Any] | None] | None = None,
-) -> dict[str, Any]:
-    cache = getattr(app, "folder_cache", None)
-    if cache is None:
-        return {}
-    data = record_lookup(remote_path) if record_lookup is not None else cache.get(remote_path)
-    return data if isinstance(data, dict) else {}
+def parse_library_query(app: Any, params: dict[str, list[str]]) -> tuple[str, str | None, bool]:
+    """Parse shared ``(rel_path, backend_id, active_only)`` query params for music/video libraries."""
+    from .paths import http_path_param
 
-
-def _folder_cache_status(
-    app: Any,
-    remote_path: str,
-    record_lookup: Callable[[str], dict[str, Any] | None] | None = None,
-) -> str:
-    cache = getattr(app, "folder_cache", None)
-    if cache is None or not hasattr(cache, "status"):
-        return "unavailable"
-    if record_lookup is not None:
-        data = record_lookup(remote_path)
-        if isinstance(data, dict):
-            return "complete" if data.get("complete") else "partial"
-    status = cache.status(remote_path)
-    return status if isinstance(status, str) else "unavailable"
+    raw_backend = params.get("backend", [""])[0].strip() if "backend" in params else ""
+    backend_id = raw_backend or None
+    active_only = params.get("active_only", [""])[0].strip().lower() in {"1", "true", "yes"}
+    path_remote = app.remote
+    registry = getattr(app, "backend_registry", None)
+    if registry is not None:
+        adapter = registry.get(backend_id) if backend_id is not None else registry.default_backend
+        path_remote = None if adapter.is_local else adapter.root
+    rel_path = http_path_param(params, remote=path_remote)
+    return rel_path, backend_id, active_only
 
 
 def _folder_cache_revision(cache: Any) -> int:

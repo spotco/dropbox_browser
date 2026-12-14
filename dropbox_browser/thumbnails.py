@@ -5,7 +5,6 @@ from http import HTTPStatus
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -15,6 +14,7 @@ from typing import Any, Callable
 from .cacheio import copy_file_atomic
 from .config import TEMP_DIR, THUMBNAIL_CACHE_DIR, ThumbnailConfig
 from .errors import BrowserError
+from .formatting import parse_rclone_time
 from .paths import CanonicalPathError, PhysicalSource, canonical_basename, child_remote_path, clean_rel_path, remote_target
 from .rclone import RcloneClient
 from .windows_names import ResolutionStatus, resolve_local_source
@@ -41,8 +41,6 @@ THUMBNAILER_VERSION = "imagick-v1"
 _IMAGE_MAGICK_INPUT_PREFIX = "thumbnail-src-"
 _IMAGE_MAGICK_OUTPUT_PREFIX = "thumbnail-out-"
 _IMAGE_MAGICK_OUTPUT_SUFFIX = ".png"
-_ATOMIC_REPLACE_RETRIES = 8
-_ATOMIC_REPLACE_RETRY_DELAY_SECONDS = 0.02
 
 
 @dataclass(frozen=True)
@@ -128,28 +126,29 @@ def build_thumbnail_cache_key(
     thumbnailer_version: str = THUMBNAILER_VERSION,
     backend_scope: str | None = None,
     content_id: str | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> str:
     if content_id:
-        shared_payload: dict[str, Any] = {
+        payload: dict[str, Any] = {
             "content_id": str(content_id),
-            "output_format": str(output_format).lower(),
+            "output_format": str(output_format).casefold(),
             "thumbnail_size": int(thumbnail_size),
             "thumbnailer_version": str(thumbnailer_version),
         }
-        encoded = json.dumps(shared_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-    normalized_rel_path = clean_rel_path(rel_path)
-    payload: dict[str, Any] = {
-        "modified_time": None if modified_time is None else round(float(modified_time), 6),
-        "output_format": str(output_format).lower(),
-        "rel_path": normalized_rel_path,
-        "size_bytes": None if size_bytes is None else int(size_bytes),
-        "source": str(source),
-        "thumbnail_size": int(thumbnail_size),
-        "thumbnailer_version": str(thumbnailer_version),
-    }
-    if backend_scope:
-        payload["backend_scope"] = str(backend_scope)
+    else:
+        payload = {
+            "modified_time": None if modified_time is None else round(float(modified_time), 6),
+            "output_format": str(output_format).casefold(),
+            "rel_path": clean_rel_path(rel_path),
+            "size_bytes": None if size_bytes is None else int(size_bytes),
+            "source": str(source),
+            "thumbnail_size": int(thumbnail_size),
+            "thumbnailer_version": str(thumbnailer_version),
+        }
+        if backend_scope:
+            payload["backend_scope"] = str(backend_scope)
+    if extra_fields:
+        payload.update(extra_fields)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -429,7 +428,7 @@ class ThumbnailService:
             rel_path=rel_path,
             local_path=None,
             size_bytes=stat.get("Size"),
-            modified_time=_parse_modified_time(stat.get("ModTime")),
+            modified_time=parse_rclone_time(stat.get("ModTime")),
             thumbnail_size=self.thumbnail_config.size,
         )
 
@@ -686,15 +685,3 @@ class ThumbnailService:
     @staticmethod
     def _elapsed_ms_since(started: float) -> float:
         return round((time.perf_counter() - started) * 1000, 3)
-
-
-def _parse_modified_time(value: Any) -> float | None:
-    if not value:
-        return None
-    text = str(value).replace("Z", "+00:00")
-    try:
-        from datetime import datetime
-
-        return datetime.fromisoformat(text).timestamp()
-    except ValueError:
-        return None

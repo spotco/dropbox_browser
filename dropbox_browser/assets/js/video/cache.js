@@ -18,7 +18,6 @@ export function initCache(ctx) {
     ctx.state.subtitleWindowCacheByPath = Object.create(null);
     ctx.state.subtitleWindowInFlightByPath = Object.create(null);
     ctx.state.subtitleCoverageByPath = Object.create(null);
-    ctx.state.subtitleBackgroundCoverageByPath = Object.create(null);
     ctx.state.subtitleMountedWindowByPath = Object.create(null);
     if (typeof ctx.clearSubtitleTrack === 'function') {
       ctx.clearSubtitleTrack();

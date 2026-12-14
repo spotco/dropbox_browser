@@ -25,7 +25,6 @@ export const PHOTO_MAP_DATE_PRESETS = Object.freeze({
 // Date-input defaults make an untouched custom range equivalent to all dates
 // through today while remaining valid for the browser's date input control.
 export const PHOTO_MAP_DEFAULT_FROM_DATE = '1900-01-01';
-export const PHOTO_MAP_GROUPING_DISTANCE_OPTIONS = Object.freeze([0, 50, 100, 500, 1000, 10000]);
 export const PHOTO_MAP_GROUPING_DISTANCE_DEFAULT_METERS = 100;
 
 // JPEG EXIF is normally near the beginning of the file. This bounded first
@@ -47,23 +46,6 @@ export const PHOTO_MAP_PARSE_STATES = Object.freeze({
   noLocation: 'no-location',
   unsupported: 'unsupported',
   error: 'error',
-});
-
-export const PHOTO_MAP_CONFIG = Object.freeze({
-  jpegExtensions: PHOTO_MAP_JPEG_EXTENSIONS,
-  videoExtensions: PHOTO_MAP_VIDEO_EXTENSIONS,
-  unsupportedExtensions: PHOTO_MAP_UNSUPPORTED_EXTENSIONS,
-  datePresets: PHOTO_MAP_DATE_PRESETS,
-  ranges: Object.freeze({
-    jpegHeadBytes: PHOTO_MAP_JPEG_HEAD_RANGE_BYTES,
-    quicktimeHeadBytes: PHOTO_MAP_QUICKTIME_HEAD_RANGE_BYTES,
-    quicktimeTailBytes: PHOTO_MAP_QUICKTIME_TAIL_RANGE_BYTES,
-  }),
-  concurrency: Object.freeze({
-    metadata: PHOTO_MAP_METADATA_CONCURRENCY,
-    thumbnails: PHOTO_MAP_THUMBNAIL_CONCURRENCY,
-  }),
-  cacheBatchLimit: PHOTO_MAP_CACHE_BATCH_LIMIT,
 });
 
 function extensionForRow(row) {

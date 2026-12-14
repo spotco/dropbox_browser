@@ -506,16 +506,18 @@ function handleMissingCompatibilitySession(sessionId, statusPayload, data) {
   return true;
 }
 
-function compatibilityForcedVideoTranscodeRetryKey(itemPath, targetSeconds) {
+function compatibilityForcedTranscodeRetryKey(itemPath, targetSeconds) {
   var path = String(itemPath || '');
   var seconds = Math.max(0, Number(targetSeconds) || 0).toFixed(3);
   return path + '|' + seconds;
 }
 
+function compatibilityForcedVideoTranscodeRetryKey(itemPath, targetSeconds) {
+  return compatibilityForcedTranscodeRetryKey(itemPath, targetSeconds);
+}
+
 function compatibilityForcedAudioTranscodeRetryKey(itemPath, targetSeconds) {
-  var path = String(itemPath || '');
-  var seconds = Math.max(0, Number(targetSeconds) || 0).toFixed(3);
-  return path + '|' + seconds;
+  return compatibilityForcedTranscodeRetryKey(itemPath, targetSeconds);
 }
 
 function scheduleCompatibilityRecovery(reason, targetSeconds, data, options) {
@@ -589,34 +591,46 @@ function scheduleCompatibilityRecovery(reason, targetSeconds, data, options) {
   return true;
 }
 
-function scheduleCompatibilityVideoCopyFallback(reason, targetSeconds, data) {
+function scheduleCompatibilityCopyFallback(kind, reason, targetSeconds, data) {
+  var isVideo = kind === 'video';
   var active = ctx.activeQueueItem();
   if (!active || !active.path) return false;
-  if (ctx.state.compatibilitySessionVideoMode !== 'video_copy') return false;
-  if (!ctx.state.compatibilityForcedVideoTranscodeRetryKeys) {
-    ctx.state.compatibilityForcedVideoTranscodeRetryKeys = Object.create(null);
+  var modeField = isVideo ? 'compatibilitySessionVideoMode' : 'compatibilitySessionAudioMode';
+  var expectedMode = isVideo ? 'video_copy' : 'audio_copy';
+  if (ctx.state[modeField] !== expectedMode) return false;
+  var keysField = isVideo
+    ? 'compatibilityForcedVideoTranscodeRetryKeys'
+    : 'compatibilityForcedAudioTranscodeRetryKeys';
+  if (!ctx.state[keysField]) {
+    ctx.state[keysField] = Object.create(null);
   }
-  var fallbackKey = compatibilityForcedVideoTranscodeRetryKey(active.path || '', targetSeconds);
-  if (ctx.state.compatibilityForcedVideoTranscodeRetryKeys[fallbackKey]) {
+  var fallbackKey = compatibilityForcedTranscodeRetryKey(active.path || '', targetSeconds);
+  if (ctx.state[keysField][fallbackKey]) {
     ctx.reportVideoDiagnostic({
       level: 'warn',
-      message: 'Compatibility video-copy fallback suppressed after prior forced transcode retry',
+      message: isVideo
+        ? 'Compatibility video-copy fallback suppressed after prior forced transcode retry'
+        : 'Compatibility audio-copy fallback suppressed after prior forced audio transcode retry',
       recovery_reason: reason || '',
       resume_time: Number(targetSeconds) || 0,
       fallback_key: fallbackKey,
     });
     return false;
   }
-  var scheduled = scheduleCompatibilityRecovery(reason, targetSeconds, data, {
-    forceVideoTranscode: true,
-    fallbackKey,
-  });
-  if (!scheduled) return false;
-  ctx.state.compatibilityForcedVideoTranscodeRetryKeys[fallbackKey] = true;
-  ctx.setStatus('Compatibility playback copy mode failed; retrying with video transcode.');
+  var recoveryOpts = {fallbackKey: fallbackKey};
+  recoveryOpts[isVideo ? 'forceVideoTranscode' : 'forceAudioTranscode'] = true;
+  if (!scheduleCompatibilityRecovery(reason, targetSeconds, data, recoveryOpts)) return false;
+  ctx.state[keysField][fallbackKey] = true;
+  ctx.setStatus(
+    isVideo
+      ? 'Compatibility playback copy mode failed; retrying with video transcode.'
+      : 'Compatibility playback audio copy mode failed; retrying with audio transcode.'
+  );
   ctx.reportVideoDiagnostic({
     level: 'warn',
-    message: 'Compatibility video-copy fallback scheduled',
+    message: isVideo
+      ? 'Compatibility video-copy fallback scheduled'
+      : 'Compatibility audio-copy fallback scheduled',
     recovery_reason: reason || '',
     resume_time: Number(targetSeconds) || 0,
     fallback_key: fallbackKey,
@@ -624,39 +638,12 @@ function scheduleCompatibilityVideoCopyFallback(reason, targetSeconds, data) {
   return true;
 }
 
+function scheduleCompatibilityVideoCopyFallback(reason, targetSeconds, data) {
+  return scheduleCompatibilityCopyFallback('video', reason, targetSeconds, data);
+}
+
 function scheduleCompatibilityAudioCopyFallback(reason, targetSeconds, data) {
-  var active = ctx.activeQueueItem();
-  if (!active || !active.path) return false;
-  if (ctx.state.compatibilitySessionAudioMode !== 'audio_copy') return false;
-  if (!ctx.state.compatibilityForcedAudioTranscodeRetryKeys) {
-    ctx.state.compatibilityForcedAudioTranscodeRetryKeys = Object.create(null);
-  }
-  var fallbackKey = compatibilityForcedAudioTranscodeRetryKey(active.path || '', targetSeconds);
-  if (ctx.state.compatibilityForcedAudioTranscodeRetryKeys[fallbackKey]) {
-    ctx.reportVideoDiagnostic({
-      level: 'warn',
-      message: 'Compatibility audio-copy fallback suppressed after prior forced audio transcode retry',
-      recovery_reason: reason || '',
-      resume_time: Number(targetSeconds) || 0,
-      fallback_key: fallbackKey,
-    });
-    return false;
-  }
-  var scheduled = scheduleCompatibilityRecovery(reason, targetSeconds, data, {
-    forceAudioTranscode: true,
-    fallbackKey,
-  });
-  if (!scheduled) return false;
-  ctx.state.compatibilityForcedAudioTranscodeRetryKeys[fallbackKey] = true;
-  ctx.setStatus('Compatibility playback audio copy mode failed; retrying with audio transcode.');
-  ctx.reportVideoDiagnostic({
-    level: 'warn',
-    message: 'Compatibility audio-copy fallback scheduled',
-    recovery_reason: reason || '',
-    resume_time: Number(targetSeconds) || 0,
-    fallback_key: fallbackKey,
-  });
-  return true;
+  return scheduleCompatibilityCopyFallback('audio', reason, targetSeconds, data);
 }
 
 async function handleCompatibilityHlsError(data) {
@@ -1389,26 +1376,33 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   var forceSessionRestart = Boolean(options && options.forceSessionRestart);
   var rawTargetSeconds = Math.max(0, Number(targetSeconds) || 0);
   var cachedProbePayload = ctx.state.probeCache[active.path || ''] || null;
-  var duration = playbackDurationSeconds(
-    ctx.els.videoEl ? Number(ctx.els.videoEl.duration) : NaN,
-    cachedProbePayload,
-    'compatibility'
-  );
-  var clampedTarget = rawTargetSeconds;
-  if (Number.isFinite(duration) && duration > 0) {
-    clampedTarget = Math.min(duration, clampedTarget);
-    var preClampTarget = clampedTarget;
-    clampedTarget = clampCompatibilityRestartTargetSeconds(clampedTarget, duration);
-    if (clampedTarget !== preClampTarget || rawTargetSeconds !== clampedTarget) {
-      ctx.reportCompatibilitySeekTiming('restart_target_clamped', {
-        raw_target_seconds: rawTargetSeconds,
-        pre_clamp_target_seconds: preClampTarget,
-        clamped_target_seconds: clampedTarget,
-        duration_seconds: duration,
-        seek_reason: reason || '',
-      });
+  var duration = 0;
+  function computeClampedRestartTarget(payload, evaluationPhase) {
+    duration = playbackDurationSeconds(
+      ctx.els.videoEl ? Number(ctx.els.videoEl.duration) : NaN,
+      payload,
+      'compatibility'
+    );
+    var target = rawTargetSeconds;
+    if (Number.isFinite(duration) && duration > 0) {
+      target = Math.min(duration, target);
+      var preClamp = target;
+      target = clampCompatibilityRestartTargetSeconds(target, duration);
+      if (target !== preClamp || rawTargetSeconds !== target) {
+        var details = {
+          raw_target_seconds: rawTargetSeconds,
+          pre_clamp_target_seconds: preClamp,
+          clamped_target_seconds: target,
+          duration_seconds: duration,
+          seek_reason: reason || '',
+        };
+        if (evaluationPhase) details.evaluation_phase = evaluationPhase;
+        ctx.reportCompatibilitySeekTiming('restart_target_clamped', details);
+      }
     }
+    return target;
   }
+  var clampedTarget = computeClampedRestartTarget(cachedProbePayload, '');
   forceSessionRestart = forceSessionRestart || (
     forceVideoTranscode
     || forceAudioTranscode
@@ -1431,27 +1425,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   var probePayload = cachedProbePayload || await ctx.ensureAudioTracksForItem(active);
   ctx.reportPlaybackTiming('probe_complete', {probe_cache_hit: Boolean(ctx.state.probeCache[active.path || ''])});
   if (syncToken !== ctx.state.playbackSyncToken) return;
-  duration = playbackDurationSeconds(
-    ctx.els.videoEl ? Number(ctx.els.videoEl.duration) : NaN,
-    probePayload,
-    'compatibility'
-  );
-  clampedTarget = rawTargetSeconds;
-  if (Number.isFinite(duration) && duration > 0) {
-    clampedTarget = Math.min(duration, clampedTarget);
-    var postProbePreClampTarget = clampedTarget;
-    clampedTarget = clampCompatibilityRestartTargetSeconds(clampedTarget, duration);
-    if (clampedTarget !== postProbePreClampTarget || rawTargetSeconds !== clampedTarget) {
-      ctx.reportCompatibilitySeekTiming('restart_target_clamped', {
-        raw_target_seconds: rawTargetSeconds,
-        pre_clamp_target_seconds: postProbePreClampTarget,
-        clamped_target_seconds: clampedTarget,
-        duration_seconds: duration,
-        seek_reason: reason || '',
-        evaluation_phase: 'after-probe',
-      });
-    }
-  }
+  clampedTarget = computeClampedRestartTarget(probePayload, 'after-probe');
   if (!forceSessionRestart && trySeekCompatibilityInSession(active, probePayload, clampedTarget, reason, 'after-probe')) {
     return;
   }

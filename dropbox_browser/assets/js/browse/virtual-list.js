@@ -85,18 +85,6 @@ export function readTableViewport(tbody, rowHeight, viewportHeight) {
   };
 }
 
-export function measureMountedRowHeight(tbody, fallbackHeight) {
-  if (!tbody || typeof tbody.querySelector !== 'function') {
-    return fallbackHeight || DEFAULT_VIRTUAL_ROW_HEIGHT;
-  }
-  var row = tbody.querySelector('tr[data-browse-row-id]');
-  if (!row || typeof row.getBoundingClientRect !== 'function') {
-    return fallbackHeight || DEFAULT_VIRTUAL_ROW_HEIGHT;
-  }
-  var height = row.getBoundingClientRect().height;
-  return height > 0 ? height : (fallbackHeight || DEFAULT_VIRTUAL_ROW_HEIGHT);
-}
-
 /*
  * Shared bounded row pool for virtualized list consumers.
  *

@@ -1,6 +1,5 @@
 import {
   activeBrowseBackendId,
-  buildMediaFileUrl,
   createBoundedSkipState,
   resolveMediaPinViaHead,
   verifyPinnedMediaViaHead,

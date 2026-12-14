@@ -28,6 +28,7 @@ import re
 import threading
 from typing import Any, Mapping
 
+from .cacheio import write_json_atomic
 from .config import PROJECT_ROOT
 from .paths import clean_rel_path, parent_canonical_path
 
@@ -39,9 +40,7 @@ DEFAULT_ARTIFACT_IDENTITY_FILENAME = "artifact_identity_v1.json"
 # Canonical hash preference order when multiple verified typed hashes exist.
 _PREFERRED_HASH_ALGORITHMS: tuple[str, ...] = (
     "sha256",
-    "sha-256",
     "sha1",
-    "sha-1",
     "md5",
     "dropbox",
     "quickxor",
@@ -164,8 +163,10 @@ class ArtifactIdentityStore:
         max_entries: int = DEFAULT_ARTIFACT_IDENTITY_MAX_ENTRIES,
     ) -> None:
         self._lock = threading.RLock()
+        self._persist_lock = threading.Lock()
         self._max_entries = max(16, int(max_entries))
         self._persist_path = persist_path
+        self._dirty = False
         # alias_key -> {"content_id": str, "backend_id": str, "rel_path": str, "hashes": dict[str, str]}
         self._aliases: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # typed_hash_key ("hash:<alg>:<digest>") -> canonical content_id
@@ -183,15 +184,19 @@ class ArtifactIdentityStore:
         ref: BackendVersionRef,
         *,
         hashes: Mapping[str, Any] | tuple[tuple[str, str], ...] | None = None,
+        persist: bool = True,
     ) -> str | None:
         """Resolve a verified strong ``content_id`` for ``ref``, or ``None`` if unknown.
 
         Never fabricates a shared identity from path/size/mtime alone.
+        Pass ``persist=False`` inside tight batch loops and call ``flush()`` once afterwards.
         """
         if not ref.is_valid():
             return None
         key = ref.alias_key()
         norm_hashes = normalize_typed_hashes(hashes)
+        should_persist = False
+        result_cid: str | None = None
         with self._lock:
             existing = self._aliases.get(key)
             if existing is not None:
@@ -202,49 +207,53 @@ class ArtifactIdentityStore:
                     compatible, _ = hashes_agree_or_disjoint(stored_hashes, norm_hashes)
                     if not compatible:
                         self._aliases.pop(key, None)
-                        self._persist_disk_locked()
-                        return None
-                cid_str = str(existing["content_id"])
-                if norm_hashes:
-                    merged = dict(stored_hashes)
-                    changed = False
-                    for alg, digest in norm_hashes:
-                        if merged.get(alg) != digest:
-                            merged[alg] = digest
-                            changed = True
-                        hkey = f"hash:{alg}:{digest}"
-                        if self._hash_to_content_id.get(hkey) != cid_str:
-                            self._hash_to_content_id[hkey] = cid_str
-                            self._hash_to_content_id.move_to_end(hkey)
-                            changed = True
-                    if changed:
-                        existing["hashes"] = merged
-                        self._persist_disk_locked()
-                self._aliases.move_to_end(key)
-                return cid_str
+                        self._dirty = True
+                        should_persist = persist
+                        result_cid = None
+                    else:
+                        result_cid = str(existing["content_id"])
+                else:
+                    result_cid = str(existing["content_id"])
+                if result_cid is not None:
+                    if norm_hashes:
+                        merged = dict(stored_hashes)
+                        changed = False
+                        for alg, digest in norm_hashes:
+                            if merged.get(alg) != digest:
+                                merged[alg] = digest
+                                changed = True
+                            hkey = f"hash:{alg}:{digest}"
+                            if self._hash_to_content_id.get(hkey) != result_cid:
+                                self._hash_to_content_id[hkey] = result_cid
+                                self._hash_to_content_id.move_to_end(hkey)
+                                changed = True
+                        if changed:
+                            existing["hashes"] = merged
+                            self._dirty = True
+                            should_persist = persist
+                    self._aliases.move_to_end(key)
+            elif norm_hashes:
+                # Check if any verified typed hash already maps to a canonical content_id
+                # (for example via earlier verified copy provenance linking Dropbox + GDrive).
+                resolved_cid: str | None = None
+                for alg, digest in norm_hashes:
+                    hkey = f"hash:{alg}:{digest}"
+                    mapped = self._hash_to_content_id.get(hkey)
+                    if mapped:
+                        self._hash_to_content_id.move_to_end(hkey)
+                        resolved_cid = mapped
+                        break
 
-            if not norm_hashes:
-                return None
-
-            # Check if any verified typed hash already maps to a canonical content_id
-            # (for example via earlier verified copy provenance linking Dropbox + GDrive).
-            resolved_cid: str | None = None
-            for alg, digest in norm_hashes:
-                hkey = f"hash:{alg}:{digest}"
-                mapped = self._hash_to_content_id.get(hkey)
-                if mapped:
-                    self._hash_to_content_id.move_to_end(hkey)
-                    resolved_cid = mapped
-                    break
-
-            if resolved_cid is None:
-                resolved_cid = strong_hash_content_id(norm_hashes)
-            if resolved_cid is None:
-                return None
-
-            self._bind_locked(ref, resolved_cid, norm_hashes)
-            self._persist_disk_locked()
-            return resolved_cid
+                if resolved_cid is None:
+                    resolved_cid = strong_hash_content_id(norm_hashes)
+                if resolved_cid is not None:
+                    self._bind_locked(ref, resolved_cid, norm_hashes)
+                    self._dirty = True
+                    should_persist = persist
+                    result_cid = resolved_cid
+        if should_persist:
+            self.flush()
+        return result_cid
 
     def record_verified_copy(
         self,
@@ -296,8 +305,9 @@ class ArtifactIdentityStore:
 
             self._bind_locked(src_ref, content_id, src_norm)
             self._bind_locked(dst_ref, content_id, dst_norm)
-            self._persist_disk_locked()
-            return content_id
+            self._dirty = True
+        self.flush()
+        return content_id
 
     def artifact_scope(
         self,
@@ -320,8 +330,10 @@ class ArtifactIdentityStore:
         with self._lock:
             removed = self._invalidate_path_locked(bid, rel)
             if removed:
-                self._persist_disk_locked()
-            return removed
+                self._dirty = True
+        if removed:
+            self.flush()
+        return removed
 
     def invalidate_direct_children(self, backend_id: str, folder_rel_path: str) -> int:
         """Remove aliases for ``folder_rel_path`` and all direct child files inside it."""
@@ -342,8 +354,10 @@ class ArtifactIdentityStore:
             for key in to_delete:
                 self._aliases.pop(key, None)
             if to_delete:
-                self._persist_disk_locked()
-            return len(to_delete)
+                self._dirty = True
+        if to_delete:
+            self.flush()
+        return len(to_delete)
 
     def invalidate_tree(self, backend_id: str, rel_path: str) -> int:
         """Remove all aliases for ``(backend_id, rel_path)`` and all descendants."""
@@ -362,16 +376,32 @@ class ArtifactIdentityStore:
             for key in to_delete:
                 self._aliases.pop(key, None)
             if to_delete:
-                self._persist_disk_locked()
-            return len(to_delete)
+                self._dirty = True
+        if to_delete:
+            self.flush()
+        return len(to_delete)
 
-    def clear(self) -> int:
-        with self._lock:
-            count = len(self._aliases)
-            self._aliases.clear()
-            self._hash_to_content_id.clear()
-            self._persist_disk_locked()
-            return count
+    def flush(self) -> None:
+        """Persist dirty alias state atomically outside ``self._lock``."""
+        if self._persist_path is None:
+            return
+        with self._persist_lock:
+            with self._lock:
+                if not self._dirty:
+                    return
+                payload = {
+                    "schema_version": ARTIFACT_IDENTITY_SCHEMA_VERSION,
+                    "aliases": {k: dict(v) for k, v in self._aliases.items()},
+                    "hash_to_content_id": dict(self._hash_to_content_id),
+                }
+                self._dirty = False
+            try:
+                write_json_atomic(self._persist_path, payload)
+            except OSError:
+                # Disposable cache persistence errors must never break reads/sync;
+                # keep dirty set so the next flush retries.
+                with self._lock:
+                    self._dirty = True
 
     def entry_count(self) -> int:
         with self._lock:
@@ -442,21 +472,3 @@ class ArtifactIdentityStore:
             for hkey, cid in hash_map.items():
                 if isinstance(hkey, str) and isinstance(cid, str) and hkey.startswith("hash:") and cid:
                     self._hash_to_content_id[hkey] = cid
-
-    def _persist_disk_locked(self) -> None:
-        if self._persist_path is None:
-            return
-        payload = {
-            "schema_version": ARTIFACT_IDENTITY_SCHEMA_VERSION,
-            "aliases": dict(self._aliases),
-            "hash_to_content_id": dict(self._hash_to_content_id),
-        }
-        try:
-            self._persist_path.parent.mkdir(parents=True, exist_ok=True)
-            encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            tmp_path = self._persist_path.with_suffix(self._persist_path.suffix + ".tmp")
-            tmp_path.write_bytes(encoded)
-            tmp_path.replace(self._persist_path)
-        except OSError:
-            # Disposable cache persistence errors must never break reads/sync.
-            pass

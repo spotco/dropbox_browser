@@ -16,6 +16,7 @@ from .paths import (
     ResolutionStatus,
     child_canonical_path,
     is_reparse_or_symlink as _is_reparse_or_symlink,
+    stat_is_reparse_or_symlink as _stat_is_reparse_or_symlink,
 )
 from .windows_names import (
     decode_rclone_literal_escapes,
@@ -101,6 +102,55 @@ def _fast_suffix_casefold(name: str) -> str:
     return ""
 
 
+def _build_normalized_entry(
+    name: str,
+    rel_path: str,
+    rel_prefix: str,
+    primary: dict[str, Any],
+    *,
+    duplicate_count: int,
+    any_dir: bool,
+    type_conflict: bool,
+    item_time: float | None,
+) -> dict[str, Any]:
+    if duplicate_count > 1:
+        size_val = None
+        provider_id_str = None
+        hashes: dict[str, str] = {}
+        item_time = None
+    else:
+        raw_size = primary.get("Size")
+        size_val = None if (any_dir or raw_size is None) else int(raw_size)
+        provider_id = primary.get("ID")
+        provider_id_str = str(provider_id) if provider_id is not None else None
+        raw_hashes = primary.get("Hashes")
+        hashes = _normalize_hashes(raw_hashes) if raw_hashes else {}
+
+    child_rel = (rel_prefix + name) if ("%" not in name) else child_canonical_path(rel_path, name)
+    unsupported = bool(primary.get("Unsupported", False))
+    unsupported_reason = (
+        str(primary.get("UnsupportedReason"))
+        if unsupported and primary.get("UnsupportedReason")
+        else None
+    )
+    return {
+        "name": name,
+        "exact_name": name,
+        "canonical_name": name,
+        "rel_path": child_rel,
+        "is_dir": any_dir,
+        "size": size_val,
+        "mtime": item_time,
+        "provider_id": provider_id_str,
+        "hashes": hashes,
+        "readable": not unsupported,
+        "unsupported": unsupported,
+        "unsupported_reason": unsupported_reason,
+        "duplicate_count": duplicate_count,
+        "type_conflict": type_conflict,
+    }
+
+
 def parse_direct_listing_entries(
     items: list[dict[str, Any]],
     *,
@@ -125,47 +175,28 @@ def parse_direct_listing_entries(
     append_entry = normalized_entries.append
     for name, group in raw_by_name.items():
         duplicate_count = len(group)
-        is_duplicate = duplicate_count > 1
         primary = group[0]
-        if is_duplicate:
+        if duplicate_count > 1:
             any_dir = any(bool(entry.get("IsDir")) for entry in group)
             all_dir = all(bool(entry.get("IsDir")) for entry in group)
             type_conflict = any_dir and not all_dir
             item_time = None
-            size_val = None
-            provider_id_str = None
-            hashes: dict[str, str] = {}
         else:
             any_dir = bool(primary.get("IsDir"))
             type_conflict = False
             item_time = parse_rclone_time(primary.get("ModTime"))
-            raw_size = primary.get("Size")
-            size_val = None if (any_dir or raw_size is None) else int(raw_size)
-            provider_id = primary.get("ID")
-            provider_id_str = str(provider_id) if provider_id is not None else None
-            raw_hashes = primary.get("Hashes")
-            hashes = _normalize_hashes(raw_hashes) if raw_hashes else {}
-
-        child_rel = (rel_prefix + name) if ("%" not in name) else child_canonical_path(rel_path, name)
-        unsupported = bool(primary.get("Unsupported", False))
-        unsupported_reason = str(primary.get("UnsupportedReason")) if unsupported and primary.get("UnsupportedReason") else None
-
-        append_entry({
-            "name": name,
-            "exact_name": name,
-            "canonical_name": name,
-            "rel_path": child_rel,
-            "is_dir": any_dir,
-            "size": size_val,
-            "mtime": item_time,
-            "provider_id": provider_id_str,
-            "hashes": hashes,
-            "readable": not unsupported,
-            "unsupported": unsupported,
-            "unsupported_reason": unsupported_reason,
-            "duplicate_count": duplicate_count,
-            "type_conflict": type_conflict,
-        })
+        append_entry(
+            _build_normalized_entry(
+                name,
+                rel_path,
+                rel_prefix,
+                primary,
+                duplicate_count=duplicate_count,
+                any_dir=any_dir,
+                type_conflict=type_conflict,
+                item_time=item_time,
+            )
+        )
     return normalized_entries
 
 
@@ -233,40 +264,23 @@ def parse_direct_listing(
             all_dir = all(bool(entry.get("IsDir")) for entry, _ in group)
             type_conflict = any_dir and not all_dir
             item_time = None
-            size_val = None
-            provider_id_str = None
-            hashes = {}
         else:
             any_dir = bool(primary.get("IsDir"))
             type_conflict = False
             item_time = primary_time
-            raw_size = primary.get("Size")
-            size_val = None if (any_dir or raw_size is None) else int(raw_size)
-            provider_id = primary.get("ID")
-            provider_id_str = str(provider_id) if provider_id is not None else None
-            raw_hashes = primary.get("Hashes")
-            hashes = _normalize_hashes(raw_hashes) if raw_hashes else {}
 
-        child_rel = (rel_prefix + name) if ("%" not in name) else child_canonical_path(rel_path, name)
-        unsupported = bool(primary.get("Unsupported", False))
-        unsupported_reason = str(primary.get("UnsupportedReason")) if unsupported and primary.get("UnsupportedReason") else None
-
-        normalized_entries.append({
-            "name": name,
-            "exact_name": name,
-            "canonical_name": name,
-            "rel_path": child_rel,
-            "is_dir": any_dir,
-            "size": size_val,
-            "mtime": item_time,
-            "provider_id": provider_id_str,
-            "hashes": hashes,
-            "readable": not unsupported,
-            "unsupported": unsupported,
-            "unsupported_reason": unsupported_reason,
-            "duplicate_count": duplicate_count,
-            "type_conflict": type_conflict,
-        })
+        norm_entry = _build_normalized_entry(
+            name,
+            rel_path,
+            rel_prefix,
+            primary,
+            duplicate_count=duplicate_count,
+            any_dir=any_dir,
+            type_conflict=type_conflict,
+            item_time=item_time,
+        )
+        child_rel = str(norm_entry["rel_path"])
+        normalized_entries.append(norm_entry)
 
         for entry, entry_time in group:
             if entry.get("IsDir"):
@@ -349,15 +363,16 @@ def enumerate_local_directory(
         return LocalDirectoryEnumeration(presence=PRESENCE_MISSING)
 
     target_dir = resolved.physical_path
-    if _is_reparse_or_symlink(target_dir) and not _is_path_within_root(target_dir, resolved_root):
-        return LocalDirectoryEnumeration(
-            presence=PRESENCE_UNSUPPORTED,
-            error="Local directory symlink points outside configured root.",
+    within_root = _is_path_within_root(target_dir, resolved_root)
+    if not within_root:
+        error_msg = (
+            "Local directory symlink points outside configured root."
+            if _is_reparse_or_symlink(target_dir)
+            else "Local directory resolves outside configured root."
         )
-    if not _is_path_within_root(target_dir, resolved_root):
         return LocalDirectoryEnumeration(
             presence=PRESENCE_UNSUPPORTED,
-            error="Local directory resolves outside configured root.",
+            error=error_msg,
         )
     try:
         dir_stat = os.lstat(target_dir)
@@ -403,8 +418,28 @@ def enumerate_local_directory(
         if _has_windows_compat_name(exact_name) or _has_windows_compat_name(canonical_name):
             has_compat_names = True
 
-        is_link = _is_reparse_or_symlink(child)
-        if is_link:
+        try:
+            st = os.lstat(child)
+        except OSError:
+            normalized_entries.append({
+                "name": canonical_name,
+                "exact_name": exact_name,
+                "canonical_name": canonical_name,
+                "rel_path": child_rel,
+                "is_dir": False,
+                "size": None,
+                "mtime": None,
+                "provider_id": None,
+                "hashes": {},
+                "readable": False,
+                "unsupported": False,
+                "unsupported_reason": None,
+                "duplicate_count": 1,
+                "type_conflict": False,
+            })
+            continue
+
+        if _stat_is_reparse_or_symlink(st, child):
             reason = (
                 "symlink_outside_root"
                 if not _is_path_within_root(child, resolved_root)
@@ -423,27 +458,6 @@ def enumerate_local_directory(
                 "readable": False,
                 "unsupported": True,
                 "unsupported_reason": reason,
-                "duplicate_count": 1,
-                "type_conflict": False,
-            })
-            continue
-
-        try:
-            st = os.lstat(child) if is_link else child.stat()
-        except OSError:
-            normalized_entries.append({
-                "name": canonical_name,
-                "exact_name": exact_name,
-                "canonical_name": canonical_name,
-                "rel_path": child_rel,
-                "is_dir": False,
-                "size": None,
-                "mtime": None,
-                "provider_id": None,
-                "hashes": {},
-                "readable": False,
-                "unsupported": False,
-                "unsupported_reason": None,
                 "duplicate_count": 1,
                 "type_conflict": False,
             })
@@ -490,9 +504,8 @@ def enumerate_local_directory(
             else base_target.rstrip("/") + "/" + canonical_name
         )
         if is_dir:
-            if not is_link:
-                subfolders.append(child_target)
-                child_rel_paths.append(child_rel)
+            subfolders.append(child_target)
+            child_rel_paths.append(child_rel)
             direct_folders.append({
                 "name": canonical_name,
                 "path": canonical_name,
@@ -507,7 +520,7 @@ def enumerate_local_directory(
                 "name": canonical_name,
                 "path": canonical_name,
                 "remote_path": child_target,
-                "extension": Path(canonical_name).suffix.casefold(),
+                "extension": _fast_suffix_casefold(canonical_name),
                 "size": size_val,
                 "mtime": mtime,
             })

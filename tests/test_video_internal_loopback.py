@@ -49,8 +49,7 @@ class VideoEndpointLoopbackTests(unittest.TestCase):
         return handler
 
     @patch("dropbox_browser.handlers.probe_remote_media", return_value={"status": "ok"})
-    @patch.object(RequestHandler, "_resolve_remote_file", return_value=("movie.mp4", 1234))
-    def test_probe_on_http_listener_uses_bound_port(self, _resolve_mock: Mock, probe_mock: Mock) -> None:
+    def test_probe_on_http_listener_uses_bound_port(self, probe_mock: Mock) -> None:
         handler = InternalHttpLoopbackUrlTests()._handler(8000)
         handler.server.app = Mock()
         handler.wfile = Mock()
@@ -61,32 +60,28 @@ class VideoEndpointLoopbackTests(unittest.TestCase):
         self.assertEqual(probe_mock.call_args.kwargs["base_url"], "http://127.0.0.1:8000")
 
     @patch("dropbox_browser.handlers.probe_remote_media", return_value={"status": "ok"})
-    @patch.object(RequestHandler, "_resolve_remote_file", return_value=("movie.mp4", 1234))
-    def test_probe_on_https_listener_uses_http_port(self, _resolve_mock: Mock, probe_mock: Mock) -> None:
+    def test_probe_on_https_listener_uses_http_port(self, probe_mock: Mock) -> None:
         handler = self._https_handler()
         handler.serve_video_endpoint("/video/endpoints/probe", "path=movie.mp4&source=remote")
         probe_mock.assert_called_once()
         self.assertEqual(probe_mock.call_args.kwargs["base_url"], "http://127.0.0.1:8000")
 
     @patch("dropbox_browser.handlers.extract_all_remote_subtitles_to_webvtt", return_value={"tracks": []})
-    @patch.object(RequestHandler, "_resolve_remote_file", return_value=("movie.mp4", 1234))
-    def test_subtitles_all_on_https_listener_uses_http_port(self, _resolve_mock: Mock, extract_mock: Mock) -> None:
+    def test_subtitles_all_on_https_listener_uses_http_port(self, extract_mock: Mock) -> None:
         handler = self._https_handler()
         handler.serve_video_endpoint("/video/endpoints/subtitles/all", "path=movie.mp4&source=remote")
         extract_mock.assert_called_once()
         self.assertEqual(extract_mock.call_args.kwargs["base_url"], "http://127.0.0.1:8000")
 
     @patch("dropbox_browser.handlers.extract_remote_subtitles_to_webvtt", return_value=(b"WEBVTT\n", "en"))
-    @patch.object(RequestHandler, "_resolve_remote_file", return_value=("movie.mp4", 1234))
-    def test_subtitles_track_on_https_listener_uses_http_port(self, _resolve_mock: Mock, extract_mock: Mock) -> None:
+    def test_subtitles_track_on_https_listener_uses_http_port(self, extract_mock: Mock) -> None:
         handler = self._https_handler()
         handler.serve_video_endpoint("/video/endpoints/subtitles", "path=movie.mp4&source=remote&track=2")
         extract_mock.assert_called_once()
         self.assertEqual(extract_mock.call_args.kwargs["base_url"], "http://127.0.0.1:8000")
 
     @patch("dropbox_browser.handlers.extract_remote_subtitle_window_to_webvtt", return_value={"status": "ok"})
-    @patch.object(RequestHandler, "_resolve_remote_file", return_value=("movie.mp4", 1234))
-    def test_subtitle_window_on_https_listener_uses_http_port(self, _resolve_mock: Mock, extract_mock: Mock) -> None:
+    def test_subtitle_window_on_https_listener_uses_http_port(self, extract_mock: Mock) -> None:
         handler = self._https_handler()
         handler.serve_video_endpoint(
             "/video/endpoints/subtitles/window",
@@ -96,8 +91,7 @@ class VideoEndpointLoopbackTests(unittest.TestCase):
         self.assertEqual(extract_mock.call_args.kwargs["base_url"], "http://127.0.0.1:8000")
 
     @patch("dropbox_browser.handlers.video_session_manager")
-    @patch.object(RequestHandler, "_resolve_remote_file", return_value=("movie.mp4", 1234))
-    def test_session_create_on_https_listener_uses_http_port(self, _resolve_mock: Mock, manager_mock: Mock) -> None:
+    def test_session_create_on_https_listener_uses_http_port(self, manager_mock: Mock) -> None:
         handler = self._https_handler()
         handler._read_form = Mock(return_value={
             "source": ["remote"],

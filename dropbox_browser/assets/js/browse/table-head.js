@@ -34,10 +34,10 @@ export function initBrowseTableHead(options) {
     var barRect = bar.getBoundingClientRect();
     // Hidden (e.g. bottom-panel full-window mode): keep the last geometry.
     if (!shellRect.width || !barRect.width) return;
+    var tableWidth = bodyTable.getBoundingClientRect().width;
     clip.style.left = String(Math.round((shellRect.left - barRect.left) * 100) / 100) + 'px';
     clip.style.width = String(Math.round(shellRect.width * 100) / 100) + 'px';
     clip.style.right = 'auto';
-    var tableWidth = bodyTable.getBoundingClientRect().width;
     if (tableWidth) headTable.style.width = String(Math.round(tableWidth * 100) / 100) + 'px';
     syncScroll();
   }

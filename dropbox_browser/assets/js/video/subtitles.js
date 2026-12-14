@@ -1,7 +1,5 @@
 import {
   HLS_SEGMENT_DURATION_SECONDS,
-  createEmptySubtitleMountState as createEmptySubtitleMountStateCore,
-  createEmptySubtitlePlaybackSyncState as createEmptySubtitlePlaybackSyncStateCore,
   ensureSubtitleMountState as ensureSubtitleMountStateCore,
   ensureSubtitlePlaybackSyncState as ensureSubtitlePlaybackSyncStateCore,
   findActiveParsedCues,
@@ -20,7 +18,6 @@ import {
 import {
   SUBTITLE_PREVIEW_MAX_CHARS,
   SUBTITLE_WINDOW_DURATION_SECONDS,
-  SUBTITLE_WINDOW_SEEK_LAG_SECONDS,
   SUBTITLE_WINDOW_SEEK_LEAD_SECONDS,
   SUBTITLE_WINDOW_OVERLAP_SECONDS,
 } from './constants.js';
@@ -153,13 +150,16 @@ function subtitleCacheScopeKey(path) {
   return rawPath;
 }
 
-function subtitleFullVttCacheForPath(path) {
+function subtitleBucketForPath(stateKey, path) {
   var key = subtitleCacheScopeKey(path);
   if (!key) return null;
-  if (!ctx.state.subtitleFullVttCacheByPath[key]) {
-    ctx.state.subtitleFullVttCacheByPath[key] = Object.create(null);
-  }
-  return ctx.state.subtitleFullVttCacheByPath[key];
+  var map = ctx.state[stateKey];
+  if (!map[key]) map[key] = Object.create(null);
+  return map[key];
+}
+
+function subtitleFullVttCacheForPath(path) {
+  return subtitleBucketForPath('subtitleFullVttCacheByPath', path);
 }
 
 function getCachedFullSubtitleVtt(path, subtitleStreamIndex) {
@@ -206,48 +206,19 @@ function maybeUpgradeMountedWindowToFullCache(path, subtitleStreamIndex) {
 }
 
 function subtitleWindowCacheForPath(path) {
-  var key = subtitleCacheScopeKey(path);
-  if (!key) return null;
-  if (!ctx.state.subtitleWindowCacheByPath[key]) {
-    ctx.state.subtitleWindowCacheByPath[key] = Object.create(null);
-  }
-  return ctx.state.subtitleWindowCacheByPath[key];
+  return subtitleBucketForPath('subtitleWindowCacheByPath', path);
 }
 
 function subtitleWindowInFlightForPath(path) {
-  var key = subtitleCacheScopeKey(path);
-  if (!key) return null;
-  if (!ctx.state.subtitleWindowInFlightByPath[key]) {
-    ctx.state.subtitleWindowInFlightByPath[key] = Object.create(null);
-  }
-  return ctx.state.subtitleWindowInFlightByPath[key];
+  return subtitleBucketForPath('subtitleWindowInFlightByPath', path);
 }
 
 function subtitleCoverageForPath(path) {
-  var key = subtitleCacheScopeKey(path);
-  if (!key) return null;
-  if (!ctx.state.subtitleCoverageByPath[key]) {
-    ctx.state.subtitleCoverageByPath[key] = Object.create(null);
-  }
-  return ctx.state.subtitleCoverageByPath[key];
-}
-
-function subtitleBackgroundCoverageForPath(path) {
-  var key = subtitleCacheScopeKey(path);
-  if (!key) return null;
-  if (!ctx.state.subtitleBackgroundCoverageByPath[key]) {
-    ctx.state.subtitleBackgroundCoverageByPath[key] = Object.create(null);
-  }
-  return ctx.state.subtitleBackgroundCoverageByPath[key];
+  return subtitleBucketForPath('subtitleCoverageByPath', path);
 }
 
 function subtitleMountedWindowForPath(path) {
-  var key = subtitleCacheScopeKey(path);
-  if (!key) return null;
-  if (!ctx.state.subtitleMountedWindowByPath[key]) {
-    ctx.state.subtitleMountedWindowByPath[key] = Object.create(null);
-  }
-  return ctx.state.subtitleMountedWindowByPath[key];
+  return subtitleBucketForPath('subtitleMountedWindowByPath', path);
 }
 
 function subtitleWindowRequestKey(subtitleStreamIndex, windowStartSeconds, windowDurationSeconds) {
@@ -322,15 +293,6 @@ function storeSubtitleWindowPayload(path, subtitleStreamIndex, payload, options)
       coverage[String(subtitleStreamIndex)],
       payload.loaded_ranges
     );
-  }
-  if (options && options.background) {
-    var backgroundCoverage = subtitleBackgroundCoverageForPath(path);
-    if (backgroundCoverage) {
-      backgroundCoverage[String(subtitleStreamIndex)] = mergeSubtitleCoverageRanges(
-        backgroundCoverage[String(subtitleStreamIndex)],
-        payload.loaded_ranges
-      );
-    }
   }
   if (typeof ctx.syncPlaybackProgress === 'function') {
     ctx.syncPlaybackProgress();
@@ -816,14 +778,6 @@ function normalizeSubtitleStreamIndex(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function createEmptySubtitleMountState() {
-  return createEmptySubtitleMountStateCore();
-}
-
-function createEmptySubtitlePlaybackSyncState() {
-  return createEmptySubtitlePlaybackSyncStateCore();
-}
-
 function ensureSubtitleMountState() {
   ctx.state.subtitleMountState = ensureSubtitleMountStateCore(ctx.state.subtitleMountState);
   return ctx.state.subtitleMountState;
@@ -884,13 +838,9 @@ function recordWindowSubtitleMount(item, subtitleStreamIndex, seekSeconds, paylo
   return ctx.state.subtitleMountState;
 }
 
-function recordFullSubtitleCached(path, subtitleStreamIndex) {
+function recordFullSubtitleCached() {
   var mountState = ensureSubtitleMountState();
   syncDerivedMountedWindowCompatibilityState();
-  if ((path || '') !== mountState.path) return mountState;
-  if (normalizeSubtitleStreamIndex(subtitleStreamIndex) !== normalizeSubtitleStreamIndex(mountState.streamIndex)) {
-    return mountState;
-  }
   return mountState;
 }
 

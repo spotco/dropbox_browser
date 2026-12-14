@@ -26,6 +26,7 @@ from .backends import (
     rclone_lsjson_flags_for_adapter,
 )
 from .browse_service import remote_siblings
+from .cacheio import replace_file_atomic
 from .errors import BrowserError
 from .ignored import is_ignored_name
 from .namekeys import filename_compare_key
@@ -41,6 +42,7 @@ from .paths import (
     parent_canonical_path,
     remote_target,
     safe_join_local,
+    stat_is_reparse_or_symlink as _stat_is_reparse_or_symlink,
 )
 from .rclone import RcloneCancelToken, RcloneClient, is_directory_not_found_message
 from .windows_names import (
@@ -53,13 +55,6 @@ MAX_STORED_GENERALIZED_PLANS = 256
 _GOOGLE_NATIVE_DOC_PREFIX = "application/vnd.google-apps."
 _GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
 _GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
-_BUILTIN_ENCODING_LABELS = {"default", "native", "dropbox", "drive"}
-
-
-def _local_stat_identity(path: Path) -> tuple[int, int, int, int]:
-    """Capture ``(st_dev, st_ino, st_size, st_mtime_ns)`` for drift detection."""
-    st = os.lstat(path)
-    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
 
 
 def _normalize_stat_tuple(raw: Any) -> tuple[int, int, int, int] | None:
@@ -779,7 +774,8 @@ class GeneralizedSyncEngine:
             if is_ignored_name(child.name):
                 continue
             decoded = decode_rclone_literal_escapes(child.name)
-            if _is_reparse_or_symlink(child):
+            st = os.lstat(child)
+            if _stat_is_reparse_or_symlink(st, child):
                 entries[child.name] = BackendEntry(
                     canonical_name=decoded,
                     raw_name=child.name,
@@ -790,9 +786,9 @@ class GeneralizedSyncEngine:
                     unsupported_reason=f"Local symlink or reparse point {child.name!r} is not supported for sync.",
                 )
                 continue
-            is_dir = child.is_dir()
-            stat_id = None if is_dir else _local_stat_identity(child)
-            size_val = None if is_dir else (stat_id[2] if stat_id is not None else child.stat().st_size)
+            is_dir = _stat.S_ISDIR(st.st_mode)
+            stat_id = None if is_dir else (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+            size_val = None if is_dir else int(st.st_size)
             entries[child.name] = BackendEntry(
                 canonical_name=decoded,
                 raw_name=child.name,
@@ -933,7 +929,6 @@ class GeneralizedSyncEngine:
                 )
             if matched_entry.unsupported:
                 raise UnsupportedPathError(matched_entry.unsupported_reason or f"Unsupported source {rel_path!r}.")
-            is_leaf = idx == len(segments) - 1
             if not is_leaf and not matched_entry.is_dir:
                 raise AmbiguousPathError(f"Source parent {seg!r} is a file on {adapter.label}.")
             if is_leaf and expect_dir is not None and matched_entry.is_dir != expect_dir:
@@ -1424,32 +1419,13 @@ class GeneralizedSyncEngine:
             remote_cache.update(fetched_results)
 
         if recursive and self._supports_recursive_lsjson():
-            bulk_adapters: list[RcloneBackendAdapter] = []
-            allow_missing_map: dict[str, bool] = {}
-            if isinstance(source_adapter, RcloneBackendAdapter):
-                bulk_adapters.append(source_adapter)
-                allow_missing_map[source_adapter.backend_id] = (root_rel == "")
-            for dest_ad in dest_adapters:
-                if isinstance(dest_ad, RcloneBackendAdapter):
-                    bulk_adapters.append(dest_ad)
-                    allow_missing_map[dest_ad.backend_id] = True
-            if bulk_adapters:
-                if status_id:
-                    labels = ", ".join(ad.label for ad in bulk_adapters)
-                    syncstate.update(
-                        status_id,
-                        percent=5,
-                        current=0,
-                        total=1,
-                        message=f"Listing remote trees ({labels})...",
-                        command=f"rclone lsjson -R {root_rel or '/'}",
-                    )
-                self._prefetch_remote_trees_parallel(
-                    bulk_adapters,
-                    root_rel,
-                    remote_cache=remote_cache,
-                    allow_missing_by_backend=allow_missing_map,
-                )
+            self._prefetch_bulk_remote_trees(
+                source_adapter,
+                dest_adapters,
+                root_rel,
+                remote_cache=remote_cache,
+                status_id=status_id,
+            )
 
         def _walk(cur_rel: str, cur_local: Path | None) -> None:
             nonlocal skipped_matches, scanned_dirs, discovered_dirs
@@ -1701,22 +1677,12 @@ class GeneralizedSyncEngine:
         # For recursive multi-operation plans, bulk-list remote trees once with `rclone lsjson -R`
         # instead of serially re-listing hundreds of folders one by one before execution starts.
         if snapshot.recursive and len(snapshot.operations) > 1 and self._supports_recursive_lsjson():
-            bulk_adapters: list[RcloneBackendAdapter] = []
-            allow_missing_map: dict[str, bool] = {}
-            if isinstance(source_adapter, RcloneBackendAdapter):
-                bulk_adapters.append(source_adapter)
-                allow_missing_map[source_adapter.backend_id] = (snapshot.rel_path == "")
-            for dest_ad in dest_adapters:
-                if isinstance(dest_ad, RcloneBackendAdapter):
-                    bulk_adapters.append(dest_ad)
-                    allow_missing_map[dest_ad.backend_id] = True
-            if bulk_adapters:
-                self._prefetch_remote_trees_parallel(
-                    bulk_adapters,
-                    snapshot.rel_path,
-                    remote_cache=remote_cache,
-                    allow_missing_by_backend=allow_missing_map,
-                )
+            self._prefetch_bulk_remote_trees(
+                source_adapter,
+                dest_adapters,
+                snapshot.rel_path,
+                remote_cache=remote_cache,
+            )
 
         operations: list[tuple[str, dict[str, Any]]] = []
         for op in snapshot.operations:
@@ -1813,6 +1779,94 @@ class GeneralizedSyncEngine:
     # Execution-time guards (run on EVERY attempt: attempt 1 and all retries)
     # ------------------------------------------------------------------
 
+    def _prefetch_bulk_remote_trees(
+        self,
+        source_adapter: BaseBackendAdapter,
+        dest_adapters: tuple[BaseBackendAdapter, ...] | list[BaseBackendAdapter],
+        root_rel: str,
+        *,
+        remote_cache: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]],
+        status_id: str | None = None,
+    ) -> None:
+        bulk_adapters: list[RcloneBackendAdapter] = []
+        allow_missing_map: dict[str, bool] = {}
+        if isinstance(source_adapter, RcloneBackendAdapter):
+            bulk_adapters.append(source_adapter)
+            allow_missing_map[source_adapter.backend_id] = (root_rel == "")
+        for dest_ad in dest_adapters:
+            if isinstance(dest_ad, RcloneBackendAdapter):
+                bulk_adapters.append(dest_ad)
+                allow_missing_map[dest_ad.backend_id] = True
+        if not bulk_adapters:
+            return
+        if status_id:
+            labels = ", ".join(ad.label for ad in bulk_adapters)
+            syncstate.update(
+                status_id,
+                percent=5,
+                current=0,
+                total=1,
+                message=f"Listing remote trees ({labels})...",
+                command=f"rclone lsjson -R {root_rel or '/'}",
+            )
+        self._prefetch_remote_trees_parallel(
+            bulk_adapters,
+            root_rel,
+            remote_cache=remote_cache,
+            allow_missing_by_backend=allow_missing_map,
+        )
+
+    def _resolve_source_and_dest_live(
+        self,
+        source_adapter: BaseBackendAdapter,
+        dest_adapter: BaseBackendAdapter,
+        rel_path: str,
+        *,
+        is_dir: bool,
+        ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
+        cache_leaf: bool = False,
+    ) -> tuple[str, BackendEntry | None, Path | None, str, BackendEntry | None, tuple[str, ...]]:
+        remote_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+        remote_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+        local_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+        local_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
+
+        def _src() -> tuple[str, BackendEntry | None, Path | None]:
+            return self._resolve_source_entry(
+                source_adapter,
+                rel_path,
+                expect_dir=is_dir,
+                remote_cache=remote_cache_src,
+                local_cache=local_cache_src,
+                ancestor_cache=ancestor_cache,
+                cache_leaf=cache_leaf,
+                allow_singleflight=True,
+            )
+
+        def _dst() -> tuple[str, BackendEntry | None, Path | None, tuple[str, ...]]:
+            return self._resolve_dest_binding(
+                dest_adapter,
+                rel_path,
+                is_dir=is_dir,
+                remote_cache=remote_cache_dst,
+                local_cache=local_cache_dst,
+                source_adapter=source_adapter,
+                ancestor_cache=ancestor_cache,
+                cache_leaf=cache_leaf,
+                allow_singleflight=True,
+            )
+
+        if isinstance(source_adapter, RcloneBackendAdapter) and isinstance(dest_adapter, RcloneBackendAdapter):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                src_fut = pool.submit(_src)
+                dst_fut = pool.submit(_dst)
+                resolved_rel, src_entry, src_local = src_fut.result()
+                live_dst_target, dest_entry, _, missing_prefixes = dst_fut.result()
+        else:
+            resolved_rel, src_entry, src_local = _src()
+            live_dst_target, dest_entry, _, missing_prefixes = _dst()
+        return resolved_rel, src_entry, src_local, live_dst_target, dest_entry, missing_prefixes
+
     def _guard_dir_operation(
         self,
         source_adapter: BaseBackendAdapter,
@@ -1825,61 +1879,16 @@ class GeneralizedSyncEngine:
         rel_path = str(item.get("path") or "")
         planned_src_target = str(item["source_target"])
         planned_dst_target = str(item["dest_target"])
-        remote_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        remote_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        local_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        local_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        use_leaf_cache = ancestor_cache is not None
-
-        if isinstance(source_adapter, RcloneBackendAdapter) and isinstance(dest_adapter, RcloneBackendAdapter):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                src_fut = pool.submit(
-                    self._resolve_source_entry,
-                    source_adapter,
-                    rel_path,
-                    expect_dir=True,
-                    remote_cache=remote_cache_src,
-                    local_cache=local_cache_src,
-                    ancestor_cache=ancestor_cache,
-                    cache_leaf=use_leaf_cache,
-                    allow_singleflight=True,
-                )
-                dst_fut = pool.submit(
-                    self._resolve_dest_binding,
-                    dest_adapter,
-                    rel_path,
-                    is_dir=True,
-                    remote_cache=remote_cache_dst,
-                    local_cache=local_cache_dst,
-                    source_adapter=source_adapter,
-                    ancestor_cache=ancestor_cache,
-                    cache_leaf=use_leaf_cache,
-                    allow_singleflight=True,
-                )
-                resolved_rel, src_entry, src_local = src_fut.result()
-                live_dst_target, dest_entry, _, missing_prefixes = dst_fut.result()
-        else:
-            resolved_rel, src_entry, src_local = self._resolve_source_entry(
+        resolved_rel, src_entry, src_local, live_dst_target, _dest_entry, missing_prefixes = (
+            self._resolve_source_and_dest_live(
                 source_adapter,
-                rel_path,
-                expect_dir=True,
-                remote_cache=remote_cache_src,
-                local_cache=local_cache_src,
-                ancestor_cache=ancestor_cache,
-                cache_leaf=use_leaf_cache,
-                allow_singleflight=True,
-            )
-            live_dst_target, dest_entry, _, missing_prefixes = self._resolve_dest_binding(
                 dest_adapter,
                 rel_path,
                 is_dir=True,
-                remote_cache=remote_cache_dst,
-                local_cache=local_cache_dst,
-                source_adapter=source_adapter,
                 ancestor_cache=ancestor_cache,
-                cache_leaf=use_leaf_cache,
-                allow_singleflight=True,
+                cache_leaf=ancestor_cache is not None,
             )
+        )
 
         if resolved_rel != rel_path or src_entry is None:
             raise BrowserError(
@@ -1946,58 +1955,17 @@ class GeneralizedSyncEngine:
         expected_dest_pid = str(item.get("dest_provider_id") or "")
         expected_dest_stat = _normalize_stat_tuple(item.get("dest_local_stat"))
 
-        remote_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        remote_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        local_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
-        local_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
         effective_ancestor_cache = ancestor_cache if attempt_num == 1 else None
-
         # 1 & 2. Live source and destination guards on EVERY attempt (run concurrently when both remote).
-        if isinstance(source_adapter, RcloneBackendAdapter) and isinstance(dest_adapter, RcloneBackendAdapter):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                src_fut = pool.submit(
-                    self._resolve_source_entry,
-                    source_adapter,
-                    rel_path,
-                    expect_dir=False,
-                    remote_cache=remote_cache_src,
-                    local_cache=local_cache_src,
-                    ancestor_cache=effective_ancestor_cache,
-                    allow_singleflight=True,
-                )
-                dst_fut = pool.submit(
-                    self._resolve_dest_binding,
-                    dest_adapter,
-                    rel_path,
-                    is_dir=False,
-                    remote_cache=remote_cache_dst,
-                    local_cache=local_cache_dst,
-                    source_adapter=source_adapter,
-                    ancestor_cache=effective_ancestor_cache,
-                    allow_singleflight=True,
-                )
-                resolved_rel, src_entry, src_local = src_fut.result()
-                live_dst_target, dest_entry, _, missing_prefixes = dst_fut.result()
-        else:
-            resolved_rel, src_entry, src_local = self._resolve_source_entry(
+        resolved_rel, src_entry, src_local, live_dst_target, dest_entry, missing_prefixes = (
+            self._resolve_source_and_dest_live(
                 source_adapter,
-                rel_path,
-                expect_dir=False,
-                remote_cache=remote_cache_src,
-                local_cache=local_cache_src,
-                ancestor_cache=effective_ancestor_cache,
-                allow_singleflight=True,
-            )
-            live_dst_target, dest_entry, _, missing_prefixes = self._resolve_dest_binding(
                 dest_adapter,
                 rel_path,
                 is_dir=False,
-                remote_cache=remote_cache_dst,
-                local_cache=local_cache_dst,
-                source_adapter=source_adapter,
                 ancestor_cache=effective_ancestor_cache,
-                allow_singleflight=True,
             )
+        )
         if src_entry is None:
             raise MissingPathError(f"Source file {rel_path!r} disappeared on {source_adapter.label}.")
         if resolved_rel != rel_path:
@@ -2099,7 +2067,7 @@ class GeneralizedSyncEngine:
                 shutil.copyfileobj(src_handle, dst_handle, length=256 * 1024)
                 dst_handle.flush()
                 os.fsync(dst_handle.fileno())
-            os.replace(tmp_path, dst_path)
+            replace_file_atomic(tmp_path, dst_path)
         except Exception:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -2117,29 +2085,20 @@ class GeneralizedSyncEngine:
         ensure_remote_mkdir: Any,
     ) -> None:
         extra_args = rclone_flags_for_adapter(dest_adapter)
-        if callable(ensure_remote_mkdir):
-            kwargs: dict[str, Any] = {}
-            if _accepts_kwarg(ensure_remote_mkdir, "cancel_token"):
-                kwargs["cancel_token"] = cancel_token
-            if _accepts_kwarg(ensure_remote_mkdir, "before_attempt"):
-                kwargs["before_attempt"] = before_attempt
-            elif callable(before_attempt):
-                before_attempt()
-            if extra_args and _accepts_kwarg(ensure_remote_mkdir, "extra_args"):
-                kwargs["extra_args"] = extra_args
-            ensure_remote_mkdir(dest_adapter.backend_id, target, **kwargs)
-            return
-        mkdir_fn = self.app.rclone.mkdir
-        kwargs = {}
-        if _accepts_kwarg(mkdir_fn, "cancel_token"):
+        fn = ensure_remote_mkdir if callable(ensure_remote_mkdir) else self.app.rclone.mkdir
+        kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(fn, "cancel_token"):
             kwargs["cancel_token"] = cancel_token
-        if _accepts_kwarg(mkdir_fn, "before_attempt"):
+        if _accepts_kwarg(fn, "before_attempt"):
             kwargs["before_attempt"] = before_attempt
         elif callable(before_attempt):
             before_attempt()
-        if extra_args and _accepts_kwarg(mkdir_fn, "extra_args"):
+        if extra_args and _accepts_kwarg(fn, "extra_args"):
             kwargs["extra_args"] = extra_args
-        mkdir_fn(target, **kwargs)
+        if callable(ensure_remote_mkdir):
+            ensure_remote_mkdir(dest_adapter.backend_id, target, **kwargs)
+        else:
+            fn(target, **kwargs)
 
     def execute_operation(
         self,

@@ -90,28 +90,19 @@ class ListingCacheManager:
                 gen = seq
         return gen
 
-    def _bound_invalidations_locked(self) -> None:
-        while len(self._path_invalidated_seq) > _MAX_INVALIDATION_ENTRIES:
-            old_key, old_seq = self._path_invalidated_seq.popitem(last=False)
+    def _evict_invalidation_map_locked(self, seq_map: OrderedDict, at_map: OrderedDict, max_size: int) -> None:
+        while len(seq_map) > max_size:
+            old_key, old_seq = seq_map.popitem(last=False)
             self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_seq)
-            old_at = self._path_invalidated_at.pop(old_key, None)
-            if old_at is not None:
-                self._evicted_invalidated_at = (
-                    old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
-                )
-        while len(self._tree_invalidated_seq) > _MAX_TREE_INVALIDATION_ENTRIES:
-            old_key, old_seq = self._tree_invalidated_seq.popitem(last=False)
-            self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_seq)
-            old_at = self._tree_invalidations.pop(old_key, None)
+            old_at = at_map.pop(old_key, None)
             if old_at is not None:
                 self._evicted_invalidated_at = (
                     old_at if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_at)
                 )
 
-    @property
-    def invalidation_seq(self) -> int:
-        with self._lock:
-            return self._invalidation_seq
+    def _bound_invalidations_locked(self) -> None:
+        self._evict_invalidation_map_locked(self._path_invalidated_seq, self._path_invalidated_at, _MAX_INVALIDATION_ENTRIES)
+        self._evict_invalidation_map_locked(self._tree_invalidated_seq, self._tree_invalidations, _MAX_TREE_INVALIDATION_ENTRIES)
 
     def generation(self, remote_path: str, *, namespace: str | None = None) -> int:
         """Return the current invalidation generation for one folder path."""
@@ -283,31 +274,32 @@ class ListingCacheManager:
             ]:
                 self._siblings_cache.pop(key, None)
 
-    def get_cache_signature(self, remote_path: str, *, namespace: str | None = None) -> tuple[int, int, float, bool] | None:
-        """Fast stat-backed signature (mtime_ns, size_bytes, cached_at, has_subfolders) for a fresh entry, or None."""
+    def _remember_last_good_before_invalidate(self, remote_path: str, *, namespace: str | None = None) -> None:
+        """Preserve the last-good listing without synchronous disk reads when already in memory."""
+        if self._last_good_limit <= 0:
+            return
         ns = _normalize_namespace(namespace)
         key = (ns, remote_path)
-        p = self._cache_path(remote_path, namespace=ns)
-        try:
-            st = p.stat()
-        except OSError:
-            self._evict_mem_cache(remote_path, namespace=ns)
-            return None
         with self._mem_cache_lock:
             mem_entry = self._mem_cache.get(key)
-        if mem_entry is not None and mem_entry[2] == st.st_mtime_ns and mem_entry[3] == st.st_size:
-            cached_at = mem_entry[1]
-            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
-            if invalidated_at is not None and cached_at <= invalidated_at:
-                return None
-            if time.time() - cached_at > self.ttl_seconds:
-                return None
-            return (st.st_mtime_ns, st.st_size, cached_at, mem_entry[4])
-        return None
+        if mem_entry is not None:
+            self._remember_last_good(remote_path, mem_entry[0], mem_entry[1], namespace=ns)
+            return
+        with self._last_good_lock:
+            if key in self._last_good:
+                return
+        self._remember_last_good_from_disk(remote_path, namespace=ns)
 
-    def get_siblings_map(self, remote_path: str, *, namespace: str | None = None) -> dict[str, list[dict]] | None:
-        """Return a cached read-only {name: [item, ...]} map for O(1) lookup, or None on miss."""
-        ns = _normalize_namespace(namespace)
+    def _load_fresh_entry(
+        self,
+        remote_path: str,
+        ns: str,
+        *,
+        allow_disk_read: bool = True,
+        lock_held: bool = False,
+        touch_lru: bool = False,
+    ) -> tuple[list[dict], float, int, int, bool] | None:
+        """Load and validate a non-expired, non-invalidated entry from mem-cache or disk."""
         key = (ns, remote_path)
         p = self._cache_path(remote_path, namespace=ns)
         try:
@@ -319,19 +311,13 @@ class ListingCacheManager:
         size_bytes = st.st_size
         with self._mem_cache_lock:
             mem_entry = self._mem_cache.get(key)
-            sib_entry = self._siblings_cache.get(key)
+            if touch_lru and mem_entry is not None:
+                self._mem_cache.move_to_end(key)
+        loaded_from_disk = False
         if mem_entry is not None and mem_entry[2] == mtime_ns and mem_entry[3] == size_bytes:
-            cached_at = mem_entry[1]
-            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
-            if invalidated_at is not None and cached_at <= invalidated_at:
-                return None
-            if time.time() - cached_at > self.ttl_seconds:
-                return None
-            if sib_entry is not None and sib_entry[0] == mtime_ns and sib_entry[1] == size_bytes:
-                with self._mem_cache_lock:
-                    self._siblings_cache.move_to_end(key)
-                return sib_entry[2]
-            raw_items = mem_entry[0]
+            items, cached_at, _, _, has_subfolders = mem_entry
+        elif not allow_disk_read:
+            return None
         else:
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
@@ -339,15 +325,46 @@ class ListingCacheManager:
                 return None
             if not self._matches_envelope(data, remote_path, ns):
                 return None
+            items = data["items"]
             cached_at = float(data.get("cached_at", 0) or 0)
-            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
-            if invalidated_at is not None and cached_at <= invalidated_at:
-                return None
-            if time.time() - cached_at > self.ttl_seconds:
-                return None
-            raw_items = data["items"]
-            self._remember_mem_cache(key, raw_items, cached_at, mtime_ns, size_bytes)
-            self._remember_last_good(remote_path, raw_items, cached_at, namespace=ns)
+            has_subfolders = any(isinstance(item, dict) and bool(item.get("IsDir")) for item in items)
+            loaded_from_disk = True
+        invalidated_at = (
+            self._invalidated_at_locked(remote_path, ns)
+            if lock_held
+            else self._invalidated_at(remote_path, namespace=ns)
+        )
+        if invalidated_at is not None and cached_at <= invalidated_at:
+            return None
+        if time.time() - cached_at > self.ttl_seconds:
+            return None
+        if loaded_from_disk and not lock_held:
+            self._remember_mem_cache(key, items, cached_at, mtime_ns, size_bytes)
+            self._remember_last_good(remote_path, items, cached_at, namespace=ns)
+        return (items, cached_at, mtime_ns, size_bytes, has_subfolders)
+
+    def get_cache_signature(self, remote_path: str, *, namespace: str | None = None) -> tuple[int, int, float, bool] | None:
+        """Fast stat-backed signature (mtime_ns, size_bytes, cached_at, has_subfolders) for a fresh entry, or None."""
+        ns = _normalize_namespace(namespace)
+        loaded = self._load_fresh_entry(remote_path, ns, allow_disk_read=False)
+        if loaded is None:
+            return None
+        _, cached_at, mtime_ns, size_bytes, has_subfolders = loaded
+        return (mtime_ns, size_bytes, cached_at, has_subfolders)
+
+    def get_siblings_map(self, remote_path: str, *, namespace: str | None = None) -> dict[str, list[dict]] | None:
+        """Return a cached read-only {name: [item, ...]} map for O(1) lookup, or None on miss."""
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        loaded = self._load_fresh_entry(remote_path, ns, allow_disk_read=True)
+        if loaded is None:
+            return None
+        raw_items, _, mtime_ns, size_bytes, _ = loaded
+        with self._mem_cache_lock:
+            sib_entry = self._siblings_cache.get(key)
+            if sib_entry is not None and sib_entry[0] == mtime_ns and sib_entry[1] == size_bytes:
+                self._siblings_cache.move_to_end(key)
+                return sib_entry[2]
 
         siblings: dict[str, list[dict]] = {}
         for item in raw_items:
@@ -372,46 +389,13 @@ class ListingCacheManager:
         """Return cached lsjson items, or None if missing or expired."""
         started = time.perf_counter()
         ns = _normalize_namespace(namespace)
-        key = (ns, remote_path)
-        p = self._cache_path(remote_path, namespace=ns)
-        try:
-            st = p.stat()
-        except OSError:
-            self._evict_mem_cache(remote_path, namespace=ns)
-            return None
         result: list[dict] | None = None
+        file_size: int | None = None
         try:
-            with self._mem_cache_lock:
-                mem_entry = self._mem_cache.get(key)
-                if mem_entry is not None:
-                    self._mem_cache.move_to_end(key)
-            if mem_entry is not None:
-                mem_items, mem_cached_at, mem_mtime_ns, mem_size = mem_entry[:4]
-                if mem_mtime_ns == st.st_mtime_ns and mem_size == st.st_size:
-                    invalidated_at = self._invalidated_at(remote_path, namespace=ns)
-                    if invalidated_at is not None and mem_cached_at <= invalidated_at:
-                        return None
-                    if time.time() - mem_cached_at > self.ttl_seconds:
-                        return None
-                    result = [dict(item) if isinstance(item, dict) else item for item in mem_items]
-                    return result
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if not self._matches_envelope(data, remote_path, ns):
+            loaded = self._load_fresh_entry(remote_path, ns, allow_disk_read=True, touch_lru=True)
+            if loaded is None:
                 return None
-            cached_at = float(data.get("cached_at", 0) or 0)
-            invalidated_at = self._invalidated_at(remote_path, namespace=ns)
-            if invalidated_at is not None and cached_at <= invalidated_at:
-                return None
-            if time.time() - cached_at > self.ttl_seconds:
-                return None
-            raw_items = data["items"]
-            self._remember_mem_cache(key, raw_items, cached_at, st.st_mtime_ns, st.st_size)
-            self._remember_last_good(
-                remote_path,
-                raw_items,
-                cached_at,
-                namespace=ns,
-            )
+            raw_items, _, _, file_size, _ = loaded
             result = [dict(item) if isinstance(item, dict) else item for item in raw_items]
             return result
         except Exception:
@@ -419,11 +403,12 @@ class ListingCacheManager:
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
             if elapsed_ms >= workertrace.SLOW_OPERATION_THRESHOLD_MS:
-                file_size = None
-                try:
-                    file_size = p.stat().st_size
-                except OSError:
-                    file_size = None
+                p = self._cache_path(remote_path, namespace=ns)
+                if file_size is None:
+                    try:
+                        file_size = p.stat().st_size
+                    except OSError:
+                        file_size = None
                 workertrace.record_diagnostic(
                     "slow_listing_cache_read",
                     remote_path=remote_path,
@@ -529,33 +514,11 @@ class ListingCacheManager:
         key = (ns, remote_path)
         p = self._cache_path(remote_path, namespace=ns)
         with self._lock:
-            existing_items: list[dict] | None = None
-            existing_cached_at: float | None = None
-            try:
-                st = p.stat()
-            except OSError:
-                self._evict_mem_cache(remote_path, namespace=ns)
+            loaded = self._load_fresh_entry(remote_path, ns, allow_disk_read=True, lock_held=True)
+            if loaded is None:
                 return None
-            with self._mem_cache_lock:
-                mem_entry = self._mem_cache.get(key)
-            if mem_entry is not None and mem_entry[2] == st.st_mtime_ns and mem_entry[3] == st.st_size:
-                existing_items, existing_cached_at = mem_entry[0], mem_entry[1]
-            else:
-                try:
-                    raw = json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    return None
-                if not self._matches_envelope(raw, remote_path, ns):
-                    return None
-                existing_items = raw["items"]
-                existing_cached_at = float(raw.get("cached_at", 0) or 0)
-            if existing_items is None or existing_cached_at is None:
-                return None
+            existing_items = loaded[0]
             invalidated_at = self._invalidated_at_locked(remote_path, ns)
-            if invalidated_at is not None and existing_cached_at <= invalidated_at:
-                return None
-            if time.time() - existing_cached_at > self.ttl_seconds:
-                return None
 
             updated: list[dict] = [dict(item) if isinstance(item, dict) else item for item in existing_items]
             for new_item in upserts:
@@ -618,6 +581,7 @@ class ListingCacheManager:
         key = (ns, remote_path)
         now = time.time()
         with self._lock:
+            self._remember_last_good_before_invalidate(remote_path, namespace=ns)
             self._evict_mem_cache(remote_path, namespace=namespace)
             self._invalidation_seq += 1
             self._path_invalidated_seq[key] = self._invalidation_seq
@@ -629,16 +593,12 @@ class ListingCacheManager:
                 self._unscoped_path_invalidated_seq.move_to_end(remote_path)
                 self._unscoped_path_invalidated_at[remote_path] = now
                 self._unscoped_path_invalidated_at.move_to_end(remote_path)
-                while len(self._unscoped_path_invalidated_seq) > _MAX_INVALIDATION_ENTRIES:
-                    old_p, old_s = self._unscoped_path_invalidated_seq.popitem(last=False)
-                    self._evicted_invalidation_seq = max(self._evicted_invalidation_seq, old_s)
-                    old_t = self._unscoped_path_invalidated_at.pop(old_p, None)
-                    if old_t is not None:
-                        self._evicted_invalidated_at = (
-                            old_t if self._evicted_invalidated_at is None else max(self._evicted_invalidated_at, old_t)
-                        )
+                self._evict_invalidation_map_locked(
+                    self._unscoped_path_invalidated_seq,
+                    self._unscoped_path_invalidated_at,
+                    _MAX_INVALIDATION_ENTRIES,
+                )
             self._bound_invalidations_locked()
-            self._remember_last_good_from_disk(remote_path, namespace=ns)
             try:
                 self._cache_path(remote_path, namespace=ns).unlink(missing_ok=True)
             except Exception:
@@ -651,6 +611,7 @@ class ListingCacheManager:
         root_key = (ns, remote_path.rstrip("/"))
         path_key = (ns, remote_path)
         with self._lock:
+            self._remember_last_good_before_invalidate(remote_path, namespace=ns)
             self._evict_mem_cache(remote_path, namespace=namespace, tree=True)
             self._invalidation_seq += 1
             self._tree_invalidated_seq[root_key] = self._invalidation_seq
@@ -662,7 +623,6 @@ class ListingCacheManager:
             self._path_invalidated_at[path_key] = invalidated_at
             self._path_invalidated_at.move_to_end(path_key)
             self._bound_invalidations_locked()
-            self._remember_last_good_from_disk(remote_path, namespace=ns)
             try:
                 self._cache_path(remote_path, namespace=ns).unlink(missing_ok=True)
             except Exception:
@@ -686,10 +646,6 @@ class ListingCacheManager:
         if tree_cutoff is not None:
             invalidated_at = tree_cutoff if invalidated_at is None else max(invalidated_at, tree_cutoff)
         return invalidated_at
-
-    def _tree_invalidated_at(self, remote_path: str, *, namespace: str | None = None) -> float | None:
-        with self._lock:
-            return self._tree_invalidated_at_locked(remote_path, _normalize_namespace(namespace))
 
     def _tree_invalidated_at_locked(self, remote_path: str, ns: str) -> float | None:
         invalidated_at: float | None = None

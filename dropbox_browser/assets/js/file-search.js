@@ -132,40 +132,30 @@ function rowSearchHaystack(row) {
   ].join(' '));
 }
 
-function matchesFileSearchQuery(row, criteria) {
-  var tokens = tokenizeFileSearchQuery(criteria && criteria.query ? criteria.query : '');
-  if (tokens.length === 0) return true;
-  var haystack = rowSearchHaystack(row);
-  return tokens.every(function (token) {
-    return haystack.indexOf(token) >= 0;
-  });
-}
-
-function matchesFileSearchType(row, criteria) {
-  var typeGroup = criteria && criteria.typeGroup ? criteria.typeGroup : 'all';
-  if (typeGroup === 'all') return true;
-  return classifyFileSearchTypeGroup(row) === typeGroup;
-}
-
-function matchesFileSearchDate(row, criteria) {
-  var range = resolveFileSearchDateRange(criteria, new Date());
-  if (!range.dateFrom && !range.dateTo) return true;
-  var sortDateSeconds = Number(row && row.sort_date);
-  if (!Number.isFinite(sortDateSeconds) || sortDateSeconds <= 0) return false;
-  var valueMs = sortDateSeconds * 1000;
-  var fromMs = localDateStart(range.dateFrom);
-  var toMs = localDateEnd(range.dateTo);
-  if (fromMs !== null && valueMs < fromMs) return false;
-  if (toMs !== null && valueMs > toMs) return false;
-  return true;
-}
-
 export function filterFileSearchResults(results, criteria) {
   var rows = Array.isArray(results) ? results : [];
+  var tokens = tokenizeFileSearchQuery(criteria && criteria.query ? criteria.query : '');
+  var typeGroup = criteria && criteria.typeGroup ? criteria.typeGroup : 'all';
+  var range = resolveFileSearchDateRange(criteria, new Date());
+  var hasDateRange = Boolean(range.dateFrom || range.dateTo);
+  var fromMs = hasDateRange ? localDateStart(range.dateFrom) : null;
+  var toMs = hasDateRange ? localDateEnd(range.dateTo) : null;
   return rows.filter(function (row) {
-    return matchesFileSearchQuery(row, criteria) &&
-      matchesFileSearchType(row, criteria) &&
-      matchesFileSearchDate(row, criteria);
+    if (tokens.length > 0) {
+      var haystack = rowSearchHaystack(row);
+      for (var i = 0; i < tokens.length; i += 1) {
+        if (haystack.indexOf(tokens[i]) < 0) return false;
+      }
+    }
+    if (typeGroup !== 'all' && classifyFileSearchTypeGroup(row) !== typeGroup) return false;
+    if (hasDateRange) {
+      var sortDateSeconds = Number(row && row.sort_date);
+      if (!Number.isFinite(sortDateSeconds) || sortDateSeconds <= 0) return false;
+      var valueMs = sortDateSeconds * 1000;
+      if (fromMs !== null && valueMs < fromMs) return false;
+      if (toMs !== null && valueMs > toMs) return false;
+    }
+    return true;
   });
 }
 
@@ -367,13 +357,11 @@ export function initFileSearch(options) {
   var requestVersion = 0;
   var currentController = null;
   var pollTimer = null;
-  var queryTimer = null;
   var scrollFrameRequested = false;
   var state = {
     rawResults: [],
     status: {},
     snapshotLoaded: false,
-    snapshotQuery: '',
     searchRootPath: '',
     sessionId: '',
     batchLimit: 25,
@@ -415,13 +403,6 @@ export function initFileSearch(options) {
     return paneMode() === 'file-search' && !pane.hidden;
   }
 
-  function stopQueryTimer() {
-    if (queryTimer !== null) {
-      win.clearTimeout(queryTimer);
-      queryTimer = null;
-    }
-  }
-
   function stopPolling() {
     if (pollTimer !== null) {
       win.clearTimeout(pollTimer);
@@ -442,13 +423,19 @@ export function initFileSearch(options) {
     state.rawResults = [];
     state.status = {};
     state.snapshotLoaded = false;
-    state.snapshotQuery = '';
     state.sessionId = '';
     state.filteredResults = [];
     state.virtual.rowHeight = DEFAULT_VIRTUAL_ROW_HEIGHT;
     state.virtual.rowHeightMeasured = false;
     state.virtual.enabled = false;
     state.virtual.windowKey = '';
+  }
+
+  function clearSearchRun() {
+    invalidateRequests();
+    stopSearchRun();
+    abortActiveRequest();
+    resetSnapshot();
   }
 
   function stopSearchRun() {
@@ -476,7 +463,6 @@ export function initFileSearch(options) {
   }
 
   function abortActiveRequest() {
-    stopQueryTimer();
     stopPolling();
     if (currentController && typeof currentController.abort === 'function') {
       currentController.abort();
@@ -599,47 +585,37 @@ export function initFileSearch(options) {
       return;
     }
     var viewport = readFileSearchViewport(resultsEl, state.virtual.rowHeight);
-    var windowState = computeVirtualWindow({
-      rowCount: results.length,
-      rowHeight: state.virtual.rowHeight,
-      scrollTop: viewport.scrollTop,
-      viewportHeight: viewport.viewportHeight,
-      overscan: state.virtual.overscan,
-    });
-    var nextWindowKey = [
-      results.length,
-      state.virtual.rowHeight,
-      windowState.startIndex,
-      windowState.endIndex,
-      windowState.topSpacerHeight,
-      windowState.bottomSpacerHeight,
-    ].join(':');
-    if (force || state.virtual.windowKey !== nextWindowKey) {
-      resultsEl.innerHTML = renderVirtualFileSearchResults(results, windowState);
+    function computeWindow() {
+      var ws = computeVirtualWindow({
+        rowCount: results.length,
+        rowHeight: state.virtual.rowHeight,
+        scrollTop: viewport.scrollTop,
+        viewportHeight: viewport.viewportHeight,
+        overscan: state.virtual.overscan,
+      });
+      var key = [
+        results.length,
+        state.virtual.rowHeight,
+        ws.startIndex,
+        ws.endIndex,
+        ws.topSpacerHeight,
+        ws.bottomSpacerHeight,
+      ].join(':');
+      return {windowState: ws, key: key};
+    }
+    var current = computeWindow();
+    if (force || state.virtual.windowKey !== current.key) {
+      resultsEl.innerHTML = renderVirtualFileSearchResults(results, current.windowState);
       if (!state.virtual.rowHeightMeasured) {
         var measuredHeight = measureMountedFileSearchRowHeight(resultsEl, state.virtual.rowHeight);
         state.virtual.rowHeightMeasured = true;
         if (measuredHeight !== state.virtual.rowHeight) {
           state.virtual.rowHeight = measuredHeight;
-          windowState = computeVirtualWindow({
-            rowCount: results.length,
-            rowHeight: state.virtual.rowHeight,
-            scrollTop: viewport.scrollTop,
-            viewportHeight: viewport.viewportHeight,
-            overscan: state.virtual.overscan,
-          });
-          nextWindowKey = [
-            results.length,
-            state.virtual.rowHeight,
-            windowState.startIndex,
-            windowState.endIndex,
-            windowState.topSpacerHeight,
-            windowState.bottomSpacerHeight,
-          ].join(':');
-          resultsEl.innerHTML = renderVirtualFileSearchResults(results, windowState);
+          current = computeWindow();
+          resultsEl.innerHTML = renderVirtualFileSearchResults(results, current.windowState);
         }
       }
-      state.virtual.windowKey = nextWindowKey;
+      state.virtual.windowKey = current.key;
     }
     state.virtual.enabled = true;
   }
@@ -722,23 +698,22 @@ export function initFileSearch(options) {
         currentController = null;
         if (payload && payload.session_id) state.sessionId = String(payload.session_id);
         var incomingResults = Array.isArray(payload && payload.results) ? payload.results : [];
-        var resultByKey = new Map();
-        state.rawResults.forEach(function (row) {
-          resultByKey.set(String((row && row.kind) || '') + ':' + String((row && (row.path || row.display_name)) || ''), row);
-        });
+        var indexByKey = new Map();
+        for (var rIdx = 0; rIdx < state.rawResults.length; rIdx += 1) {
+          var existingRow = state.rawResults[rIdx];
+          indexByKey.set(String((existingRow && existingRow.kind) || '') + ':' + String((existingRow && (existingRow.path || existingRow.display_name)) || ''), rIdx);
+        }
         incomingResults.forEach(function (row) {
           var key = String((row && row.kind) || '') + ':' + String((row && (row.path || row.display_name)) || '');
-          if (resultByKey.has(key)) {
-            var index = state.rawResults.indexOf(resultByKey.get(key));
-            if (index >= 0) state.rawResults[index] = row;
+          if (indexByKey.has(key)) {
+            state.rawResults[indexByKey.get(key)] = row;
           } else {
+            indexByKey.set(key, state.rawResults.length);
             state.rawResults.push(row);
           }
-          resultByKey.set(key, row);
         });
         state.status = payload && payload.status ? payload.status : {};
         state.snapshotLoaded = true;
-        state.snapshotQuery = serverQuery;
         renderSnapshot();
         if (shouldPollFileSearchStatus(payload && payload.status)) {
           schedulePoll();
@@ -766,18 +741,12 @@ export function initFileSearch(options) {
   function applyFiltersNow() {
     applyCriteria();
     if (!hasActiveFileSearchCriteria(state.criteria)) {
-      invalidateRequests();
-      stopSearchRun();
-      abortActiveRequest();
-      resetSnapshot();
+      clearSearchRun();
       showIdle();
       return false;
     }
     if (state.searchActive || state.snapshotLoaded) {
-      invalidateRequests();
-      stopSearchRun();
-      abortActiveRequest();
-      resetSnapshot();
+      clearSearchRun();
       rootPathEl.textContent = formatFolderPath(displayedRootPath());
       resultCountEl.textContent = resultCountText(0);
       statusEl.textContent = 'Press Search to run with the current filters.';
@@ -822,10 +791,7 @@ export function initFileSearch(options) {
     dateFromEl.value = '';
     dateToEl.value = '';
     syncDateInputsFromPreset();
-    invalidateRequests();
-    stopSearchRun();
-    abortActiveRequest();
-    resetSnapshot();
+    clearSearchRun();
     state.searchRootPath = '';
     showIdle();
     focusQuerySoon();
@@ -876,10 +842,7 @@ export function initFileSearch(options) {
   win.addEventListener('browse-backend-changed', function () {
     var nextBackend = String((doc.body && doc.body.dataset && doc.body.dataset.activeBackend) || '').trim();
     if (state.searchBackend && state.searchBackend !== nextBackend) {
-      invalidateRequests();
-      stopSearchRun();
-      abortActiveRequest();
-      resetSnapshot();
+      clearSearchRun();
       state.searchBackend = nextBackend;
       state.searchRootPath = '';
       rootPathEl.textContent = formatFolderPath(displayedRootPath());

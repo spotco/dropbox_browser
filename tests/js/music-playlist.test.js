@@ -31,6 +31,10 @@ async function importModuleFromWorkspace(relativePath) {
     const menuPositionSource = await fs.readFile(menuPositionPath, "utf8");
     const menuPositionUrl = `data:text/javascript;base64,${Buffer.from(menuPositionSource, "utf8").toString("base64")}`;
     source = source.replace("'./context-menu-position.js'", `'${menuPositionUrl}'`);
+    const recentStorePath = path.resolve(path.dirname(absolutePath), "recent-store.js");
+    const recentStoreSource = (await fs.readFile(recentStorePath, "utf8")).replace("'./playlist-store.js'", `'${storeUrl}'`);
+    const recentStoreUrl = `data:text/javascript;base64,${Buffer.from(recentStoreSource, "utf8").toString("base64")}`;
+    source = source.replace("'./recent-store.js'", `'${recentStoreUrl}'`);
   }
   return import(`data:text/javascript;base64,${Buffer.from(source, "utf8").toString("base64")}`);
 }

@@ -196,59 +196,52 @@ function updatePageShell(payload) {
     breadcrumbNav.textContent = '';
     breadcrumbNav.appendChild(refreshLink);
   }
-  if (folderOpenMenu) {
-    var links = Array.isArray(page.backend_links) ? page.backend_links : null;
-    if (links) {
-      folderOpenMenu.textContent = '';
-      for (var li = 0; li < links.length; li++) {
-        var entry = links[li] || {};
-        if (entry.kind === 'copy_local') {
-          var copyBtn = document.createElement('button');
-          copyBtn.type = 'button';
-          copyBtn.className = 'folder-open-item copy-path';
-          copyBtn.setAttribute('role', 'menuitem');
-          copyBtn.setAttribute('data-backend-id', entry.backend_id || 'local');
-          copyBtn.setAttribute('data-copy-path', entry.path || '');
-          copyBtn.textContent = entry.label || 'Copy Folder Path';
-          folderOpenMenu.appendChild(copyBtn);
-        } else if (entry.kind === 'open_local') {
-          var openBtn = document.createElement('button');
-          openBtn.type = 'button';
-          openBtn.className = 'folder-open-item open-local-explorer';
-          openBtn.setAttribute('role', 'menuitem');
-          openBtn.setAttribute('data-backend-id', entry.backend_id || 'local');
-          openBtn.setAttribute('data-open-local-rel', entry.rel_path || '');
-          if (entry.path) openBtn.title = entry.path;
-          openBtn.textContent = entry.label || 'Open in Explorer';
-          folderOpenMenu.appendChild(openBtn);
-        } else if (entry.kind === 'remote_web' && entry.url) {
-          var linkEl = document.createElement('a');
-          linkEl.className = 'folder-open-item' + (entry.backend_id === 'dropbox' ? ' dropbox-link' : '');
-          linkEl.setAttribute('role', 'menuitem');
-          linkEl.setAttribute('data-backend-id', entry.backend_id || '');
-          linkEl.setAttribute('href', entry.url);
-          linkEl.setAttribute('target', '_blank');
-          linkEl.setAttribute('rel', 'noopener noreferrer');
-          linkEl.textContent = entry.label || 'Go to Remote';
-          folderOpenMenu.appendChild(linkEl);
-        } else if (entry.kind === 'delete_local_only_bat') {
-          var delBtn = document.createElement('button');
-          delBtn.type = 'button';
-          delBtn.className = 'folder-open-item folder-open-item-danger batch-delete-command';
-          delBtn.setAttribute('role', 'menuitem');
-          delBtn.setAttribute('data-batch-action', 'download_local_only_delete_bat');
-          delBtn.textContent = entry.label || 'DL .bat file to delete all local-only files';
-          folderOpenMenu.appendChild(delBtn);
-        }
+  if (folderOpenMenu && Array.isArray(page.backend_links)) {
+    var links = page.backend_links;
+    folderOpenMenu.textContent = '';
+    for (var li = 0; li < links.length; li++) {
+      var entry = links[li] || {};
+      if (entry.kind === 'copy_local') {
+        var copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'folder-open-item copy-path';
+        copyBtn.setAttribute('role', 'menuitem');
+        copyBtn.setAttribute('data-backend-id', entry.backend_id || 'local');
+        copyBtn.setAttribute('data-copy-path', entry.path || '');
+        copyBtn.textContent = entry.label || 'Copy Folder Path';
+        folderOpenMenu.appendChild(copyBtn);
+      } else if (entry.kind === 'open_local') {
+        var openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'folder-open-item open-local-explorer';
+        openBtn.setAttribute('role', 'menuitem');
+        openBtn.setAttribute('data-backend-id', entry.backend_id || 'local');
+        openBtn.setAttribute('data-open-local-rel', entry.rel_path || '');
+        if (entry.path) openBtn.title = entry.path;
+        openBtn.textContent = entry.label || 'Open in Explorer';
+        folderOpenMenu.appendChild(openBtn);
+      } else if (entry.kind === 'remote_web' && entry.url) {
+        var linkEl = document.createElement('a');
+        linkEl.className = 'folder-open-item' + (entry.backend_id === 'dropbox' ? ' dropbox-link' : '');
+        linkEl.setAttribute('role', 'menuitem');
+        linkEl.setAttribute('data-backend-id', entry.backend_id || '');
+        linkEl.setAttribute('href', entry.url);
+        linkEl.setAttribute('target', '_blank');
+        linkEl.setAttribute('rel', 'noopener noreferrer');
+        linkEl.textContent = entry.label || 'Go to Remote';
+        folderOpenMenu.appendChild(linkEl);
+      } else if (entry.kind === 'delete_local_only_bat') {
+        var delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'folder-open-item folder-open-item-danger batch-delete-command';
+        delBtn.setAttribute('role', 'menuitem');
+        delBtn.setAttribute('data-batch-action', 'download_local_only_delete_bat');
+        delBtn.textContent = entry.label || 'DL .bat file to delete all local-only files';
+        folderOpenMenu.appendChild(delBtn);
       }
-      if (folderOpenWrap) {
-        folderOpenWrap.hidden = folderOpenMenu.children.length === 0;
-      }
-    } else {
-      var fallbackCopy = folderOpenMenu.querySelector('.copy-path');
-      if (fallbackCopy && page.current_local_folder) {
-        fallbackCopy.setAttribute('data-copy-path', page.current_local_folder);
-      }
+    }
+    if (folderOpenWrap) {
+      folderOpenWrap.hidden = folderOpenMenu.children.length === 0;
     }
   }
   updateListingWarning(payload);
@@ -442,39 +435,12 @@ function updateBackendControlsAndGuards(state) {
   if (activeOnlyInput) {
     activeOnlyInput.checked = !!(state && state.activeOnly);
   }
-  var isLegacyDefaultRemote = !!(
-    activeBackend
-    && defaultBackend
-    && activeBackend === defaultBackend
-    && activeBackend !== localBackend
-  );
-  var unsupportedForNonDefault = !isLegacyDefaultRemote && !!(activeBackend || defaultBackend);
   var previousActiveBackend = body ? String(body.dataset.activeBackend || '') : '';
   if (body) {
     body.dataset.activeBackend = activeBackend;
     body.dataset.defaultBackend = defaultBackend;
     body.dataset.localBackend = localBackend;
     body.dataset.activeOnly = state && state.activeOnly ? '1' : '0';
-    body.dataset.nonDefaultBackend = unsupportedForNonDefault ? '1' : '0';
-  }
-  var activeLabel = activeBackend || 'active backend';
-  (Array.isArray(state && state.backends) ? state.backends : []).forEach(function (b) {
-    if (b && b.id === activeBackend && (b.label || b.display_name)) activeLabel = b.label || b.display_name;
-  });
-  var restoredLegacyBatchButtons = false;
-  document.querySelectorAll('.topbar-actions .batch-sync').forEach(function (btn) {
-    if (unsupportedForNonDefault) {
-      btn.disabled = true;
-      btn.setAttribute('data-backend-unsupported', '1');
-      btn.setAttribute('title', 'Legacy Dropbox batch sync is not available while browsing ' + activeLabel + ' (Phase 4)');
-    } else if (btn.getAttribute('data-backend-unsupported') === '1') {
-      btn.removeAttribute('data-backend-unsupported');
-      btn.removeAttribute('title');
-      restoredLegacyBatchButtons = true;
-    }
-  });
-  if (restoredLegacyBatchButtons && window.SyncControls && typeof window.SyncControls.applyToggle === 'function') {
-    window.SyncControls.applyToggle();
   }
   // Phase 5A: all bottom panes (File Search, Music Player, Video Player, Photo Map)
   // are supported on every readable backend without interrupting active playback.
@@ -640,14 +606,24 @@ function renderSelectOptions(select, values, activeValue) {
   var safeActiveValue = activeValue && activeValue !== 'all' ? String(activeValue) : 'all';
   var options = ['all'].concat(values || []);
   if (safeActiveValue !== 'all' && options.indexOf(safeActiveValue) === -1) options.push(safeActiveValue);
-  select.innerHTML = options.map(function (value) {
-    var label = value === 'all' ? 'All' : value;
-    var selected = value === safeActiveValue ? ' selected' : '';
-    return '<option value="' + escapeHtml(value) + '"' + selected + '>' + escapeHtml(label) + '</option>';
-  }).join('');
+  var key = options.join('\x00');
+  if (select._browseOptionsKey !== key) {
+    select._browseOptionsKey = key;
+    select.innerHTML = options.map(function (value) {
+      var label = value === 'all' ? 'All' : value;
+      return '<option value="' + escapeHtml(value) + '">' + escapeHtml(label) + '</option>';
+    }).join('');
+  }
+  if (select.value !== safeActiveValue) select.value = safeActiveValue;
 }
 
-function updateFilterControls(state) {
+function closePopoverIfInside(container) {
+  if (typeof window !== 'undefined' && window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+    window.UIPopover.closeIfInside(container);
+  }
+}
+
+function updateFilterControls(state, visibleCountOverride) {
   var bar = document.getElementById('browse-filter-bar');
   var toggle = document.getElementById('browse-filter-toggle');
   var query = document.getElementById('browse-filter-query');
@@ -657,7 +633,7 @@ function updateFilterControls(state) {
   var count = document.getElementById('browse-filter-count');
   var reset = document.getElementById('browse-filter-reset');
   if (!bar || !toggle || !query || !kind || !status || !type || !count || !reset) return;
-  var visibleRows = getFilteredRows(state);
+  var visibleCount = typeof visibleCountOverride === 'number' ? visibleCountOverride : getFilteredRows(state).length;
   var totalRows = Array.isArray(state.rows) ? state.rows.length : 0;
   var typeOptions = collectBrowseTypeOptions(state.rows);
   bar.hidden = !state.filterBarVisible;
@@ -667,7 +643,7 @@ function updateFilterControls(state) {
   kind.value = state.filters.kind;
   status.value = state.filters.status;
   renderSelectOptions(type, typeOptions, state.filters.type);
-  count.textContent = 'Showing ' + String(visibleRows.length) + ' of ' + String(totalRows) + ' items';
+  count.textContent = 'Showing ' + String(visibleCount) + ' of ' + String(totalRows) + ' items';
   reset.disabled = !hasActiveBrowseFilters(state.filters);
 }
 
@@ -693,14 +669,11 @@ function setBrowseSpacerHeight(spacer, height) {
 
 function renderRows(mount, state, virtualState, options) {
   var body = document.body;
-  var filteredRows = getFilteredRows(state);
-  var sortedRows = sortBrowseRows(filteredRows, state.sort, state.dir);
+  var sortedRows = getSortedFilteredRows(state);
   var force = !!(options && options.force);
-  updateFilterControls(state);
+  updateFilterControls(state, sortedRows.length);
   if (sortedRows.length === 0) {
-    if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
-      window.UIPopover.closeIfInside(mount);
-    }
+    closePopoverIfInside(mount);
     destroyBrowseVirtualRecycler(virtualState);
     mount.innerHTML = emptyRowHtml(
       Array.isArray(state.rows) && state.rows.length > 0
@@ -708,7 +681,7 @@ function renderRows(mount, state, virtualState, options) {
         : 'This folder is empty.',
     );
     virtualState.enabled = false;
-    virtualState.windowKey = 'empty:' + String(filteredRows.length) + ':' + String((state.rows || []).length);
+    virtualState.windowKey = 'empty:0:' + String((state.rows || []).length);
     setVirtualizationDataset(body, virtualState, null, 0);
     updateBodyDataset(state);
     updateRefreshHref(state);
@@ -725,9 +698,7 @@ function renderRows(mount, state, virtualState, options) {
       if (typeof virtualState.createRecycler !== 'function') {
         throw new Error('browse virtual recycler factory is not installed');
       }
-      if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
-        window.UIPopover.closeIfInside(mount);
-      }
+      closePopoverIfInside(mount);
       mount.innerHTML = '';
       virtualState.recycler = virtualState.createRecycler(mount);
     }
@@ -737,9 +708,7 @@ function renderRows(mount, state, virtualState, options) {
     var windowState = virtualState.recycler.render(force);
     setVirtualizationDataset(body, virtualState, windowState, windowState.endIndex - windowState.startIndex);
   } else {
-    if (window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
-      window.UIPopover.closeIfInside(mount);
-    }
+    closePopoverIfInside(mount);
     destroyBrowseVirtualRecycler(virtualState);
     mount.innerHTML = renderBrowseRowsBody(sortedRows, browseRenderContext(state));
     virtualState.enabled = false;
@@ -862,7 +831,6 @@ function initBrowse() {
   var currentListingPromise = null;
   var stopFolderPolling = function () {};
   var virtualState = createVirtualState();
-  var scrollFrameRequested = false;
   var revealFrameRequested = false;
   var revealAttemptCount = 0;
   var filterUrlTimer = null;
@@ -1236,9 +1204,11 @@ function initBrowse() {
     var nextOptions = Object.assign({reason: 'render-refresh'}, options || {});
     if (nextOptions.force) resetVirtualMeasurement(virtualState);
     renderRows(mount, state, virtualState, nextOptions);
-    thumbnailLoader.refresh();
+    if (!virtualState.enabled || !nextOptions.force) {
+      thumbnailLoader.refresh();
+      syncTouchScrollbar();
+    }
     horizontalScrollbar.refresh();
-    syncTouchScrollbar();
     if (state.reveal) scheduleRevealAttempt();
     if (!virtualState.enabled) {
       hideScrollPreview();
@@ -1722,9 +1692,11 @@ function initBrowse() {
           }
         }
         stopFolderPolling = renderSnapshot(mount, state, payload, virtualState, function () {
-          thumbnailLoader.refresh();
+          if (!virtualState.enabled) {
+            thumbnailLoader.refresh();
+            syncTouchScrollbar();
+          }
           horizontalScrollbar.refresh();
-          syncTouchScrollbar();
           if (state.reveal) scheduleRevealAttempt();
           if (!virtualState.enabled) {
             hideScrollPreview();
@@ -1918,28 +1890,16 @@ function initBrowse() {
   }
 
   function scheduleViewportRender() {
-    if (state.loading || !virtualState.enabled) return;
+    if (state.loading || !virtualState.enabled || !virtualState.recycler) return;
     syncTouchScrollbar();
-    if (virtualState.recycler) {
-      virtualState.recycler.schedule(false);
-      if (body.dataset.browseScrollPreview === 'visible') {
-        window.requestAnimationFrame(function () {
-          if (!state.loading && virtualState.enabled && body.dataset.browseScrollPreview === 'visible') {
-            updateScrollPreview({persistent: previewScrollbarDragActive});
-          }
-        });
-      }
-      return;
+    virtualState.recycler.schedule(false);
+    if (body.dataset.browseScrollPreview === 'visible') {
+      window.requestAnimationFrame(function () {
+        if (!state.loading && virtualState.enabled && body.dataset.browseScrollPreview === 'visible') {
+          updateScrollPreview({persistent: previewScrollbarDragActive});
+        }
+      });
     }
-    if (scrollFrameRequested) return;
-    scrollFrameRequested = true;
-    window.requestAnimationFrame(function () {
-      scrollFrameRequested = false;
-      renderRows(mount, state, virtualState, {force: false, reason: 'scroll'});
-      thumbnailLoader.refresh();
-      horizontalScrollbar.refresh();
-      updateScrollPreview({persistent: previewScrollbarDragActive});
-    });
   }
 
   function applyFilterChange(nextFilters, historyMode) {
@@ -1966,13 +1926,6 @@ function initBrowse() {
     cancelFilterUrlTimer();
     rememberBrowseScrollPosition();
     state.filterBarVisible = !!visible;
-    if (!state.filterBarVisible && hasActiveBrowseFilters(state.filters)) {
-      state.filters = emptyBrowseFilters();
-      writePersistedBrowseFilterState(state.path, {visible: false});
-      renderAndRefresh({force: true});
-      syncBrowseUrl('push');
-      return;
-    }
     if (!state.filterBarVisible) {
       state.filters = emptyBrowseFilters();
       writePersistedBrowseFilterState(state.path, {visible: false});

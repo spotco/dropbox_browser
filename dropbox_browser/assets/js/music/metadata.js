@@ -430,9 +430,14 @@ export function createMetadataController(ctx) {
           requestId: requestId,
           bufferLengths: buffers.map(function (bytes) { return bytes.length; }),
         });
+        var metadata = parseMetadataBuffers(buffers, extension);
+        var isOggOrFlac = extension === '.ogg' || extension === '.oga' || extension === '.opus' || extension === '.flac';
+        var artPromise = isOggOrFlac
+          ? Promise.resolve(metadata.art || null)
+          : maybeResolveCoverArt(song, requestId, extension, buffers);
         return Promise.all([
-          Promise.resolve(parseMetadataBuffers(buffers, extension)),
-          maybeResolveCoverArt(song, requestId, extension, buffers)
+          Promise.resolve(metadata),
+          artPromise
         ]);
       })
       .then(function (results) {

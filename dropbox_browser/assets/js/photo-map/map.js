@@ -187,10 +187,8 @@ function groupedMemberMediaMarkup(item) {
   if (mediaKind(item) === 'video') {
     var videoUrl = item && item.photoMapThumbnailUrl;
     if (!videoUrl) return '<span class="photo-map-group-grid-media">' + groupedMemberLoadingMarkup(item) + '</span>';
-    var videoPoster = videoUrl
-      ? '<span class="photo-map-media-poster"><img class="photo-map-group-grid-thumbnail" src="' + escapeHtml(videoUrl) +
-        '" alt="Thumbnail for ' + label + '"><span class="photo-map-video-play" aria-hidden="true">&#9654;</span></span>'
-      : '<span class="photo-map-group-grid-video-placeholder" role="img" aria-label="Loading video thumbnail"><span aria-hidden="true">&#9654;</span></span>';
+    var videoPoster = '<span class="photo-map-media-poster"><img class="photo-map-group-grid-thumbnail" src="' +
+      escapeHtml(videoUrl) + '" alt="Thumbnail for ' + label + '"><span class="photo-map-video-play" aria-hidden="true">&#9654;</span></span>';
     return '<span class="photo-map-group-grid-media">' + videoPoster + '</span>';
   }
   var url = item && item.photoMapThumbnailUrl;
@@ -216,40 +214,41 @@ function groupedMemberGridContents(item) {
     '<span class="photo-map-group-grid-name">' + label + '</span>';
 }
 
-function groupedMemberDetails(item) {
-  if (!item) {
-    return '<p class="photo-map-group-selection-empty">Select a thumbnail to view its details.</p>';
-  }
-  var label = escapeHtml(markerLabel(item));
-  var captureDate = item.captureDate || item.capture_date;
+function previewBodyMarkup(item) {
+  var filename = markerLabel(item);
+  var label = escapeHtml(filename);
+  var captureDate = item && (item.captureDate || item.capture_date);
   var latitude = item && Number.isFinite(item.latitude) ? item.latitude : 'Unavailable';
   var longitude = item && Number.isFinite(item.longitude) ? item.longitude : 'Unavailable';
-  var filename = markerLabel(item);
   var thumbnailUrl = item && item.photoMapThumbnailUrl;
-  var mediaPreview;
+  var previewInner;
   if (mediaKind(item) === 'video') {
-    mediaPreview = thumbnailUrl
-      ? previewLink(item, '<span class="photo-map-media-poster photo-map-preview-poster"><img class="photo-map-preview-thumbnail" src="' +
-        escapeHtml(thumbnailUrl) + '" alt="Thumbnail for ' + label + '"><span class="photo-map-video-play" aria-hidden="true">&#9654;</span></span>',
-        'Open full preview for ' + filename)
-      : previewLink(item, previewThumbnailFallback(item),
-        'Open full preview for ' + filename);
+    previewInner = thumbnailUrl
+      ? '<span class="photo-map-media-poster photo-map-preview-poster"><img class="photo-map-preview-thumbnail" src="' +
+        escapeHtml(thumbnailUrl) + '" alt="Thumbnail for ' + label + '"><span class="photo-map-video-play" aria-hidden="true">&#9654;</span></span>'
+      : previewThumbnailFallback(item);
   } else if (thumbnailUrl) {
-    mediaPreview = previewLink(item, '<img class="photo-map-preview-thumbnail" src="' + escapeHtml(thumbnailUrl) +
-      '" alt="Thumbnail for ' + label + '">', 'Open full preview for ' + filename);
+    previewInner = '<img class="photo-map-preview-thumbnail" src="' + escapeHtml(thumbnailUrl) + '" alt="Thumbnail for ' + label + '">';
   } else {
-    mediaPreview = previewLink(item, '<span class="photo-map-preview-loading">Thumbnail loading&hellip;</span>',
-      'Open full preview for ' + filename);
+    previewInner = '<span class="photo-map-preview-loading">Thumbnail loading&hellip;</span>';
   }
-  return '<div class="photo-map-group-selection-details">' +
-    '<strong class="photo-map-preview-filename">' + label + '</strong>' +
+  var mediaPreview = previewLink(item, previewInner, 'Open full preview for ' + filename);
+  return '<strong class="photo-map-preview-filename">' + label + '</strong>' +
     '<div class="photo-map-preview-media">' + mediaPreview + '</div>' +
     '<dl class="photo-map-preview-details">' +
       '<dt>Latitude</dt><dd>' + escapeHtml(detailValue(latitude)) + '</dd>' +
       '<dt>Longitude</dt><dd>' + escapeHtml(detailValue(longitude)) + '</dd>' +
       '<dt>Capture date</dt><dd>' + escapeHtml(detailValue(captureDate)) + '</dd>' +
       '<dt>Listing date</dt><dd>' + escapeHtml(listingDateLabel(item)) + '</dd>' +
-    '</dl>' +
+    '</dl>';
+}
+
+function groupedMemberDetails(item) {
+  if (!item) {
+    return '<p class="photo-map-group-selection-empty">Select a thumbnail to view its details.</p>';
+  }
+  return '<div class="photo-map-group-selection-details">' +
+    previewBodyMarkup(item) +
     '<button type="button" class="photo-map-group-selection-back" data-photo-map-group-back="true">Close preview</button>' +
     '</div>';
 }
@@ -347,43 +346,12 @@ function clusterDetails(event) {
 }
 
 function markerPopup(item) {
-  var label = escapeHtml(markerLabel(item));
-  var captureDate = item && (item.captureDate || item.capture_date);
-  var latitude = item && Number.isFinite(item.latitude) ? item.latitude : 'Unavailable';
-  var longitude = item && Number.isFinite(item.longitude) ? item.longitude : 'Unavailable';
-  var thumbnailUrl = item && item.photoMapThumbnailUrl;
-  var filename = markerLabel(item);
   if (isGroupedPhoto(item)) {
     return groupedPopupMarkup(item);
   }
-  var mediaPreview;
-  if (thumbnailUrl && mediaKind(item) === 'video') {
-    mediaPreview = previewLink(item,
-      '<span class="photo-map-media-poster photo-map-preview-poster"><img class="photo-map-preview-thumbnail" src="' +
-        escapeHtml(thumbnailUrl) + '" alt="Thumbnail for ' + label + '"><span class="photo-map-video-play" aria-hidden="true">&#9654;</span></span>',
-      'Open full preview for ' + filename);
-  } else if (thumbnailUrl) {
-    mediaPreview = previewLink(item,
-      '<img class="photo-map-preview-thumbnail" src="' + escapeHtml(thumbnailUrl) +
-        '" alt="Thumbnail for ' + label + '">',
-      'Open full preview for ' + filename,
-    );
-  } else if (mediaKind(item) === 'video') {
-    mediaPreview = previewLink(item, previewThumbnailFallback(item),
-      'Open full preview for ' + filename);
-  } else {
-    mediaPreview = previewLink(item, '<span class="photo-map-preview-loading">Thumbnail loading&hellip;</span>',
-      'Open full preview for ' + filename);
-  }
+  var label = escapeHtml(markerLabel(item));
   return '<article class="photo-map-preview" aria-label="Photo Map preview for ' + label + '">' +
-    '<strong class="photo-map-preview-filename">' + label + '</strong>' +
-    '<div class="photo-map-preview-media">' + mediaPreview + '</div>' +
-    '<dl class="photo-map-preview-details">' +
-      '<dt>Latitude</dt><dd>' + escapeHtml(detailValue(latitude)) + '</dd>' +
-      '<dt>Longitude</dt><dd>' + escapeHtml(detailValue(longitude)) + '</dd>' +
-      '<dt>Capture date</dt><dd>' + escapeHtml(detailValue(captureDate)) + '</dd>' +
-      '<dt>Listing date</dt><dd>' + escapeHtml(listingDateLabel(item)) + '</dd>' +
-    '</dl>' +
+    previewBodyMarkup(item) +
   '</article>';
 }
 
@@ -592,9 +560,6 @@ export function createPhotoMap(L, element, options) {
       }
       if (groupedPopupWasOpen && groupedPopupSelectedPath) showGroupedMember(entry, groupedPopupSelectedPath);
       return true;
-    }
-    if (entry.popupContent && typeof entry.marker.setPopupContent === 'function') {
-      entry.marker.setPopupContent(popup);
     }
     entry.popupMarkup = popup;
     if (groupedPopupWasOpen) {

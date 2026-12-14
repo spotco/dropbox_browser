@@ -16,6 +16,7 @@ export function initBrowseHorizontalScrollbar(options) {
   var syncing = false;
   var refreshFrame = 0;
   var resizeObserver = null;
+  var scrollTrackingAttached = false;
   bar.className = 'browse-horizontal-scrollbar hidden';
   bar.setAttribute('aria-hidden', 'true');
   bar.setAttribute('data-browse-horizontal-scrollbar', '');
@@ -44,14 +45,31 @@ export function initBrowseHorizontalScrollbar(options) {
     syncing = false;
   }
 
+  function setScrollTracking(enabled) {
+    if (enabled === scrollTrackingAttached) return;
+    scrollTrackingAttached = enabled;
+    if (enabled) {
+      win.addEventListener('scroll', refresh, {passive: true});
+      if (scrollContainer) scrollContainer.addEventListener('scroll', refresh, {passive: true});
+    } else {
+      win.removeEventListener('scroll', refresh);
+      if (scrollContainer) scrollContainer.removeEventListener('scroll', refresh);
+    }
+  }
+
   function refreshNow() {
     refreshFrame = 0;
+    var hasHorizontalOverflow = shell.scrollWidth > shell.clientWidth + 1;
+    setScrollTracking(hasHorizontalOverflow);
+    if (!hasHorizontalOverflow) {
+      bar.classList.add('hidden');
+      return;
+    }
     var viewportWidth = win.innerWidth || doc.documentElement.clientWidth || 0;
     var viewportHeight = win.innerHeight || doc.documentElement.clientHeight || 0;
     var rect = shell.getBoundingClientRect();
-    var hasHorizontalOverflow = shell.scrollWidth > shell.clientWidth + 1;
     var isVisible = rect.bottom > 0 && rect.top < viewportHeight;
-    if (!hasHorizontalOverflow || !isVisible) {
+    if (!isVisible) {
       bar.classList.add('hidden');
       return;
     }
@@ -80,11 +98,10 @@ export function initBrowseHorizontalScrollbar(options) {
   shell.addEventListener('scroll', syncFromShell, {passive: true});
   bar.addEventListener('scroll', syncFromBar, {passive: true});
   win.addEventListener('resize', refresh, {passive: true});
-  win.addEventListener('scroll', refresh, {passive: true});
-  if (scrollContainer) scrollContainer.addEventListener('scroll', refresh, {passive: true});
-  if (typeof win.ResizeObserver === 'function' && logPanel) {
+  if (typeof win.ResizeObserver === 'function') {
     resizeObserver = new win.ResizeObserver(refresh);
-    resizeObserver.observe(logPanel);
+    resizeObserver.observe(shell);
+    if (logPanel) resizeObserver.observe(logPanel);
   }
 
   refresh();
@@ -93,11 +110,10 @@ export function initBrowseHorizontalScrollbar(options) {
     refresh: refresh,
     destroy: function () {
       if (refreshFrame) win.cancelAnimationFrame(refreshFrame);
+      setScrollTracking(false);
       shell.removeEventListener('scroll', syncFromShell);
       bar.removeEventListener('scroll', syncFromBar);
       win.removeEventListener('resize', refresh);
-      win.removeEventListener('scroll', refresh);
-      if (scrollContainer) scrollContainer.removeEventListener('scroll', refresh);
       if (resizeObserver) resizeObserver.disconnect();
       if (bar.parentElement) bar.parentElement.removeChild(bar);
     },

@@ -58,49 +58,41 @@ export function initLayout(ctx) {
     );
   }
 
+  function normalizePanePercents(values, defaults) {
+    var count = defaults.length;
+    if (!Array.isArray(values) || values.length !== count) return defaults.slice();
+    var parsed = values.map(Number);
+    var total = 0;
+    for (var i = 0; i < count; i += 1) {
+      if (!Number.isFinite(parsed[i]) || parsed[i] <= 0) return defaults.slice();
+      total += parsed[i];
+    }
+    if (!Number.isFinite(total) || total <= 0) return defaults.slice();
+    return parsed.map(function (value) { return (value / total) * 100; });
+  }
+
   function normalizeNarrowMusicPanePercents(values, defaults) {
     var fallback = Array.isArray(defaults) && defaults.length === 2 ? defaults : [50, 50];
-    if (!Array.isArray(values) || values.length !== 2) return fallback.slice();
-    var parsed = values.map(function (value) {
-      return Number(value);
-    });
-    if (parsed.some(function (value) { return !Number.isFinite(value) || value <= 0; })) {
-      return fallback.slice();
-    }
-    var total = parsed[0] + parsed[1];
-    if (!Number.isFinite(total) || total <= 0) return fallback.slice();
-    return parsed.map(function (value) {
-      return (value / total) * 100;
-    });
+    return normalizePanePercents(values, fallback);
   }
 
   function normalizeMusicPanePercents(values) {
-    if (!Array.isArray(values) || values.length !== 3) return state.defaultMusicPanePercents.slice();
-    var parsed = values.map(function (value) {
-      return Number(value);
-    });
-    if (parsed.some(function (value) { return !Number.isFinite(value) || value <= 0; })) {
-      return state.defaultMusicPanePercents.slice();
-    }
-    var total = parsed[0] + parsed[1] + parsed[2];
-    if (!Number.isFinite(total) || total <= 0) return state.defaultMusicPanePercents.slice();
-    return parsed.map(function (value) {
-      return (value / total) * 100;
-    });
+    return normalizePanePercents(values, state.defaultMusicPanePercents);
+  }
+
+  function paneResizeEnabled(narrow) {
+    return !!(els.playerShell && els.libraryPlaylistResizer && els.playlistPlaybackResizer &&
+      isNarrowMusicLayout() === narrow &&
+      window.getComputedStyle(els.libraryPlaylistResizer).display !== 'none' &&
+      window.getComputedStyle(els.playlistPlaybackResizer).display !== 'none');
   }
 
   function musicPaneResizeEnabled() {
-    return !!(els.playerShell && els.libraryPlaylistResizer && els.playlistPlaybackResizer &&
-      !isNarrowMusicLayout() &&
-      window.getComputedStyle(els.libraryPlaylistResizer).display !== 'none' &&
-      window.getComputedStyle(els.playlistPlaybackResizer).display !== 'none');
+    return paneResizeEnabled(false);
   }
 
   function narrowMusicPaneResizeEnabled() {
-    return !!(els.playerShell && els.libraryPlaylistResizer && els.playlistPlaybackResizer &&
-      isNarrowMusicLayout() &&
-      window.getComputedStyle(els.libraryPlaylistResizer).display !== 'none' &&
-      window.getComputedStyle(els.playlistPlaybackResizer).display !== 'none');
+    return paneResizeEnabled(true);
   }
 
   function musicPaneAvailableWidth() {
@@ -127,19 +119,31 @@ export function initLayout(ctx) {
     );
   }
 
-  function adjustedNarrowMusicPanePixels(rawValues, total, minimums) {
-    var targetTotal = Math.max(total, minimums[0] + minimums[1]);
+  function adjustedPanePixels(rawValues, total, minimums, fallbackPercents) {
+    var minimumTotal = minimums.reduce(function (sum, value) { return sum + value; }, 0);
+    var targetTotal = Math.max(total, minimumTotal);
+    var remaining = targetTotal - minimumTotal;
     var extras = rawValues.map(function (value, index) {
       return Math.max(0, value - minimums[index]);
     });
-    var extraTotal = extras[0] + extras[1];
+    var extraTotal = extras.reduce(function (sum, value) { return sum + value; }, 0);
+    if (extraTotal <= 0 && Array.isArray(fallbackPercents)) {
+      extras = fallbackPercents.map(function (percent, index) {
+        return Math.max(0, (targetTotal * percent / 100) - minimums[index]);
+      });
+      extraTotal = extras.reduce(function (sum, value) { return sum + value; }, 0);
+    }
     if (extraTotal <= 0) {
-      extras = [1, 1];
-      extraTotal = 2;
+      extras = minimums.map(function () { return 1; });
+      extraTotal = minimums.length;
     }
     return minimums.map(function (minimum, index) {
-      return minimum + ((targetTotal - minimums[0] - minimums[1]) * extras[index] / extraTotal);
+      return minimum + (remaining * extras[index] / extraTotal);
     });
+  }
+
+  function adjustedNarrowMusicPanePixels(rawValues, total, minimums) {
+    return adjustedPanePixels(rawValues, total, minimums, null);
   }
 
   function syncMusicPaneResizerOrientation() {
@@ -265,26 +269,7 @@ export function initLayout(ctx) {
   }
 
   function adjustedMusicPanePixels(rawWidths, totalWidth) {
-    var minimumTotal = state.minMusicPaneWidthsPx[0] + state.minMusicPaneWidthsPx[1] + state.minMusicPaneWidthsPx[2];
-    var targetTotal = Math.max(totalWidth, minimumTotal);
-    var remaining = targetTotal - minimumTotal;
-    var extras = rawWidths.map(function (width, index) {
-      return Math.max(0, width - state.minMusicPaneWidthsPx[index]);
-    });
-    var extraTotal = extras[0] + extras[1] + extras[2];
-    if (extraTotal <= 0) {
-      extras = state.defaultMusicPanePercents.map(function (percent, index) {
-        return Math.max(0, (targetTotal * percent / 100) - state.minMusicPaneWidthsPx[index]);
-      });
-      extraTotal = extras[0] + extras[1] + extras[2];
-    }
-    if (extraTotal <= 0) {
-      extras = [1, 1, 1];
-      extraTotal = 3;
-    }
-    return state.minMusicPaneWidthsPx.map(function (minimum, index) {
-      return minimum + (remaining * extras[index] / extraTotal);
-    });
+    return adjustedPanePixels(rawWidths, totalWidth, state.minMusicPaneWidthsPx, state.defaultMusicPanePercents);
   }
 
   function persistMusicPanePercents(widths) {
@@ -480,15 +465,31 @@ export function initLayout(ctx) {
     return applyPlaylistColumnWidths(playlistColumnWidths, persist);
   }
 
+  function beginPointerDrag(handle, ev, options) {
+    if (typeof handle.setPointerCapture === 'function' && ev.pointerId !== undefined) {
+      try {
+        handle.setPointerCapture(ev.pointerId);
+      } catch (_error) {}
+    }
+    handle.classList.add('dragging');
+    function move(moveEv) {
+      options.onMove(moveEv);
+    }
+    function stop() {
+      handle.classList.remove('dragging');
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      options.onEnd();
+    }
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+    return stop;
+  }
+
   function stopPlaylistColumnResize() {
-    if (!activePlaylistColumnDrag) return;
-    activePlaylistColumnDrag.handle.classList.remove('dragging');
-    if (document.body) document.body.classList.remove('music-playlist-column-resizing');
-    window.removeEventListener('pointermove', activePlaylistColumnDrag.move);
-    window.removeEventListener('pointerup', activePlaylistColumnDrag.end);
-    window.removeEventListener('pointercancel', activePlaylistColumnDrag.end);
-    Settings.set(state.playlistColumnWidthSettingKey, playlistColumnWidths);
-    activePlaylistColumnDrag = null;
+    if (activePlaylistColumnDrag) activePlaylistColumnDrag();
   }
 
   function startPlaylistColumnResize(leftKey, ev) {
@@ -502,16 +503,9 @@ export function initLayout(ctx) {
     ev.stopPropagation();
     startWidths = Object.assign({}, playlistColumnWidths);
     stopPlaylistColumnResize();
-    if (typeof handle.setPointerCapture === 'function' && ev.pointerId !== undefined) {
-      try {
-        handle.setPointerCapture(ev.pointerId);
-      } catch (_error) {}
-    }
-    handle.classList.add('dragging');
     if (document.body) document.body.classList.add('music-playlist-column-resizing');
-    activePlaylistColumnDrag = {
-      handle: handle,
-      move: function (moveEv) {
+    activePlaylistColumnDrag = beginPointerDrag(handle, ev, {
+      onMove: function (moveEv) {
         playlistColumnWidths = resizeColumnPair(
           startWidths,
           leftKey,
@@ -522,31 +516,16 @@ export function initLayout(ctx) {
         );
         applyPlaylistColumnWidths(playlistColumnWidths, false);
       },
-      end: function () {
-        stopPlaylistColumnResize();
+      onEnd: function () {
+        if (document.body) document.body.classList.remove('music-playlist-column-resizing');
+        activePlaylistColumnDrag = null;
+        Settings.set(state.playlistColumnWidthSettingKey, playlistColumnWidths);
       }
-    };
-    window.addEventListener('pointermove', activePlaylistColumnDrag.move);
-    window.addEventListener('pointerup', activePlaylistColumnDrag.end);
-    window.addEventListener('pointercancel', activePlaylistColumnDrag.end);
+    });
   }
 
   function stopNarrowMusicPaneResize() {
-    var active = activeNarrowMusicPaneDrag;
-    if (!active) return;
-    active.handle.classList.remove('dragging');
-    window.removeEventListener('pointermove', active.move);
-    window.removeEventListener('pointerup', active.end);
-    window.removeEventListener('pointercancel', active.end);
-    Settings.set(
-      active.axis === 'width'
-        ? narrowMusicPaneWidthSettingKey()
-        : narrowMusicPaneHeightSettingKey(),
-      active.axis === 'width'
-        ? state.currentNarrowMusicPaneWidthPercents
-        : state.currentNarrowMusicPaneHeightPercents
-    );
-    activeNarrowMusicPaneDrag = null;
+    if (activeNarrowMusicPaneDrag) activeNarrowMusicPaneDrag();
   }
 
   function startNarrowMusicPaneResize(axis, ev) {
@@ -568,35 +547,28 @@ export function initLayout(ctx) {
     total = startValues[0] + startValues[1];
     startPointer = axis === 'width' ? ev.clientX : ev.clientY;
     if (total <= 0) return;
-    if (typeof handle.setPointerCapture === 'function' && ev.pointerId !== undefined) {
-      try {
-        handle.setPointerCapture(ev.pointerId);
-      } catch (_error) {}
-    }
-    handle.classList.add('dragging');
-
-    function move(moveEv) {
-      var delta = (axis === 'width' ? moveEv.clientX : moveEv.clientY) - startPointer;
-      var nextValue = Math.min(
-        Math.max(startValues[0] + delta, minimums[0]),
-        Math.max(minimums[0], total - minimums[1])
-      );
-      var values = [nextValue, total - nextValue];
-      if (axis === 'width') {
-        applyNarrowMusicPaneSizes(values, state.currentNarrowMusicPaneHeightPercents, false);
-      } else {
-        applyNarrowMusicPaneSizes(state.currentNarrowMusicPaneWidthPercents, values, false);
+    activeNarrowMusicPaneDrag = beginPointerDrag(handle, ev, {
+      onMove: function (moveEv) {
+        var delta = (axis === 'width' ? moveEv.clientX : moveEv.clientY) - startPointer;
+        var nextValue = Math.min(
+          Math.max(startValues[0] + delta, minimums[0]),
+          Math.max(minimums[0], total - minimums[1])
+        );
+        var values = [nextValue, total - nextValue];
+        if (axis === 'width') {
+          applyNarrowMusicPaneSizes(values, state.currentNarrowMusicPaneHeightPercents, false);
+        } else {
+          applyNarrowMusicPaneSizes(state.currentNarrowMusicPaneWidthPercents, values, false);
+        }
+      },
+      onEnd: function () {
+        activeNarrowMusicPaneDrag = null;
+        Settings.set(
+          axis === 'width' ? narrowMusicPaneWidthSettingKey() : narrowMusicPaneHeightSettingKey(),
+          axis === 'width' ? state.currentNarrowMusicPaneWidthPercents : state.currentNarrowMusicPaneHeightPercents
+        );
       }
-    }
-
-    function end() {
-      stopNarrowMusicPaneResize();
-    }
-
-    activeNarrowMusicPaneDrag = {axis: axis, handle: handle, move: move, end: end};
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', end);
-    window.addEventListener('pointercancel', end);
+    });
   }
 
   function startMusicPaneResize(resizerIndex, ev) {
@@ -610,33 +582,24 @@ export function initLayout(ctx) {
     var startWidths = currentMusicPanePixels();
     var activeResizer = resizerIndex === 0 ? els.libraryPlaylistResizer : els.playlistPlaybackResizer;
     if (!activeResizer) return;
-    activeResizer.classList.add('dragging');
-
-    function move(moveEv) {
-      var delta = moveEv.clientX - startX;
-      var widths = startWidths.slice();
-      var pairStartIndex = resizerIndex;
-      var totalPairWidth = startWidths[pairStartIndex] + startWidths[pairStartIndex + 1];
-      var nextWidth = Math.min(
-        Math.max(startWidths[pairStartIndex] + delta, state.minMusicPaneWidthsPx[pairStartIndex]),
-        totalPairWidth - state.minMusicPaneWidthsPx[pairStartIndex + 1]
-      );
-      widths[pairStartIndex] = nextWidth;
-      widths[pairStartIndex + 1] = totalPairWidth - nextWidth;
-      applyMusicPanePercents(widths, false);
-    }
-
-    function end() {
-      activeResizer.classList.remove('dragging');
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', end);
-      window.removeEventListener('pointercancel', end);
-      persistMusicPanePercents(state.currentMusicPanePercents);
-    }
-
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', end);
-    window.addEventListener('pointercancel', end);
+    beginPointerDrag(activeResizer, ev, {
+      onMove: function (moveEv) {
+        var delta = moveEv.clientX - startX;
+        var widths = startWidths.slice();
+        var pairStartIndex = resizerIndex;
+        var totalPairWidth = startWidths[pairStartIndex] + startWidths[pairStartIndex + 1];
+        var nextWidth = Math.min(
+          Math.max(startWidths[pairStartIndex] + delta, state.minMusicPaneWidthsPx[pairStartIndex]),
+          totalPairWidth - state.minMusicPaneWidthsPx[pairStartIndex + 1]
+        );
+        widths[pairStartIndex] = nextWidth;
+        widths[pairStartIndex + 1] = totalPairWidth - nextWidth;
+        applyMusicPanePercents(widths, false);
+      },
+      onEnd: function () {
+        persistMusicPanePercents(state.currentMusicPanePercents);
+      }
+    });
   }
 
   function playbackUiMayPaint() {

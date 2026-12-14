@@ -89,10 +89,7 @@ import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js
     var statusCell = row.querySelector('.status');
     var prefix = info.complete ? '' : spinnerHtml;
     if (statusCell && info.diff_complete) {
-      var label = labelForDiff(info.diff_status);
-      applyStatusCell(statusCell, label);
-      var syncCell = findSyncCell(relPath);
-      if (syncCell && window.SyncControls) syncCell.innerHTML = window.SyncControls.renderCell(relPath, 'folder', label);
+      applyStatusCell(statusCell, labelForDiff(info.diff_status));
     }
     if (sizeCell) {
       var sizeText = esc(info.size_display || '—');
@@ -101,7 +98,6 @@ import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js
     }
     if (dateCell) dateCell.innerHTML = prefix + esc(info.date_display || '');
     row.setAttribute('data-sort-date', String(info.date_sort_value || 0));
-    reorderFolderRows();
   }
 
   function applyCurrent(info) {
@@ -130,6 +126,7 @@ import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js
       .then(function (r) { return r.json(); })
       .then(function (data) {
         var stillPending = [];
+        var updatedAny = false;
         pending.forEach(function (relPath) {
           var info = data.results[relPath];
           if (!info || info.status === 'unavailable') return;
@@ -138,9 +135,11 @@ import {compareFilenameKeys, filenameCompareKey} from './filename-compare-key.js
           } else {
             // 'partial' or 'complete' — both have display data
             applyResult(relPath, info);
+            updatedAny = true;
             if (!info.complete) stillPending.push(relPath);
           }
         });
+        if (updatedAny) reorderFolderRows();
         if (pollCurrent) {
           var currentInfo = data.results[currentFolderPath];
           applyCurrent(currentInfo);

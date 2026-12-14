@@ -144,23 +144,25 @@ function renderFolderMetadataCell(row, kind) {
   return prefix + esc(row.date_display || '');
 }
 
+function browseRowAttrMap(row) {
+  return {
+    'data-browse-row-id': row.id,
+    'data-row-path': row.path,
+    'data-row-kind': row.kind,
+    'data-sort-name': row.sort_name,
+    'data-sort-date': row.sort_date,
+    'data-readable-in-active-view': row.readable_in_active_view === false ? '0' : null,
+    'data-folder-path': (row.kind === 'folder' && (row.remote || row.replicas)) ? row.path : null,
+    'data-file-status-path': (row.kind === 'file' && row.remote && row.local && !row.replicas) ? row.path : null,
+  };
+}
+
 function browseRowAttributes(row) {
-  var attrs = [
-    ' data-browse-row-id="' + esc(row.id) + '"',
-    ' data-row-path="' + esc(row.path) + '"',
-    ' data-row-kind="' + esc(row.kind) + '"',
-    ' data-sort-name="' + esc(row.sort_name) + '"',
-    ' data-sort-date="' + esc(row.sort_date) + '"',
-  ];
-  if (row.readable_in_active_view === false) {
-    attrs.push(' data-readable-in-active-view="0"');
-  }
-  if (row.kind === 'folder' && (row.remote || row.replicas)) {
-    attrs.push(' data-folder-path="' + esc(row.path) + '"');
-  }
-  if (row.kind === 'file' && row.remote && row.local && !row.replicas) {
-    attrs.push(' data-file-status-path="' + esc(row.path) + '"');
-  }
+  var map = browseRowAttrMap(row);
+  var attrs = [];
+  Object.keys(map).forEach(function (key) {
+    if (map[key] !== null) attrs.push(' ' + key + '="' + esc(map[key]) + '"');
+  });
   return attrs;
 }
 
@@ -178,9 +180,7 @@ function renderBrowseRowCells(row, context) {
   var backends = context && Array.isArray(context.backends) ? context.backends : [];
   var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
   var metaAttr = metadataSourceAttr(row, context);
-  var statusHtml = row.replicas
-    ? renderStatusCellHtml(row, backends, activeBackend)
-    : '<span class="status ' + esc(row.status_class) + '">' + esc(row.status_label) + '</span>';
+  var statusHtml = renderStatusCellHtml(row, backends, activeBackend);
   return '<td class="col-name">' + renderCellScrollWrap('name', renderNameCell(row, context)) + '</td>' +
     '<td class="col-type">' + renderCellScrollWrap('type', renderTypeCell(row)) + '</td>' +
     '<td class="col-status">' + renderCellScrollWrap('status', statusHtml) + '</td>' +
@@ -206,28 +206,15 @@ export function updateBrowseRow(element, row, context) {
   var prevId = typeof element.getAttribute === 'function' ? element.getAttribute('data-browse-row-id') : '';
   var sameRow = !!(prevId && prevId === row.id);
   var savedScrollOffsets = sameRow ? captureRowCellScrollOffsets(element) : null;
-  if (typeof window !== 'undefined' && window.UIPopover) {
-    if (typeof window.UIPopover.closeIfInside === 'function') {
-      window.UIPopover.closeIfInside(element);
-    } else if (typeof window.UIPopover.getActive === 'function') {
-      var active = window.UIPopover.getActive();
-      if (active && ((active.trigger && element.contains && element.contains(active.trigger)) || (active.panel && element.contains && element.contains(active.panel)))) {
-        window.UIPopover.close(active.panel, { restoreFocus: false });
-      }
-    }
+  if (typeof window !== 'undefined' && window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+    window.UIPopover.closeIfInside(element);
   }
   element.className = row.readable_in_active_view === false ? 'browse-row-inactive-only' : '';
-  element.setAttribute('data-browse-row-id', row.id);
-  element.setAttribute('data-row-path', row.path);
-  element.setAttribute('data-row-kind', row.kind);
-  element.setAttribute('data-sort-name', row.sort_name);
-  element.setAttribute('data-sort-date', row.sort_date);
-  if (row.readable_in_active_view === false) element.setAttribute('data-readable-in-active-view', '0');
-  else element.removeAttribute('data-readable-in-active-view');
-  if (row.kind === 'folder' && (row.remote || row.replicas)) element.setAttribute('data-folder-path', row.path);
-  else element.removeAttribute('data-folder-path');
-  if (row.kind === 'file' && row.remote && row.local && !row.replicas) element.setAttribute('data-file-status-path', row.path);
-  else element.removeAttribute('data-file-status-path');
+  var attrMap = browseRowAttrMap(row);
+  Object.keys(attrMap).forEach(function (key) {
+    if (attrMap[key] !== null) element.setAttribute(key, attrMap[key]);
+    else element.removeAttribute(key);
+  });
   element.innerHTML = renderBrowseRowCells(row, context);
   // element.innerHTML replaces all child .browse-cell-scroll nodes with fresh
   // elements whose scrollLeft is already 0, so reading/resetting scrollLeft

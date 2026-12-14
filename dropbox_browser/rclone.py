@@ -242,8 +242,6 @@ _NON_RETRYABLE_QUOTA_MARKERS = (
     "insufficient space",
 )
 
-_RETRYABLE_DROPBOX_THROTTLE_MARKERS = _RETRYABLE_PROVIDER_THROTTLE_MARKERS
-
 
 def _looks_like_rclone_remote(value: str) -> bool:
     colon_index = value.find(":")
@@ -290,10 +288,6 @@ def is_retryable_provider_throttle_error(exc: BaseException) -> bool:
 
 def is_retryable_dropbox_throttle_message(message: str) -> bool:
     return is_retryable_provider_throttle_message(message)
-
-
-def is_retryable_dropbox_throttle_error(exc: BaseException) -> bool:
-    return is_retryable_provider_throttle_error(exc)
 
 
 def is_directory_not_found_message(message: str) -> bool:
@@ -378,14 +372,6 @@ class RcloneClient:
         if self.log_commands:
             logoutput.log_complete(logoutput_id, msg, elapsed)
 
-    def _log_plain_cmd(self, cmd: list[str]) -> None:
-        """Log a command without timing markers (used for streaming calls)."""
-        msg = shlex.join(cmd)
-        logstore.append("rclone", msg)
-        if self.log_commands:
-            ts = time.strftime("%H:%M:%S")
-            logoutput.log_plain(ts, msg)
-
     def _log_retry_event(self, message: str) -> None:
         logstore.append("rclone", message)
         if self.log_commands:
@@ -416,14 +402,15 @@ class RcloneClient:
     STAT_TIMEOUT_SECONDS = 20.0
     STREAM_IDLE_TIMEOUT_SECONDS = 30.0
 
-    def _run_cancelable(
+    def _run_popen_once(
         self,
         cmd: list[str],
         input_file: Any | None,
         cancel_token: RcloneCancelToken | None,
         *,
         timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[bytes]:
+    ) -> tuple[subprocess.CompletedProcess[bytes] | None, bytes]:
+        """Run one tracked/cancelable subprocess attempt. Returns ``(completed, timeout_stderr)``."""
         if (cancel_token is not None and cancel_token.cancelled) or self._shutdown_event.is_set():
             raise RcloneCancelled()
         process = subprocess.Popen(
@@ -438,23 +425,36 @@ class RcloneClient:
         try:
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                _kill_and_reap(process, timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _stdout, stderr = _kill_and_reap(process, timeout=2.0)
                 if (cancel_token is not None and cancel_token.cancelled) or self._shutdown_event.is_set():
-                    raise RcloneCancelled() from exc
-                raise RcloneTimeoutError(
-                    f"rclone timed out after {timeout or 0.0:.1f}s: {shlex.join(cmd)}",
-                    attempts=1,
-                ) from exc
+                    raise RcloneCancelled()
+                return None, stderr or b""
             if (cancel_token is not None and cancel_token.cancelled) or self._shutdown_event.is_set():
                 raise RcloneCancelled()
-            return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+            return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr), b""
         finally:
             if cancel_token is not None:
                 cancel_token.detach(process)
             self._untrack_process(process)
             if ((cancel_token is not None and cancel_token.cancelled) or self._shutdown_event.is_set()) and process.poll() is None:
                 _kill_process_tree(process)
+
+    def _run_cancelable(
+        self,
+        cmd: list[str],
+        input_file: Any | None,
+        cancel_token: RcloneCancelToken | None,
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        completed, _ = self._run_popen_once(cmd, input_file, cancel_token, timeout=timeout)
+        if completed is None:
+            raise RcloneTimeoutError(
+                f"rclone timed out after {timeout or 0.0:.1f}s: {shlex.join(cmd)}",
+                attempts=1,
+            )
+        return completed
 
     def _wait_retry_sleep(self, sleep_seconds: float, cancel_token: RcloneCancelToken | None) -> bool:
         if sleep_seconds <= 0:
@@ -515,25 +515,10 @@ class RcloneClient:
                 if callable(seek):
                     seek(0)
             try:
-                process = subprocess.Popen(
-                    cmd,
-                    stdin=attempt_input,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                self._track_process(process)
-                if cancel_token is not None and not cancel_token.attach(process):
-                    _kill_process_tree(process)
-                try:
-                    stdout, stderr = process.communicate(timeout=timeout)
-                    if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
-                        raise RcloneCancelled()
-                except subprocess.TimeoutExpired:
+                completed, timeout_stderr = self._run_popen_once(cmd, attempt_input, cancel_token, timeout=timeout)
+                if completed is None:
                     last_timeout = timeout
-                    _stdout, stderr = _kill_and_reap(process, timeout=2.0)
-                    if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
-                        raise RcloneCancelled()
-                    last_stderr = stderr or b""
+                    last_stderr = timeout_stderr
                     next_timeout = policy.timeout_for_attempt(attempt + 1, size_bytes) if attempt < attempts else 0.0
                     if attempt < attempts:
                         self._log_retry_event(
@@ -549,16 +534,7 @@ class RcloneClient:
                         f"elapsed {total_elapsed:.2f}s{detail}",
                         attempts,
                     )
-                finally:
-                    if cancel_token is not None:
-                        cancel_token.detach(process)
-                    self._untrack_process(process)
-                    if (
-                        (self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled))
-                        and process.poll() is None
-                    ):
-                        _kill_process_tree(process)
-                return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr), attempt
+                return completed, attempt
             finally:
                 if opened_handle is not None:
                     try:
@@ -770,10 +746,6 @@ class RcloneClient:
             raise BrowserError(HTTPStatus.BAD_GATEWAY, "Could not stat Dropbox path.")
         return data
 
-    def exists(self, target: str) -> bool:
-        proc = self.run("lsjson", "--", target)
-        return proc.returncode == 0
-
     def copy_file_overwrite(
         self,
         source: str | Path,
@@ -915,18 +887,12 @@ class RcloneClient:
         if extra_args:
             args.extend(extra_args)
         temp_list_path: Path | None = None
-        if _is_remote_target(target):
-            if remote_form == "direct":
-                if offset is not None:
-                    args += ["--offset", str(offset)]
-                if count is not None:
-                    args += ["--count", str(count)]
-                args += ["--", target]
-                return self.command(*args), None
+        cat_target = target
+        if _is_remote_target(target) and remote_form != "direct":
             if remote_form != "files-from":
                 raise ValueError(f"Unsupported remote_form: {remote_form}")
             remote_name, rel_path = target.split(":", 1)
-            root_target = remote_name + ":"
+            cat_target = remote_name + ":"
             TEMP_DIR.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 "w",
@@ -940,18 +906,12 @@ class RcloneClient:
                 handle.write(rel_path)
                 temp_list_path = Path(handle.name)
             args += ["--files-from", str(temp_list_path), "--no-traverse"]
-            if offset is not None:
-                args += ["--offset", str(offset)]
-            if count is not None:
-                args += ["--count", str(count)]
-            args += ["--", root_target]
-            return self.command(*args), temp_list_path
         if offset is not None:
             args += ["--offset", str(offset)]
         if count is not None:
             args += ["--count", str(count)]
-        args += ["--", target]
-        return self.command(*args), None
+        args += ["--", cat_target]
+        return self.command(*args), temp_list_path
 
     def open_cat(
         self,
@@ -981,24 +941,20 @@ class RcloneClient:
             with self._stream_log_guard:
                 self._stream_logs[id(process)] = (cmd, logstore_id, logoutput_id, started_at, temp_list_path)
             return process
-        except RcloneCancelled:
+        except BaseException as exc:
             if temp_list_path is not None:
                 try:
                     temp_list_path.unlink(missing_ok=True)
                 except OSError:
                     pass
             elapsed = time.monotonic() - started_at
-            self._log_complete(cmd, f"[{elapsed:.2f}s canceled]", elapsed, logstore_id, logoutput_id)
+            if isinstance(exc, RcloneCancelled):
+                self._log_complete(cmd, f"[{elapsed:.2f}s canceled]", elapsed, logstore_id, logoutput_id)
+                raise
+            if isinstance(exc, FileNotFoundError):
+                self._log_complete(cmd, f"[{elapsed:.2f}s error]", elapsed, logstore_id, logoutput_id)
+                raise BrowserError(HTTPStatus.INTERNAL_SERVER_ERROR, f"rclone was not found: {exc}") from exc
             raise
-        except FileNotFoundError as exc:
-            if temp_list_path is not None:
-                try:
-                    temp_list_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            elapsed = time.monotonic() - started_at
-            self._log_complete(cmd, f"[{elapsed:.2f}s error]", elapsed, logstore_id, logoutput_id)
-            raise BrowserError(HTTPStatus.INTERNAL_SERVER_ERROR, f"rclone was not found: {exc}") from exc
 
     def finish_cat(self, process: subprocess.Popen[bytes], stream_error: Exception | None = None) -> None:
         with self._stream_log_guard:

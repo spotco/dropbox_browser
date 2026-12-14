@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import os
+import stat
 import threading
 from typing import Any, Callable, Generic, TypeVar
 
@@ -140,10 +141,6 @@ class BrowseListingResponseCache:
                 self._cache.popitem(last=False)
         return etag
 
-    def clear(self) -> None:
-        with self._cache_lock:
-            self._cache.clear()
-
     def run_singleflight(
         self,
         flight_key: tuple[object, ...],
@@ -212,7 +209,7 @@ def _local_directory_signature(local_root: Any, rel_path: str) -> tuple[object, 
         st = candidate.stat()
     except OSError:
         return ("missing", False)
-    if not candidate.is_dir():
+    if not stat.S_ISDIR(st.st_mode):
         return None
     h = hashlib.blake2b(digest_size=16)
     entry_count = 0

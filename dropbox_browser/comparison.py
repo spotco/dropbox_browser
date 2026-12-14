@@ -7,7 +7,7 @@ non-content identity (``comparison_policy="name_type_size"``,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from .backends import BackendConfig
@@ -47,44 +47,78 @@ class BackendDirectorySnapshot:
     listing_source: str = "unknown"
 
 
-@dataclass(frozen=True)
-class ComparisonSummary:
-    """Summary of one row's multi-backend comparison state."""
+def _empty_replica_dict(
+    bid: str,
+    label: str,
+    short_label: str,
+    state: str,
+    *,
+    complete: bool = False,
+    error: str | None = None,
+    reason: str | None = None,
+    cached_at: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "backend_id": bid,
+        "label": label,
+        "short_label": short_label,
+        "state": state,
+        "is_dir": None,
+        "exact_name": None,
+        "size": None,
+        "mtime": None,
+        "provider_id": None,
+        "hashes": {},
+        "equality_group": None,
+        "complete": complete,
+        "partial": False,
+        "error": error,
+        "reason": reason,
+        "cached_at": cached_at,
+        "file_count": None,
+        "recursive_size": None,
+    }
 
-    policy: str = COMPARISON_POLICY
-    content_identity: bool = False
-    complete: bool = False
-    partial: bool = False
-    all_equal: bool = False
-    known_diff: bool = False
-    type_conflict: bool = False
-    ambiguous: bool = False
-    equality_groups: dict[str, list[str]] = field(default_factory=dict)
-    pending_backends: tuple[str, ...] = ()
-    error_backends: tuple[str, ...] = ()
-    missing_backends: tuple[str, ...] = ()
-    unsupported_backends: tuple[str, ...] = ()
-    ambiguous_backends: tuple[str, ...] = ()
-    stale_backends: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "policy": self.policy,
-            "content_identity": self.content_identity,
-            "complete": self.complete,
-            "partial": self.partial,
-            "all_equal": self.all_equal,
-            "known_diff": self.known_diff,
-            "type_conflict": self.type_conflict,
-            "ambiguous": self.ambiguous,
-            "equality_groups": {k: list(v) for k, v in self.equality_groups.items()},
-            "pending_backends": list(self.pending_backends),
-            "error_backends": list(self.error_backends),
-            "missing_backends": list(self.missing_backends),
-            "unsupported_backends": list(self.unsupported_backends),
-            "ambiguous_backends": list(self.ambiguous_backends),
-            "stale_backends": list(self.stale_backends),
-        }
+def _dir_replica_matches_group(
+    *,
+    bid: str,
+    rep: Mapping[str, Any],
+    digest: str | None,
+    entry_rel: str,
+    rep_bid: str,
+    rep_exemplar: Mapping[str, Any],
+    ex_digest: str | None,
+    ex_rel: str,
+    group_members: list[str],
+    group_digests: set[str],
+    local_backend_id: str | None,
+    record_reader: Callable[[str, str], dict[str, Any] | None] | None,
+) -> bool:
+    if digest and ((ex_digest and digest == ex_digest) or digest in group_digests):
+        return True
+    non_local_in_group = [m for m in group_members if m != local_backend_id]
+    totals_match = (
+        rep.get("recursive_size") == rep_exemplar.get("recursive_size")
+        and rep.get("file_count") == rep_exemplar.get("file_count")
+    )
+    can_compat_join = (
+        totals_match
+        and (rep_bid == local_backend_id or bid == local_backend_id)
+        and (bid == local_backend_id or not non_local_in_group)
+    )
+    return bool(
+        can_compat_join
+        and record_reader is not None
+        and _cached_subtrees_compat_equal(
+            rep_bid,
+            bid,
+            ex_rel,
+            record_reader,
+            rel_path_b=entry_rel,
+            local_backend_id=local_backend_id,
+        )
+    )
 
 
 def _index_backend_entries(
@@ -283,40 +317,31 @@ def assign_recursive_equality_groups(
                 if "_subtree_digest" in rep_exemplar
                 else rep_exemplar.get("subtree_digest")
             )
+            members = equality_groups.get(grp_label, [])
             group_digests = {
-                (
+                d
+                for m in members
+                if m in replicas
+                for d in (
                     replicas[m].get("_subtree_digest")
                     if "_subtree_digest" in replicas[m]
-                    else replicas[m].get("subtree_digest")
+                    else replicas[m].get("subtree_digest"),
                 )
-                for m in equality_groups.get(grp_label, ())
-                if m in replicas
+                if d is not None
             }
-            group_digests.discard(None)
-            if digest == ex_digest or digest in group_digests:
-                matched_group = grp_label
-                break
-            non_local_in_group = [m for m in equality_groups.get(grp_label, ()) if m != local_backend_id]
-            totals_match = (
-                rep.get("recursive_size") == rep_exemplar.get("recursive_size")
-                and rep.get("file_count") == rep_exemplar.get("file_count")
-            )
-            can_compat_join = (
-                totals_match
-                and (rep_bid == local_backend_id or bid == local_backend_id)
-                and (bid == local_backend_id or not non_local_in_group)
-            )
-            if (
-                can_compat_join
-                and record_reader is not None
-                and _cached_subtrees_compat_equal(
-                    rep_bid,
-                    bid,
-                    str(rep_exemplar.get("_entry_rel") or rel_path),
-                    record_reader,
-                    rel_path_b=str(rep.get("_entry_rel") or rel_path),
-                    local_backend_id=local_backend_id,
-                )
+            if _dir_replica_matches_group(
+                bid=bid,
+                rep=rep,
+                digest=digest,
+                entry_rel=str(rep.get("_entry_rel") or rel_path),
+                rep_bid=rep_bid,
+                rep_exemplar=rep_exemplar,
+                ex_digest=ex_digest,
+                ex_rel=str(rep_exemplar.get("_entry_rel") or rel_path),
+                group_members=members,
+                group_digests=group_digests,
+                local_backend_id=local_backend_id,
+                record_reader=record_reader,
             ):
                 matched_group = grp_label
                 break
@@ -366,7 +391,6 @@ def compare_folder_replicas(
     # Ambiguous compatibility bindings: canonical_name -> set of backend_ids marked ambiguous
     canonical_rows: dict[str, dict[str, dict[str, Any]]] = {}
     compat_ambiguous: dict[str, set[str]] = {}
-    reserved_entries: dict[str, set[str]] = {cfg.backend_id: set() for cfg in backends}
 
     # Pass 1: Exact-first sibling reservation across all backends in canonical order.
     for cfg in canonical_order:
@@ -375,7 +399,6 @@ def compare_folder_replicas(
             row_map = canonical_rows.setdefault(cname, {})
             if bid not in row_map:
                 row_map[bid] = entry
-                reserved_entries[bid].add(cname)
 
     # Pass 2: Unambiguous compatibility matching for unreserved entries (primarily
     # local Windows-renamed files matching cloud canonical names).
@@ -501,95 +524,46 @@ def compare_folder_replicas(
             entry = row_bindings.get(bid)
 
             if not readable:
-                replicas[bid] = {
-                    "backend_id": bid,
-                    "label": cfg_label,
-                    "short_label": cfg_short_label,
-                    "state": PRESENCE_UNSUPPORTED,
-                    "is_dir": None,
-                    "exact_name": None,
-                    "size": None,
-                    "mtime": None,
-                    "provider_id": None,
-                    "hashes": {},
-                    "equality_group": None,
-                    "complete": False,
-                    "partial": False,
-                    "error": None,
-                    "reason": "backend_not_readable",
-                    "cached_at": None,
-                    "file_count": None,
-                    "recursive_size": None,
-                }
+                replicas[bid] = _empty_replica_dict(
+                    bid, cfg_label, cfg_short_label, PRESENCE_UNSUPPORTED, reason="backend_not_readable"
+                )
                 continue
 
             if is_non_listed:
-                replicas[bid] = {
-                    "backend_id": bid,
-                    "label": cfg_label,
-                    "short_label": cfg_short_label,
-                    "state": dir_presence,
-                    "is_dir": None,
-                    "exact_name": None,
-                    "size": None,
-                    "mtime": None,
-                    "provider_id": None,
-                    "hashes": {},
-                    "equality_group": None,
-                    "complete": dir_presence == PRESENCE_MISSING,
-                    "partial": False,
-                    "error": dstate_error,
-                    "reason": dstate_error if dir_presence != PRESENCE_MISSING else None,
-                    "cached_at": dstate_cached_at,
-                    "file_count": None,
-                    "recursive_size": None,
-                }
+                replicas[bid] = _empty_replica_dict(
+                    bid,
+                    cfg_label,
+                    cfg_short_label,
+                    dir_presence,
+                    complete=dir_presence == PRESENCE_MISSING,
+                    error=dstate_error,
+                    reason=dstate_error if dir_presence != PRESENCE_MISSING else None,
+                    cached_at=dstate_cached_at,
+                )
                 continue
 
             # Directory itself was listed (present or stale).
             if entry is None:
                 if amb_set is not None and bid in amb_set:
-                    replicas[bid] = {
-                        "backend_id": bid,
-                        "label": cfg_label,
-                        "short_label": cfg_short_label,
-                        "state": PRESENCE_AMBIGUOUS,
-                        "is_dir": None,
-                        "exact_name": None,
-                        "size": None,
-                        "mtime": None,
-                        "provider_id": None,
-                        "hashes": {},
-                        "equality_group": None,
-                        "complete": False,
-                        "partial": False,
-                        "error": None,
-                        "reason": "ambiguous_name_collision",
-                        "cached_at": dstate_cached_at,
-                        "file_count": None,
-                        "recursive_size": None,
-                    }
+                    replicas[bid] = _empty_replica_dict(
+                        bid,
+                        cfg_label,
+                        cfg_short_label,
+                        PRESENCE_AMBIGUOUS,
+                        reason="ambiguous_name_collision",
+                        cached_at=dstate_cached_at,
+                    )
                     continue
-                replicas[bid] = {
-                    "backend_id": bid,
-                    "label": cfg_label,
-                    "short_label": cfg_short_label,
-                    "state": PRESENCE_STALE if is_stale_dir else PRESENCE_MISSING,
-                    "is_dir": None,
-                    "exact_name": None,
-                    "size": None,
-                    "mtime": None,
-                    "provider_id": None,
-                    "hashes": {},
-                    "equality_group": None,
-                    "complete": not is_stale_dir,
-                    "partial": False,
-                    "error": dstate_error if is_stale_dir else None,
-                    "reason": "stale_parent_listing" if is_stale_dir else None,
-                    "cached_at": dstate_cached_at,
-                    "file_count": None,
-                    "recursive_size": None,
-                }
+                replicas[bid] = _empty_replica_dict(
+                    bid,
+                    cfg_label,
+                    cfg_short_label,
+                    PRESENCE_STALE if is_stale_dir else PRESENCE_MISSING,
+                    complete=not is_stale_dir,
+                    error=dstate_error if is_stale_dir else None,
+                    reason="stale_parent_listing" if is_stale_dir else None,
+                    cached_at=dstate_cached_at,
+                )
                 continue
 
             is_dir = bool(entry.get("is_dir"))
@@ -740,37 +714,25 @@ def compare_folder_replicas(
                 else:
                     extra1 = dir_extras.get(bid) if dir_extras is not None else None
                     extra2 = dir_extras.get(rep_bid) if dir_extras is not None else None
-                    d1 = extra1[1] if extra1 is not None else None
-                    d2 = extra2[1] if extra2 is not None else None
+                    members = equality_groups.get(grp_label, [])
                     group_digests = {
                         dir_extras[m][1]
-                        for m in equality_groups.get(grp_label, ())
+                        for m in members
                         if dir_extras is not None and m in dir_extras and dir_extras[m][1] is not None
                     }
-                    if d1 and ((d2 and d1 == d2) or d1 in group_digests):
-                        matched_group = grp_label
-                        break
-                    non_local_in_group = [m for m in equality_groups.get(grp_label, ()) if m != local_backend_id]
-                    totals_match = (
-                        rep.get("recursive_size") == rep_exemplar.get("recursive_size")
-                        and rep.get("file_count") == rep_exemplar.get("file_count")
-                    )
-                    can_compat_join = (
-                        totals_match
-                        and (rep_bid == local_backend_id or bid == local_backend_id)
-                        and (bid == local_backend_id or not non_local_in_group)
-                    )
-                    if (
-                        can_compat_join
-                        and record_reader is not None
-                        and _cached_subtrees_compat_equal(
-                            rep_bid,
-                            bid,
-                            str((extra2[0] if extra2 is not None else "") or child_rel),
-                            record_reader,
-                            rel_path_b=str((extra1[0] if extra1 is not None else "") or child_rel),
-                            local_backend_id=local_backend_id,
-                        )
+                    if _dir_replica_matches_group(
+                        bid=bid,
+                        rep=rep,
+                        digest=extra1[1] if extra1 is not None else None,
+                        entry_rel=str((extra1[0] if extra1 is not None else "") or child_rel),
+                        rep_bid=rep_bid,
+                        rep_exemplar=rep_exemplar,
+                        ex_digest=extra2[1] if extra2 is not None else None,
+                        ex_rel=str((extra2[0] if extra2 is not None else "") or child_rel),
+                        group_members=members,
+                        group_digests=group_digests,
+                        local_backend_id=local_backend_id,
+                        record_reader=record_reader,
                     ):
                         matched_group = grp_label
                         break

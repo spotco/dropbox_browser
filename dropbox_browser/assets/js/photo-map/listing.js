@@ -73,38 +73,34 @@ export function buildPhotoMapListingEndpoint(folderPath, refresh, backend) {
 export function selectPhotoMapCandidates(rows, folderPath, range, nowMs) {
   var bounds = resolvePhotoMapDateBounds(range, nowMs);
   var sourceRows = Array.isArray(rows) ? rows : [];
-  return sourceRows
-    .filter(function (row) {
-      if (!row || row.kind !== 'file') return false;
-      if (row.readable_in_active_view === false) return false;
-      if (row.remote !== true && row.local !== true && !row.original_file_href) return false;
-      if (!isDirectChildPath(row.path, folderPath)) return false;
-      var recognition = classifyPhotoMapCandidate(row);
-      // Keep configured media formats that Photo Map recognizes but cannot
-      // parse yet so the result state can explain why they are absent.
-      if (recognition.status !== 'supported' &&
-          !(recognition.status === 'unsupported' && recognition.mediaKind)) return false;
-      var dateMs = rowDateMs(row);
-      if (bounds.minMs !== null && (dateMs === null || dateMs < bounds.minMs)) return false;
-      if (bounds.maxMs !== null && (dateMs === null || dateMs > bounds.maxMs)) return false;
-      return true;
-    })
-    .map(function (row) {
-      var recognition = classifyPhotoMapCandidate(row);
-      var dateMs = rowDateMs(row);
-      return Object.assign({}, row, {
-        photoMapMediaKind: recognition.mediaKind,
-        photoMapRecognition: recognition,
-        photoMapListingDateMs: dateMs,
-        photoMapListingSize: Number.isFinite(Number(row.sort_size)) ? Number(row.sort_size) : null,
-        photoMapListingModifiedTime: Number.isFinite(Number(row.sort_date)) ? Number(row.sort_date) : null,
-        photoMapSourcePath: row.path,
-      });
-    })
-    .sort(function (left, right) {
-      var leftDate = left.photoMapListingDateMs === null ? -Infinity : left.photoMapListingDateMs;
-      var rightDate = right.photoMapListingDateMs === null ? -Infinity : right.photoMapListingDateMs;
-      if (rightDate !== leftDate) return rightDate - leftDate;
-      return String(left.path || '').localeCompare(String(right.path || ''));
-    });
+  var candidates = [];
+  for (var i = 0; i < sourceRows.length; i += 1) {
+    var row = sourceRows[i];
+    if (!row || row.kind !== 'file') continue;
+    if (row.readable_in_active_view === false) continue;
+    if (row.remote !== true && row.local !== true && !row.original_file_href) continue;
+    if (!isDirectChildPath(row.path, folderPath)) continue;
+    var recognition = classifyPhotoMapCandidate(row);
+    // Keep configured media formats that Photo Map recognizes but cannot
+    // parse yet so the result state can explain why they are absent.
+    if (recognition.status !== 'supported' &&
+        !(recognition.status === 'unsupported' && recognition.mediaKind)) continue;
+    var dateMs = rowDateMs(row);
+    if (bounds.minMs !== null && (dateMs === null || dateMs < bounds.minMs)) continue;
+    if (bounds.maxMs !== null && (dateMs === null || dateMs > bounds.maxMs)) continue;
+    candidates.push(Object.assign({}, row, {
+      photoMapMediaKind: recognition.mediaKind,
+      photoMapRecognition: recognition,
+      photoMapListingDateMs: dateMs,
+      photoMapListingSize: Number.isFinite(Number(row.sort_size)) ? Number(row.sort_size) : null,
+      photoMapListingModifiedTime: Number.isFinite(Number(row.sort_date)) ? Number(row.sort_date) : null,
+      photoMapSourcePath: row.path,
+    }));
+  }
+  return candidates.sort(function (left, right) {
+    var leftDate = left.photoMapListingDateMs === null ? -Infinity : left.photoMapListingDateMs;
+    var rightDate = right.photoMapListingDateMs === null ? -Infinity : right.photoMapListingDateMs;
+    if (rightDate !== leftDate) return rightDate - leftDate;
+    return String(left.path || '').localeCompare(String(right.path || ''));
+  });
 }

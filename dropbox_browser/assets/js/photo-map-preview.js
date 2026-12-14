@@ -48,7 +48,7 @@ function createPhotoMapPreviewController(options) {
   var overlay = config.overlay || null;
   var standalone = Boolean(config.standalone);
   var els = {};
-  var state = {active: false, path: '', source: 'remote', backend: '', pinnedBackend: '', pinnedVersion: '', mediaKind: 'video', sessionId: '', hls: null, pushed: false, generation: 0, previewOpenToken: 0, progressTimer: null, previewContext: null, fallbackAttempted: false};
+  var state = {active: false, path: '', source: 'remote', backend: '', pinnedBackend: '', pinnedVersion: '', mediaKind: 'video', sessionId: '', pushed: false, generation: 0, previewOpenToken: 0, progressTimer: null, previewContext: null, fallbackAttempted: false};
   var clientId = createClientId(win);
   var lastFocus = null;
 
@@ -418,7 +418,6 @@ function createPhotoMapPreviewController(options) {
       els.poster.alt = isVideo ? 'Video poster' : 'Photo preview';
     }
     if (els.video) { els.video.muted = true; els.video.hidden = mediaKind !== 'video'; }
-    if (els.play) els.play.hidden = mediaKind !== 'video';
     if (els.mute) els.mute.hidden = mediaKind !== 'video';
     updateMute();
     if (els.play) { els.play.hidden = mediaKind !== 'video'; if (mediaKind === 'video') els.play.focus(); }
@@ -447,9 +446,20 @@ function createPhotoMapPreviewController(options) {
   function bind() {
     if (standalone) {
       bindElements(doc.body);
-      els.play && els.play.addEventListener('click', start);
-      els.mute && els.mute.addEventListener('click', function () { els.video.muted = !els.video.muted; updateMute(); log('preview-video-mute-toggle', {muted: !!els.video.muted}); });
-      els.video && els.video.addEventListener('volumechange', updateMute);
+    } else {
+      ensureOverlay();
+      bindElements(overlay);
+    }
+    if (els.play) els.play.addEventListener('click', start);
+    if (els.mute) {
+      els.mute.addEventListener('click', function () {
+        els.video.muted = !els.video.muted;
+        updateMute();
+        log('preview-video-mute-toggle', {muted: !!els.video.muted});
+      });
+    }
+    if (els.video) els.video.addEventListener('volumechange', updateMute);
+    if (standalone) {
       var body = doc.body;
       if (body && body.dataset.previewPath) open({
         path: body.dataset.previewPath,
@@ -461,10 +471,6 @@ function createPhotoMapPreviewController(options) {
         display_name: body.dataset.previewPath.split('/').pop(),
       });
     } else {
-      ensureOverlay(); bindElements(overlay);
-      els.play.addEventListener('click', start);
-      els.mute.addEventListener('click', function () { els.video.muted = !els.video.muted; updateMute(); log('preview-video-mute-toggle', {muted: !!els.video.muted}); });
-      els.video.addEventListener('volumechange', updateMute);
       els.close.addEventListener('click', function () { void close(); });
       doc.addEventListener('keydown', handleOverlayKeydown);
       overlay.addEventListener('click', function (event) { if (event.target && event.target.dataset && event.target.dataset.photoMapPreviewClose) void close(); });

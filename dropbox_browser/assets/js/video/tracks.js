@@ -516,8 +516,7 @@ function syncTrackSummary() {
   syncSubtitleTrackSummary('No video selected');
 }
 
-function setAudioTrackPlaceholder(text) {
-  var select = ctx.els.audioTrackSelectEl;
+function setTrackPlaceholder(select, text, syncSummary) {
   if (!select) return;
   select.innerHTML = '';
   var option = document.createElement('option');
@@ -525,19 +524,15 @@ function setAudioTrackPlaceholder(text) {
   option.textContent = text;
   select.appendChild(option);
   select.disabled = true;
-  syncAudioTrackSummary(text);
+  syncSummary(text);
+}
+
+function setAudioTrackPlaceholder(text) {
+  setTrackPlaceholder(ctx.els.audioTrackSelectEl, text, syncAudioTrackSummary);
 }
 
 function setSubtitleTrackPlaceholder(text) {
-  var select = ctx.els.subtitleTrackSelectEl;
-  if (!select) return;
-  select.innerHTML = '';
-  var option = document.createElement('option');
-  option.value = '';
-  option.textContent = text;
-  select.appendChild(option);
-  select.disabled = true;
-  syncSubtitleTrackSummary(text);
+  setTrackPlaceholder(ctx.els.subtitleTrackSelectEl, text, syncSubtitleTrackSummary);
 }
 
 function selectedAudioStreamIndex(item, probePayload) {

@@ -6,8 +6,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from .errors import BrowserError
-from .media_library import build_recursive_library_payload
-from .paths import http_path_param
+from .media_library import build_recursive_library_payload, parse_library_query
 
 
 MUSIC_ENDPOINT_PREFIX = "/music/endpoints/"
@@ -25,15 +24,7 @@ SUPPORTED_AUDIO_EXTENSIONS = (
 
 
 def _library_endpoint(app: Any, params: dict[str, list[str]]) -> tuple[HTTPStatus, dict]:
-    raw_backend = params.get("backend", [""])[0].strip() if "backend" in params else ""
-    backend_id = raw_backend or None
-    active_only = params.get("active_only", [""])[0].strip().lower() in {"1", "true", "yes"}
-    path_remote = app.remote
-    registry = getattr(app, "backend_registry", None)
-    if registry is not None:
-        adapter = registry.get(backend_id) if backend_id is not None else registry.default_backend
-        path_remote = None if adapter.is_local else adapter.root
-    root_rel_path = http_path_param(params, remote=path_remote)
+    root_rel_path, backend_id, active_only = parse_library_query(app, params)
     payload = build_recursive_library_payload(
         app,
         rel_path=root_rel_path,
