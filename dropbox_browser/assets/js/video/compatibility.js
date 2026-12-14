@@ -1387,13 +1387,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   var forceVideoTranscode = Boolean(options && options.forceVideoTranscode);
   var forceAudioTranscode = Boolean(options && options.forceAudioTranscode);
   var forceSessionRestart = Boolean(options && options.forceSessionRestart);
-  var syncToken = ++ctx.state.playbackSyncToken;
   var rawTargetSeconds = Math.max(0, Number(targetSeconds) || 0);
-  ctx.reportCompatibilitySeekTiming('restart_seek_started', {
-    raw_target_seconds: rawTargetSeconds,
-    seek_reason: reason || '',
-    playback_sync_token: syncToken,
-  });
   var cachedProbePayload = ctx.state.probeCache[active.path || ''] || null;
   var duration = playbackDurationSeconds(
     ctx.els.videoEl ? Number(ctx.els.videoEl.duration) : NaN,
@@ -1420,9 +1414,18 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     || forceAudioTranscode
     || compatibilityRecoveryRequiresSessionRestart(reason || '')
   );
+  // Check in-session seek BEFORE incrementing playbackSyncToken so an in-session
+  // scrub does not invalidate the active HLS session's surfaceSyncToken listeners
+  // (MANIFEST_PARSED / FRAG_BUFFERED / revealCompatibilityPlaybackWhenReady).
   if (!forceSessionRestart && trySeekCompatibilityInSession(active, cachedProbePayload, clampedTarget, reason, 'before-probe')) {
     return;
   }
+  var syncToken = ++ctx.state.playbackSyncToken;
+  ctx.reportCompatibilitySeekTiming('restart_seek_started', {
+    raw_target_seconds: rawTargetSeconds,
+    seek_reason: reason || '',
+    playback_sync_token: syncToken,
+  });
   ctx.resetPlaybackTiming(active.path || '', reason || 'seek-restart');
   ctx.reportPlaybackTiming('probe_start', {probe_cache_hit: Boolean(ctx.state.probeCache[active.path || ''])});
   var probePayload = cachedProbePayload || await ctx.ensureAudioTracksForItem(active);

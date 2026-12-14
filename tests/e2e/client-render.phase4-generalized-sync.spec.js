@@ -33,6 +33,10 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
     await expect(page.locator('tr[data-row-path="cross-cloud.txt"]')).toBeVisible();
     await expect(page.locator('tr[data-row-path="shared-diff.txt"]')).toBeVisible();
+    // Wait for background GDrive comparison to finish so row sync forms know
+    // cross-cloud.txt is absent on GDrive (otherwise fast CPUs click while
+    // data-sync-unresolved="1" and open the confirmation planner).
+    await expect(page.locator('tr[data-row-path="gdrive-keep.txt"]')).toBeVisible({ timeout: 10000 });
 
     // 1. All write gates default OFF.
     await expect(page.locator("#enable-to-local")).not.toBeChecked();
@@ -42,7 +46,8 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     // Row sync menu item for Dropbox -> GDrive is disabled while GDrive gate is OFF.
     const crossRow = page.locator('tr[data-row-path="cross-cloud.txt"]');
     await crossRow.locator(".row-sync-menu-trigger").click();
-    const d2gBtn = crossRow.locator('form[data-sync-source="dropbox"][data-sync-dest="gdrive"] button[type="submit"]');
+    const d2gForm = crossRow.locator('form[data-sync-source="dropbox"][data-sync-dest="gdrive"]');
+    const d2gBtn = d2gForm.locator('button[type="submit"]');
     await expect(d2gBtn).toBeVisible();
     await expect(d2gBtn).toBeDisabled();
 
@@ -54,6 +59,7 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     await page.locator("#enable-write-backend-gdrive").check();
     await page.keyboard.press("Escape");
     await crossRow.locator(".row-sync-menu-trigger").click();
+    await expect(d2gForm).not.toHaveAttribute("data-sync-unresolved", "1");
     await expect(d2gBtn).toBeEnabled();
     await d2gBtn.click();
 

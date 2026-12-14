@@ -1308,3 +1308,37 @@ test("compatibility status polling ignores mismatched compatibility alias when t
   assert.equal(syncPlaybackProgressCalls, 0);
   assert.equal(scheduled.length, 1);
 });
+
+test("in-session compatibility scrub preserves playbackSyncToken for active HLS listeners", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = {path: "Videos/copy.mkv"};
+  const ctx = createCtx(item);
+  ctx.state.playbackSyncToken = 7;
+  ctx.state.compatibilityStartSeconds = 0;
+  ctx.state.compatibilityEncodedMediaEndSeconds = 12;
+  ctx.state.compatibilityAudioStreamIndex = null;
+  ctx.state.compatibilitySessionBurnedInSubtitleStreamIndex = null;
+  ctx.state.probeCache[item.path] = {
+    duration_seconds: 12,
+    audio_streams: [{index: 1}],
+    subtitle_streams: [],
+  };
+  ctx.els.videoEl.duration = 12;
+  ctx.els.videoEl.seekable = {
+    length: 1,
+    start() { return 0; },
+    end() { return 12; },
+  };
+  let fetchCalled = false;
+  global.fetch = async function () {
+    fetchCalled = true;
+    throw new Error("should not restart session on in-session scrub");
+  };
+  initCompatibility(ctx);
+
+  await ctx.restartCompatibilityAt(2.5, "scrub");
+
+  assert.equal(fetchCalled, false);
+  assert.equal(ctx.els.videoEl.currentTime, 2.5);
+  assert.equal(ctx.state.playbackSyncToken, 7);
+});
