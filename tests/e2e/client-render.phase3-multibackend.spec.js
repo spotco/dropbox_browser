@@ -205,8 +205,9 @@ test.describe("Phase 3 multi-backend merged UI (4 backends + delayed/offline + c
       await expect(pageA.locator("#enable-write-dropbox")).not.toBeChecked();
       await expect(pageA.locator("#enable-write-backend-gdrive")).not.toBeChecked();
 
-      // Legacy Dropbox-only batch sync stays disabled on non-default backend GDrive; Phase 5A bottom panes are enabled.
-      await expect(pageA.locator('button[data-batch-action="local_to_dropbox_all"]')).toBeDisabled();
+      // Legacy Dropbox toolbar batch buttons are retired; Phase 5A bottom panes are enabled.
+      await expect(pageA.locator('button[data-batch-action="local_to_dropbox_all"]')).toHaveCount(0);
+      await expect(pageA.locator('button[data-batch-action="dropbox_only_to_local_all"]')).toHaveCount(0);
       await expect(pageA.locator('#bottom-pane-mode option[value="file-search"]')).toBeEnabled();
       await expect(pageA.locator('#bottom-pane-mode option[value="music-player"]')).toBeEnabled();
       await expect(pageA.locator('#bottom-pane-mode option[value="video-player"]')).toBeEnabled();

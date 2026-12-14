@@ -231,6 +231,14 @@ function updatePageShell(payload) {
           linkEl.setAttribute('rel', 'noopener noreferrer');
           linkEl.textContent = entry.label || 'Go to Remote';
           folderOpenMenu.appendChild(linkEl);
+        } else if (entry.kind === 'delete_local_only_bat') {
+          var delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'folder-open-item folder-open-item-danger batch-delete-command';
+          delBtn.setAttribute('role', 'menuitem');
+          delBtn.setAttribute('data-batch-action', 'download_local_only_delete_bat');
+          delBtn.textContent = entry.label || 'DL .bat file to delete all local-only files';
+          folderOpenMenu.appendChild(delBtn);
         }
       }
       if (folderOpenWrap) {

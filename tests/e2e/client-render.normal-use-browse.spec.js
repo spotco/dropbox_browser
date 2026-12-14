@@ -251,9 +251,10 @@ test("Bug 8: switching to GDrive or Local keeps legacy Dropbox batch buttons dis
       await page.locator("#sync-gates-overflow-toggle").click();
     }
     await page.locator("#enable-to-local").check();
-    // Legacy Dropbox batch button MUST stay disabled while viewing GDrive!
-    const legacyBtn = page.locator('.topbar-actions button.batch-sync[data-batch-action="dropbox_only_to_local_all"]');
-    await expect(legacyBtn).toBeDisabled();
+    // Legacy Dropbox toolbar batch buttons are retired (replaced by Sync Folder dropdown).
+    await expect(page.locator('.topbar-actions button.batch-sync[data-batch-action="dropbox_only_to_local_all"]')).toHaveCount(0);
+    await expect(page.locator('.topbar-actions button.batch-sync[data-batch-action="local_to_dropbox_all"]')).toHaveCount(0);
+    await expect(page.locator("#gen-batch-sync-toggle")).toBeVisible();
   });
 });
 

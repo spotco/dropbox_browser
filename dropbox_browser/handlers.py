@@ -4045,18 +4045,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._send_json_response(HTTPStatus.OK, {"id": op_id, "cancelled": cancelled})
 
     def handle_local_only_delete_bat(self) -> None:
-        params = self._read_form()
+        params = self._read_form(allow_any_readable_backend=True)
         rel_path = http_path_param(params, remote=self.app.remote)
         recursive = params.get("recursive", [""])[0] == "1"
-        if params.get("enable_to_local", [""])[0] != "1":
-            raise BrowserError(HTTPStatus.FORBIDDEN, "Enable sync to local before downloading delete commands.")
         script, total = self.app.local_only_delete_batch(rel_path, recursive)
         body = script.encode("utf-8-sig")
         safe_name = canonical_basename(rel_path) or "root"
         safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in safe_name)
         filename = f"delete-local-only-{safe_name}.bat"
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/x-msdos-program")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("X-Local-Only-File-Count", str(total))
         self._send_no_store_headers()

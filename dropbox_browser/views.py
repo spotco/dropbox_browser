@@ -687,6 +687,14 @@ def backend_folder_links_for_page(
                 "path": current_local_folder,
             },
         )
+    if getattr(app, "local_root", None):
+        links.append(
+            {
+                "kind": "delete_local_only_bat",
+                "backend_id": "local",
+                "label": "DL .bat file to delete all local-only files",
+            }
+        )
     return links
 
 
@@ -720,6 +728,12 @@ def _render_folder_open_dropdown_html(links: list[dict[str, str]]) -> str:
                 f'data-backend-id="{html.escape(backend_id, quote=True)}" '
                 f'href="{html.escape(url_val, quote=True)}" '
                 f'target="_blank" rel="noopener noreferrer">{html.escape(label)}</a>'
+            )
+        elif kind == "delete_local_only_bat":
+            items_html.append(
+                '<button type="button" class="folder-open-item folder-open-item-danger batch-delete-command" '
+                'role="menuitem" data-batch-action="download_local_only_delete_bat">'
+                f'{html.escape(label)}</button>'
             )
     hidden_attr = "" if items_html else " hidden"
     return (
@@ -805,20 +819,7 @@ def page_html(
     gen_batch_html = _render_generalized_batch_sync_html(public_backends, effective_backend_id)
     backend_folder_links = backend_folder_links_for_page(app, rel_path, current_local_folder)
     folder_open_html = _render_folder_open_dropdown_html(backend_folder_links)
-    has_legacy_pair = bool(app.local_root) and default_backend_id == "dropbox"
-    if has_legacy_pair:
-        topbar_actions = (
-            '<div class="topbar-actions">'
-            '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'
-            '<button type="button" id="browse-column-reset" class="browse-column-reset">Reset Columns</button>'
-            f'{folder_open_html}'
-            '<button type="button" class="batch-sync batch-to-dropbox" data-batch-action="local_to_dropbox_all">Sync All Local to Dropbox</button>'
-            '<button type="button" class="batch-sync batch-to-local batch-delete-command" data-batch-action="download_local_only_delete_bat">DL .bat file to delete all local-only files</button>'
-            '<button type="button" class="batch-sync batch-to-local" data-batch-action="dropbox_only_to_local_all">Copy all Dropbox-Only Files to Local</button>'
-            f'{gen_batch_html}'
-            '</div>'
-        )
-    elif gen_batch_html or client_render:
+    if gen_batch_html or client_render or folder_open_html:
         topbar_actions = (
             '<div class="topbar-actions">'
             '<button type="button" id="browse-filter-toggle" class="browse-filter-toggle">Show Filters</button>'

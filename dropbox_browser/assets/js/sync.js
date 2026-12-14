@@ -773,28 +773,69 @@
     return params;
   }
 
-  function submitDownload(url, fields) {
-    var form = document.createElement('form');
-    form.method = 'post';
-    form.action = url;
-    form.style.display = 'none';
-    Object.keys(fields).forEach(function (key) {
-      var input = document.createElement('input');
-      input.type = 'hidden';
-      input.name = key;
-      input.value = fields[key];
-      form.appendChild(input);
-    });
-    if (Object.prototype.hasOwnProperty.call(fields, 'path')) {
-      var schema = document.createElement('input');
-      schema.type = 'hidden';
-      schema.name = 'path_schema';
-      schema.value = '2';
-      form.appendChild(schema);
+  function parseDownloadFilename(contentDisposition, fallback) {
+    if (contentDisposition) {
+      var quoted = /filename="([^"]+)"/i.exec(contentDisposition);
+      if (quoted && quoted[1]) return quoted[1];
+      var bare = /filename=([^;\s]+)/i.exec(contentDisposition);
+      if (bare && bare[1]) return bare[1];
     }
-    document.body.appendChild(form);
-    form.submit();
-    document.body.removeChild(form);
+    return fallback || 'delete-local-only.bat';
+  }
+
+  function downloadLocalOnlyDeleteBat() {
+    if (syncBusyCount > 0) return;
+    setFolderOpenMenuOpen(false);
+    setSyncBusy(true);
+    var relPath = pageState.currentFolderPath || '';
+    var recursive = batchRecursive && batchRecursive.checked ? '1' : '0';
+    showPopup('Generating delete script', relPath ? ('Scanning ' + relPath + '...') : 'Scanning current folder...');
+    fetch('/local-only-delete-bat', {
+      method: 'POST',
+      body: formBody({
+        path: relPath,
+        recursive: recursive,
+        enable_to_local: '1',
+      }),
+    })
+      .then(function (r) {
+        if (!r.ok) {
+          return parseErrorText(r).then(function (info) {
+            throw new Error(info.message || 'Could not generate delete script');
+          });
+        }
+        var filename = parseDownloadFilename(r.headers.get('Content-Disposition'), 'delete-local-only.bat');
+        var fileCount = r.headers.get('X-Local-Only-File-Count');
+        return r.arrayBuffer().then(function (buf) {
+          return { buf: buf, filename: filename, fileCount: fileCount };
+        });
+      })
+      .then(function (result) {
+        var blob = new Blob([result.buf], { type: 'text/plain;charset=utf-8' });
+        var blobUrl = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = result.filename;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 1500);
+        setSyncBusy(false);
+        var countNum = Number(result.fileCount);
+        var countNote = isFinite(countNum)
+          ? (' (' + countNum + ' local-only ' + (countNum === 1 ? 'file' : 'files') + ')')
+          : '';
+        finishPopupTemporary(
+          'Downloaded ' + result.filename + countNote,
+          'Review the downloaded .bat before running it.',
+          true,
+        );
+      })
+      .catch(function (err) {
+        setSyncBusy(false);
+        finishPopup(err && err.message ? err.message : 'Could not generate delete script', '', false);
+      });
   }
 
   function groupTitle(key) {
@@ -1139,23 +1180,20 @@
   }
 
   document.addEventListener('click', function (event) {
-    var button = event.target;
+    var target = event.target;
+    var deleteBatBtn = target && target.closest ? target.closest('button[data-batch-action="download_local_only_delete_bat"]') : null;
+    if (deleteBatBtn) {
+      if (deleteBatBtn.disabled) return;
+      downloadLocalOnlyDeleteBat();
+      return;
+    }
+    var button = target;
     if (!button || !button.classList || !button.classList.contains('batch-sync')) return;
     if (syncBusyCount > 0) return;
     if (button.disabled || button.getAttribute('data-backend-unsupported') === '1' || pageState.nonDefaultBackend === '1') return;
     var action = button.getAttribute('data-batch-action') || '';
     if (action === 'local_to_dropbox_all' && (!enableWriteDropbox || !enableWriteDropbox.checked)) return;
     if (action === 'dropbox_only_to_local_all' && (!enableToLocal || !enableToLocal.checked)) return;
-    if (action === 'download_local_only_delete_bat') {
-      if (!enableToLocal || !enableToLocal.checked) return;
-      submitDownload('/local-only-delete-bat', {
-        path: pageState.currentFolderPath || '',
-        recursive: batchRecursive && batchRecursive.checked ? '1' : '0',
-        enable_to_local: '1'
-      });
-      finishPopupTemporary('Batch file download started', 'Review the downloaded .bat before running it.', true);
-      return;
-    }
     openBatchConfirm(action);
   });
 

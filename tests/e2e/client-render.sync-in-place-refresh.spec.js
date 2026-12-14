@@ -283,16 +283,26 @@ test("a sync that finishes after navigating away does not overwrite the new fold
   await expect(row(page, target).locator(".status")).toHaveText("Synced");
 });
 
+async function planFolderSync(page, sourceBackend, destBackend) {
+  await page.locator("#gen-batch-sync-toggle").click();
+  await expect(page.locator("#gen-batch-sync-menu")).toBeVisible();
+  await page.locator("#gen-batch-source").selectOption(sourceBackend);
+  const destCheckbox = page.locator(`#gen-batch-sync-menu .gen-batch-dest-checkbox[value="${destBackend}"]`);
+  await expect(destCheckbox).toBeVisible();
+  await destCheckbox.check();
+  await page.locator("#gen-batch-sync-plan-btn").click();
+  await expect(page.locator("#batch-confirm")).toBeVisible({ timeout: 20000 });
+}
+
 test("a batch sync refreshes the folder in place", async ({ page }) => {
   const navigation = trackNavigation(page);
   await openSyncFolder(page);
   const navigationBaseline = { ...navigation };
   const before = await inPlaceRefreshCount(page);
 
-  // The batch buttons sit above the table; open the plan first, then scroll
+  // Plan a Dropbox -> Local folder sync via Sync Folder, then scroll
   // down while the confirmation dialog is shown.
-  await page.locator(".batch-sync[data-batch-action='dropbox_only_to_local_all']").click();
-  await expect(page.locator("#batch-confirm")).toBeVisible({ timeout: 20000 });
+  await planFolderSync(page, "dropbox", "local");
   const scrollBefore = await scrollRowToMiddle(page, file(50));
   await page.locator("#batch-confirm-run").click();
   await expect
@@ -318,9 +328,8 @@ test("batch confirmation rejects externally mutated local file with explicit rep
   await expect(row(page, mutatedFile).locator(".status")).toHaveText("Local Only");
   await expect(row(page, untouchedFile).locator(".status")).toHaveText("Local Only");
 
-  // 1. Build a batch plan for local_to_dropbox_all.
-  await page.locator(".batch-sync[data-batch-action='local_to_dropbox_all']").click();
-  await expect(page.locator("#batch-confirm")).toBeVisible({ timeout: 20000 });
+  // 1. Build a folder sync plan for Local -> Dropbox via Sync Folder.
+  await planFolderSync(page, "local", "dropbox");
   await expect(page.locator("#batch-confirm-list")).toContainText(mutatedFile);
 
   // 2. Mutate a planned local file on disk before confirming.
@@ -345,8 +354,7 @@ test("batch confirmation rejects externally mutated local file with explicit rep
 
   // 4. Replanning and confirming succeeds and copies both files.
   const before = await inPlaceRefreshCount(page);
-  await page.locator(".batch-sync[data-batch-action='local_to_dropbox_all']").click();
-  await expect(page.locator("#batch-confirm")).toBeVisible({ timeout: 20000 });
+  await planFolderSync(page, "local", "dropbox");
   const freshBatchResponsePromise = page.waitForResponse(
     (resp) => resp.url().includes("/sync-batch") && resp.request().method() === "POST",
   );

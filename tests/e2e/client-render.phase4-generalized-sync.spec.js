@@ -224,12 +224,29 @@ test.describe("Phase 4 generalized any-to-any sync UI", () => {
     expect(cids.gdrive).toBe(cids.local);
 
     // 4. Reviewable /local-only-delete-bat downloads a .bat script without deleting local-only files!
-    const batResp = await page.request.post(`${baseURL}/local-only-delete-bat`, {
-      form: { path: "", path_schema: "2", enable_to_local: "1" },
-    });
-    expect(batResp.status()).toBe(200);
-    const batText = await batResp.text();
+    // Also verify the legacy batch buttons are removed from the toolbar and the .bat action lives at
+    // the bottom of the Open dropdown and works via browser click even with write gates turned off.
+    await expect(page.locator('.topbar-actions button[data-batch-action="local_to_dropbox_all"]')).toHaveCount(0);
+    await expect(page.locator('.topbar-actions button[data-batch-action="dropbox_only_to_local_all"]')).toHaveCount(0);
+
+    await page.locator("#folder-open-toggle").click();
+    const openMenu = page.locator("#folder-open-menu");
+    await expect(openMenu).toBeVisible();
+    const lastOpenItem = openMenu.locator(".folder-open-item").last();
+    await expect(lastOpenItem).toHaveAttribute("data-batch-action", "download_local_only_delete_bat");
+    await expect(lastOpenItem).toHaveText("DL .bat file to delete all local-only files");
+
+    const downloadPromise = page.waitForEvent("download");
+    await lastOpenItem.click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("delete-local-only-root.bat");
+    const downloadPath = await download.path();
+    const fs = require("node:fs");
+    const batText = fs.readFileSync(downloadPath, "utf8");
     expect(batText).toContain("local-keep.txt");
+    expect(batText).toContain("Are you sure you want to delete");
+    expect(batText).not.toContain("cross-cloud.txt");
+    await expect(page.locator("#sync-popup-message")).toContainText(/Downloaded delete-local-only-root\.bat/i);
     expect((await readBackendFileText(page.request, "local", "local-keep.txt")).text).toBe("never-delete-local");
   });
 });

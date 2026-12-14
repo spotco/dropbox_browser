@@ -867,16 +867,76 @@ class SyncService:
             operations=tuple(operations),
         )
 
+    def _local_only_delete_files(self, rel_path: str, recursive: bool) -> list[Path]:
+        root_local = local_directory(self.app, rel_path)
+        if root_local is None or not root_local.exists() or not root_local.is_dir() or root_local.is_symlink():
+            return []
+
+        def scan_dir(
+            cur_rel: str,
+            cur_local: Path,
+            remote_missing: bool,
+        ) -> tuple[list[tuple[str, Path, bool]], list[Path]]:
+            try:
+                local_children = [
+                    child
+                    for child in cur_local.iterdir()
+                    if not is_ignored_name(child.name) and not child.is_symlink()
+                ]
+            except OSError:
+                return [], []
+            if not local_children:
+                return [], []
+            if remote_missing:
+                remote_items: list[dict[str, Any]] = []
+            else:
+                try:
+                    remote_items = self.app.rclone.lsjson(remote_target(self.app.remote, cur_rel))
+                except BrowserError:
+                    remote_items = []
+                    remote_missing = True
+            entries = entries_from_remote_items(remote_items, cur_local)
+            found_files: list[Path] = []
+            child_dirs: list[tuple[str, Path, bool]] = []
+            for row in entries:
+                raw_local = row.get("local_path")
+                if not raw_local:
+                    continue
+                local_path = Path(raw_local)
+                if local_path.is_symlink():
+                    continue
+                if row.get("is_dir"):
+                    if recursive and row.get("local") and local_path.is_dir():
+                        child_rel = child_canonical_path(cur_rel, row["name"])
+                        child_remote_missing = remote_missing or not row.get("remote")
+                        child_dirs.append((child_rel, local_path, child_remote_missing))
+                elif row.get("local") and not row.get("remote") and local_path.is_file():
+                    found_files.append(local_path)
+            return child_dirs, found_files
+
+        if not recursive:
+            _, files = scan_dir(rel_path, root_local, False)
+            files.sort(key=lambda item: str(item).casefold())
+            return files
+
+        collected: list[Path] = []
+        workers = self._sync_plan_workers()
+        with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="delete-bat") as executor:
+            pending = {executor.submit(scan_dir, rel_path, root_local, False)}
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    child_dirs, found_files = future.result()
+                    collected.extend(found_files)
+                    for child_rel, child_local, child_remote_missing in child_dirs:
+                        pending.add(executor.submit(scan_dir, child_rel, child_local, child_remote_missing))
+        collected.sort(key=lambda item: str(item).casefold())
+        return collected
+
     def local_only_delete_batch(self, rel_path: str, recursive: bool) -> tuple[str, int]:
         if self.app.local_root is None:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Local comparison is not configured.")
-        rows = self._batch_rows(rel_path, recursive, workers=self._sync_plan_workers())
-        local_only_files = [
-            row
-            for row in rows
-            if row.get("status") == "local_only" and row.get("local_path") and Path(row["local_path"]).is_file()
-        ]
-        local_only_files.sort(key=lambda row: str(row["local_path"]).casefold())
+        local_only_files = self._local_only_delete_files(rel_path, recursive)
         lines = [
             "@echo off",
             "chcp 65001 >nul",
@@ -887,7 +947,7 @@ class SyncService:
             'if /i not "%CONFIRM%"=="y" exit /b 0',
             "",
         ]
-        lines.extend(f"del /f /q {batch_literal(Path(row['local_path']))}" for row in local_only_files)
+        lines.extend(f"del /f /q {batch_literal(local_path)}" for local_path in local_only_files)
         lines.extend(["", "endlocal", ""])
         return "\r\n".join(lines), len(local_only_files)
 
