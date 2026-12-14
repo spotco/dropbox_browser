@@ -172,6 +172,28 @@ Rules:
   `assets/templates/`.
 - Configuration and filesystem/tool discovery: `config.py`, `paths.py`, and
   `cli.py`.
+- Distributed E2E thin job shim: `tools/run_distributed_e2e.py` and
+  `tools/network_workers_bootstrap.py`.
+
+## Distributed E2E boundary
+
+All generic distributed E2E execution behavior lives in the shared
+`sptmp2_network_computers` SDK (`network_computers.distributed_e2e` and its
+supporting modules for topology, admission, direct worktree sync, coordination
+leases, work-stealing dispatch, adaptive timing, and GCP worker lifecycle).
+
+Dropbox Browser retains only a thin product shim in
+`tools/run_distributed_e2e.py` responsible for:
+
+- discovering Playwright specs under `tests/e2e/`,
+- populating shared `E2EWorkUnit` items and optional product host-group tags,
+- constructing single-spec Playwright commands and product preflight checks, and
+- interpreting outcomes and writing run summaries with shared-library source
+  evidence.
+
+Generic distributed scheduling, synchronization, launch/polling, retry, or
+transport changes must be made in `sptmp2_network_computers`, not duplicated in
+this repository.
 
 ## Photo Map lifecycle contract
 

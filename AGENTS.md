@@ -114,6 +114,26 @@ contracts.
   tracks, subtitles, controls, and diagnostics.
 - `tests/` — stdlib unit tests, Node tests, Playwright specs, fake rclone, and
   isolated integration harnesses.
+- `tools/run_distributed_e2e.py` — thin product job-populating shim for
+  distributed Playwright E2E; delegates all distributed execution behavior to
+  `sptmp2_network_computers` (`network_computers.distributed_e2e`).
+
+## Distributed E2E ownership boundary
+
+All distributed execution behavior — topology resolution, worker admission,
+availability/wake, direct worktree synchronization, lane expansion,
+work-stealing scheduling, adaptive timing, retries, coordination leasing,
+transport, and GCP Spot worker lifecycle — belongs exclusively in
+`sptmp2_network_computers` (`network_computers.distributed_e2e`).
+
+`tools/run_distributed_e2e.py` in this repository must remain a thin
+declarative job-populating shim that owns only Dropbox Browser specifics:
+spec discovery under `tests/e2e/`, work-unit population, Playwright invocation
+and preflight, product constraints (such as shared `exclusive_host_group`
+tagging), and summary/result interpretation. Do not add product-side
+schedulers, polling loops, retry engines, worker-topology copies, or legacy
+fallback runners here; make generic distributed execution changes in
+`sptmp2_network_computers`.
 
 ## Hard safety rules
 

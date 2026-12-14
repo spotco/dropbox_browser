@@ -2609,7 +2609,7 @@ test("forward scrub beyond encoded range keeps the requested playback position",
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -2673,7 +2673,7 @@ test("scrub beyond tracked encoded range restarts when seekable overstates durat
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -2785,7 +2785,7 @@ test("displayed loaded seek band matches actual instant-seek range during real H
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -2879,7 +2879,7 @@ test("seek-triggered subtitle extraction expands scrubber coverage without a ses
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -3151,7 +3151,7 @@ test("seek subtitle extraction failure keeps playback running and shows subtitle
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -3241,7 +3241,7 @@ test("subtitle track switch and audio restart keep windowed subtitles correct at
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -3338,7 +3338,7 @@ test("turning subtitles off clears only the mounted track and remounts cached wi
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });
@@ -3445,7 +3445,7 @@ test("missing HLS segment recovery restarts session instead of looping in-sessio
 
   const sessionPosts = [];
   page.on("request", (request) => {
-    if (request.url().includes("/video/endpoints/session") && request.method() === "POST") {
+    if (new URL(request.url()).pathname === "/video/endpoints/session" && request.method() === "POST") {
       sessionPosts.push(request.postData() || "");
     }
   });

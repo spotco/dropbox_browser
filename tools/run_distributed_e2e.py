@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Run Dropbox Browser E2E specs locally and, when configured, on remotes.
+"""Thin declarative job-populating shim for Dropbox Browser distributed E2E.
 
-Normal operation is automatic: reachable compatible Windows, Linux, and macOS Intel
-workers receive scheduled specs, while the current machine remains a local lane.
-The shared direct-worker synchronizer pins every worker to the local committed
-``HEAD`` and current branch, discards remote non-ignored dirt with a warning,
-and overlays every non-ignored local staged, unstaged, untracked, deleted, and
-renamed path. It uses only a local SCP'd Git bundle and direct file transfer;
-it never fetches or publishes ``origin``. ``--include-worktree`` and
-``--publish-source`` remain compatibility flags, but local dirt is no longer
-opt-in and ``--publish-source origin`` fails closed. Automatic mode fails if
-distributed setup is unavailable; use ``--mode local`` for an explicit
-local-only diagnostic. Actual remote runs claim each selected worker on the
-shared coordination board and release the lease afterward. Linux workers use
-the configured browser path when present, otherwise Playwright's bundled browser.
+All distributed execution behavior — topology resolution, availability/wake,
+worker admission, keep-awake power guards, single-pass direct worktree sync,
+lane expansion, run-scoped port allocation, staged remote launch/poll/retry,
+artifact retrieval, lost-lane recovery, and work-stealing scheduling — lives
+exclusively in ``sptmp2_network_computers`` (``network_computers.distributed_e2e``).
+
+This shim owns only Dropbox Browser specifics:
+- Playwright spec discovery under ``tests/e2e/``
+- Work-unit population (cold-start size estimates and optional video group)
+- ``DropboxBrowserAdapter`` (Playwright command/script construction and outcome
+  interpretation)
+- Product-specific worker preflight (``npx`` + ``@playwright/test``)
+- Adaptive timing persistence and summary formatting
 """
 
 from __future__ import annotations
@@ -23,14 +23,11 @@ import json
 import os
 import shlex
 import shutil
-import subprocess
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 try:
     from network_workers_bootstrap import BootstrapError, load_shared, remote_notes
@@ -40,255 +37,24 @@ except ModuleNotFoundError:  # package import from the repository test suite
 
 REPO = Path(__file__).resolve().parents[1]
 E2E_DIR = REPO / "tests" / "e2e"
-# Run artifacts remain under Temp; reusable scheduler learning lives in the
-# ignored project-local sptmp2 state directory.
 DISTRIBUTION_STATE_ROOT = REPO / "sptmp2" / "e2e"
+RUNS_ROOT = REPO / "Temp" / "remote-e2e"
 TIMING_PATH = DISTRIBUTION_STATE_ROOT / "spec-timing.json"
 ADAPTIVE_LEARNING_PATH = DISTRIBUTION_STATE_ROOT / "adaptive-schedule.json"
-DEFAULT_LOCAL_WEIGHT = 1.0
-DEFAULT_LOCAL_LANES = 1
 DEFAULT_POLL_SECONDS = 2.0
-
-# A clean sptmp2 checkout intentionally has no tracked project JSON. These
-# entries are the Dropbox-specific worker adapter used when LOCAL_NOTES does
-# not provide a private map; synchronization remains in the shared API.
-DEFAULT_WORKER_CONFIGS: tuple[dict[str, Any], ...] = (
-    {"id": "mac-pro", "nickname": "MacPro2013", "label": "Mac-Pro", "repo": "/home/spotco/dev/dropbox_browser", "git": "git", "path_prefix": "/home/spotco/.local/node/bin:/home/spotco/.local/bin:/usr/local/bin:/usr/bin:/bin", "browser": "/usr/bin/google-chrome", "platform": "linux", "branch": "master", "schedule_weight": 2.1},
-    {"id": "spotcomba2016", "nickname": "SpotcoMba2016", "label": "SpotcoMba2016", "repo": "/Users/betty/dev/dropbox_browser", "git": "git", "path_prefix": "/usr/local/bin:/Users/betty/.local/bin:/usr/bin:/bin", "platform": "macos-intel", "branch": "master", "schedule_weight": 1.4},
-    {"id": "macmini2011", "nickname": "macmini2011", "label": "macmini2011", "repo": "/home/spotco/dev/dropbox_browser", "git": "git", "path_prefix": "/home/spotco/.local/node/bin:/home/spotco/.local/bin:/usr/local/bin:/usr/bin:/bin", "browser": "", "platform": "linux", "branch": "master", "schedule_weight": 2.4},
-    {"id": "surfacebook3", "nickname": "surfacebook3", "label": "surfacebook3", "repo": "E:/dev/dropbox_browser", "git": "git", "path_prefix": "", "browser": "", "platform": "windows", "branch": "master", "schedule_weight": 2.4},
-)
-SUPPORTED_PLATFORMS = frozenset({"windows", "linux", "macos-intel"})
+SUPPORTED_PLATFORMS = ("windows", "linux", "macos-intel")
 
 
 class RunnerError(RuntimeError):
     """Actionable distributed-runner failure."""
 
 
-@dataclass(frozen=True)
-class RemoteWorker:
-    id: str
-    nickname: str
-    label: str
-    host: str
-    user: str
-    repo: str
-    git: str
-    path_prefix: str
-    platform: str
-    remote_os: str
-    branch: str | None
-    schedule_weight: float
-    browser: str = ""
-
-    def target(self, ssh_module: Any) -> Any:
-        return ssh_module.SshTarget(
-            host=self.host,
-            user=self.user,
-            nickname=self.nickname,
-            label=self.label,
-            remote_os=self.remote_os,
-        )
-
-
-@dataclass(frozen=True)
-class Assignment:
-    lane_id: str
-    specs: tuple[Path, ...]
-    execution: str
-
-
 def fail(message: str) -> None:
     raise RunnerError(message)
 
 
-def _parse_int(value: Any, default: int) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(1, parsed)
-
-
-def infer_platform(host_entry: Any) -> str:
-    hardware = getattr(host_entry, "hardware", None)
-    os_name = str(getattr(hardware, "os", "") or "").casefold()
-    description = " ".join(
-        str(getattr(hardware, key, "") or "")
-        for key in ("model", "cpu", "notes")
-    ).casefold()
-    if os_name.startswith("windows"):
-        return "windows"
-    if os_name.startswith("macos") or os_name.startswith("mac os"):
-        if any(token in description for token in ("intel", "xeon", "core i3", "core i5", "core i7", "core i9")):
-            return "macos-intel"
-    return "unsupported"
-
-
 def is_supported_platform(platform: str) -> bool:
     return str(platform or "").strip().casefold() in SUPPORTED_PLATFORMS
-
-
-def _host_by_nickname(hosts: Any, nickname: str) -> Any:
-    try:
-        return hosts.get(nickname)
-    except Exception as exc:  # noqa: BLE001 - normalize SDK errors
-        raise RunnerError(f"worker {nickname!r} is missing from the shared host inventory: {exc}") from exc
-
-
-def load_workers(shared: Any, settings: dict[str, Any]) -> tuple[list[RemoteWorker], list[str]]:
-    """Resolve worker adapters and exclude unsupported platforms.
-
-    The shared project map owns checkout and runtime settings. The gitignored
-    per-machine remote policy in the shared checkout decides which of those
-    workers this computer will use. A worker list in LOCAL_NOTES is ignored
-    once that map loads, so one machine cannot grow a second topology.
-    """
-
-    workers_raw = settings.get("workers")
-    project = None
-    project_error: str | None = None
-    project_name = str(settings.get("project") or "dropbox_browser").strip()
-    try:
-        project = shared.package.load_project(project_name, root=shared.root)
-    except Exception as exc:  # noqa: BLE001 - legacy notes can still work without a map
-        project_error = str(exc)
-
-    if project is not None:
-        worker_entries = [{"nickname": nickname} for nickname in project.workers]
-    elif isinstance(workers_raw, list):
-        worker_entries = [
-            raw for raw in workers_raw if isinstance(raw, dict)
-        ]
-    else:
-        # A clean sptmp2 clone has no tracked project JSON. Keep the
-        # application adapter sufficient to discover hosts so the first run
-        # can start cold and learn into ignored state.
-        worker_entries = [dict(item) for item in DEFAULT_WORKER_CONFIGS]
-
-    hosts = shared.package.load_hosts(root=shared.root)
-    workers: list[RemoteWorker] = []
-    skipped: list[str] = []
-    if project_error:
-        skipped.append(
-            f"project map unavailable; using built-in Dropbox worker adapter: {project_error}"
-        )
-    elif isinstance(workers_raw, list):
-        skipped.append(
-            "LOCAL_NOTES worker list ignored; the shared project map and "
-            "per-machine remote policy select workers"
-        )
-    policy = None
-    load_policy = getattr(shared.package, "load_local_policy", None)
-    if load_policy is not None:
-        try:
-            policy = load_policy(root=shared.root, hosts=hosts)
-        except Exception as exc:  # noqa: BLE001 - a mismatched machine policy must fail closed
-            raise RunnerError(f"local remote policy failed: {exc}") from exc
-    locality = getattr(shared, "locality", None)
-    for index, raw in enumerate(worker_entries):
-        if not isinstance(raw, dict):
-            skipped.append(f"worker entry {index} is not an object")
-            continue
-        nickname = str(raw.get("nickname") or "").strip()
-        if not nickname:
-            skipped.append(f"worker entry {index} has no nickname")
-            continue
-        project_worker = None
-        if project is not None:
-            try:
-                project_worker = project.get(nickname)
-            except Exception:
-                project_worker = None
-        project_extra = getattr(project_worker, "extra", {})
-        if not isinstance(project_extra, dict):
-            project_extra = {}
-        try:
-            host_entry = _host_by_nickname(hosts, nickname)
-        except RunnerError as exc:
-            skipped.append(str(exc))
-            continue
-        if bool(getattr(host_entry, "never_remote", False)) or bool(getattr(host_entry, "local_only", False)):
-            skipped.append(f"{nickname}: inventory marks this host local-only")
-            continue
-        if locality is not None and locality.is_this_machine_host(getattr(host_entry, "host", "")):
-            skipped.append(f"{nickname}: this machine stays on the local lane")
-            continue
-        endpoint = getattr(host_entry, "connection_host", None)
-        ssh_host = str(endpoint() if callable(endpoint) else getattr(host_entry, "host", ""))
-        if policy is not None and policy.is_blocked(
-            nickname,
-            raw.get("id"),
-            getattr(host_entry, "label", None),
-            ssh_host,
-            getattr(host_entry, "host", None),
-        ):
-            skipped.append(f"{nickname}: blocked by the per-machine remote policy")
-            continue
-        platform = str(
-            raw.get("platform")
-            or project_extra.get("platform")
-            or infer_platform(host_entry)
-        ).strip().casefold()
-        if not is_supported_platform(platform):
-            skipped.append(f"{nickname}: unsupported remote platform {platform or 'unknown'}")
-            continue
-        repo = str(
-            raw.get("repo")
-            or getattr(project_worker, "repo", "")
-            or ""
-        ).strip()
-        if not repo:
-            skipped.append(f"{nickname}: no remote checkout path configured")
-            continue
-        hardware = getattr(host_entry, "hardware", None)
-        schedule_weight = raw.get("schedule_weight")
-        if schedule_weight is None:
-            schedule_weight = project_extra.get("schedule_weight")
-        if schedule_weight is None:
-            schedule_weight = getattr(getattr(host_entry, "defaults", None), "schedule_weight", None)
-        try:
-            schedule_weight = float(schedule_weight or 1.0)
-        except (TypeError, ValueError):
-            schedule_weight = 1.0
-        workers.append(
-            RemoteWorker(
-                id=str(raw.get("id") or project_extra.get("id") or nickname.casefold()),
-                nickname=nickname,
-                label=str(
-                    raw.get("label")
-                    or project_extra.get("label")
-                    or getattr(host_entry, "label", None)
-                    or nickname
-                ),
-                host=ssh_host,
-                user=str(getattr(host_entry, "user", "")),
-                repo=repo,
-                git=str(raw.get("git") or getattr(project_worker, "git", "") or "git"),
-                path_prefix=str(
-                    raw.get("path_prefix")
-                    or getattr(project_worker, "path_prefix", "")
-                    or ""
-                ),
-                platform=platform,
-                remote_os=str(getattr(hardware, "os", "") or ""),
-                branch=(
-                    str(raw["branch"])
-                    if raw.get("branch")
-                    else str(project_extra["branch"])
-                    if project_extra.get("branch")
-                    else None
-                ),
-                schedule_weight=max(0.01, schedule_weight),
-                browser=str(
-                    raw.get("browser")
-                    or getattr(project_worker, "browser", "")
-                    or project_extra.get("browser", "")
-                    or ""
-                ).strip(),
-            )
-        )
-    return workers, skipped
 
 
 def collect_specs(values: Iterable[str]) -> list[Path]:
@@ -317,11 +83,13 @@ def load_timings() -> dict[str, float]:
         payload = json.loads(TIMING_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    if not isinstance(payload, dict):
+        return {}
     return {
         str(key): float(value)
         for key, value in payload.items()
         if isinstance(value, (int, float)) and value > 0
-    } if isinstance(payload, dict) else {}
+    }
 
 
 def save_timings(values: dict[str, float]) -> None:
@@ -329,67 +97,8 @@ def save_timings(values: dict[str, float]) -> None:
     TIMING_PATH.write_text(json.dumps(dict(sorted(values.items())), indent=2) + "\n", encoding="utf-8")
 
 
-def choose_assignments(
-    shared: Any,
-    specs: list[Path],
-    workers: list[RemoteWorker],
-    *,
-    local_enabled: bool,
-    local_weight: float = DEFAULT_LOCAL_WEIGHT,
-    local_lanes: int = DEFAULT_LOCAL_LANES,
-    learning: dict[str, Any] | None = None,
-) -> list[Assignment]:
-    if not workers and not local_enabled:
-        fail("remote mode has no compatible workers")
-
-    bins: list[Any] = []
-    if local_enabled:
-        for index in range(max(1, int(local_lanes))):
-            lane_id = "local" if local_lanes == 1 else f"local-{index + 1}"
-            bins.append(
-                shared.schedule.LaneBin(
-                    lane_id,
-                    weight=1.0,
-                    execution="local",
-                    label="local" if local_lanes == 1 else f"local lane {index + 1}",
-                    meta={
-                        "capacity": max(0.01, float(local_weight)),
-                        "topology_key": f"local:{local_lanes}",
-                    },
-                )
-            )
-    for worker in workers:
-        bins.append(
-            shared.schedule.LaneBin(
-                worker.id,
-                weight=1.0,
-                execution="remote",
-                label=worker.label,
-                meta={
-                    "capacity": worker.schedule_weight,
-                    "topology_key": f"{worker.platform}:{worker.schedule_weight:g}",
-                },
-            )
-        )
-    timings = load_timings()
-    units = [
-        shared.schedule.WorkUnit(relative_spec(spec), size=timings.get(relative_spec(spec), 1.0))
-        for spec in specs
-    ]
-    assignment, estimates = shared.adaptive.plan_assignments(
-        units,
-        bins,
-        learning if learning is not None else shared.adaptive.load_learning(ADAPTIVE_LEARNING_PATH),
-        exact_limit=12,
-        require_execution="remote" if workers and local_enabled else None,
-    )
-    shared.schedule.apply_assignment(units, bins, assignment, estimates)
-    result: list[Assignment] = []
-    for lane in bins:
-        lane_specs = tuple(REPO / unit.id for unit in lane.units)
-        if lane_specs:
-            result.append(Assignment(lane.lane_id, lane_specs, lane.execution))
-    return result
+def _npx_command() -> str:
+    return shutil.which("npx.cmd") or shutil.which("npx") or ("npx.cmd" if os.name == "nt" else "npx")
 
 
 def _path_export(path_prefix: str) -> str:
@@ -398,200 +107,223 @@ def _path_export(path_prefix: str) -> str:
     return f"export PATH={shlex.quote(path_prefix)}:\"$PATH\"; "
 
 
-def remote_shell_path(worker: RemoteWorker, path: str) -> str:
-    """Return a path accepted by the remote worker's POSIX shell.
-
-    The shared SSH layer uses Git Bash for Windows workers.  Git Bash accepts
-    ``E:/...`` for ``cd`` and Git, but treats the same spelling as a relative
-    path when it is passed to ``mkdir`` or ``rm``.  Normalizing drive paths to
-    ``/e/...`` keeps job creation, polling, retrieval, and cleanup consistent.
-    """
-
-    normalized = str(path).replace("\\", "/")
-    if worker.platform == "windows" and len(normalized) >= 2 and normalized[1] == ":":
-        return f"/{normalized[0].casefold()}{normalized[2:]}"
-    return normalized
+def _is_video_heavy_spec(spec: Path) -> bool:
+    return spec.name.casefold().startswith("video-")
 
 
-def remote_scp_path(worker: RemoteWorker, path: str) -> str:
-    """Return a path accepted by OpenSSH SCP on a Windows worker."""
-
-    normalized = str(path).replace("\\", "/")
-    if (
-        worker.platform == "windows"
-        and len(normalized) >= 3
-        and normalized[0] == "/"
-        and normalized[2] == "/"
-        and normalized[1].isalpha()
-    ):
-        return f"{normalized[1].upper()}:{normalized[2:]}"
-    return normalized
-
-
-def _remote_script(shared: Any, worker: RemoteWorker, specs: tuple[Path, ...], remote_dir: str, job_id: str) -> str:
-    quote = shared.ssh.shell_quote
-    spec_args = " ".join(quote(relative_spec(spec)) for spec in specs)
-    stdout_path = quote(f"{remote_dir}/stdout.log")
-    result_path = quote(f"{remote_dir}/result.json")
-    repo_path = remote_shell_path(worker, worker.repo)
-    browser_export = (
-        f"export DROPBOX_BROWSER_BROWSER_EXECUTABLE={quote(worker.browser)}; "
-        if worker.browser
-        else ""
-    )
-    return "\n".join(
-        [
-            "set -e",
-            _path_export(worker.path_prefix)
-            + browser_export
-            + f"cd {quote(repo_path)}",
-            "set +e",
-            "overall=0",
-            f"for spec in {spec_args}; do",
-            f"  npx playwright test \"$spec\" --reporter=line >> {stdout_path} 2>&1",
-            "  code=$?",
-            "  if test $code -ne 0; then overall=$code; fi",
-            "done",
-            f"printf '{{\"format\":\"dropbox-browser-distributed-e2e-v1\",\"job_id\":\"{job_id}\",\"exit_code\":%s}}\\n' \"$overall\" > {result_path}",
-            "exit $overall",
-        ]
-    )
-
-
-def _npx_command() -> str:
-    return shutil.which("npx.cmd") or shutil.which("npx") or ("npx.cmd" if os.name == "nt" else "npx")
-
-
-def run_local_specs(
-    specs: tuple[Path, ...],
-    output_dir: Path,
-    worker_index: int = 0,
-) -> tuple[bool, float]:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    started = time.monotonic()
-    passed = True
-    for spec in specs:
-        log_path = output_dir / (spec.stem + ".log")
-        with log_path.open("w", encoding="utf-8") as log:
-            result = subprocess.run(
-                [_npx_command(), "playwright", "test", relative_spec(spec), "--reporter=line"],
-                cwd=REPO,
-                env={
-                    **os.environ,
-                    "DROPBOX_BROWSER_E2E_DISTRIBUTED": "1",
-                    "DROPBOX_BROWSER_E2E_LANE_INDEX": str(max(0, int(worker_index))),
-                },
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-        if result.returncode != 0:
-            passed = False
-    return passed, max(0.001, time.monotonic() - started)
-
-
-def check_remote(
-    shared: Any,
-    ssh: Any,
-    worker: RemoteWorker,
+def build_work_units(
+    de2e: Any,
+    specs: Sequence[Path],
+    timings: dict[str, float],
     *,
-    expected_branch: str | None = None,
-) -> tuple[bool, str]:
-    target = worker.target(shared.ssh)
-    repo_path = remote_shell_path(worker, worker.repo)
+    exclusive_video_group: bool = False,
+) -> list[Any]:
+    """Populate shared ``E2EWorkUnit`` items for Dropbox Browser Playwright specs."""
+    units: list[Any] = []
+    for spec in specs:
+        rel = relative_spec(spec)
+        est = timings.get(rel, max(2.0, spec.stat().st_size / 1024.0))
+        group = "video" if (exclusive_video_group and _is_video_heavy_spec(spec)) else None
+        units.append(
+            de2e.E2EWorkUnit(
+                unit_id=spec.stem,
+                label=rel,
+                estimated_seconds=est,
+                exclusive_host_group=group,
+                payload=spec,
+            )
+        )
+    return units
+
+
+class DropboxBrowserAdapter:
+    """Declarative ``DistributedE2EAdapter`` shim for Dropbox Browser."""
+
+    def __init__(self, de2e: Any, ssh_module: Any, *, keep_remote: bool = False) -> None:
+        self.de2e = de2e
+        self.ssh = ssh_module
+        self.keep_remote = keep_remote
+
+    def build_remote_job(self, ctx: Any) -> Any:
+        spec: Path = ctx.unit.payload
+        host = ctx.lane.host
+        quote = self.ssh.shell_quote
+        remote_dir = str(ctx.remote_dir)
+        repo_path = host.remote_shell_path()
+        safe_lane = ctx.lane.lane_id.replace("#", "-").replace("/", "_")
+        # Repo-relative Playwright output dir works uniformly on Linux, macOS,
+        # and Windows Git Bash (even when MSYS_NO_PATHCONV=1).
+        pw_output_rel = f"Temp/remote-e2e/{ctx.run_id}/pw-{safe_lane}-{spec.stem}-try{ctx.attempt}"
+        browser_export = (
+            f"export DROPBOX_BROWSER_BROWSER_EXECUTABLE={quote(host.browser)}; "
+            if host.browser
+            else ""
+        )
+        stdout_path = quote(f"{remote_dir}/stdout.log")
+        result_path = quote(f"{remote_dir}/result.json")
+        started_path = quote(f"{remote_dir}/STARTED")
+        pid_path = quote(f"{remote_dir}/JOB_PID")
+        complete_path = quote(f"{remote_dir}/complete")
+        cleanup_pw = "" if self.keep_remote else f"rm -rf {quote(pw_output_rel)} >/dev/null 2>&1 || true"
+        rel_spec = relative_spec(spec)
+        script_body = "\n".join(
+            line
+            for line in (
+                "set -e",
+                f"mkdir -p {quote(remote_dir)}",
+                f"echo $$ > {pid_path}",
+                f"touch {started_path}",
+                (
+                    _path_export(host.path_prefix)
+                    + browser_export
+                    + "export DROPBOX_BROWSER_E2E_DISTRIBUTED=1; "
+                    + f"export DROPBOX_BROWSER_E2E_LANE_INDEX={max(0, int(ctx.lane.slot_index))}; "
+                    + f"cd {quote(repo_path)}"
+                ),
+                f"mkdir -p {quote(pw_output_rel)}",
+                "set +e",
+                (
+                    f"npx playwright test {quote(rel_spec)} --reporter=line "
+                    f"--output={quote(pw_output_rel)} > {stdout_path} 2>&1"
+                ),
+                "rc=$?",
+                cleanup_pw,
+                (
+                    f"printf '{{\"format\":\"dropbox-browser-distributed-e2e-v2\","
+                    f"\"spec\":{json.dumps(rel_spec)},\"exit_code\":%s}}\\n' \"$rc\" > {result_path}"
+                ),
+                f"touch {complete_path}",
+                "exit $rc",
+            )
+            if line
+        )
+        return self.de2e.RemoteJobSpec(
+            script_body=script_body,
+            remote_dir=remote_dir,
+            local_dir=ctx.local_dir,
+            required_artifacts=("result.json",),
+            optional_artifacts=("stdout.log",),
+            cleanup_remote=not self.keep_remote,
+        )
+
+    def build_local_job(self, ctx: Any) -> Any:
+        spec: Path = ctx.unit.payload
+        pw_output_dir = ctx.local_dir / f"pw-{spec.stem}"
+        return self.de2e.LocalJobSpec(
+            command=(
+                _npx_command(),
+                "playwright",
+                "test",
+                relative_spec(spec),
+                "--reporter=line",
+                f"--output={pw_output_dir}",
+            ),
+            cwd=REPO,
+            env={
+                **os.environ,
+                "DROPBOX_BROWSER_E2E_DISTRIBUTED": "1",
+                "DROPBOX_BROWSER_E2E_LANE_INDEX": str(max(0, int(ctx.lane.slot_index))),
+            },
+            local_dir=ctx.local_dir,
+            stdout_path=ctx.local_dir / "stdout.log",
+        )
+
+    def interpret_remote_outcome(self, ctx: Any, exec_result: Any) -> Any:
+        result_file = exec_result.local_dir / "result.json"
+        stdout_file = exec_result.local_dir / "stdout.log"
+        artifacts = {
+            "result_json": str(result_file) if result_file.is_file() else None,
+            "log": str(stdout_file) if stdout_file.is_file() else None,
+        }
+        if exec_result.state != "completed":
+            return self.de2e.E2EUnitOutcome(
+                unit_id=ctx.unit.unit_id,
+                lane_id=ctx.lane.lane_id,
+                host_id=ctx.lane.host.worker_id,
+                execution="remote",
+                passed=False,
+                duration_seconds=exec_result.duration_seconds,
+                exit_code=1,
+                detail=exec_result.detail or f"remote execution {exec_result.state}",
+                attempt=ctx.attempt,
+                state=exec_result.state,
+                artifacts=artifacts,
+            )
+        try:
+            payload = json.loads(result_file.read_text(encoding="utf-8"))
+            code = int(payload["exit_code"])
+        except Exception as exc:  # noqa: BLE001 - fail closed on missing/corrupt receipt
+            return self.de2e.E2EUnitOutcome(
+                unit_id=ctx.unit.unit_id,
+                lane_id=ctx.lane.lane_id,
+                host_id=ctx.lane.host.worker_id,
+                execution="remote",
+                passed=False,
+                duration_seconds=exec_result.duration_seconds,
+                exit_code=1,
+                detail=f"invalid remote result.json: {exc}",
+                attempt=ctx.attempt,
+                state="failed",
+                artifacts=artifacts,
+            )
+        passed = code == 0
+        return self.de2e.E2EUnitOutcome(
+            unit_id=ctx.unit.unit_id,
+            lane_id=ctx.lane.lane_id,
+            host_id=ctx.lane.host.worker_id,
+            execution="remote",
+            passed=passed,
+            duration_seconds=exec_result.duration_seconds,
+            exit_code=code,
+            detail=f"exit {code}",
+            attempt=ctx.attempt,
+            state="passed" if passed else "failed",
+            artifacts=artifacts,
+        )
+
+    def interpret_local_outcome(self, ctx: Any, exec_result: Any) -> Any:
+        spec: Path = ctx.unit.payload
+        shutil.rmtree(ctx.local_dir / f"pw-{spec.stem}", ignore_errors=True)
+        passed = exec_result.state == "completed" and int(exec_result.exit_code) == 0
+        return self.de2e.E2EUnitOutcome(
+            unit_id=ctx.unit.unit_id,
+            lane_id=ctx.lane.lane_id,
+            host_id=ctx.lane.host.worker_id,
+            execution="local",
+            passed=passed,
+            duration_seconds=exec_result.duration_seconds,
+            exit_code=int(exec_result.exit_code),
+            detail=exec_result.detail or f"exit {exec_result.exit_code}",
+            attempt=ctx.attempt,
+            state="passed" if passed else ("cancelled" if exec_result.state == "cancelled" else "failed"),
+            artifacts={"log": str(exec_result.stdout_path)},
+        )
+
+
+def dropbox_worker_preflight(ssh_module: Any, host: Any, ssh: Any) -> tuple[bool, str]:
+    """Verify Dropbox Browser Playwright runtime prerequisites on a remote host."""
+    target = host.target()
+    repo_path = host.remote_shell_path()
+    quote = ssh_module.shell_quote
+    prefix = _path_export(host.path_prefix)
     try:
-        branch_check = (
-            f"{_path_export(worker.path_prefix)}"
-            f"{shared.ssh.shell_quote(worker.git)} -C {shared.ssh.shell_quote(repo_path)} "
-            "symbolic-ref --short -q HEAD || "
-            f"{shared.ssh.shell_quote(worker.git)} -C {shared.ssh.shell_quote(repo_path)} rev-parse --abbrev-ref HEAD"
+        res = ssh.run(
+            target,
+            f"{prefix}command -v npx >/dev/null 2>&1 || command -v npx.cmd >/dev/null 2>&1",
+            timeout=30,
         )
-        result = ssh.run(target, branch_check, timeout=45)
-        if result.returncode != 0:
-            return False, (result.stderr or result.stdout or "branch check failed").strip()[-500:]
-        branch = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
-        branch_target = expected_branch
-        if branch_target and branch_target not in {"auto", branch}:
-            return False, f"checked out branch {branch or '(detached)'!r}, expected {branch_target!r}"
-        command_check = (
-            f"{_path_export(worker.path_prefix)}"
-            "command -v npx >/dev/null 2>&1 || command -v npx.cmd >/dev/null 2>&1"
-        )
-        result = ssh.run(target, command_check, timeout=30)
-        if result.returncode != 0:
+        if res.returncode != 0:
             return False, "npx was not found on the configured remote PATH"
-        dependency_check = (
-            f"{_path_export(worker.path_prefix)}"
-            f"cd {shared.ssh.shell_quote(repo_path)} && "
-            "test -d node_modules/@playwright/test"
+        res = ssh.run(
+            target,
+            f"{prefix}cd {quote(repo_path)} && test -d node_modules/@playwright/test",
+            timeout=30,
         )
-        result = ssh.run(target, dependency_check, timeout=30)
-        if result.returncode != 0:
+        if res.returncode != 0:
             return False, "Playwright dependencies are not installed in the remote checkout"
-    except Exception as exc:  # noqa: BLE001 - report unavailable workers to the caller
+    except Exception as exc:  # noqa: BLE001
         return False, str(exc)[-800:]
     return True, "ready"
-
-
-def worker_sync_target(shared: Any, worker: RemoteWorker) -> Any:
-    """Adapt Dropbox worker path/identity settings to the shared protocol."""
-
-    remote_repo = remote_shell_path(worker, worker.repo)
-    return shared.direct_sync.WorkerSyncTarget(
-        name=worker.label,
-        target=worker.target(shared.ssh),
-        remote_repo=remote_repo,
-        scp_repo=remote_scp_path(worker, remote_repo),
-        git=worker.git,
-        # The shared synchronizer appends its own command separator.
-        command_prefix=_path_export(worker.path_prefix).rstrip("; "),
-    )
-
-
-def prepare_workers_for_run(
-    shared: Any,
-    ssh: Any,
-    workers: list[RemoteWorker],
-    *,
-    target_branch: str,
-    expected_head: str,
-    publish_mode: str,
-    force_sync_clean: bool,
-    publish_source: str = "auto",
-    include_worktree: bool = True,
-) -> Any:
-    """Delegate all branch/HEAD/overlay/reset behavior to sptmp2."""
-
-    source_mode = (publish_source or "auto").strip().lower()
-    if source_mode == "origin":
-        raise RunnerError(
-            "--publish-source origin is unsupported: direct worker synchronization "
-            "never fetches or publishes origin; use the default local bundle path"
-        )
-    if source_mode not in {"auto", "local"}:
-        raise RunnerError("--publish-source must be auto or local; origin publication was removed")
-    if not include_worktree:
-        print(
-            "note: --include-worktree is now the default compatibility behavior; "
-            "all non-ignored Git-visible local dirt is synchronized",
-            flush=True,
-        )
-    result = shared.direct_sync.synchronize_workers(
-        ssh,
-        REPO,
-        [worker_sync_target(shared, worker) for worker in workers],
-        branch_override=target_branch,
-        publish_mode=publish_mode,
-        force_reset=force_sync_clean,
-        max_parallel=max(1, len(workers)),
-        timeout=300,
-    )
-    if result.source.head != expected_head or result.source.branch != target_branch:
-        raise RunnerError(
-            "shared worker sync returned a source state different from the runner "
-            f"pin: {result.source.branch}@{result.source.head}"
-        )
-    return result
 
 
 def coordination_owner(settings: dict[str, Any], args: argparse.Namespace) -> str:
@@ -603,259 +335,25 @@ def coordination_owner(settings: dict[str, Any], args: argparse.Namespace) -> st
     ).strip()
 
 
-def claim_coordination_workers(
-    shared: Any,
-    workers: list[RemoteWorker],
-    *,
-    owner: str,
-    duration_seconds: float,
-    grace_seconds: float,
-    wait_for_release: bool = False,
-    poll_seconds: float = DEFAULT_POLL_SECONDS,
-) -> tuple[list[RemoteWorker], list[tuple[RemoteWorker, str]]]:
-    """Claim workers before remote preflight/test execution."""
-
-    store = shared.coordination.coordination_store(root=shared.root)
-    claimed: list[RemoteWorker] = []
-    leases: list[tuple[RemoteWorker, str]] = []
-    for worker in workers:
-        while True:
-            try:
-                lease = store.claim(
-                    [worker.nickname],
-                    owner=owner,
-                    duration_seconds=duration_seconds,
-                    grace_seconds=grace_seconds,
-                    reason="Dropbox Browser distributed E2E",
-                )
-                leases.append((worker, str(lease["lease_id"])))
-                claimed.append(worker)
-                print(
-                    f"coordination: claimed {worker.nickname} for {duration_seconds:.0f}s "
-                    f"(lease {lease['lease_id']})",
-                    flush=True,
-                )
-                break
-            except Exception as exc:  # noqa: BLE001 - another project may own it
-                conflicts = getattr(exc, "conflicts", None)
-                if not wait_for_release or not conflicts:
-                    print(
-                        f"remote worker skipped: {worker.label}: coordination claim failed: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    break
-                resources = sorted({
-                    str(resource)
-                    for conflict in conflicts
-                    if isinstance(conflict, dict)
-                    for resource in conflict.get("resources", [])
-                })
-                resource_text = ", ".join(resources) or worker.nickname
-                print(
-                    f"coordination: waiting for {resource_text} to be released "
-                    f"before running {worker.label}…",
-                    flush=True,
-                )
-                time.sleep(max(0.1, float(poll_seconds)))
-    return claimed, leases
-
-
-def local_lane_settings(shared: Any, hosts: Any, workers: list[RemoteWorker]) -> tuple[float, int]:
-    """Return the current machine's configured local scheduling capacity."""
-
-    if hosts is None:
-        return DEFAULT_LOCAL_WEIGHT, DEFAULT_LOCAL_LANES
-    current_entry = None
-    for worker in workers:
-        try:
-            entry = hosts.get(worker.nickname)
-        except Exception:  # noqa: BLE001 - a malformed optional entry is skipped
-            continue
-        if shared.locality.is_this_machine_host(entry.host):
-            current_entry = entry
-            break
-    if current_entry is None:
-        try:
-            policy = shared.package.load_local_policy(root=shared.root, hosts=hosts)
-            if policy.machine:
-                current_entry = hosts.get(policy.machine)
-        except Exception:  # noqa: BLE001 - retain the safe single local lane
-            current_entry = None
-    if current_entry is None:
-        return DEFAULT_LOCAL_WEIGHT, DEFAULT_LOCAL_LANES
-    defaults = getattr(current_entry, "defaults", None)
-    weight = getattr(defaults, "schedule_weight", None)
-    lanes = getattr(defaults, "parallel_slots", None)
-    try:
-        resolved_weight = max(0.01, float(weight)) if weight is not None else DEFAULT_LOCAL_WEIGHT
-    except (TypeError, ValueError):
-        resolved_weight = DEFAULT_LOCAL_WEIGHT
-    try:
-        resolved_lanes = max(1, int(lanes)) if lanes is not None else DEFAULT_LOCAL_LANES
-    except (TypeError, ValueError):
-        resolved_lanes = DEFAULT_LOCAL_LANES
-    return resolved_weight, resolved_lanes
-
-
-def release_coordination_leases(
-    shared: Any,
-    leases: list[tuple[RemoteWorker, str]],
-    *,
-    owner: str,
-    reason: str,
-) -> None:
-    if not leases:
-        return
-    store = shared.coordination.coordination_store(root=shared.root)
-    for worker, lease_id in leases:
-        try:
-            store.release(lease_id, owner=owner, reason=reason)
-            print(f"coordination: released {worker.nickname} ({lease_id})", flush=True)
-        except Exception as exc:  # noqa: BLE001 - do not hide the test result
-            print(
-                f"coordination warning: could not release {worker.nickname} "
-                f"({lease_id}): {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-
-def normalize_job_result(
-    execution: str,
-    value: tuple[bool, float] | tuple[bool, float, str],
-) -> tuple[bool, float, str]:
-    """Normalize local and remote job results for the shared result loop."""
-
-    if execution == "local":
-        passed, duration = value
-        return passed, duration, "local run"
-    passed, duration, detail = value
-    return passed, duration, detail
-
-
-def run_remote_job(shared: Any, ssh: Any, worker: RemoteWorker, specs: tuple[Path, ...], run_id: str, keep_remote: bool, local_dir: Path) -> tuple[bool, float, str]:
-    target = worker.target(shared.ssh)
-    client = shared.jobs.JobClient(ssh)
-    job_id = f"{worker.id}-{uuid.uuid4().hex[:8]}"
-    remote_dir = f"{remote_shell_path(worker, worker.repo).rstrip('/')}/Temp/remote-e2e/{run_id}/{worker.id}"
-    remote_copy_dir = remote_scp_path(worker, remote_dir)
-    local_dir.mkdir(parents=True, exist_ok=True)
-    script = _remote_script(shared, worker, specs, remote_dir, job_id)
-    started = time.monotonic()
-
-    # Windows OpenSSH commonly starts PowerShell as the login shell. Its
-    # Git-Bash child processes are terminated when SSH disconnects, so the
-    # shared detached JobClient protocol is not reliable there. Hold the SSH
-    # session open for the foreground run, matching the worker setup used by
-    # the other distributed E2E runner while keeping the shared JobClient for
-    # Unix-like remotes.
-    if worker.platform == "windows":
-        shell_quote = shared.ssh.shell_quote
-        command = "\n".join(
-            [
-                "set -eu",
-                f"mkdir -p {shell_quote(remote_dir)}",
-                script,
-            ]
+def _validate_publish_source(publish_source: str, include_worktree: bool) -> None:
+    source_mode = (publish_source or "auto").strip().lower()
+    if source_mode == "origin":
+        fail(
+            "--publish-source origin is unsupported: direct worker synchronization "
+            "never fetches or publishes origin; use the default local bundle path"
         )
-        result = ssh.run(target, command, timeout=7200)
-        copy_handle = shared.jobs.JobHandle(
-            job_id=job_id,
-            target=target,
-            remote_dir=remote_copy_dir,
-            local_dir=str(local_dir),
+    if source_mode not in {"auto", "local"}:
+        fail("--publish-source must be auto or local; origin publication was removed")
+    if not include_worktree:
+        print(
+            "note: --include-worktree is now the default compatibility behavior; "
+            "all non-ignored Git-visible local dirt is synchronized",
+            flush=True,
         )
-        cleanup_handle = shared.jobs.JobHandle(
-            job_id=job_id,
-            target=target,
-            remote_dir=remote_dir,
-            local_dir=str(local_dir),
-        )
-        try:
-            payload = client.retrieve(
-                copy_handle,
-                names=("result.json", "stdout.log"),
-                local_dir=local_dir,
-            )
-        except Exception as exc:  # noqa: BLE001 - report both transfer and run failures
-            if not keep_remote:
-                client.cleanup(cleanup_handle)
-            detail = str(exc)
-            if result.returncode != 0:
-                detail = f"remote exit {result.returncode}: {detail}"
-            return False, max(0.001, time.monotonic() - started), detail
-        if not keep_remote:
-            client.cleanup(cleanup_handle)
-        code = int(payload.get("exit_code", result.returncode or 1)) if isinstance(payload, dict) else 1
-        return code == 0, max(0.001, time.monotonic() - started), f"exit {code}"
-
-    handle = client.start(target, job_id, script, run_id=run_id, remote_dir=remote_dir, local_dir=local_dir)
-    payload: dict[str, Any] = {}
-    while True:
-        status, detail = client.poll(handle)
-        if status == shared.jobs.JobPollStatus.RUNNING:
-            time.sleep(DEFAULT_POLL_SECONDS)
-            continue
-        if status != shared.jobs.JobPollStatus.RESULT:
-            if not keep_remote:
-                client.cleanup(handle)
-            return False, max(0.001, time.monotonic() - started), detail or str(status)
-        handle.remote_dir = remote_copy_dir
-        try:
-            payload = client.retrieve(handle, names=("result.json", "stdout.log"), local_dir=local_dir)
-        except Exception as exc:  # noqa: BLE001
-            handle.remote_dir = remote_dir
-            if not keep_remote:
-                client.cleanup(handle)
-            return False, max(0.001, time.monotonic() - started), str(exc)
-        handle.remote_dir = remote_dir
-        if not keep_remote:
-            client.cleanup(handle)
-        code = int(payload.get("exit_code", 1)) if isinstance(payload, dict) else 1
-        return code == 0, max(0.001, time.monotonic() - started), f"exit {code}"
 
 
-def run(args: argparse.Namespace) -> int:
-    specs = collect_specs(args.spec)
-    settings = remote_notes()
-    local_config = settings.get("local") if isinstance(settings.get("local"), dict) else {}
-    local_enabled = bool(local_config.get("enabled", True))
-    # Automatic mode is genuinely distributed.  Local-only execution is the
-    # explicit --mode local diagnostic; it is never an implicit fallback.
-    require_remote = args.mode != "local" or bool(args.require_remote)
-
-    shared_loaded: tuple[Path, Any] | None = None
-    if args.mode != "local":
-        try:
-            shared_loaded = load_shared(args.shared_root, required=require_remote)
-        except BootstrapError as exc:
-            fail(str(exc))
-    coord_owner = coordination_owner(settings, args)
-    if shared_loaded is not None and not args.dry_run and not coord_owner:
-        message = (
-            "SPTMP2_COORD_OWNER or LOCAL_NOTES coord_owner is required before "
-            "using remote workers"
-        )
-        fail(message)
-    if shared_loaded is None:
-        if args.mode != "local":
-            fail(
-                "distributed E2E setup is unavailable; use --mode local explicitly "
-                "for a local-only diagnostic"
-            )
-        if not local_enabled:
-            fail("remote worker SDK is unavailable and the local lane is disabled")
-        assignment = [Assignment("local", tuple(specs), "local")]
-        if args.dry_run:
-            print(f"local plan: {len(specs)} spec(s); remote SDK unavailable")
-            return 0
-        passed, duration = run_local_specs(tuple(specs), REPO / "Temp" / "remote-e2e" / "local")
-        print(f"local E2E {'passed' if passed else 'failed'} in {duration:.1f}s", flush=True)
-        return 0 if passed else 1
-
-    root, package = shared_loaded
-    shared = type(
+def _load_shared_bindings(root: Path, package: Any) -> Any:
+    return type(
         "SharedBindings",
         (),
         {
@@ -864,252 +362,361 @@ def run(args: argparse.Namespace) -> int:
             "auth": __import__("network_computers.auth", fromlist=["resolve_auth"]),
             "availability": __import__("network_computers.availability", fromlist=["select_available_workers"]),
             "coordination": __import__("network_computers.coordination", fromlist=["coordination_store"]),
-            "locality": __import__("network_computers.locality", fromlist=["is_this_machine_host"]),
-            "direct_sync": __import__("network_computers.direct_worktree_sync", fromlist=["synchronize_workers"]),
-            "jobs": __import__("network_computers.jobs", fromlist=["JobClient"]),
-            "schedule": __import__("network_computers.schedule", fromlist=["optimize_assignment"]),
-            "adaptive": __import__("network_computers.adaptive_e2e", fromlist=["plan_assignments"]),
+            "direct_sync": __import__("network_computers.direct_worktree_sync", fromlist=["inspect_local_repo"]),
+            "adaptive": __import__("network_computers.adaptive_e2e", fromlist=["load_learning"]),
+            "distributed_e2e": __import__("network_computers.distributed_e2e", fromlist=["run_distributed_session"]),
             "ssh": __import__("network_computers.ssh", fromlist=["SshClient"]),
         },
     )
+
+
+def _claim_leases(
+    shared: Any,
+    hosts: Sequence[Any],
+    *,
+    owner: str,
+    duration_seconds: float,
+    grace_seconds: float,
+    wait_for_release: bool,
+    poll_seconds: float,
+) -> tuple[list[Any], list[tuple[Any, str]]]:
+    store = shared.coordination.coordination_store(root=shared.root)
+    claimed: list[Any] = []
+    leases: list[tuple[Any, str]] = []
+    for host in hosts:
+        while True:
+            try:
+                lease = store.claim(
+                    [host.nickname],
+                    owner=owner,
+                    duration_seconds=duration_seconds,
+                    grace_seconds=grace_seconds,
+                    reason="Dropbox Browser distributed E2E",
+                )
+                leases.append((host, str(lease["lease_id"])))
+                claimed.append(host)
+                print(
+                    f"coordination: claimed {host.nickname} for {duration_seconds:.0f}s "
+                    f"(lease {lease['lease_id']})",
+                    flush=True,
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                conflicts = getattr(exc, "conflicts", None)
+                if not wait_for_release or not conflicts:
+                    print(
+                        f"remote worker skipped: {host.label}: coordination claim failed: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
+                time.sleep(max(0.1, float(poll_seconds)))
+    return claimed, leases
+
+
+def _release_leases(shared: Any, leases: Sequence[tuple[Any, str]], *, owner: str, reason: str) -> None:
+    if not leases:
+        return
+    store = shared.coordination.coordination_store(root=shared.root)
+    for host, lease_id in leases:
+        try:
+            store.release(lease_id, owner=owner, reason=reason)
+            print(f"coordination: released {host.nickname} ({lease_id})", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"coordination warning: could not release {host.nickname} ({lease_id}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
+def run(args: argparse.Namespace) -> int:
+    specs = collect_specs(args.spec)
+    settings = remote_notes()
+    local_config = settings.get("local") if isinstance(settings.get("local"), dict) else {}
+    local_enabled = bool(local_config.get("enabled", True)) and not bool(getattr(args, "no_local", False))
+    require_remote = args.mode != "local" or bool(args.require_remote)
+
+    _validate_publish_source(args.publish_source, args.include_worktree)
+
+    if args.mode == "local" and not local_enabled:
+        fail("--mode local cannot be combined with --no-local / disabled local lane")
+
     try:
-        workers, skipped = load_workers(shared, settings)
-    except Exception as exc:  # noqa: BLE001 - normalize configuration failures
-        fail(f"remote worker configuration failed: {exc}")
-    for message in skipped:
-        print(f"remote worker skipped: {message}", file=sys.stderr, flush=True)
-    if not workers:
+        shared_loaded = load_shared(args.shared_root, required=require_remote)
+    except BootstrapError as exc:
+        fail(str(exc))
+    if shared_loaded is None:
         fail(
-            "no compatible remote E2E workers are configured; use --mode local "
-            "explicitly for a local-only diagnostic"
+            "shared SPTMP2 SDK is unavailable; install or point NETWORK_COMPUTERS_ROOT / "
+            "--shared-root at sptmp2_network_computers"
         )
 
-    hosts = None
+    coord_owner = coordination_owner(settings, args)
+    if args.mode != "local" and not args.dry_run and not coord_owner:
+        fail("SPTMP2_COORD_OWNER or LOCAL_NOTES coord_owner is required before using remote workers")
+
+    root, package = shared_loaded
+    shared = _load_shared_bindings(root, package)
+    de2e = shared.distributed_e2e
+    project_name = str(settings.get("project") or "dropbox_browser").strip()
+
     try:
+        source_state = shared.direct_sync.inspect_local_repo(REPO, branch_override=args.worker_branch)
+    except Exception as exc:  # noqa: BLE001
+        fail(str(exc))
+
+    session_mode = "local" if args.mode == "local" else ("both" if local_enabled else "remote")
+    only_workers = tuple(str(w).strip() for w in (getattr(args, "only_worker", []) or []) if str(w).strip())
+
+    # Resolve topology up front for dry-run inspection and coordination lease claims.
+    local_host = None
+    remote_hosts: list[Any] = []
+    skipped: list[str] = []
+    topology_ok = False
+    try:
+        local_host, remote_hosts, skipped, _topo = de2e.resolve_hosts_from_topology(
+            project_name,
+            root=root,
+            supported_platforms=SUPPORTED_PLATFORMS,
+            only_workers=only_workers,
+            local_repo=REPO,
+        )
+        topology_ok = True
+    except Exception as exc:  # noqa: BLE001
+        if session_mode != "local":
+            fail(f"shared topology resolution failed: {exc}")
+        skipped = [f"local-only diagnostic without project map: {exc}"]
+        local_host = de2e.E2EWorkerHost(
+            worker_id="local",
+            nickname="local",
+            label="local",
+            execution="local",
+            host="localhost",
+            user="",
+            remote_repo=str(REPO),
+            parallel_slots=1,
+            schedule_weight=1.0,
+        )
+
+    for msg in skipped:
+        print(f"remote worker skipped: {msg}", file=sys.stderr, flush=True)
+
+    if session_mode != "local" and not remote_hosts:
+        fail("no compatible remote E2E workers are configured; use --mode local explicitly for a local-only diagnostic")
+
+    if args.dry_run:
+        lanes = de2e.expand_worker_lanes(
+            local_host if session_mode != "remote" else None,
+            remote_hosts if session_mode != "local" else (),
+            include_local=(session_mode != "remote"),
+        )
+        print(
+            f"dry-run ({de2e.ENGINE_FORMAT}): {len(specs)} spec(s) across {len(lanes)} lane(s) "
+            f"[mode={session_mode}, head={source_state.head[:12]}]",
+            flush=True,
+        )
+        return 0
+
+    ssh = None
+    if session_mode != "local":
         auth = shared.auth.resolve_auth(root=root, required=True)
         ssh = shared.ssh.SshClient(auth, connect_timeout=5)
-        hosts = shared.package.load_hosts(root=root)
-        workers, availability_plan = shared.availability.select_available_workers(
+        available_remotes, avail_plan = shared.availability.select_available_workers(
             ssh,
-            workers,
-            hosts=hosts,
+            remote_hosts,
             timeout=5,
             connect_timeout=5,
             coordination_owner=coord_owner or None,
             ensure_awake=True,
         )
-        for line in shared.availability.format_plan_lines(availability_plan):
+        for line in shared.availability.format_plan_lines(avail_plan):
             print(line, flush=True)
-        for result in getattr(availability_plan, "wake_results", []) or []:
-            elapsed = (
-                f" in {result.elapsed_ms / 1000:.1f}s"
-                if getattr(result, "elapsed_ms", None) is not None
-                else ""
-            )
-            detail = f": {result.detail}" if getattr(result, "detail", None) else ""
-            print(f"wake: {result.host_key} {result.status}{elapsed}{detail}", flush=True)
-    except Exception as exc:  # noqa: BLE001 - normalize availability failures
-        fail(f"remote availability setup failed: {exc}")
+        remote_hosts = list(available_remotes)
+        if not remote_hosts and require_remote:
+            fail("no compatible reachable remote E2E workers are available")
 
-    # Plan against the available topology before taking leases or
-    # synchronizing repositories. Small runs must not destructively touch a
-    # worker that receives no specs.
-    local_weight, local_lanes = local_lane_settings(shared, hosts, workers)
-    learning = shared.adaptive.load_learning(ADAPTIVE_LEARNING_PATH)
-    candidate_assignments = choose_assignments(
-        shared,
-        specs,
-        workers,
-        local_enabled=local_enabled,
-        local_weight=local_weight,
-        local_lanes=local_lanes,
-        learning=learning,
-    )
-    candidate_remote_ids = {
-        item.lane_id for item in candidate_assignments if item.execution == "remote"
-    }
-    sync_workers = [worker for worker in workers if worker.id in candidate_remote_ids]
-
-    coordination_leases: list[tuple[RemoteWorker, str]] = []
-    if ssh is not None and not args.dry_run:
-        workers, coordination_leases = claim_coordination_workers(
+    leases: list[tuple[Any, str]] = []
+    effective_only = only_workers
+    if session_mode != "local":
+        claimed_hosts, leases = _claim_leases(
             shared,
-            sync_workers,
+            remote_hosts,
             owner=coord_owner,
             duration_seconds=args.coord_duration_seconds,
             grace_seconds=args.coord_grace_seconds,
             wait_for_release=args.coord_wait_for_release,
             poll_seconds=args.coord_poll_seconds,
         )
-        sync_workers = workers
+        if not claimed_hosts and require_remote:
+            fail("no remote E2E workers could be claimed on the shared coordination board")
+        effective_only = tuple(h.worker_id for h in claimed_hosts)
 
     try:
-        source_state = shared.direct_sync.inspect_local_repo(
-            REPO,
-            branch_override=args.worker_branch,
+        run_id = uuid.uuid4().hex[:12]
+        run_root = RUNS_ROOT / run_id
+        timings = load_timings()
+        learning = shared.adaptive.load_learning(ADAPTIVE_LEARNING_PATH)
+        units = build_work_units(
+            de2e,
+            specs,
+            timings,
+            exclusive_video_group=bool(getattr(args, "exclusive_video_group", False)),
         )
-    except shared.direct_sync.DirectWorkerSyncError as exc:
-        fail(str(exc))
-    expected_head = source_state.head
-    expected_branch = source_state.branch
-    if ssh is not None and coordination_leases and not args.dry_run:
-        try:
-            prepare_workers_for_run(
-                shared,
-                ssh,
-                sync_workers,
-                target_branch=expected_branch,
-                expected_head=expected_head,
-                publish_mode=args.publish_workers,
-                force_sync_clean=args.sync_clean,
-                publish_source=args.publish_source,
-                include_worktree=args.include_worktree,
-            )
-        except Exception:
-            release_coordination_leases(
-                shared,
-                coordination_leases,
-                owner=coord_owner,
-                reason="worker publication failed",
-            )
-            raise
+        adapter = DropboxBrowserAdapter(de2e, shared.ssh, keep_remote=args.keep_remote)
+        config = de2e.DistributedE2ESessionConfig(
+            project=project_name,
+            local_repo=REPO,
+            run_id=run_id,
+            run_dir=run_root,
+            mode=session_mode,
+            root=root,
+            source_pin=source_state.head,
+            supported_platforms=SUPPORTED_PLATFORMS,
+            only_workers=effective_only,
+            skip_availability_probe=bool(leases),
+            publish_mode=args.publish_workers,
+            force_reset=args.sync_clean,
+            branch_override=source_state.branch,
+            poll_seconds=DEFAULT_POLL_SECONDS,
+            keep_remote=args.keep_remote,
+            max_retries_per_unit=max(0, int(getattr(args, "max_retries", 0) or 0)),
+        )
 
-    ready_workers: list[RemoteWorker] = []
-    if ssh is not None:
-        for worker in sync_workers:
-            ready, detail = check_remote(
-                shared,
-                ssh,
-                worker,
-                expected_branch=expected_branch,
-            )
-            if ready:
-                ready_workers.append(worker)
-            else:
-                print(f"remote worker skipped: {worker.label}: {detail}", file=sys.stderr, flush=True)
-    ready_ids = {worker.id for worker in ready_workers}
-    failed_preflight_leases = [
-        lease for lease in coordination_leases if lease[0].id not in ready_ids
-    ]
-    if failed_preflight_leases:
-        release_coordination_leases(
-            shared,
-            failed_preflight_leases,
-            owner=coord_owner,
-            reason="remote preflight did not pass",
-        )
-        coordination_leases = [
-            lease for lease in coordination_leases if lease[0].id in ready_ids
-        ]
-    if not ready_workers and require_remote:
-        release_coordination_leases(
-            shared,
-            coordination_leases,
-            owner=coord_owner,
-            reason="no remote workers passed preflight",
-        )
-        fail("no compatible reachable remote E2E workers passed preflight")
-    if not ready_workers and not local_enabled:
-        release_coordination_leases(
-            shared,
-            coordination_leases,
-            owner=coord_owner,
-            reason="local lane disabled",
-        )
-        fail("no remote E2E workers passed preflight and local lane is disabled")
-
-    try:
-        if local_enabled:
+        def _on_complete(outcome: Any) -> None:
             print(
-                f"local capacity: {local_lanes} lane(s), schedule weight {local_weight:g}",
+                f"spec: {outcome.execution} {outcome.lane_id} {outcome.unit_id}: "
+                f"{'PASS' if outcome.passed else 'FAIL'} ({outcome.duration_seconds:.1f}s; {outcome.detail})",
                 flush=True,
             )
-        assignments = choose_assignments(
-            shared,
-            specs,
-            ready_workers,
-            local_enabled=local_enabled,
-            local_weight=local_weight,
-            local_lanes=local_lanes,
-            learning=learning,
-        )
-        for item in assignments:
-            print(f"plan: {item.execution} {item.lane_id}: {len(item.specs)} spec(s)", flush=True)
-        if args.dry_run:
-            return 0
 
-        run_id = uuid.uuid4().hex[:12]
-        timings = load_timings()
-        results: list[tuple[str, bool, float, str]] = []
-        remote_assignments = [item for item in assignments if item.execution == "remote"]
-        local_assignments = [item for item in assignments if item.execution == "local"]
-        worker_by_id = {worker.id: worker for worker in ready_workers}
-        with ThreadPoolExecutor(max_workers=max(1, len(remote_assignments) + len(local_assignments))) as pool:
-            futures = {}
-            for item in remote_assignments:
-                worker = worker_by_id[item.lane_id]
-                futures[pool.submit(
-                    run_remote_job,
-                    shared,
-                    ssh,
-                    worker,
-                    item.specs,
-                    run_id,
-                    args.keep_remote,
-                    REPO / "Temp" / "remote-e2e" / run_id / worker.id,
-                )] = item
-            for item in local_assignments:
-                local_index = 0
-                if item.lane_id.startswith("local-"):
-                    try:
-                        local_index = max(0, int(item.lane_id.rsplit("-", 1)[-1]) - 1)
-                    except ValueError:
-                        local_index = 0
-                futures[pool.submit(
-                    run_local_specs,
-                    item.specs,
-                    REPO / "Temp" / "remote-e2e" / run_id / item.lane_id,
-                    local_index,
-                )] = item
-            for future in as_completed(futures):
-                item = futures[future]
-                try:
-                    passed, duration, detail = normalize_job_result(item.execution, future.result())
-                except Exception as exc:  # noqa: BLE001
-                    passed, duration, detail = False, 0.001, str(exc)
-                results.append((item.lane_id, passed, duration, detail))
-                shared.adaptive.record_observation(
-                    learning,
-                    lane_id=item.lane_id,
-                    duration_seconds=duration,
-                    size=sum(
-                        timings.get(relative_spec(spec), 1.0)
-                        for spec in item.specs
-                    ),
-                    execution=item.execution,
-                    topology_key=item.lane_id,
-                )
-                for spec in item.specs:
-                    timings[relative_spec(spec)] = duration / max(1, len(item.specs))
-                print(
-                    f"result: {item.execution} {item.lane_id}: "
-                    f"{'passed' if passed else 'failed'} "
-                    f"({duration:.1f}s; {detail})",
-                    flush=True,
-                )
+        if session_mode == "local" and not topology_ok:
+            # Explicit --mode local without a project map: still dispatch through
+            # SPTMP2's shared run_work_stealing + execute_local_job engine.
+            lanes = de2e.expand_worker_lanes(local_host, (), include_local=True)
+            run_root.mkdir(parents=True, exist_ok=True)
+            port_base = de2e.allocate_run_port_base(run_id)
 
+            def _exec_local_unit(lane: Any, unit: Any, attempt: int) -> Any:
+                o_port, d_port = de2e.lane_ports(port_base, lane.slot_index)
+                ctx = de2e.JobExecutionContext(
+                    run_id=run_id,
+                    lane=lane,
+                    unit=unit,
+                    attempt=attempt,
+                    is_recovery=False,
+                    local_dir=run_root / f"{unit.unit_id}{f'-try{attempt}' if attempt > 1 else ''}",
+                    remote_dir=None,
+                    port_base=port_base,
+                    oracle_port=o_port,
+                    dev_port=d_port,
+                )
+                local_res = de2e.execute_local_job(adapter.build_local_job(ctx), poll_seconds=0.5)
+                return adapter.interpret_local_outcome(ctx, local_res)
+
+            outcomes, metrics = de2e.run_work_stealing(
+                units,
+                lanes,
+                _exec_local_unit,
+                dispatch_db_path=run_root / "chunk-dispatch.sqlite3",
+                run_id=run_id,
+                source_pin=source_state.head,
+                max_retries_per_unit=config.max_retries_per_unit,
+                on_unit_complete=_on_complete,
+            )
+            metrics.total_wall_seconds = metrics.execute_seconds
+            lib_evidence = getattr(de2e, "library_source_evidence", lambda _r: None)(root)
+            session = type(
+                "LocalOnlySession",
+                (),
+                {
+                    "remote_hosts": [],
+                    "outcomes": outcomes,
+                    "metrics": metrics,
+                    "library_evidence": lib_evidence,
+                    "all_passed": bool(outcomes) and all(o.passed for o in outcomes),
+                },
+            )()
+        else:
+            session = de2e.run_distributed_session(
+                config,
+                units,
+                adapter,
+                ssh=ssh,
+                custom_preflight=lambda host, client: dropbox_worker_preflight(shared.ssh, host, client),
+                on_unit_complete=_on_complete,
+                warning_callback=lambda msg: print(f"sptmp2: {msg}", file=sys.stderr, flush=True),
+            )
+        if session_mode != "local" and require_remote and not session.remote_hosts:
+            fail("no compatible reachable remote E2E workers passed admission/sync")
+
+        unit_label_by_id = {u.unit_id: u.label for u in units}
+        for outcome in session.outcomes:
+            if not outcome.passed or outcome.host_id == "none":
+                continue
+            rel = unit_label_by_id.get(outcome.unit_id, outcome.unit_id)
+            prior_size = timings.get(rel, max(1.0, outcome.duration_seconds))
+            shared.adaptive.record_observation(
+                learning,
+                lane_id=outcome.host_id,
+                duration_seconds=outcome.duration_seconds,
+                size=prior_size,
+                execution=outcome.execution,
+                topology_key=outcome.host_id,
+            )
+            timings[rel] = outcome.duration_seconds
         save_timings(timings)
         shared.adaptive.save_learning(ADAPTIVE_LEARNING_PATH, learning)
-        passed = all(item[1] for item in results) and len(results) == len(assignments)
-        print(f"distributed E2E {'passed' if passed else 'failed'}", flush=True)
+
+        passed_count = sum(1 for o in session.outcomes if o.passed)
+        failed_count = len(session.outcomes) - passed_count
+        passed = len(session.outcomes) == len(specs) and session.all_passed
+        summary = {
+            "format": "dropbox-browser-distributed-e2e-summary-v3",
+            "engine_format": de2e.ENGINE_FORMAT,
+            "network_computers_library": session.library_evidence,
+            "run_id": run_id,
+            "head": source_state.head,
+            "branch": source_state.branch,
+            "mode": session_mode,
+            "total_specs": len(specs),
+            "passed_specs": passed_count,
+            "failed_specs": failed_count,
+            "passed": passed,
+            "metrics": session.metrics.to_dict(),
+            "outcomes": [
+                {
+                    "unit_id": o.unit_id,
+                    "spec": unit_label_by_id.get(o.unit_id, o.unit_id),
+                    "lane_id": o.lane_id,
+                    "host_id": o.host_id,
+                    "execution": o.execution,
+                    "state": o.effective_state,
+                    "passed": o.passed,
+                    "duration_seconds": round(o.duration_seconds, 3),
+                    "exit_code": o.exit_code,
+                    "detail": o.detail,
+                    "attempt": o.attempt,
+                    "recovered_from_host": o.recovered_from_host,
+                    "log": o.artifacts.get("log"),
+                }
+                for o in sorted(session.outcomes, key=lambda item: item.unit_id)
+            ],
+        }
+        summary_path = run_root / "summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        m = session.metrics
+        print(
+            f"distributed E2E {'passed' if passed else 'failed'}: "
+            f"{passed_count}/{len(specs)} passed | wall={m.total_wall_seconds:.1f}s "
+            f"(admit={m.admit_seconds:.1f}s sync={m.sync_seconds:.1f}s exec={m.execute_seconds:.1f}s) "
+            f"| lanes={m.total_lanes} util={m.aggregate_slot_utilization:.1%} "
+            f"| summary={summary_path}",
+            flush=True,
+        )
         return 0 if passed else 1
     finally:
-        release_coordination_leases(
-            shared,
-            coordination_leases,
-            owner=coord_owner,
-            reason="distributed E2E finished",
-        )
+        _release_leases(shared, leases, owner=coord_owner, reason="distributed E2E finished")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1127,10 +734,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--publish-workers",
         choices=("auto", "always", "never"),
         default="auto",
-        help=(
-            "auto=sync branch/HEAD/dirty mismatches and apply all local non-ignored "
-            "dirt (default), always=reset every worker, never=fail before changing workers"
-        ),
+        help="sync policy delegated to sptmp2 direct_worktree_sync (default: auto)",
     )
     parser.add_argument(
         "--sync-clean",
@@ -1141,10 +745,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--publish-source",
         choices=("auto", "origin", "local"),
         default="auto",
-        help=(
-            "deprecated compatibility flag: auto/local use the local SCP bundle; "
-            "origin is retained only to fail closed and can never fetch or push"
-        ),
+        help="deprecated compatibility flag; origin fails closed",
     )
     parser.add_argument(
         "--worker-branch",
@@ -1158,6 +759,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="deprecated no-op; complete non-ignored Git-visible local dirt is always synchronized",
     )
     parser.add_argument("--keep-remote", action="store_true", help="retain remote job directories for inspection")
+    parser.add_argument("--only-worker", action="append", default=[], help="restrict remote pool to matching worker id/nickname/label; repeatable")
+    parser.add_argument("--no-local", action="store_true", help="exclude the local machine lane from execution")
+    parser.add_argument("--max-retries", type=int, default=0, help="bounded retries per failed spec (default: 0)")
+    parser.add_argument(
+        "--exclusive-video-group",
+        action="store_true",
+        help="serialize video-*.spec.js per host via SPTMP2 shared exclusive_host_group",
+    )
     parser.add_argument("--coord-owner", help="coordination-board owner; defaults to SPTMP2_COORD_OWNER or LOCAL_NOTES")
     parser.add_argument("--coord-duration-seconds", type=float, default=1800.0, help="worker lease duration for a remote run (default: 1800)")
     parser.add_argument("--coord-grace-seconds", type=float, default=30.0, help="worker lease grace period (default: 30)")

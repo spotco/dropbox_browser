@@ -146,24 +146,24 @@ npm run test:e2e:remote
 ```
 
 `npm run test:e2e` is the default full E2E command. It runs
-`tools/run_distributed_e2e.py` in automatic mode across the local lane and every
-reachable compatible Windows, Linux, or macOS Intel worker selected by the
-shared project map. Before probing SSH, the runner wakes hosts whose shared
-power policy is enabled and waits until each one answers or its readiness
-timeout expires. The gitignored per-machine remote policy in the shared
-checkout then allows or denies those workers for this computer. Automatic mode
-fails closed when distributed setup or all remote workers are unavailable; it
-never silently claims a local-only run as distributed. Use
-`npm run test:e2e:local` to force a local-only diagnostic, or
-`npm run test:e2e:remote` when remote execution is required and a missing or
-unusable remote setup should fail the command. The gitignored
-`LOCAL_NOTES.md` selects the shared root, project name, coordination owner, and
-local lane. It does not replace the worker pool. Worker checkout and runtime
-settings belong in the shared project map or, when that map is absent, the
-built-in application adapter. Credentials remain in the shared worker checkout.
-A clean shared clone uses Dropbox’s built-in adapter when no project map
-exists. The product source dynamically links the shared SDK when it is present
-and does not vendor that checkout.
+`tools/run_distributed_e2e.py`, a thin declarative `DistributedE2EAdapter`
+job-populating shim over the shared `sptmp2_network_computers` distributed E2E
+engine (`network_computers.distributed_e2e.run_distributed_session`). All
+distributed execution behavior — topology resolution, host wake/availability,
+worker admission, keep-awake power guards, single-pass direct worktree
+synchronization, lane expansion, run-scoped port allocation, staged remote
+launch/poll/retry, artifact retrieval, lost-lane recovery, and concurrent
+work-stealing execution — belongs in `sptmp2_network_computers`. Dropbox
+Browser retains only spec discovery, work-unit population, Playwright
+invocation/preflight (`DropboxBrowserAdapter`), and summary formatting. Automatic mode fails closed when
+distributed setup or all remote workers are unavailable; it never silently
+claims a local-only run as distributed. Use `npm run test:e2e:local` to force a
+local-only diagnostic, or `npm run test:e2e:remote` when remote execution is
+required and a missing or unusable remote setup should fail the command. The
+gitignored `LOCAL_NOTES.md` selects the shared root, project name, coordination
+owner, and local lane. Credentials and worker topology remain in the shared
+worker checkout; the product source dynamically links the shared SDK when it is
+present and does not vendor that checkout.
 
 Workers may use an installed browser instead of Playwright's bundled Chromium.
 Set the worker's private `browser` path when needed; the distributed runner
