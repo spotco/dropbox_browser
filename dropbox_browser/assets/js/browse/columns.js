@@ -17,8 +17,8 @@ export var BROWSE_COLUMN_MIN_WIDTHS = {
 };
 
 var BROWSE_COLUMN_DEFAULT_WEIGHTS = {
-  name: 3.2,
-  type: 1,
+  name: 3.4,
+  type: 0.55,
   status: 1.3,
   size: 1.1,
   date: 1.8,

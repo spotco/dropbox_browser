@@ -1816,3 +1816,27 @@ class WebUiTests(AppTestCase):
 
         self.assertEqual(ctx.exception.code, 404)
         ctx.exception.close()
+
+    def test_file_type_svg_icons_are_served_and_non_svg_files_are_blocked(self) -> None:
+        rclone = SimulatedRclone({"dropbox:": [SimulatedLsjsonResponse(items=[])]})
+        app = self._build_app(rclone, local_root=None, workers=1)
+
+        with TestServer(app) as server:
+            with urlopen(server.base_url + "/assets/icons/file-type-icons/folder.svg", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(resp.headers.get("Content-Type", "").startswith("image/svg+xml"))
+                folder_svg = resp.read().decode("utf-8")
+            with urlopen(server.base_url + "/assets/icons/file-type-icons/image.svg", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                image_svg = resp.read().decode("utf-8")
+            with urlopen(server.base_url + "/assets/js/browse/type-icons.js", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("resolveTypeIcon", resp.read().decode("utf-8"))
+            for blocked in ("LICENSE", "README.md"):
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(server.base_url + f"/assets/icons/file-type-icons/{blocked}", timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+        self.assertIn('viewBox="0 0 100 100"', folder_svg)
+        self.assertIn('viewBox="0 0 100 100"', image_svg)

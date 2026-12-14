@@ -3604,7 +3604,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif (
             len(parts) == 3
             and parts[0] == "icons"
-            and parts[1] == "material-icon-theme"
+            and parts[1] in {"material-icon-theme", "file-type-icons"}
             and parts[2].endswith(".svg")
         ):
             content_type = "image/svg+xml; charset=utf-8"

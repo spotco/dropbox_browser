@@ -3,6 +3,7 @@ import {
   restoreRowCellScrollOffsets,
 } from './cell-scroll.js';
 import {findBackendById, renderStatusCellHtml} from './status.js';
+import {resolveTypeIcon} from './type-icons.js';
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -154,6 +155,16 @@ function browseRowAttributes(row) {
   return attrs;
 }
 
+function renderTypeCell(row) {
+  var info = resolveTypeIcon(row);
+  var generatedAttr = info.isGenerated ? ' data-type-icon-generated="1"' : '';
+  return (
+    '<span class="type-icon-wrap" title="' + esc(info.tooltip) + '" data-type-label="' + esc(row.type_label || info.label) + '"' + generatedAttr + '>' +
+    '<img class="type-icon" src="' + esc(info.src) + '" alt="' + esc(info.tooltip) + '" title="' + esc(info.tooltip) + '" loading="lazy" decoding="async">' +
+    '</span>'
+  );
+}
+
 function renderBrowseRowCells(row, context) {
   var backends = context && Array.isArray(context.backends) ? context.backends : [];
   var activeBackend = context && context.activeBackend ? String(context.activeBackend) : '';
@@ -162,7 +173,7 @@ function renderBrowseRowCells(row, context) {
     ? renderStatusCellHtml(row, backends, activeBackend)
     : '<span class="status ' + esc(row.status_class) + '">' + esc(row.status_label) + '</span>';
   return '<td class="col-name">' + renderCellScrollWrap('name', renderNameCell(row, context)) + '</td>' +
-    '<td class="col-type">' + renderCellScrollWrap('type', esc(row.type_label)) + '</td>' +
+    '<td class="col-type">' + renderCellScrollWrap('type', renderTypeCell(row)) + '</td>' +
     '<td class="col-status">' + renderCellScrollWrap('status', statusHtml) + '</td>' +
     '<td class="col-size"' + metaAttr + '>' + renderCellScrollWrap('size', renderFolderMetadataCell(row, 'size')) + '</td>' +
     '<td class="col-date"' + metaAttr + '>' + renderCellScrollWrap('date', renderFolderMetadataCell(row, 'date')) + '</td>' +

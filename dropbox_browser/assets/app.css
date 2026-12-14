@@ -589,6 +589,29 @@ th {
   padding: 0 2px;
   vertical-align: middle;
 }
+.browse-table td.col-type {
+  overflow: hidden;
+  padding: 2px 4px;
+  vertical-align: middle;
+}
+.browse-cell-scroll-type {
+  justify-content: flex-start;
+}
+.type-icon-wrap {
+  align-items: center;
+  display: inline-flex;
+  height: 22px;
+  justify-content: center;
+  margin: 0 auto;
+  width: 22px;
+}
+.type-icon {
+  aspect-ratio: 1 / 1;
+  display: block;
+  height: 22px;
+  object-fit: contain;
+  width: 22px;
+}
 .browse-cell-scroll {
   align-items: center;
   box-sizing: border-box;
