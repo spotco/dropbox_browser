@@ -1037,7 +1037,7 @@ function initBrowse() {
     scrollEl: pageScrollEl,
     body: body,
     isEnabled: function () {
-      return !state.loading && !!virtualState.enabled;
+      return !state.loading;
     },
     onDragStart: function () {
       previewScrollbarDragActive = true;
@@ -1046,7 +1046,7 @@ function initBrowse() {
       }
     },
     onScrub: function () {
-      if (virtualState.recycler) virtualState.recycler.schedule(false);
+      if (virtualState.enabled && virtualState.recycler) virtualState.recycler.schedule(false);
       updateScrollPreview({persistent: true});
     },
     onDragEnd: function (cancelled) {
@@ -1558,6 +1558,7 @@ function initBrowse() {
     body.dataset.browseClient = 'loading';
     setVirtualizationDataset(body, virtualState, null, 0);
     hideScrollPreview();
+    syncTouchScrollbar();
     if (nextState) {
       var filterState = resolveBrowseFilterState(nextState.path, nextState.filters || state.filters);
       state.path = nextState.path;
@@ -1890,8 +1891,9 @@ function initBrowse() {
   }
 
   function scheduleViewportRender() {
-    if (state.loading || !virtualState.enabled || !virtualState.recycler) return;
+    if (state.loading) return;
     syncTouchScrollbar();
+    if (!virtualState.enabled || !virtualState.recycler) return;
     virtualState.recycler.schedule(false);
     if (body.dataset.browseScrollPreview === 'visible') {
       window.requestAnimationFrame(function () {

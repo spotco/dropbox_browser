@@ -222,6 +222,11 @@ body.has-log-panel main {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+body.has-log-panel main::-webkit-scrollbar {
+  display: none;
 }
 
 /* Until music/video media-library hosts finish restoring pane splits and
@@ -887,7 +892,8 @@ button:disabled {
   display: none;
 }
 .browse-touch-scrollbar {
-  display: none;
+  cursor: pointer;
+  display: block;
   pointer-events: auto;
   position: fixed;
   right: env(safe-area-inset-right, 0px);
@@ -895,8 +901,11 @@ button:disabled {
   user-select: none;
   -webkit-touch-callout: none;
   -webkit-user-select: none;
-  width: 38px;
+  width: 18px;
   z-index: 135;
+}
+.browse-touch-scrollbar.is-dragging {
+  cursor: grabbing;
 }
 .browse-touch-scrollbar::before {
   background: rgba(26, 31, 46, 0.08);
@@ -926,13 +935,20 @@ button:disabled {
   width: 8px;
   will-change: transform;
 }
+.browse-touch-scrollbar:hover .browse-touch-scrollbar-thumb {
+  background: rgba(26, 31, 46, 0.78);
+  width: 10px;
+}
 .browse-touch-scrollbar.is-dragging .browse-touch-scrollbar-thumb {
   background: rgba(26, 31, 46, 0.9);
   width: 12px;
 }
-@media (pointer: coarse), (any-pointer: coarse), (hover: none), (max-width: 768px) {
+body.is-touch-scrollbar-dragging .browse-scroll-preview {
+  right: calc(28px + env(safe-area-inset-right, 0px));
+}
+@media (pointer: coarse), (hover: none) {
   .browse-touch-scrollbar {
-    display: block;
+    width: 38px;
   }
   body.is-touch-scrollbar-dragging .browse-scroll-preview {
     right: calc(46px + env(safe-area-inset-right, 0px));

@@ -117,3 +117,41 @@ test("client-render shows a scrollbar drag preview for the active filtered order
   });
   await expect(page.locator("body")).toHaveAttribute("data-browse-scroll-preview", "hidden");
 });
+
+test("desktop hides native vertical scrollbar and uses the scripted scrollbar dragger", async ({ page }) => {
+  await page.goto("/?path=Camera%20Uploads");
+
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-virtualized", "1");
+
+  const mainScrollbar = await page.evaluate(() => {
+    const main = document.querySelector("main");
+    const style = main ? window.getComputedStyle(main) : null;
+    return {
+      scrollbarWidth: style ? style.scrollbarWidth : "",
+      nativeGutterPx: main ? main.offsetWidth - main.clientWidth : -1,
+      overflows: !!(main && main.scrollHeight > main.clientHeight),
+    };
+  });
+  expect(mainScrollbar.overflows).toBe(true);
+  expect(mainScrollbar.scrollbarWidth).toBe("none");
+  expect(mainScrollbar.nativeGutterPx).toBe(0);
+
+  const rail = page.locator("#browse-touch-scrollbar");
+  await expect(rail).toBeVisible();
+  const railBox = await rail.boundingBox();
+  expect(railBox && railBox.height).toBeGreaterThanOrEqual(80);
+
+  const dragX = railBox.x + railBox.width / 2;
+  const startY = railBox.y + 12;
+  const endY = railBox.y + railBox.height - 12;
+  await page.mouse.move(dragX, startY);
+  await page.mouse.down();
+  await page.mouse.move(dragX, endY, { steps: 6 });
+
+  await expect(page.locator("body")).toHaveAttribute("data-browse-scroll-preview", "visible");
+  await expect.poll(async () => page.evaluate(() => document.querySelector("main").scrollTop)).toBeGreaterThan(200);
+
+  await page.mouse.up();
+  await expect(page.locator("body")).toHaveAttribute("data-browse-scroll-preview", "hidden", { timeout: 3000 });
+});
