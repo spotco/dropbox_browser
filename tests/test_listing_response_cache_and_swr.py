@@ -599,6 +599,487 @@ class ListingResponseCacheAndSwrTests(IsolatedPathsTestCase):
             self.assertEqual((r5.getheader("Connection") or "").lower(), "close")
             self.assertTrue(r5.will_close)
 
+    def test_swr_camera_uploads_thumbnails_do_not_block_on_slow_lsjson_or_stall_other_folders(self) -> None:
+        from dropbox_browser.config import ThumbnailConfig
+        from dropbox_browser.thumbnails import ThumbnailDescriptor, ThumbnailResult
+
+        old_items = _make_items(50, prefix="cu_old")
+        new_items = _make_items(52, prefix="cu_fresh")
+        music_items = _make_items(10, prefix="track")
+        refresh_started = threading.Event()
+        allow_refresh_finish = threading.Event()
+
+        class BlockingLsjsonRclone(SimulatedRclone):
+            def lsjson(self, remote_path: str, *args, **kwargs):
+                if remote_path == "dropbox:Camera Uploads":
+                    refresh_started.set()
+                    allow_refresh_finish.wait(timeout=10.0)
+                return super().lsjson(remote_path, *args, **kwargs)
+
+        rclone = BlockingLsjsonRclone({
+            "dropbox:": [
+                SimulatedLsjsonResponse(
+                    items=[
+                        {"Name": "Camera Uploads", "Path": "Camera Uploads", "IsDir": True, "Size": 0},
+                        {"Name": "music", "Path": "music", "IsDir": True, "Size": 0},
+                    ]
+                )
+            ],
+            "dropbox:Camera Uploads": [SimulatedLsjsonResponse(items=new_items)],
+            "dropbox:music": [SimulatedLsjsonResponse(items=music_items)],
+        })
+        app = self._build_app(rclone, listing_ttl=10.0, folder_ttl=86400.0, swr_min_items=10)
+        adapter = app.backend_registry.get("dropbox")
+        assert app.listing_cache is not None
+
+        # Pre-create a fake PNG file returned by a stub thumbnail service so the test
+        # isolates thumbnail path resolution + ListingCache behavior without ImageMagick.
+        fake_png = self.root / "fake_thumb.png"
+        fake_png.write_bytes(b"\x89PNG\r\n\x1a\nstub")
+
+        class StubThumbnailService:
+            def descriptor_for_resolved_source(self, resolved, *, preserve_legacy_key: bool = False):
+                return ThumbnailDescriptor(
+                    source="remote",
+                    rel_path=resolved.canonical_path,
+                    local_path=None,
+                    size_bytes=resolved.size,
+                    modified_time=resolved.modified_time,
+                    thumbnail_size=64,
+                    output_format="png",
+                    thumbnailer_version="stub-v1",
+                    cache_key="stub-key",
+                    cache_path=fake_png,
+                    rclone_target=str(resolved.physical_path),
+                    backend_id=resolved.resolved_backend_id,
+                )
+
+            def ensure_thumbnail(self, descriptor, *, rclone_client=None, extra_args=()):
+                return ThumbnailResult(
+                    status="ready",
+                    descriptor=descriptor,
+                    path=fake_png,
+                    cache_hit=True,
+                )
+
+        app.thumbnail_config = ThumbnailConfig(
+            enabled=True,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=10 * 1024 * 1024,
+            timeout_seconds=10.0,
+        )
+        app._thumbnail_service = StubThumbnailService()  # type: ignore[assignment]
+
+        # Seed fresh root + music, plus a TTL-expired (120s old, NOT invalidated) Camera Uploads.
+        app.listing_cache.set(
+            adapter.target(""),
+            [
+                {"Name": "Camera Uploads", "Path": "Camera Uploads", "IsDir": True, "Size": 0},
+                {"Name": "music", "Path": "music", "IsDir": True, "Size": 0},
+            ],
+            namespace=adapter.cache_namespace,
+        )
+        app.listing_cache.set(adapter.target("music"), music_items, namespace=adapter.cache_namespace)
+        app.listing_cache.set(adapter.target("Camera Uploads"), old_items, namespace=adapter.cache_namespace)
+        # Age the on-disk and in-memory Camera Uploads ListingCache entry past TTL without invalidating.
+        cu_path = app.listing_cache._cache_path(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace)
+        disk_payload = json.loads(cu_path.read_text(encoding="utf-8"))
+        disk_payload["cached_at"] = time.time() - 120.0
+        cu_path.write_text(json.dumps(disk_payload), encoding="utf-8")
+        app.listing_cache._evict_mem_cache(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace)
+
+        stage_calls = 0
+        orig_stage = listingcache_module.stage_json_temp_file
+
+        def counting_stage(path, data):
+            nonlocal stage_calls
+            if data.get("remote_path") == "dropbox:Camera Uploads":
+                stage_calls += 1
+            return orig_stage(path, data)
+
+        try:
+            with patch.object(listingcache_module, "stage_json_temp_file", side_effect=counting_stage):
+                with TestServer(app) as server:
+                    # 1. Load Camera Uploads -> must return immediately via SWR and start background lsjson.
+                    with urlopen(
+                        f"{server.base_url}/browse/endpoints/listing?backend=dropbox&path=Camera+Uploads&sort=date&dir=desc&path_schema=2",
+                        timeout=5,
+                    ) as resp:
+                        cu_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(len(cu_body["rows"]), 50)
+                    self.assertTrue(refresh_started.wait(timeout=2.0))
+
+                    # 2. While background SWR lsjson is STILL blocked, fire 10 concurrent /thumbnail
+                    # requests for Camera Uploads AND navigate to music. None of them may block on lsjson!
+                    thumb_statuses: list[int] = []
+                    thumb_errors: list[BaseException] = []
+                    res_lock = threading.Lock()
+
+                    def fetch_thumb(idx: int) -> None:
+                        try:
+                            url = (
+                                f"{server.base_url}/thumbnail?backend=dropbox"
+                                f"&path=Camera+Uploads%2Fcu_old_{idx:04d}.jpg&path_schema=2"
+                            )
+                            with urlopen(url, timeout=2.5) as resp:
+                                body = resp.read()
+                                with res_lock:
+                                    thumb_statuses.append(resp.status)
+                                    self.assertTrue(body.startswith(b"\x89PNG"))
+                        except BaseException as exc:
+                            with res_lock:
+                                thumb_errors.append(exc)
+
+                    t0 = time.perf_counter()
+                    threads = [threading.Thread(target=fetch_thumb, args=(i,)) for i in range(10)]
+                    for t in threads:
+                        t.start()
+                    with urlopen(
+                        f"{server.base_url}/browse/endpoints/listing?path=music&sort=name&dir=asc&path_schema=2",
+                        timeout=2.5,
+                    ) as resp:
+                        music_body = json.loads(resp.read().decode("utf-8"))
+                    for t in threads:
+                        t.join(timeout=3.0)
+                    elapsed = time.perf_counter() - t0
+
+                    self.assertEqual(len(music_body["rows"]), 10)
+                    self.assertEqual(thumb_errors, [], f"Thumbnails blocked or failed during SWR: {thumb_errors}")
+                    self.assertEqual(len(thumb_statuses), 10)
+                    self.assertTrue(all(code == HTTPStatus.OK for code in thumb_statuses))
+                    self.assertLess(elapsed, 2.0)
+
+                    # 3. Release background SWR refresh and verify ListingCache updates cleanly with 1 stage write.
+                    allow_refresh_finish.set()
+                    self.assertTrue(
+                        wait_until(
+                            lambda: len(
+                                app.listing_cache.get(
+                                    adapter.target("Camera Uploads"),
+                                    namespace=adapter.cache_namespace,
+                                ) or []
+                            ) == 52,
+                            timeout=5.0,
+                        )
+                    )
+                    self.assertEqual(stage_calls, 1)
+        finally:
+            allow_refresh_finish.set()
+
+    def test_cold_singleflight_herd_parses_json_once_and_stages_cache_once_per_namespace(self) -> None:
+        import subprocess
+        from dropbox_browser import rclone as rclone_module
+        from dropbox_browser.rclone import RcloneClient
+
+        items = _make_items(60, prefix="herd")
+        raw_stdout = json.dumps(items).encode("utf-8")
+        rclone_started = threading.Event()
+        release_rclone = threading.Event()
+        rclone_exec_count = 0
+        rclone_exec_lock = threading.Lock()
+
+        client = RcloneClient("fake-rclone", "fake.conf", log_commands=False)
+
+        def fake_run_cancelable(cmd, input_file, cancel_token, timeout=None):
+            nonlocal rclone_exec_count
+            with rclone_exec_lock:
+                rclone_exec_count += 1
+            rclone_started.set()
+            release_rclone.wait(timeout=10.0)
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_stdout, stderr=b"")
+
+        lc = ListingCacheManager(ttl_seconds=1800.0)
+        app = DropboxBrowser(client, "dropbox:", None, folder_cache=None, listing_cache=lc)
+        self.addCleanup(app.shutdown)
+
+        parse_count = 0
+        parse_lock = threading.Lock()
+        orig_json_loads = rclone_module.json.loads
+
+        def counting_loads(s, *args, **kwargs):
+            nonlocal parse_count
+            with parse_lock:
+                parse_count += 1
+            return orig_json_loads(s, *args, **kwargs)
+
+        stage_count = 0
+        active_stages = 0
+        max_concurrent_stages = 0
+        stage_lock = threading.Lock()
+        orig_stage = listingcache_module.stage_json_temp_file
+
+        def counting_stage(path, data):
+            nonlocal stage_count, active_stages, max_concurrent_stages
+            if data.get("remote_path") == "dropbox:Camera Uploads":
+                with stage_lock:
+                    stage_count += 1
+                    active_stages += 1
+                    max_concurrent_stages = max(max_concurrent_stages, active_stages)
+                try:
+                    time.sleep(0.03)
+                    return orig_stage(path, data)
+                finally:
+                    with stage_lock:
+                        active_stages -= 1
+            return orig_stage(path, data)
+
+        results: list[list[dict]] = []
+        errors: list[BaseException] = []
+        res_lock = threading.Lock()
+
+        def worker() -> None:
+            try:
+                res = app.fresh_directory_listing("Camera Uploads")
+                with res_lock:
+                    results.append(res)
+            except BaseException as exc:
+                with res_lock:
+                    errors.append(exc)
+
+        try:
+            with (
+                patch.object(client, "_run_cancelable", side_effect=fake_run_cancelable),
+                patch.object(rclone_module.json, "loads", side_effect=counting_loads),
+                patch.object(listingcache_module, "stage_json_temp_file", side_effect=counting_stage),
+            ):
+                threads = [threading.Thread(target=worker) for _ in range(10)]
+                threads[0].start()
+                self.assertTrue(rclone_started.wait(timeout=3.0))
+                for t in threads[1:]:
+                    t.start()
+                time.sleep(0.08)
+                release_rclone.set()
+                for t in threads:
+                    t.join(timeout=10.0)
+        finally:
+            release_rclone.set()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 10)
+        self.assertTrue(all(len(r) == 60 for r in results))
+        self.assertEqual(rclone_exec_count, 1)
+        # Singleflight must parse the 5MB JSON payload ONCE, not once per waiting thread.
+        self.assertEqual(parse_count, 1)
+        # Singleflight must publish to ListingCache at most once per namespace (default_ns + legacy = 2),
+        # never 10x or 20x concurrently!
+        self.assertLessEqual(stage_count, 2)
+        self.assertEqual(max_concurrent_stages, 1)
+
+    def test_stale_siblings_lookup_respects_invalidation_does_not_poison_fresh_get_and_falls_back_on_miss(self) -> None:
+        from dropbox_browser.read_resolver import ReadRequestContext
+
+        old_items = _make_items(5, prefix="old")
+        new_items = old_items + [
+            {
+                "Name": "brand_new.jpg",
+                "Path": "brand_new.jpg",
+                "IsDir": False,
+                "Size": 4321,
+                "ModTime": "2026-12-18T12:00:00Z",
+            }
+        ]
+        rclone = SimulatedRclone({
+            "dropbox:": [
+                SimulatedLsjsonResponse(
+                    items=[{"Name": "Camera Uploads", "Path": "Camera Uploads", "IsDir": True, "Size": 0}]
+                )
+            ],
+            "dropbox:Camera Uploads": [SimulatedLsjsonResponse(items=new_items)],
+        })
+        app = self._build_app(rclone, listing_ttl=10.0)
+        adapter = app.backend_registry.get("dropbox")
+        assert app.listing_cache is not None
+
+        app.listing_cache.set(
+            adapter.target(""),
+            [{"Name": "Camera Uploads", "Path": "Camera Uploads", "IsDir": True, "Size": 0}],
+            namespace=adapter.cache_namespace,
+        )
+        app.listing_cache.set(
+            adapter.target("Camera Uploads"),
+            old_items,
+            namespace=adapter.cache_namespace,
+        )
+        # Age Camera Uploads past TTL without invalidating.
+        cu_path = app.listing_cache._cache_path(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace)
+        payload = json.loads(cu_path.read_text(encoding="utf-8"))
+        payload["cached_at"] = time.time() - 120.0
+        cu_path.write_text(json.dumps(payload), encoding="utf-8")
+        app.listing_cache._evict_mem_cache(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace)
+
+        # 1. allow_stale=True hits the expired entry, while fresh get() and allow_stale=False still miss!
+        stale_sibs = app.listing_cache.get_siblings_map(
+            adapter.target("Camera Uploads"),
+            namespace=adapter.cache_namespace,
+            allow_stale=True,
+        )
+        self.assertIsNotNone(stale_sibs)
+        self.assertIn("old_0000.jpg", stale_sibs)
+        self.assertIsNone(app.listing_cache.get(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace))
+        self.assertIsNone(
+            app.listing_cache.get_siblings_map(
+                adapter.target("Camera Uploads"),
+                namespace=adapter.cache_namespace,
+                allow_stale=False,
+            )
+        )
+        self.assertIsNone(
+            app.listing_cache.get_cache_signature(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace)
+        )
+
+        # 2. A newly added file missing from the stale snapshot falls back to live lsjson instead of 404.
+        resolved_new = app.resolve_read_source(
+            ReadRequestContext(
+                rel_path="Camera Uploads/brand_new.jpg",
+                requested_backend_id="dropbox",
+                allow_stale_listing=True,
+            )
+        )
+        self.assertEqual(resolved_new.canonical_path, "Camera Uploads/brand_new.jpg")
+        self.assertEqual(resolved_new.size, 4321)
+
+        # 3. Explicit invalidation MUST cause allow_stale=True to return None.
+        app.listing_cache.invalidate(adapter.target("Camera Uploads"), namespace=adapter.cache_namespace)
+        self.assertIsNone(
+            app.listing_cache.get_siblings_map(
+                adapter.target("Camera Uploads"),
+                namespace=adapter.cache_namespace,
+                allow_stale=True,
+            )
+        )
+
+    def test_rclone_lsjson_singleflight_parses_once_isolates_copies_and_propagates_errors(self) -> None:
+        import subprocess
+        from dropbox_browser import rclone as rclone_module
+        from dropbox_browser.errors import BrowserError
+        from dropbox_browser.rclone import RcloneClient
+
+        client = RcloneClient("fake-rclone", "fake.conf", log_commands=False)
+        raw_stdout = json.dumps(_make_items(20, prefix="sf")).encode("utf-8")
+        started = threading.Event()
+        release = threading.Event()
+        parse_count = 0
+        parse_lock = threading.Lock()
+        orig_loads = rclone_module.json.loads
+
+        def counting_loads(s, *args, **kwargs):
+            nonlocal parse_count
+            with parse_lock:
+                parse_count += 1
+            return orig_loads(s, *args, **kwargs)
+
+        def fake_ok(cmd, input_file, cancel_token, timeout=None):
+            started.set()
+            release.wait(timeout=5.0)
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_stdout, stderr=b"")
+
+        results: list[list[dict]] = []
+        res_lock = threading.Lock()
+
+        def worker() -> None:
+            out = client.lsjson("dropbox:Big", flight_key=("fp", 1))
+            with res_lock:
+                results.append(out)
+
+        try:
+            with (
+                patch.object(client, "_run_cancelable", side_effect=fake_ok),
+                patch.object(rclone_module.json, "loads", side_effect=counting_loads),
+            ):
+                threads = [threading.Thread(target=worker) for _ in range(6)]
+                threads[0].start()
+                self.assertTrue(started.wait(timeout=2.0))
+                for t in threads[1:]:
+                    t.start()
+                time.sleep(0.05)
+                release.set()
+                for t in threads:
+                    t.join(timeout=5.0)
+        finally:
+            release.set()
+
+        self.assertEqual(parse_count, 1)
+        self.assertEqual(len(results), 6)
+        # Mutating one caller's returned dict must not leak to another caller.
+        results[0][0]["Name"] = "mutated.jpg"
+        self.assertNotEqual(results[1][0]["Name"], "mutated.jpg")
+
+        # Errors propagate and clean up singleflight state so subsequent calls succeed.
+        def fake_err(cmd, input_file, cancel_token, timeout=None):
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"transient failure")
+
+        with patch.object(client, "_run_cancelable", side_effect=fake_err):
+            with self.assertRaises(BrowserError):
+                client.lsjson("dropbox:Big", flight_key=("fp", 2))
+
+        with patch.object(client, "_run_cancelable", side_effect=fake_ok):
+            release.set()
+            recovered = client.lsjson("dropbox:Big", flight_key=("fp", 2))
+        self.assertEqual(len(recovered), 20)
+
+    def test_listing_cache_set_serializes_same_key_staging_without_blocking_other_folders(self) -> None:
+        lc = ListingCacheManager(ttl_seconds=1800.0)
+        lc.set("dropbox:Other", [{"Name": "ok.txt", "IsDir": False, "Size": 1}], namespace="dropbox:ns")
+
+        active = 0
+        max_active = 0
+        guard = threading.Lock()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        orig_stage = listingcache_module.stage_json_temp_file
+
+        def tracked_stage(path, data):
+            nonlocal active, max_active
+            if data.get("remote_path") == "dropbox:Same":
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                    is_first = not first_entered.is_set()
+                    first_entered.set()
+                try:
+                    if is_first:
+                        release_first.wait(timeout=5.0)
+                    else:
+                        time.sleep(0.02)
+                    return orig_stage(path, data)
+                finally:
+                    with guard:
+                        active -= 1
+            return orig_stage(path, data)
+
+        try:
+            with patch.object(listingcache_module, "stage_json_temp_file", side_effect=tracked_stage):
+                t1 = threading.Thread(
+                    target=lc.set,
+                    args=("dropbox:Same", _make_items(10, prefix="a")),
+                    kwargs={"namespace": "dropbox:ns"},
+                )
+                t2 = threading.Thread(
+                    target=lc.set,
+                    args=("dropbox:Same", _make_items(12, prefix="b")),
+                    kwargs={"namespace": "dropbox:ns"},
+                )
+                t1.start()
+                self.assertTrue(first_entered.wait(timeout=2.0))
+                t2.start()
+                time.sleep(0.05)
+
+                # While Same is staging, reading Other must not block.
+                t0 = time.perf_counter()
+                self.assertIsNotNone(lc.get("dropbox:Other", namespace="dropbox:ns"))
+                self.assertLess(time.perf_counter() - t0, 0.5)
+
+                release_first.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+        finally:
+            release_first.set()
+
+        self.assertEqual(max_active, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

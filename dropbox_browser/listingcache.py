@@ -71,6 +71,9 @@ class ListingCacheManager:
         self._mem_cache: OrderedDict[ScopedListingKey, tuple[list[dict], float, int, int, bool]] = OrderedDict()
         # (namespace, remote_path) -> (mtime_ns, size_bytes, siblings_by_name); bounded LRU for O(1) file lookups.
         self._siblings_cache: OrderedDict[ScopedListingKey, tuple[int, int, dict[str, list[dict]]]] = OrderedDict()
+        # Fixed stripe of per-key write locks to serialize stage_json_temp_file per (ns, remote_path)
+        # without blocking reads or writes of other folders on self._lock.
+        self._write_stripes: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -298,8 +301,13 @@ class ListingCacheManager:
         allow_disk_read: bool = True,
         lock_held: bool = False,
         touch_lru: bool = False,
+        allow_stale: bool = False,
     ) -> tuple[list[dict], float, int, int, bool] | None:
-        """Load and validate a non-expired, non-invalidated entry from mem-cache or disk."""
+        """Load and validate a non-invalidated entry from mem-cache or disk.
+
+        Unless ``allow_stale=True``, entries older than ``self.ttl_seconds`` are
+        rejected as misses. Explicit invalidations are ALWAYS enforced.
+        """
         key = (ns, remote_path)
         p = self._cache_path(remote_path, namespace=ns)
         try:
@@ -336,7 +344,7 @@ class ListingCacheManager:
         )
         if invalidated_at is not None and cached_at <= invalidated_at:
             return None
-        if time.time() - cached_at > self.ttl_seconds:
+        if not allow_stale and time.time() - cached_at > self.ttl_seconds:
             return None
         if loaded_from_disk and not lock_held:
             self._remember_mem_cache(key, items, cached_at, mtime_ns, size_bytes)
@@ -352,11 +360,23 @@ class ListingCacheManager:
         _, cached_at, mtime_ns, size_bytes, has_subfolders = loaded
         return (mtime_ns, size_bytes, cached_at, has_subfolders)
 
-    def get_siblings_map(self, remote_path: str, *, namespace: str | None = None) -> dict[str, list[dict]] | None:
-        """Return a cached read-only {name: [item, ...]} map for O(1) lookup, or None on miss."""
+    def get_siblings_map(
+        self,
+        remote_path: str,
+        *,
+        namespace: str | None = None,
+        allow_stale: bool = False,
+    ) -> dict[str, list[dict]] | None:
+        """Return a cached read-only {name: [item, ...]} map for O(1) lookup, or None on miss.
+
+        When ``allow_stale=True``, passively TTL-expired (but NOT explicitly
+        invalidated) entries are accepted — used by read-only thumbnail
+        resolution during stale-while-revalidate so thumbnails do not block
+        behind slow background folder refreshes.
+        """
         ns = _normalize_namespace(namespace)
         key = (ns, remote_path)
-        loaded = self._load_fresh_entry(remote_path, ns, allow_disk_read=True)
+        loaded = self._load_fresh_entry(remote_path, ns, allow_disk_read=True, allow_stale=allow_stale)
         if loaded is None:
             return None
         raw_items, _, mtime_ns, size_bytes, _ = loaded
@@ -449,49 +469,55 @@ class ListingCacheManager:
             "cached_at": cached_at,
         }
         cache_path = self._cache_path(remote_path, namespace=ns)
+        stripe = self._write_stripes[hash((ns, remote_path)) % len(self._write_stripes)]
         tmp_path: Path | None = None
         write_error: OSError | None = None
-        try:
-            # Serialize and write the temp file outside self._lock so large
-            # folder writes never stall concurrent reads or invalidations.
-            tmp_path = stage_json_temp_file(cache_path, data)
-        except OSError as exc:
-            write_error = exc
-
-        try:
+        with stripe:
             with self._lock:
                 if expected_generation is not None and self._generation_locked(remote_path, ns) != expected_generation:
                     return False
-                if write_error is not None:
-                    self._evict_mem_cache(remote_path, namespace=ns)
-                    workertrace.append(
-                        "listing_cache_write_failed",
-                        remote_path=remote_path,
-                        namespace=ns,
-                        error=str(write_error)[:500],
-                    )
-                elif tmp_path is not None:
-                    try:
-                        replace_file_atomic(tmp_path, cache_path)
-                        tmp_path = None
-                        st = cache_path.stat()
-                        self._remember_mem_cache((ns, remote_path), items, cached_at, st.st_mtime_ns, st.st_size)
-                    except FileNotFoundError:
-                        self._evict_mem_cache(remote_path, namespace=ns)
-                    except OSError as exc:
+            try:
+                # Serialize and write the temp file outside self._lock so large
+                # folder writes never stall concurrent reads or invalidations,
+                # while the per-key stripe prevents overlapping temp writes to the same path.
+                tmp_path = stage_json_temp_file(cache_path, data)
+            except OSError as exc:
+                write_error = exc
+
+            try:
+                with self._lock:
+                    if expected_generation is not None and self._generation_locked(remote_path, ns) != expected_generation:
+                        return False
+                    if write_error is not None:
                         self._evict_mem_cache(remote_path, namespace=ns)
                         workertrace.append(
                             "listing_cache_write_failed",
                             remote_path=remote_path,
                             namespace=ns,
-                            error=str(exc)[:500],
+                            error=str(write_error)[:500],
                         )
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    elif tmp_path is not None:
+                        try:
+                            replace_file_atomic(tmp_path, cache_path)
+                            tmp_path = None
+                            st = cache_path.stat()
+                            self._remember_mem_cache((ns, remote_path), items, cached_at, st.st_mtime_ns, st.st_size)
+                        except FileNotFoundError:
+                            self._evict_mem_cache(remote_path, namespace=ns)
+                        except OSError as exc:
+                            self._evict_mem_cache(remote_path, namespace=ns)
+                            workertrace.append(
+                                "listing_cache_write_failed",
+                                remote_path=remote_path,
+                                namespace=ns,
+                                error=str(exc)[:500],
+                            )
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         self._remember_last_good(remote_path, items, cached_at, namespace=ns)
         return True
 

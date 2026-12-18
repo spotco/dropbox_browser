@@ -24,6 +24,7 @@ import hashlib
 from http import HTTPStatus
 from pathlib import Path
 import stat
+import threading
 from typing import Any, Literal
 
 from .backends import (
@@ -67,6 +68,7 @@ class ReadRequestContext:
     strict_source: bool = False
     pinned_backend_id: str | None = None
     pinned_version: str | None = None
+    allow_stale_listing: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,24 +160,69 @@ def _fresh_backend_directory_listing(
     listing_gen = None
     if publish_cache and listing_cache is not None and hasattr(listing_cache, "generation"):
         listing_gen = listing_cache.generation(target, namespace=cache_ns)
+    fetch_key: tuple[Any, ...] | None = None
+    fetch_inflight: dict[str, Any] | None = None
+    fetch_owner = False
+    if not bypass_cache:
+        guard = getattr(app, "_listing_fetch_inflight_guard", None)
+        inflight_map = getattr(app, "_listing_fetch_inflight", None)
+        if guard is None or inflight_map is None:
+            guard = threading.Lock()
+            inflight_map = {}
+            try:
+                setattr(app, "_listing_fetch_inflight_guard", guard)
+                setattr(app, "_listing_fetch_inflight", inflight_map)
+            except Exception:
+                guard = None
+                inflight_map = None
+        if guard is not None and inflight_map is not None:
+            fetch_key = (adapter.fingerprint, target, listing_gen, bool(publish_cache))
+            with guard:
+                fetch_inflight = inflight_map.get(fetch_key)
+                if fetch_inflight is None:
+                    fetch_inflight = {"event": threading.Event(), "items": None, "error": None}
+                    inflight_map[fetch_key] = fetch_inflight
+                    fetch_owner = True
+            if not fetch_owner and fetch_inflight is not None:
+                fetch_inflight["event"].wait()
+                if fetch_inflight["error"] is not None:
+                    raise fetch_inflight["error"]
+                shared_items = fetch_inflight["items"]
+                return [dict(item) if isinstance(item, dict) else item for item in shared_items]
     rclone = adapter.rclone or app.rclone
     fc = getattr(app, "folder_cache", None)
     track_io = getattr(fc, "track_io", None) if fc is not None else None
     io_ctx = track_io(backend_id=adapter.backend_id) if callable(track_io) else nullcontext()
-    with io_ctx:
-        items = live_lsjson_with_retry(
-            rclone,
-            target,
-            rel_dir,
-            retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
-            flight_key=(adapter.fingerprint, listing_gen),
-            bypass_singleflight=bypass_cache,
-            extra_args=rclone_lsjson_flags_for_adapter(adapter),
-        )
-    app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
-    if publish_cache and listing_cache is not None:
-        publish_listing_cache(listing_cache, target, items, listing_gen, namespace=cache_ns)
-    return items
+    try:
+        with io_ctx:
+            items = live_lsjson_with_retry(
+                rclone,
+                target,
+                rel_dir,
+                retry_delay_seconds=getattr(app, "listing_retry_delay_seconds", 0.5),
+                flight_key=(adapter.fingerprint, listing_gen),
+                bypass_singleflight=bypass_cache,
+                extra_args=rclone_lsjson_flags_for_adapter(adapter),
+            )
+        app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
+        if publish_cache and listing_cache is not None:
+            publish_listing_cache(listing_cache, target, items, listing_gen, namespace=cache_ns)
+        if fetch_owner and fetch_inflight is not None:
+            fetch_inflight["items"] = items
+        return items
+    except BaseException as exc:
+        if fetch_owner and fetch_inflight is not None:
+            fetch_inflight["error"] = exc
+        raise
+    finally:
+        if fetch_owner and fetch_inflight is not None:
+            fetch_inflight["event"].set()
+            guard = getattr(app, "_listing_fetch_inflight_guard", None)
+            inflight_map = getattr(app, "_listing_fetch_inflight", None)
+            if guard is not None and inflight_map is not None:
+                with guard:
+                    if fetch_key is not None and inflight_map.get(fetch_key) is fetch_inflight:
+                        inflight_map.pop(fetch_key, None)
 
 
 def _resolve_rclone_file(
@@ -186,6 +233,7 @@ def _resolve_rclone_file(
     requested_backend_id: str,
     bypass_cache: bool = False,
     publish_cache: bool = True,
+    allow_stale_listing: bool = False,
 ) -> ResolvedReadSource:
     if not rel_path:
         raise MissingPathError("Remote file not found.")
@@ -199,14 +247,24 @@ def _resolve_rclone_file(
         step_bypass = bool(bypass_cache and is_leaf)
         step_publish = publish_cache
         cached_siblings: dict[str, list[dict[str, Any]]] | None = None
-        if not step_bypass:
-            listing_cache = getattr(app, "listing_cache", None)
-            get_sibs = getattr(listing_cache, "get_siblings_map", None) if listing_cache is not None else None
-            if callable(get_sibs):
-                target_parent = adapter.target(parent)
-                cached_siblings = get_sibs(target_parent, namespace=adapter.cache_namespace)
-                if cached_siblings is not None:
-                    app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
+        used_stale_siblings = False
+        listing_cache = getattr(app, "listing_cache", None)
+        get_sibs = getattr(listing_cache, "get_siblings_map", None) if listing_cache is not None else None
+        target_parent = adapter.target(parent)
+        if not step_bypass and callable(get_sibs):
+            cached_siblings = get_sibs(target_parent, namespace=adapter.cache_namespace)
+            if cached_siblings is None and allow_stale_listing:
+                try:
+                    cached_siblings = get_sibs(
+                        target_parent,
+                        namespace=adapter.cache_namespace,
+                        allow_stale=True,
+                    )
+                    used_stale_siblings = cached_siblings is not None
+                except TypeError:
+                    cached_siblings = None
+            if cached_siblings is not None:
+                app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
         if cached_siblings is not None:
             siblings = cached_siblings
         else:
@@ -226,10 +284,15 @@ def _resolve_rclone_file(
                         raise MissingPathError(f"Remote folder {parent!r} not found.") from exc
                 else:
                     raise
-            siblings = remote_siblings(items, include_ignored=True)
-        # If an ancestor was read from cache during a live revalidation and missed,
-        # retry that ancestor live once before declaring it missing.
-        if bypass_cache and not is_leaf and name not in siblings:
+            refreshed_sibs = (
+                get_sibs(target_parent, namespace=adapter.cache_namespace)
+                if (step_publish and callable(get_sibs))
+                else None
+            )
+            siblings = refreshed_sibs if refreshed_sibs is not None else remote_siblings(items, include_ignored=True)
+        # If an ancestor was read from cache during a live revalidation (or a stale
+        # SWR listing missed a newly added file), retry live once before declaring missing.
+        if ((bypass_cache and not is_leaf) or used_stale_siblings) and name not in siblings:
             key_check = filename_compare_key(name)
             if not any(filename_compare_key(s) == key_check for s in siblings):
                 try:
@@ -237,7 +300,7 @@ def _resolve_rclone_file(
                         app,
                         adapter,
                         parent,
-                        bypass_cache=True,
+                        bypass_cache=bool(bypass_cache),
                         publish_cache=publish_cache,
                     )
                     siblings = remote_siblings(items, include_ignored=True)
@@ -546,6 +609,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 requested_backend_id=requested_id,
                 bypass_cache=revalidate_live,
                 publish_cache=True,
+                allow_stale_listing=bool(ctx.allow_stale_listing and not revalidate_live),
             )
         else:
             raise BrowserError(HTTPStatus.BAD_REQUEST, f"Unsupported backend adapter: {pinned_adapter.backend_id!r}.")
@@ -617,6 +681,7 @@ def resolve_read_source(app: Any, ctx: ReadRequestContext) -> ResolvedReadSource
                 requested_backend_id=primary_adapter.backend_id,
                 bypass_cache=revalidate_live,
                 publish_cache=True,
+                allow_stale_listing=bool(ctx.allow_stale_listing and not revalidate_live),
             )
         except (AmbiguousPathError, UnsupportedPathError):
             raise

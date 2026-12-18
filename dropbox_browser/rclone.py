@@ -312,6 +312,8 @@ class RcloneClient:
         self._progress_context = threading.local()
         self._lsjson_inflight_guard = threading.Lock()
         self._lsjson_inflight: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._lsjson_parsed_inflight_guard = threading.Lock()
+        self._lsjson_parsed_inflight: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._stream_log_guard = threading.Lock()
         self._stream_logs: dict[int, tuple[list[str], int, int, float, Path | None]] = {}
         self._shutdown_guard = threading.Lock()
@@ -703,21 +705,71 @@ class RcloneClient:
             args_list.append("-R")
         if include_hash and "--hash" not in args_list:
             args_list.append("--hash")
-        proc = self.run(
-            "lsjson",
-            *args_list,
-            "--",
-            target,
-            flight_key=flight_key,
-            bypass_singleflight=bypass_singleflight,
-            timeout=timeout_seconds,
-        )
-        if proc.returncode != 0:
-            message = proc.stderr.decode("utf-8", "replace").strip() or "Could not list Dropbox folder."
-            raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
-        if not proc.stdout.strip():
-            return []
-        return json.loads(proc.stdout.decode("utf-8"))
+
+        parsed_key: tuple[Any, ...] | None = None
+        parsed_inflight: dict[str, Any] | None = None
+        parsed_owner = False
+        if not bypass_singleflight:
+            parsed_key = (tuple(args_list), target, flight_key)
+            with self._lsjson_parsed_inflight_guard:
+                parsed_inflight = self._lsjson_parsed_inflight.get(parsed_key)
+                if parsed_inflight is None:
+                    parsed_inflight = {"event": threading.Event(), "items": None, "error": None}
+                    self._lsjson_parsed_inflight[parsed_key] = parsed_inflight
+                    parsed_owner = True
+            if not parsed_owner and parsed_inflight is not None:
+                effective_timeout = timeout_seconds
+                if effective_timeout is None:
+                    if "-R" in args_list or "--recursive" in args_list:
+                        effective_timeout = max(self.LSJSON_TIMEOUT_SECONDS, self.LSJSON_RECURSIVE_TIMEOUT_SECONDS)
+                    else:
+                        effective_timeout = self.LSJSON_TIMEOUT_SECONDS
+                wait_deadline = time.monotonic() + float(effective_timeout) + 5.0 if effective_timeout is not None else None
+                while not parsed_inflight["event"].wait(0.05):
+                    if self._shutdown_event.is_set():
+                        raise RcloneCancelled()
+                    if wait_deadline is not None and time.monotonic() >= wait_deadline:
+                        raise RcloneTimeoutError(
+                            f"Timed out waiting for in-flight rclone lsjson: {target}",
+                            attempts=1,
+                        )
+                if self._shutdown_event.is_set():
+                    raise RcloneCancelled()
+                if parsed_inflight["error"] is not None:
+                    raise parsed_inflight["error"]
+                shared_items = parsed_inflight["items"]
+                return [dict(item) if isinstance(item, dict) else item for item in shared_items]
+
+        try:
+            proc = self.run(
+                "lsjson",
+                *args_list,
+                "--",
+                target,
+                flight_key=flight_key,
+                bypass_singleflight=bypass_singleflight,
+                timeout=timeout_seconds,
+            )
+            if proc.returncode != 0:
+                message = proc.stderr.decode("utf-8", "replace").strip() or "Could not list Dropbox folder."
+                raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
+            if not proc.stdout.strip():
+                parsed_items: list[dict[str, Any]] = []
+            else:
+                parsed_items = json.loads(proc.stdout.decode("utf-8"))
+            if parsed_owner and parsed_inflight is not None:
+                parsed_inflight["items"] = parsed_items
+            return parsed_items
+        except BaseException as exc:
+            if parsed_owner and parsed_inflight is not None:
+                parsed_inflight["error"] = exc
+            raise
+        finally:
+            if parsed_owner and parsed_inflight is not None:
+                parsed_inflight["event"].set()
+                with self._lsjson_parsed_inflight_guard:
+                    if parsed_key is not None and self._lsjson_parsed_inflight.get(parsed_key) is parsed_inflight:
+                        self._lsjson_parsed_inflight.pop(parsed_key, None)
 
     def stat(
         self,

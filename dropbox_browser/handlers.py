@@ -1347,7 +1347,6 @@ class RequestHandler(BaseHTTPRequestHandler):
         - When none of ``backend``, ``pinned_backend``, or ``source`` is present, use the active
           default backend (legacy strict-remote when default is remote; local when default is local).
         """
-        del operation
         backend_id, pinned_backend_id, pinned_version, strict_source, raw_source = (
             self._parse_read_request_params(params)
         )
@@ -1362,6 +1361,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             effective_legacy_source = None
 
+        allow_stale_listing = (
+            operation in {"/thumbnail", "/video/endpoints/thumbnail"}
+            and pinned_version is None
+        )
         ctx = ReadRequestContext(
             rel_path=rel_path,
             requested_backend_id=backend_id,
@@ -1369,6 +1372,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             strict_source=strict_source,
             pinned_backend_id=pinned_backend_id,
             pinned_version=pinned_version,
+            allow_stale_listing=allow_stale_listing,
         )
         resolved = self.app.resolve_read_source(ctx)
         resolved_adapter = self.app.backend_registry.get(resolved.resolved_backend_id)

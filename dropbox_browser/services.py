@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any
 
 from .backends import (
@@ -275,27 +276,65 @@ class DropboxBrowser:
             if isinstance(default_adapter, RcloneBackendAdapter)
             else ()
         )
-        items = _live_lsjson_with_retry(
-            self.rclone,
-            remote,
-            rel_path,
-            retry_delay_seconds=self.listing_retry_delay_seconds,
-            flight_key=(default_fp, listing_gen) if default_fp is not None else listing_gen,
-            bypass_singleflight=bypass_cache,
-            extra_args=lsjson_flags,
-        )
-        self.live_identity_listings += 1
-        if publish_cache and self.listing_cache is not None:
-            stored = _publish_listing_cache(
-                self.listing_cache,
+        fetch_key: tuple[Any, ...] | None = None
+        fetch_inflight: dict[str, Any] | None = None
+        fetch_owner = False
+        if not bypass_cache:
+            guard = getattr(self, "_listing_fetch_inflight_guard", None)
+            inflight_map = getattr(self, "_listing_fetch_inflight", None)
+            if guard is None or inflight_map is None:
+                guard = threading.Lock()
+                inflight_map = {}
+                self._listing_fetch_inflight_guard = guard
+                self._listing_fetch_inflight = inflight_map
+            fetch_key = (default_fp or "", remote, listing_gen, bool(publish_cache))
+            with guard:
+                fetch_inflight = inflight_map.get(fetch_key)
+                if fetch_inflight is None:
+                    fetch_inflight = {"event": threading.Event(), "items": None, "error": None}
+                    inflight_map[fetch_key] = fetch_inflight
+                    fetch_owner = True
+            if not fetch_owner and fetch_inflight is not None:
+                fetch_inflight["event"].wait()
+                if fetch_inflight["error"] is not None:
+                    raise fetch_inflight["error"]
+                shared_items = fetch_inflight["items"]
+                return [dict(item) if isinstance(item, dict) else item for item in shared_items]
+
+        try:
+            items = _live_lsjson_with_retry(
+                self.rclone,
                 remote,
-                items,
-                listing_gen,
-                namespace=default_ns,
+                rel_path,
+                retry_delay_seconds=self.listing_retry_delay_seconds,
+                flight_key=(default_fp, listing_gen) if default_fp is not None else listing_gen,
+                bypass_singleflight=bypass_cache,
+                extra_args=lsjson_flags,
             )
-            if stored and default_ns is not None and allow_legacy:
-                _publish_listing_cache(self.listing_cache, remote, items, legacy_gen, namespace=None)
-        return items
+            self.live_identity_listings += 1
+            if publish_cache and self.listing_cache is not None:
+                stored = _publish_listing_cache(
+                    self.listing_cache,
+                    remote,
+                    items,
+                    listing_gen,
+                    namespace=default_ns,
+                )
+                if stored and default_ns is not None and allow_legacy:
+                    _publish_listing_cache(self.listing_cache, remote, items, legacy_gen, namespace=None)
+            if fetch_owner and fetch_inflight is not None:
+                fetch_inflight["items"] = items
+            return items
+        except BaseException as exc:
+            if fetch_owner and fetch_inflight is not None:
+                fetch_inflight["error"] = exc
+            raise
+        finally:
+            if fetch_owner and fetch_inflight is not None:
+                fetch_inflight["event"].set()
+                with self._listing_fetch_inflight_guard:
+                    if fetch_key is not None and self._listing_fetch_inflight.get(fetch_key) is fetch_inflight:
+                        self._listing_fetch_inflight.pop(fetch_key, None)
 
     def _sibling_names_for_reservation(self, parent_rel: str) -> list[str] | None:
         if not self.remote:
