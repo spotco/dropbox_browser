@@ -1545,6 +1545,9 @@ function initBrowse() {
       currentController.abort();
       currentController = null;
     }
+    if (thumbnailLoader && typeof thumbnailLoader.abortInflight === 'function') {
+      thumbnailLoader.abortInflight();
+    }
     stopFolderPolling();
     stopFolderPolling = function () {};
   }
@@ -1630,6 +1633,9 @@ function initBrowse() {
       if (currentController) {
         currentController.abort();
         currentController = null;
+      }
+      if (thumbnailLoader && typeof thumbnailLoader.abortInflight === 'function') {
+        thumbnailLoader.abortInflight();
       }
       body.dataset.browseInPlaceRefresh = 'running';
     } else {

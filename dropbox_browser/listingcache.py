@@ -360,6 +360,20 @@ class ListingCacheManager:
         _, cached_at, mtime_ns, size_bytes, has_subfolders = loaded
         return (mtime_ns, size_bytes, cached_at, has_subfolders)
 
+    def known_item_count(self, remote_path: str, *, namespace: str | None = None) -> int | None:
+        """Fast in-memory hint of the last known item count for adaptive lsjson timeouts."""
+        ns = _normalize_namespace(namespace)
+        key = (ns, remote_path)
+        with self._mem_cache_lock:
+            mem_entry = self._mem_cache.get(key)
+        if mem_entry is not None:
+            return len(mem_entry[0])
+        with self._last_good_lock:
+            lg = self._last_good.get(key)
+        if lg is not None:
+            return len(lg[0])
+        return None
+
     def get_siblings_map(
         self,
         remote_path: str,

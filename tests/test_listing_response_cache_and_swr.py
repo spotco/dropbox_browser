@@ -1080,6 +1080,107 @@ class ListingResponseCacheAndSwrTests(IsolatedPathsTestCase):
 
         self.assertEqual(max_active, 1)
 
+    def test_client_disconnect_mid_response_does_not_log_spurious_500(self) -> None:
+        from dropbox_browser.handlers import RequestHandler
+
+        for disconnect_exc in (BrokenPipeError("client gone"), ConnectionResetError("reset by peer")):
+            handler = object.__new__(RequestHandler)
+            handler.path = "/thumbnail?path=photo.jpg"
+            handler.headers = {}
+            handler.close_connection = False
+            render_error_calls: list[tuple[object, str]] = []
+
+            handler._enforce_localhost_only_access = lambda: None  # type: ignore[method-assign]
+            handler._resolve_browse_backend_access = lambda params, operation="": ("dropbox", None)  # type: ignore[method-assign]
+
+            def failing_thumbnail(_query: str, _exc: BaseException = disconnect_exc) -> None:
+                raise _exc
+
+            handler.serve_thumbnail = failing_thumbnail  # type: ignore[method-assign]
+            handler.render_error = (  # type: ignore[method-assign]
+                lambda status, message, head_only=False: render_error_calls.append((status, message))
+            )
+
+            handler.do_GET()
+
+            self.assertEqual(
+                render_error_calls,
+                [],
+                f"Expected no render_error(500) on {type(disconnect_exc).__name__}, got {render_error_calls}",
+            )
+            self.assertTrue(handler.close_connection)
+
+    def test_rclone_lsjson_passes_io_and_connect_timeouts(self) -> None:
+        import subprocess
+        from dropbox_browser.rclone import RcloneClient
+
+        client = RcloneClient("fake-rclone", "fake.conf", log_commands=False)
+        captured_cmds: list[list[str]] = []
+
+        def fake_run_cancelable(cmd, input_file, cancel_token, timeout=None):
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"[]", stderr=b"")
+
+        with patch.object(client, "_run_cancelable", side_effect=fake_run_cancelable):
+            client.lsjson("dropbox:Camera Uploads", bypass_singleflight=True)
+            client.lsjson(
+                "dropbox:Camera Uploads",
+                extra_args=("--timeout", "60s", "--contimeout", "20s"),
+                bypass_singleflight=True,
+            )
+
+        self.assertEqual(len(captured_cmds), 2)
+        self.assertIn("--timeout", captured_cmds[0])
+        self.assertIn("--contimeout", captured_cmds[0])
+        self.assertEqual(captured_cmds[0].count("--timeout"), 1)
+        self.assertEqual(captured_cmds[0].count("--contimeout"), 1)
+        # Explicit caller flags must not be duplicated.
+        self.assertEqual(captured_cmds[1].count("--timeout"), 1)
+        self.assertEqual(captured_cmds[1].count("--contimeout"), 1)
+        self.assertEqual(captured_cmds[1][captured_cmds[1].index("--timeout") + 1], "60s")
+
+    def test_adaptive_and_escalating_lsjson_timeouts(self) -> None:
+        from dropbox_browser.browse_service import adaptive_lsjson_timeout_seconds, live_lsjson_with_retry
+        from dropbox_browser.rclone import RcloneTimeoutError
+
+        self.assertEqual(adaptive_lsjson_timeout_seconds(None), 45.0)
+        self.assertEqual(adaptive_lsjson_timeout_seconds(100), 45.0)
+        self.assertEqual(adaptive_lsjson_timeout_seconds(100, background=True), 60.0)
+        self.assertAlmostEqual(adaptive_lsjson_timeout_seconds(27500), 112.5, places=1)
+        self.assertEqual(adaptive_lsjson_timeout_seconds(200000), 300.0)
+
+        lc = ListingCacheManager(ttl_seconds=10.0)
+        lc.set("dropbox:Camera Uploads", _make_items(25), namespace="dropbox:ns")
+        self.assertEqual(lc.known_item_count("dropbox:Camera Uploads", namespace="dropbox:ns"), 25)
+        self.assertIsNone(lc.known_item_count("dropbox:Unknown", namespace="dropbox:ns"))
+
+        seen_timeouts: list[float | None] = []
+
+        class RecordingRclone:
+            def lsjson(
+                self,
+                remote: str,
+                *,
+                flight_key=None,
+                bypass_singleflight=False,
+                extra_args=(),
+                timeout_seconds=None,
+            ):
+                seen_timeouts.append(timeout_seconds)
+                if len(seen_timeouts) == 1:
+                    raise RcloneTimeoutError("attempt 1 timed out", attempts=1)
+                return [{"Name": "ok.jpg", "Path": "ok.jpg", "IsDir": False, "Size": 10}]
+
+        items = live_lsjson_with_retry(
+            RecordingRclone(),
+            "dropbox:Camera Uploads",
+            "Camera Uploads",
+            retry_delay_seconds=0.0,
+            known_item_count=20000,
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(seen_timeouts, [90.0, 180.0])
+
 
 if __name__ == "__main__":
     unittest.main()

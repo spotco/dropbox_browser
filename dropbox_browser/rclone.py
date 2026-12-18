@@ -399,8 +399,11 @@ class RcloneClient:
             else:
                 self._progress_context.fn = previous
 
-    LSJSON_TIMEOUT_SECONDS = 30.0
+    LSJSON_TIMEOUT_SECONDS = 45.0
+    LSJSON_MAX_TIMEOUT_SECONDS = 300.0
     LSJSON_RECURSIVE_TIMEOUT_SECONDS = 300.0
+    LSJSON_IO_TIMEOUT_SECONDS = 30.0
+    LSJSON_CONNECT_TIMEOUT_SECONDS = 15.0
     STAT_TIMEOUT_SECONDS = 20.0
     STREAM_IDLE_TIMEOUT_SECONDS = 30.0
 
@@ -705,6 +708,10 @@ class RcloneClient:
             args_list.append("-R")
         if include_hash and "--hash" not in args_list:
             args_list.append("--hash")
+        if self.LSJSON_IO_TIMEOUT_SECONDS > 0 and "--timeout" not in args_list:
+            args_list.extend(["--timeout", f"{self.LSJSON_IO_TIMEOUT_SECONDS:g}s"])
+        if self.LSJSON_CONNECT_TIMEOUT_SECONDS > 0 and "--contimeout" not in args_list:
+            args_list.extend(["--contimeout", f"{self.LSJSON_CONNECT_TIMEOUT_SECONDS:g}s"])
 
         parsed_key: tuple[Any, ...] | None = None
         parsed_inflight: dict[str, Any] | None = None

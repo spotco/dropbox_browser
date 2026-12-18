@@ -459,7 +459,8 @@ class RcloneLoggingTests(unittest.TestCase):
 
         update_text = update_mock.call_args[0][1]
         self.assertTrue(update_text.startswith("["))
-        self.assertIn("lsjson -- dropbox:music", update_text)
+        self.assertIn("lsjson", update_text)
+        self.assertIn("-- dropbox:music", update_text)
         self.assertIn("s 123/271 planned, 148 remaining] (Plan: 2026-05-18 15:41:21) rclone.exe lsjson", update_text)
         self.assertTrue(complete_mock.called)
 

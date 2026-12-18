@@ -318,6 +318,31 @@ def file_statuses_for_entries(entries: list[dict[str, Any]], *, has_local_root: 
     return statuses
 
 
+def adaptive_lsjson_timeout_seconds(
+    known_item_count: int | None = None,
+    *,
+    base_timeout: float = 45.0,
+    max_timeout: float = 300.0,
+    background: bool = False,
+) -> float:
+    """Compute an outer wall-clock lsjson timeout scaled to known folder size."""
+    floor = max(base_timeout, 60.0) if background else float(base_timeout)
+    if known_item_count is None or known_item_count <= 0:
+        return min(max_timeout, floor)
+    estimated = 30.0 + float(known_item_count) * 0.003
+    return min(max_timeout, max(floor, estimated))
+
+
+def _known_listing_item_count(listing_cache: Any, remote: str, *, namespace: str | None = None) -> int | None:
+    fn = getattr(listing_cache, "known_item_count", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(remote, namespace=namespace)
+    except Exception:
+        return None
+
+
 def call_rclone_lsjson(
     rclone: Any,
     remote: str,
@@ -325,6 +350,7 @@ def call_rclone_lsjson(
     flight_key: Any | None = None,
     bypass_singleflight: bool = False,
     extra_args: tuple[str, ...] = (),
+    timeout_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
     lsjson_fn = rclone.lsjson
     try:
@@ -339,6 +365,8 @@ def call_rclone_lsjson(
         kwargs["bypass_singleflight"] = True
     if extra_args and ("extra_args" in params or has_var_kw):
         kwargs["extra_args"] = extra_args
+    if timeout_seconds is not None and ("timeout_seconds" in params or has_var_kw):
+        kwargs["timeout_seconds"] = timeout_seconds
     return lsjson_fn(remote, **kwargs)
 
 
@@ -351,10 +379,19 @@ def live_lsjson_with_retry(
     flight_key: Any | None = None,
     bypass_singleflight: bool = False,
     extra_args: tuple[str, ...] = (),
+    timeout_seconds: float | None = None,
+    known_item_count: int | None = None,
+    background: bool = False,
 ) -> list[dict[str, Any]]:
-    """Foreground lsjson with one retry for transient/throttle failures."""
+    """Foreground/SWR lsjson with one escalating retry for transient/timeout failures."""
     attempts = 2
+    base_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else adaptive_lsjson_timeout_seconds(known_item_count, background=background)
+    )
     for attempt in range(1, attempts + 1):
+        attempt_timeout = min(300.0, base_timeout * (2.0 ** (attempt - 1)))
         try:
             items = call_rclone_lsjson(
                 rclone,
@@ -362,6 +399,7 @@ def live_lsjson_with_retry(
                 flight_key=flight_key,
                 bypass_singleflight=bypass_singleflight,
                 extra_args=extra_args,
+                timeout_seconds=attempt_timeout,
             )
             if not isinstance(items, list):
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, "Dropbox listing returned unexpected data.")
@@ -378,6 +416,7 @@ def live_lsjson_with_retry(
             remote_path=remote,
             attempt=attempt,
             max_attempts=attempts,
+            timeout_seconds=attempt_timeout,
             error=str(error.message)[:500],
         )
         if attempt < attempts:
@@ -540,6 +579,7 @@ def list_entries_with_state(
                 flight_key=(default_ns, listing_gen) if default_ns else listing_gen,
                 bypass_singleflight=force_refresh,
                 extra_args=lsjson_flags,
+                known_item_count=_known_listing_item_count(app.listing_cache, remote, namespace=default_ns),
             )
         except BrowserError as exc:
             local_available = bool(local_folder and local_folder.exists() and local_folder.is_dir())
@@ -972,6 +1012,8 @@ def _schedule_background_listing_refresh(
                     flight_key=(adapter.fingerprint, listing_gen),
                     bypass_singleflight=False,
                     extra_args=rclone_lsjson_flags_for_adapter(adapter),
+                    known_item_count=_known_listing_item_count(app.listing_cache, target, namespace=cache_ns),
+                    background=True,
                 )
             item_count = len(fresh_items)
             published = publish_listing_cache(
@@ -1484,6 +1526,7 @@ def list_backend_directory(
                     flight_key=(adapter.fingerprint, listing_gen),
                     bypass_singleflight=force_refresh,
                     extra_args=rclone_lsjson_flags_for_adapter(adapter),
+                    known_item_count=_known_listing_item_count(app.listing_cache, target, namespace=cache_ns),
                 )
         except BrowserError as exc:
             if is_directory_not_found_message(exc.message):

@@ -302,6 +302,11 @@ class DropboxBrowser:
                 return [dict(item) if isinstance(item, dict) else item for item in shared_items]
 
         try:
+            known_count = (
+                self.listing_cache.known_item_count(remote, namespace=default_ns)
+                if self.listing_cache is not None and hasattr(self.listing_cache, "known_item_count")
+                else None
+            )
             items = _live_lsjson_with_retry(
                 self.rclone,
                 remote,
@@ -310,6 +315,7 @@ class DropboxBrowser:
                 flight_key=(default_fp, listing_gen) if default_fp is not None else listing_gen,
                 bypass_singleflight=bypass_cache,
                 extra_args=lsjson_flags,
+                known_item_count=known_count,
             )
             self.live_identity_listings += 1
             if publish_cache and self.listing_cache is not None:

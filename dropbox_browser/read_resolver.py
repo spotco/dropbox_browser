@@ -195,6 +195,11 @@ def _fresh_backend_directory_listing(
     io_ctx = track_io(backend_id=adapter.backend_id) if callable(track_io) else nullcontext()
     try:
         with io_ctx:
+            known_count = (
+                listing_cache.known_item_count(target, namespace=cache_ns)
+                if listing_cache is not None and hasattr(listing_cache, "known_item_count")
+                else None
+            )
             items = live_lsjson_with_retry(
                 rclone,
                 target,
@@ -203,6 +208,7 @@ def _fresh_backend_directory_listing(
                 flight_key=(adapter.fingerprint, listing_gen),
                 bypass_singleflight=bypass_cache,
                 extra_args=rclone_lsjson_flags_for_adapter(adapter),
+                known_item_count=known_count,
             )
         app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
         if publish_cache and listing_cache is not None:

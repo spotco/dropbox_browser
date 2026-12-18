@@ -417,3 +417,105 @@ test("browse thumbnails uses fetch+AbortController to cancel off-screen requests
   controller.cleanup();
   assert.deepEqual(revokedUrls, ["blob:thumb-1"]);
 });
+
+test("browse thumbnails abortInflight cancels in-flight fetches immediately for navigation", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  win.AbortController = AbortController;
+  win.URL = {
+    createObjectURL: () => "blob:thumb-nav",
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    const entry = { url, signal: opts.signal, resolve, reject, aborted: false };
+    opts.signal.addEventListener("abort", () => {
+      entry.aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+    fetchCalls.push(entry);
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const a = new FakeIcon(iconHref, "/thumbnail?path=Camera%20Uploads/a.jpg&backend=dropbox");
+  const b = new FakeIcon(iconHref, "/thumbnail?path=Camera%20Uploads/b.jpg&backend=dropbox");
+  const root = new FakeRoot([a, b]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root });
+
+  controller.refresh();
+  win.ioInstances[0].trigger(a, true);
+  win.ioInstances[0].trigger(b, true);
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(typeof controller.abortInflight, "function");
+
+  controller.abortInflight();
+  assert.equal(fetchCalls[0].aborted, true);
+  assert.equal(fetchCalls[1].aborted, true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(a.getAttribute("data-thumbnail-state"), "idle");
+  assert.equal(b.getAttribute("data-thumbnail-state"), "idle");
+
+  // Also verify browse-navigation-start event aborts in-flight fetches immediately.
+  win.ioInstances[0].trigger(a, true);
+  assert.equal(fetchCalls.length, 3);
+  win.dispatchEvent({ type: "browse-navigation-start" });
+  assert.equal(fetchCalls[2].aborted, true);
+
+  controller.cleanup();
+});
+
+test("browse thumbnails does not permanently cache transient 503/504 errors in failedUrls", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.URL = {
+    createObjectURL: () => `blob:thumb-retry-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    fetchCalls.push({ url, signal: opts.signal, resolve, reject });
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const transientIcon = new FakeIcon(iconHref, "/thumbnail?path=transient.jpg&backend=dropbox");
+  const permanentIcon = new FakeIcon(iconHref, "/thumbnail?path=missing.jpg&backend=dropbox");
+  const root = new FakeRoot([transientIcon, permanentIcon]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root });
+
+  controller.refresh();
+  win.ioInstances[0].trigger(transientIcon, true);
+  win.ioInstances[0].trigger(permanentIcon, true);
+  assert.equal(fetchCalls.length, 2);
+
+  // 504 Gateway Timeout must NOT poison failedUrls; 404 Not Found MUST still be cached as failed.
+  fetchCalls[0].resolve({ ok: false, status: 504 });
+  fetchCalls[1].resolve({ ok: false, status: 404 });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(transientIcon.getAttribute("data-thumbnail-state"), "idle");
+  assert.equal(permanentIcon.getAttribute("data-thumbnail-state"), "error");
+
+  // Re-triggering both: 504 retries and succeeds; 404 stays skipped in failedUrls.
+  win.ioInstances[0].trigger(transientIcon, true);
+  win.ioInstances[0].trigger(permanentIcon, true);
+  assert.equal(fetchCalls.length, 3);
+  assert.equal(fetchCalls[2].url, "/thumbnail?path=transient.jpg&backend=dropbox");
+
+  // 503 Service Unavailable must also remain retryable.
+  fetchCalls[2].resolve({ ok: false, status: 503 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(transientIcon.getAttribute("data-thumbnail-state"), "idle");
+
+  win.ioInstances[0].trigger(transientIcon, true);
+  assert.equal(fetchCalls.length, 4);
+  fetchCalls[3].resolve({ ok: true, status: 200, blob: async () => ({ size: 10 }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(transientIcon.getAttribute("data-thumbnail-state"), "loaded");
+  assert.equal(transientIcon.getAttribute("src"), "blob:thumb-retry-1");
+
+  controller.cleanup();
+});

@@ -185,11 +185,11 @@ export function initBrowseThumbnails(options) {
     processQueue();
   }
 
-  function finishLoadFailure(nextItem, aborted) {
+  function finishLoadFailure(nextItem, aborted, retryable) {
     activeLoads = Math.max(0, activeLoads - 1);
     inflightUrls.delete(nextItem.href);
     inflightControllers.delete(nextItem.href);
-    if (!aborted) {
+    if (!aborted && !retryable) {
       failedUrls.add(nextItem.href);
       if (
         nextItem.generation === generation &&
@@ -237,12 +237,18 @@ export function initBrowseThumbnails(options) {
         inflightControllers.set(nextItem.href, controller);
         win.fetch(nextItem.href, { signal: controller.signal })
           .then(function (response) {
-            if (!response || !response.ok) throw new Error("Thumbnail request failed");
+            if (!response || !response.ok) {
+              const status = response && typeof response.status === "number" ? response.status : 0;
+              const err = new Error("Thumbnail request failed");
+              err.status = status;
+              err.retryable = status === 429 || status === 502 || status === 503 || status === 504;
+              throw err;
+            }
             return response.blob();
           })
           .then(function (blob) {
             if (nextItem.generation !== generation || controller.signal.aborted) {
-              finishLoadFailure(nextItem, true);
+              finishLoadFailure(nextItem, true, false);
               return;
             }
             const blobUrl = win.URL.createObjectURL(blob);
@@ -251,7 +257,8 @@ export function initBrowseThumbnails(options) {
           })
           .catch(function (err) {
             const isAbort = !!(controller.signal.aborted || (err && err.name === "AbortError"));
-            finishLoadFailure(nextItem, isAbort);
+            const isRetryable = !!(err && err.retryable);
+            finishLoadFailure(nextItem, isAbort, isRetryable);
           });
       } else {
         const preload = new win.Image();
@@ -377,23 +384,35 @@ export function initBrowseThumbnails(options) {
     }
   }
 
+  function abortInflight() {
+    clearPending();
+    abortAllInflight();
+  }
+
   function onBrowseFolderChanged() {
     resetPageState();
   }
 
+  function onBrowseNavigationStart() {
+    abortInflight();
+  }
+
   if (typeof win.addEventListener === "function") {
     win.addEventListener("browse-folder-changed", onBrowseFolderChanged);
+    win.addEventListener("browse-navigation-start", onBrowseNavigationStart);
   }
 
   return {
     refresh: refresh,
     setPaused: setPaused,
+    abortInflight: abortInflight,
     cleanup: function cleanup() {
       paused = false;
       resetPageState();
       disconnectObserver();
       if (typeof win.removeEventListener === "function") {
         win.removeEventListener("browse-folder-changed", onBrowseFolderChanged);
+        win.removeEventListener("browse-navigation-start", onBrowseNavigationStart);
       }
     },
   };

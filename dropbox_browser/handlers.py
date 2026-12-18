@@ -609,6 +609,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         except BrowserError as exc:
             self.render_error(exc.status, exc.message)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception as exc:
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
@@ -643,6 +645,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
         except BrowserError as exc:
             self.render_error(exc.status, exc.message, head_only=True)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception as exc:
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), head_only=True)
 
@@ -734,6 +738,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json_response(exc.status, payload)
             else:
                 self.render_error(exc.status, exc.message)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception as exc:
             self._drain_unread_request_body()
             self.render_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
