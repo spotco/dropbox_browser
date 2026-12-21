@@ -26,6 +26,7 @@ from .rclone import _kill_process_tree
 from .clientlog import append_client_log
 from .comparison import PRESENCE_MISSING
 from .errors import BrowserError
+from .hash_diff import check_file_hash_diff, hash_diff_scan_manager, scan_folder_hash_diff
 from .formatting import display_date, file_type, human_size, status_class
 from .listing_response_cache import get_listing_response_cache
 from .music import MUSIC_ENDPOINT_PREFIX, handle_music_get
@@ -80,6 +81,7 @@ from .video import (
     parse_video_playback_state,
     parse_video_start_seconds,
     parse_video_transition_token,
+    probe_next_playable_remote_media,
     probe_remote_media,
     log_video_debug,
     video_session_manager,
@@ -587,6 +589,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.serve_browse_listing_endpoint(parsed.query)
                 elif parsed.path == "/browse/endpoints/search":
                     self.serve_browse_search_endpoint(parsed.query)
+                elif parsed.path == "/browse/endpoints/hash-diff-scan":
+                    self.serve_hash_diff_scan_status(parsed.query)
                 elif parsed.path == "/thumbnail":
                     self.serve_thumbnail(parsed.query)
                 elif parsed.path == "/logs":
@@ -697,7 +701,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/refresh-cache":
                 if query_params:
                     self._resolve_browse_backend_access(query_params, operation=parsed.path)
-            elif parsed.path in {"/sync", "/sync-batch-plan", "/sync-batch", "/sync-cancel", "/open-local-folder"}:
+            elif parsed.path in {
+                "/sync",
+                "/sync-batch-plan",
+                "/sync-batch",
+                "/sync-cancel",
+                "/open-local-folder",
+                "/browse/endpoints/hash-diff",
+                "/browse/endpoints/hash-diff-scan",
+            }:
                 pass
             elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX) or parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
                 if query_params:
@@ -722,6 +734,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.handle_client_log()
             elif parsed.path == "/open-local-folder":
                 self.handle_open_local_folder()
+            elif parsed.path == "/browse/endpoints/hash-diff":
+                self.handle_hash_diff()
+            elif parsed.path == "/browse/endpoints/hash-diff-scan":
+                self.handle_hash_diff_scan()
             elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX):
                 self.handle_photo_map_endpoint(parsed.path)
             elif parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
@@ -2666,12 +2682,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             )
         self._send_json_response(status, payload)
 
-    def _video_resolve_kwargs(
+    def _video_resolve_kwargs_with_source(
         self,
         params: dict[str, list[str]],
         *,
         operation: str,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], ResolvedReadSource]:
         req_backend_id, active_adapter = self._resolve_browse_backend_access(params, operation=operation)
         req_pinned_backend = self._parse_single_backend_param(params, "pinned_backend")
         req_pinned_version = (self._parse_single_optional_param(params, "pinned_version") or "").strip() or None
@@ -2696,7 +2712,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             and req_pinned_version is None
             and not resolved.is_local
         )
-        return {
+        vkw = {
             "rel_path": resolved.canonical_path,
             "file_size": resolved.size,
             "backend_id": None if use_legacy_unpinned else resolved.requested_backend_id,
@@ -2710,6 +2726,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             "rclone_target": rclone_target,
             "preserve_legacy_key": preserve_legacy_key,
         }
+        return vkw, resolved
+
+    def _video_resolve_kwargs(
+        self,
+        params: dict[str, list[str]],
+        *,
+        operation: str,
+    ) -> dict[str, Any]:
+        vkw, _resolved = self._video_resolve_kwargs_with_source(params, operation=operation)
+        return vkw
 
     def _video_pause_backend_id(self, vkw: dict[str, Any]) -> str | None:
         if vkw.get("local_path") is not None:
@@ -2757,6 +2783,40 @@ class RequestHandler(BaseHTTPRequestHandler):
                     base_url=base_url,
                     **vkw,
                 )
+            status = HTTPStatus.OK
+        elif endpoint == "next-playable":
+            params = parse_qs(query, keep_blank_values=True)
+            vkw, resolved = self._video_resolve_kwargs_with_source(
+                params,
+                operation="/video/endpoints/next-playable",
+            )
+            after_seconds = parse_video_start_seconds(params.get("after_seconds", [""])[0])
+            raw_dur = params.get("duration_seconds", [""])[0].strip()
+            duration_seconds: float | None = None
+            if raw_dur:
+                try:
+                    parsed_dur = float(raw_dur)
+                    if parsed_dur > 0:
+                        duration_seconds = parsed_dur
+                except ValueError:
+                    raise BrowserError(HTTPStatus.BAD_REQUEST, "duration_seconds must be a number.")
+            base_url = self._internal_http_base_url()
+            pin_token = ""
+            if not resolved.is_local:
+                pin_token = _register_ephemeral_read_pin(self.app, resolved)
+            try:
+                with self._pause_background_io("video_probe", backend_id=self._video_pause_backend_id(vkw)):
+                    payload = probe_next_playable_remote_media(
+                        self.app,
+                        base_url=base_url,
+                        after_seconds=after_seconds,
+                        duration_seconds=duration_seconds,
+                        loopback_pin=(pin_token or None),
+                        **vkw,
+                    )
+            finally:
+                if pin_token:
+                    _unregister_ephemeral_read_pin(self.app, pin_token)
             status = HTTPStatus.OK
         elif endpoint == "subtitles/all":
             params = parse_qs(query, keep_blank_values=True)
@@ -2998,6 +3058,78 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._send_no_store_headers()
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def handle_hash_diff(self) -> None:
+        try:
+            params = self._read_form(skip_backend_guard=True)
+            rel_path = http_path_param(params, remote=self.app.remote)
+            target_backend = (
+                (params.get("target_backend") or [""])[0].strip()
+                or (params.get("backend") or [""])[0].strip()
+                or None
+            )
+            payload = check_file_hash_diff(
+                self.app,
+                rel_path,
+                target_backend=target_backend,
+            )
+            self._send_json_response(HTTPStatus.OK, payload)
+        except BrowserError as exc:
+            self._send_json_error(exc.status, exc.message, exc.details)
+        except Exception as exc:
+            self._send_json_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+
+    def handle_hash_diff_scan(self) -> None:
+        try:
+            params = self._read_form(skip_backend_guard=True)
+            rel_path = http_path_param(params, remote=self.app.remote)
+            raw_targets: list[str] = []
+            for val in params.get("target_backend", []):
+                for piece in str(val or "").split(","):
+                    cleaned = piece.strip()
+                    if cleaned and cleaned not in raw_targets:
+                        raw_targets.append(cleaned)
+            if not raw_targets:
+                for val in params.get("backend", []):
+                    cleaned = str(val or "").strip()
+                    if cleaned and cleaned not in raw_targets:
+                        raw_targets.append(cleaned)
+            raw_workers = (params.get("workers") or ["4"])[0].strip()
+            try:
+                workers = max(1, min(8, int(raw_workers)))
+            except ValueError:
+                raise BrowserError(HTTPStatus.BAD_REQUEST, "workers must be an integer.", {"json_error": True})
+            run_async = (params.get("async") or [""])[0].strip() in {"1", "true", "yes"}
+            if run_async:
+                job = hash_diff_scan_manager(self.app).start_scan(
+                    self.app,
+                    rel_path,
+                    target_backends=raw_targets or None,
+                    workers=workers,
+                )
+                self._send_json_response(HTTPStatus.ACCEPTED, job)
+                return
+            payload = scan_folder_hash_diff(
+                self.app,
+                rel_path,
+                target_backends=raw_targets or None,
+                workers=workers,
+            )
+            self._send_json_response(HTTPStatus.OK, payload)
+        except BrowserError as exc:
+            self._send_json_error(exc.status, exc.message, exc.details)
+        except Exception as exc:
+            self._send_json_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+
+    def serve_hash_diff_scan_status(self, query: str) -> None:
+        params = parse_qs(query, keep_blank_values=True)
+        job_id = (params.get("id") or [""])[0].strip()
+        if not job_id:
+            raise BrowserError(HTTPStatus.BAD_REQUEST, "Scan job id is required.")
+        job = hash_diff_scan_manager(self.app).get_job(job_id)
+        if job is None:
+            raise BrowserError(HTTPStatus.NOT_FOUND, "Hash diff scan job not found.")
+        self._send_json_response(HTTPStatus.OK, job)
 
     def handle_open_local_folder(self) -> None:
         if not self._client_is_loopback():

@@ -3,6 +3,7 @@ import {
   clampCompatibilityRestartTargetSeconds,
   compatibilityInSessionSeekDecision,
   compatibilityRecoveryRequiresSessionRestart,
+  formatCorruptVideoToastMessage,
   HLS_SEGMENT_DURATION_SECONDS,
   playbackDurationSeconds,
   shouldApplyDeferredCompatibilitySeek,
@@ -71,6 +72,9 @@ async function pollCompatibilitySessionStatus() {
         Number(localSession.encoded_media_end_seconds) || 0
       );
       ctx.syncPlaybackProgress();
+      if (localSession.media_error && localSession.media_error.detected) {
+        noteCompatibilitySessionMediaError(localSessionId, localSession.media_error);
+      }
     }
   }
   catch (_error) {
@@ -79,6 +83,349 @@ async function pollCompatibilitySessionStatus() {
   finally {
     ctx.state.compatibilitySessionStatusRequestInFlight = false;
     scheduleCompatibilitySessionStatusPoll();
+  }
+}
+
+var COMPATIBILITY_STALL_WATCHDOG_INTERVAL_MS = 1000;
+var COMPATIBILITY_STALL_THRESHOLD_MS = 4500;
+var COMPATIBILITY_SERVER_PROBE_GRACE_MS = 25000;
+var COMPATIBILITY_MAX_MEDIA_ERROR_SKIPS = 25;
+
+function ensureToastVisibleForVideoStage() {
+  var toastEl = ctx.els && ctx.els.playlistSaveToast;
+  var stageEl = ctx.els && ctx.els.playbackStageEl;
+  if (!toastEl || !stageEl || typeof toastEl.parentNode === 'undefined') return;
+  var isExpanded = Boolean(
+    ctx.state.fullWindowActive
+    || (typeof document !== 'undefined' && document.fullscreenElement === stageEl)
+  );
+  if (isExpanded) {
+    if (!ctx.state._playlistToastOriginalParent && toastEl.parentNode && toastEl.parentNode !== stageEl) {
+      ctx.state._playlistToastOriginalParent = toastEl.parentNode;
+      ctx.state._playlistToastOriginalNextSibling = toastEl.nextSibling || null;
+    }
+    if (toastEl.parentNode !== stageEl && typeof stageEl.appendChild === 'function') {
+      stageEl.appendChild(toastEl);
+      toastEl.classList.add('video-stage-toast-portal');
+    }
+  } else if (ctx.state._playlistToastOriginalParent && toastEl.parentNode === stageEl) {
+    var origParent = ctx.state._playlistToastOriginalParent;
+    var origNext = ctx.state._playlistToastOriginalNextSibling;
+    toastEl.classList.remove('video-stage-toast-portal');
+    if (origNext && origNext.parentNode === origParent && typeof origParent.insertBefore === 'function') {
+      origParent.insertBefore(toastEl, origNext);
+    } else if (typeof origParent.appendChild === 'function') {
+      origParent.appendChild(toastEl);
+    }
+  }
+}
+
+function showVideoPlaybackErrorToast(message) {
+  if (!message) return;
+  ensureToastVisibleForVideoStage();
+  if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+    ctx.playlistApi.showPlaylistErrorToast(message);
+  }
+}
+
+function activeVideoFilename(item) {
+  var target = item || ctx.activeQueueItem();
+  if (!target) return 'video';
+  if (target.path) {
+    var seg = String(target.path).split('/').pop();
+    if (seg) return seg;
+  }
+  return ctx.activeItemTitle(target) || 'video';
+}
+
+function clearCompatibilityStallWatchdog() {
+  if (ctx.state.compatibilityStallWatchdogTimer) {
+    window.clearTimeout(ctx.state.compatibilityStallWatchdogTimer);
+    ctx.state.compatibilityStallWatchdogTimer = 0;
+  }
+  ctx.state.compatibilityStallLastMediaTime = null;
+  ctx.state.compatibilityStallLastAdvanceMs = 0;
+}
+
+function scheduleCompatibilityStallWatchdog() {
+  if (ctx.state.compatibilityStallWatchdogTimer) {
+    window.clearTimeout(ctx.state.compatibilityStallWatchdogTimer);
+    ctx.state.compatibilityStallWatchdogTimer = 0;
+  }
+  if (
+    !ctx.state.paneActive
+    || !ctx.state.compatibilitySessionId
+    || ctx.state.playbackMode !== 'compatibility'
+  ) {
+    return;
+  }
+  ctx.state.compatibilityStallWatchdogTimer = window.setTimeout(function () {
+    ctx.state.compatibilityStallWatchdogTimer = 0;
+    checkCompatibilityPlaybackStall();
+  }, COMPATIBILITY_STALL_WATCHDOG_INTERVAL_MS);
+}
+
+function checkCompatibilityPlaybackStall() {
+  if (
+    !ctx.state.paneActive
+    || !ctx.state.compatibilitySessionId
+    || ctx.state.playbackMode !== 'compatibility'
+  ) {
+    return;
+  }
+  var videoEl = ctx.els.videoEl;
+  var nowMs = Date.now();
+  if (
+    !videoEl
+    || !ctx.playbackShouldBeRunning()
+    || videoEl.paused
+    || videoEl.ended
+    || ctx.state.seekRestartInProgress
+    || !ctx.state.compatibilityPlaybackRevealed
+  ) {
+    ctx.state.compatibilityStallLastMediaTime = videoEl ? Number(videoEl.currentTime) : null;
+    ctx.state.compatibilityStallLastAdvanceMs = nowMs;
+    scheduleCompatibilityStallWatchdog();
+    return;
+  }
+  var mediaNow = Number(videoEl.currentTime);
+  if (!Number.isFinite(mediaNow)) {
+    scheduleCompatibilityStallWatchdog();
+    return;
+  }
+  if (
+    ctx.state.compatibilityStallLastMediaTime === null
+    || Math.abs(mediaNow - ctx.state.compatibilityStallLastMediaTime) > 0.05
+  ) {
+    ctx.state.compatibilityStallLastMediaTime = mediaNow;
+    ctx.state.compatibilityStallLastAdvanceMs = nowMs;
+    scheduleCompatibilityStallWatchdog();
+    return;
+  }
+  if ((nowMs - (ctx.state.compatibilityStallLastAdvanceMs || nowMs)) >= COMPATIBILITY_STALL_THRESHOLD_MS) {
+    ctx.state.compatibilityStallLastAdvanceMs = nowMs;
+    if (maybeHandlePendingMediaError('stall-watchdog')) {
+      return;
+    }
+    var pending = ctx.state.compatibilityPendingMediaError;
+    var activeSessionId = String(ctx.state.compatibilitySessionId || '');
+    if (
+      pending
+      && pending.sessionId === activeSessionId
+      && pending.detected
+      && !pending.resolved
+      && (nowMs - (pending.detectedAtMs || nowMs)) < COMPATIBILITY_SERVER_PROBE_GRACE_MS
+    ) {
+      scheduleCompatibilityStallWatchdog();
+      return;
+    }
+    void probeAndRecoverFromCorruptSection('stall-watchdog', ctx.currentGlobalPlaybackSeconds()).then(function (recovered) {
+      if (!recovered) scheduleCompatibilityStallWatchdog();
+    });
+    return;
+  }
+  scheduleCompatibilityStallWatchdog();
+}
+
+function noteCompatibilitySessionMediaError(sessionId, mediaError) {
+  if (!mediaError || !mediaError.detected) return;
+  var sid = String(sessionId || '');
+  if (sid !== String(ctx.state.compatibilitySessionId || '')) return;
+  var prev = ctx.state.compatibilityPendingMediaError;
+  var detectedAtMs = (prev && prev.sessionId === sid && Number.isFinite(prev.detectedAtMs))
+    ? prev.detectedAtMs
+    : Date.now();
+  ctx.state.compatibilityPendingMediaError = Object.assign(
+    { sessionId: sid, detectedAtMs: detectedAtMs },
+    mediaError
+  );
+  if (mediaError.resolved) {
+    maybeHandlePendingMediaError('status-poll');
+  }
+}
+
+function mediaErrorActionKey(sessionId, mediaError) {
+  var errAt = mediaError && mediaError.error_at_seconds != null
+    ? Number(mediaError.error_at_seconds).toFixed(1)
+    : 'unknown';
+  return String(sessionId || '') + '|' + errAt;
+}
+
+function maybeHandlePendingMediaError(trigger) {
+  var pending = ctx.state.compatibilityPendingMediaError;
+  if (!pending || !pending.detected || !pending.resolved) return false;
+  var sessionId = String(ctx.state.compatibilitySessionId || '');
+  if (!sessionId || pending.sessionId !== sessionId) return false;
+  var active = ctx.activeQueueItem();
+  if (!active || ctx.state.playbackMode !== 'compatibility') return false;
+  if (ctx.state.seekRestartInProgress) return false;
+
+  if (!ctx.state.compatibilityHandledMediaErrorKeys) {
+    ctx.state.compatibilityHandledMediaErrorKeys = Object.create(null);
+  }
+  var key = mediaErrorActionKey(sessionId, pending);
+  if (ctx.state.compatibilityHandledMediaErrorKeys[key]) return false;
+
+  var globalNow = ctx.currentGlobalPlaybackSeconds();
+  var errorAt = Number(pending.error_at_seconds);
+  var hasErrorAt = Number.isFinite(errorAt) && errorAt >= 0;
+  var encodedEndGlobal = (Number(ctx.state.compatibilityStartSeconds) || 0)
+    + (Number(ctx.state.compatibilityEncodedMediaEndSeconds) || 0);
+  var forceTrigger = (
+    trigger === 'stalled'
+    || trigger === 'ended'
+    || trigger === 'hls-error'
+    || trigger === 'stall-watchdog'
+  );
+  var nearErrorBoundary = hasErrorAt && globalNow >= (errorAt - 1.5);
+  var nearEncodedEdge = encodedEndGlobal > 0 && globalNow >= (encodedEndGlobal - 1.5);
+  var blockedBeforeReveal = (
+    !ctx.state.compatibilityPlaybackRevealed
+    && (Number(ctx.state.compatibilityEncodedMediaEndSeconds) || 0) < (COMPATIBILITY_START_BUFFER_FRAGMENTS * HLS_SEGMENT_DURATION_SECONDS)
+  );
+  if (!forceTrigger && !nearErrorBoundary && !nearEncodedEdge && !blockedBeforeReveal) {
+    return false;
+  }
+
+  ctx.state.compatibilityHandledMediaErrorKeys[key] = true;
+  ctx.state.compatibilityPendingMediaError = null;
+  var effectiveErrorAt = hasErrorAt ? errorAt : globalNow;
+  return applyCorruptMediaRecovery(active, {
+    errorAtSeconds: effectiveErrorAt,
+    resumeAtSeconds: pending.resume_at_seconds,
+    prematureEof: Boolean(pending.premature_eof),
+    reason: pending.reason || 'corrupt_media_section',
+    message: pending.message || '',
+    trigger: trigger || 'status-poll',
+  });
+}
+
+function applyCorruptMediaRecovery(active, info) {
+  if (!active) return false;
+  var filename = activeVideoFilename(active);
+  var errorAt = Number.isFinite(Number(info.errorAtSeconds))
+    ? Math.max(0, Number(info.errorAtSeconds))
+    : ctx.currentGlobalPlaybackSeconds();
+  var resumeAt = info.resumeAtSeconds == null ? NaN : Number(info.resumeAtSeconds);
+  var duration = playbackDurationSeconds(
+    ctx.els.videoEl ? Number(ctx.els.videoEl.duration) : NaN,
+    ctx.state.probeCache && ctx.state.probeCache[active.path || ''] || null,
+    'compatibility'
+  );
+  var hasActiveSession = Boolean(ctx.state.compatibilitySessionId) && info.trigger !== 'session-create-error';
+  var minForwardFloor = hasActiveSession
+    ? Math.max(
+        errorAt,
+        Number(ctx.state.compatibilityStartSeconds) || 0,
+        ctx.currentGlobalPlaybackSeconds()
+      )
+    : Math.max(
+        errorAt,
+        Number.isFinite(Number(info.requestedTargetSeconds)) ? Number(info.requestedTargetSeconds) : 0
+      );
+  var canSkipForward = (
+    !info.prematureEof
+    && Number.isFinite(resumeAt)
+    && resumeAt > (minForwardFloor + 0.5)
+    && (!Number.isFinite(duration) || duration <= 0 || resumeAt < (duration - 0.5))
+  );
+
+  var skipCount = Number(ctx.state.compatibilityMediaErrorSkipCount) || 0;
+  if (canSkipForward && skipCount >= COMPATIBILITY_MAX_MEDIA_ERROR_SKIPS) {
+    canSkipForward = false;
+  }
+
+  var toastText = formatCorruptVideoToastMessage({
+    filename: filename,
+    path: active.path || '',
+    errorAtSeconds: errorAt,
+    resumeAtSeconds: canSkipForward ? resumeAt : null,
+    prematureEof: !canSkipForward,
+    unplayableFromStart: Boolean(info.unplayableFromStart),
+    formatTime: ctx.formatPlaybackTime,
+  });
+  showVideoPlaybackErrorToast(toastText);
+  ctx.reportVideoDiagnostic({
+    level: 'warn',
+    message: canSkipForward
+      ? 'Skipping corrupted video section to next playable timestamp'
+      : 'Video playback reached unrecoverable error section',
+    error_at_seconds: errorAt,
+    resume_at_seconds: canSkipForward ? resumeAt : null,
+    premature_eof: !canSkipForward,
+    trigger: info.trigger || '',
+    reason: info.reason || '',
+    error_detail: info.message || '',
+  });
+
+  if (canSkipForward) {
+    ctx.state.compatibilityMediaErrorSkipCount = skipCount + 1;
+    ctx.state.transportWantsPlay = true;
+    ctx.state.pendingAutoplay = true;
+    ctx.setStatus(toastText);
+    void restartCompatibilityAt(resumeAt, 'corrupt-media-skip', { forceSessionRestart: true });
+    return true;
+  }
+
+  ctx.setStatus(toastText);
+  clearCompatibilityStallWatchdog();
+  clearCompatibilityRecoveryTimer();
+  ctx.hideLoadingOverlay();
+  if (ctx.els.videoEl && typeof ctx.els.videoEl.pause === 'function') {
+    ctx.els.videoEl.pause();
+  }
+  ctx.state.pendingAutoplay = false;
+  ctx.state.transportWantsPlay = false;
+  ctx.syncTransportControls();
+  return true;
+}
+
+async function probeAndRecoverFromCorruptSection(trigger, afterSeconds) {
+  var active = ctx.activeQueueItem();
+  if (!active || !active.path || ctx.state.playbackMode !== 'compatibility') return false;
+  if (ctx.state.compatibilityNextPlayableProbeInFlight || ctx.state.seekRestartInProgress) return false;
+  var sessionId = String(ctx.state.compatibilitySessionId || '');
+  var syncToken = ctx.state.playbackSyncToken;
+  var globalAt = Number.isFinite(Number(afterSeconds)) && Number(afterSeconds) >= 0
+    ? Number(afterSeconds)
+    : ctx.currentGlobalPlaybackSeconds();
+  ctx.state.compatibilityNextPlayableProbeInFlight = true;
+  try {
+    var backendParts = typeof ctx.videoBackendQueryParts === 'function'
+      ? ctx.videoBackendQueryParts(active)
+      : ['source=remote'];
+    var probePayload = ctx.state.probeCache && ctx.state.probeCache[active.path || ''] || null;
+    var durParam = probePayload && Number.isFinite(Number(probePayload.duration_seconds)) && Number(probePayload.duration_seconds) > 0
+      ? '&duration_seconds=' + encodeURIComponent(String(probePayload.duration_seconds))
+      : '';
+    var url = '/video/endpoints/next-playable?path=' + encodeURIComponent(active.path || '')
+      + '&path_schema=2&' + backendParts.join('&')
+      + '&after_seconds=' + encodeURIComponent(String(globalAt))
+      + durParam;
+    var response = await fetch(url);
+    if (!response.ok) return false;
+    var payload = await response.json();
+    if (syncToken !== ctx.state.playbackSyncToken) return false;
+    if (sessionId && String(ctx.state.compatibilitySessionId || '') !== sessionId) return false;
+    var resumeAt = payload && payload.resume_at_seconds != null ? Number(payload.resume_at_seconds) : null;
+    var prematureEof = Boolean(payload && payload.premature_eof);
+    if (prematureEof || (Number.isFinite(resumeAt) && resumeAt > globalAt + 0.5)) {
+      return applyCorruptMediaRecovery(active, {
+        errorAtSeconds: payload && payload.error_at_seconds != null ? Number(payload.error_at_seconds) : globalAt,
+        resumeAtSeconds: resumeAt,
+        prematureEof: prematureEof,
+        reason: payload && payload.reason || 'corrupt_media_section',
+        message: payload && payload.message || '',
+        trigger: trigger || 'next-playable-probe',
+      });
+    }
+    return false;
+  }
+  catch (_error) {
+    return false;
+  }
+  finally {
+    ctx.state.compatibilityNextPlayableProbeInFlight = false;
   }
 }
 
@@ -437,7 +784,10 @@ function clearLocalCompatibilitySessionState() {
   var sessionId = ctx.state.compatibilitySessionId || '';
   clearCompatibilitySessionStatusPoll();
   clearCompatibilitySessionProgressReport();
+  clearCompatibilityStallWatchdog();
   clearCompatibilityRecoveryTimer();
+  ctx.state.compatibilityPendingMediaError = null;
+  ctx.state.compatibilityNextPlayableProbeInFlight = false;
   ctx.state.compatibilitySessionProgressPendingImmediate = false;
   ctx.state.compatibilityProgressBurstUntilMs = 0;
   ctx.state.compatibilitySessionId = '';
@@ -672,12 +1022,17 @@ async function handleCompatibilityHlsError(data) {
   }
 
   if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+    if (maybeHandlePendingMediaError('hls-error')) {
+      return;
+    }
     if (scheduleCompatibilityVideoCopyFallback('hls-media-copy-fallback', ctx.currentGlobalPlaybackSeconds(), data)) {
       return;
     }
     if (scheduleCompatibilityAudioCopyFallback('hls-media-audio-copy-fallback', ctx.currentGlobalPlaybackSeconds(), data)) {
       return;
     }
+    var recoveredBySkip = await probeAndRecoverFromCorruptSection('hls-error', ctx.currentGlobalPlaybackSeconds());
+    if (recoveredBySkip) return;
     ctx.setStatus('Compatibility playback hit a media error; attempting recovery.');
     if (ctx.state.hlsController) {
       ctx.state.hlsController.recoverMediaError();
@@ -686,6 +1041,11 @@ async function handleCompatibilityHlsError(data) {
     return;
   }
 
+  if (maybeHandlePendingMediaError('hls-error')) {
+    return;
+  }
+  var recoveredFatalBySkip = await probeAndRecoverFromCorruptSection('hls-error', ctx.currentGlobalPlaybackSeconds());
+  if (recoveredFatalBySkip) return;
   scheduleCompatibilityRecovery('hls-fatal-error', ctx.currentGlobalPlaybackSeconds(), data);
 }
 
@@ -1127,6 +1487,9 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
         hls_reason: data && (data.reason || data.error && data.error.message) || '',
         hls_url: data && data.frag && data.frag.url ? data.frag.url : (data && data.context && data.context.url ? data.context.url : ''),
       });
+      if (data && !data.fatal && (data.details === 'bufferStalledError' || data.details === 'bufferNudgeOnStall')) {
+        maybeHandlePendingMediaError('stalled');
+      }
       void handleCompatibilityHlsError(data);
     });
     ctx.state.hlsController.attachMedia(ctx.els.videoEl);
@@ -1165,6 +1528,7 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
   updateCompatibilityCurrentSegmentIndex();
   ctx.syncPlaybackProgress();
   ctx.syncTransportControls();
+  scheduleCompatibilityStallWatchdog();
   requestCompatibilitySessionProgressReport('session-attach', {burst: true});
 }
 
@@ -1287,6 +1651,18 @@ async function createCompatibilitySession(item, audioStreamIndex, startSeconds, 
     }
     if (errorPayload && errorPayload.session_error_reason) {
       error.videoSessionErrorReason = String(errorPayload.session_error_reason);
+    }
+    if (errorPayload && errorPayload.media_error && typeof errorPayload.media_error === 'object') {
+      error.mediaError = errorPayload.media_error;
+    }
+    if (errorPayload && errorPayload.error_at_seconds != null) {
+      error.errorAtSeconds = Number(errorPayload.error_at_seconds);
+    }
+    if (errorPayload && errorPayload.resume_at_seconds != null) {
+      error.resumeAtSeconds = Number(errorPayload.resume_at_seconds);
+    }
+    if (errorPayload && errorPayload.premature_eof != null) {
+      error.prematureEof = Boolean(errorPayload.premature_eof);
     }
     throw error;
   }
@@ -1598,6 +1974,55 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     ctx.state.seekRestartInProgress = false;
     ctx.state.requestedSeekSeconds = null;
     ctx.state.playbackMode = 'compatibility';
+    if (
+      error
+      && (
+        error.videoErrorCode === 'premature_eof'
+        || error.videoErrorCode === 'corrupt_container_data'
+        || error.videoErrorCode === 'corrupt_decode_error'
+        || error.videoErrorCode === 'corrupt_media_section'
+        || (error.mediaError && error.mediaError.detected)
+      )
+    ) {
+      var resolvedMediaErr = error.mediaError && error.mediaError.resolved ? error.mediaError : null;
+      var directResumeAt = resolvedMediaErr && resolvedMediaErr.resume_at_seconds != null
+        ? Number(resolvedMediaErr.resume_at_seconds)
+        : (error.resumeAtSeconds != null ? Number(error.resumeAtSeconds) : null);
+      var directPrematureEof = resolvedMediaErr
+        ? Boolean(resolvedMediaErr.premature_eof)
+        : Boolean(error.prematureEof);
+      if (resolvedMediaErr || (directResumeAt != null && Number.isFinite(directResumeAt))) {
+        var directErrorAt = resolvedMediaErr && resolvedMediaErr.error_at_seconds != null
+          ? Number(resolvedMediaErr.error_at_seconds)
+          : (error.errorAtSeconds != null && Number.isFinite(Number(error.errorAtSeconds))
+            ? Number(error.errorAtSeconds)
+            : clampedTarget);
+        applyCorruptMediaRecovery(active, {
+          errorAtSeconds: directErrorAt,
+          resumeAtSeconds: directResumeAt,
+          prematureEof: directPrematureEof,
+          requestedTargetSeconds: clampedTarget,
+          unplayableFromStart: clampedTarget <= 0.5 && (directPrematureEof || directResumeAt == null),
+          reason: (resolvedMediaErr && resolvedMediaErr.reason) || error.videoErrorCode || 'corrupt_media_section',
+          message: (resolvedMediaErr && resolvedMediaErr.message) || error.message || '',
+          trigger: 'session-create-error',
+        });
+        return;
+      }
+      var probeRecovered = await probeAndRecoverFromCorruptSection('session-create-error', clampedTarget);
+      if (probeRecovered) return;
+      applyCorruptMediaRecovery(active, {
+        errorAtSeconds: clampedTarget,
+        resumeAtSeconds: null,
+        prematureEof: true,
+        requestedTargetSeconds: clampedTarget,
+        unplayableFromStart: clampedTarget <= 0.5,
+        reason: error.videoErrorCode || 'corrupt_media_section',
+        message: error.message || '',
+        trigger: 'session-create-error',
+      });
+      return;
+    }
     if (error && (error.videoErrorCode === 'session_cap_reached' || error.nonRetryable)) {
       var errorMessage = error && error.message
         ? String(error.message)
@@ -1673,6 +2098,11 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   ctx.restartCompatibilityAt = restartCompatibilityAt;
   ctx.stopCompatibilitySession = stopCompatibilitySession;
   ctx.hlsErrorTargetsCurrentSession = hlsErrorTargetsCurrentSession;
+  ctx.showVideoPlaybackErrorToast = showVideoPlaybackErrorToast;
+  ctx.applyCorruptMediaRecovery = applyCorruptMediaRecovery;
+  ctx.probeAndRecoverFromCorruptSection = probeAndRecoverFromCorruptSection;
+  ctx.maybeHandlePendingMediaError = maybeHandlePendingMediaError;
+  ctx.clearCompatibilityStallWatchdog = clearCompatibilityStallWatchdog;
   ctx.compatibilityApi = {
     restartAt: restartCompatibilityAt,
     stopSession: stopCompatibilitySession,
@@ -1706,6 +2136,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     ctx.els.videoEl.addEventListener('stalled', function () {
       if (ctx.state.playbackMode !== 'compatibility') return;
       ctx.reportVideoDiagnostic({level: 'warn', message: 'Video element stalled'});
+      maybeHandlePendingMediaError('stalled');
     });
     ctx.els.videoEl.addEventListener('seeking', function () {
       if (ctx.state.playbackMode === 'compatibility') {
@@ -1746,6 +2177,11 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     ctx.els.videoEl.addEventListener('timeupdate', function () {
       if (ctx.state.playbackMode !== 'compatibility') return;
       requestCompatibilitySessionProgressReport('timeupdate', {immediate: false});
+      maybeHandlePendingMediaError('timeupdate');
+    });
+    ctx.els.videoEl.addEventListener('ended', function () {
+      if (ctx.state.playbackMode !== 'compatibility') return;
+      maybeHandlePendingMediaError('ended');
     });
     ctx.els.videoEl.addEventListener('pause', function () {
       if (ctx.state.playbackMode !== 'compatibility') return;

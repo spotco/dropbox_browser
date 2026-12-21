@@ -1795,6 +1795,9 @@ function initBrowse() {
     getCurrentListingPromise: function () {
       return currentListingPromise;
     },
+    rerenderCurrentRows: function () {
+      renderAndRefresh({scroll: false});
+    },
     reloadCurrentFolder: function (options) {
       var settings = options || {};
       var nextState = readBrowseLocation(window.location.search);

@@ -1,4 +1,5 @@
 import Hls from './vendor/hls.js';
+import {formatCorruptVideoToastMessage} from './video-core.js';
 
 function previewUrl(path, source, backend, pinnedBackend, pinnedVersion) {
   return '/preview?' + buildMediaParams(path, source, backend, pinnedBackend, pinnedVersion).toString();
@@ -48,7 +49,7 @@ function createPhotoMapPreviewController(options) {
   var overlay = config.overlay || null;
   var standalone = Boolean(config.standalone);
   var els = {};
-  var state = {active: false, path: '', source: 'remote', backend: '', pinnedBackend: '', pinnedVersion: '', mediaKind: 'video', sessionId: '', pushed: false, generation: 0, previewOpenToken: 0, progressTimer: null, previewContext: null, fallbackAttempted: false};
+  var state = {active: false, path: '', source: 'remote', backend: '', pinnedBackend: '', pinnedVersion: '', mediaKind: 'video', sessionId: '', sessionStartSeconds: 0, pushed: false, generation: 0, previewOpenToken: 0, progressTimer: null, toastTimer: null, lastMediaTime: null, lastAdvanceMs: 0, corruptSkipInFlight: false, corruptSkipCount: 0, handledMediaErrors: Object.create(null), pendingMediaError: null, previewContext: null, fallbackAttempted: false};
   var clientId = createClientId(win);
   var lastFocus = null;
 
@@ -83,6 +84,164 @@ function createPhotoMapPreviewController(options) {
     if (!els.status) return;
     els.status.textContent = message || '';
     els.status.dataset.state = isError ? 'error' : 'idle';
+  }
+
+  function hidePreviewToast() {
+    if (state.toastTimer !== null) {
+      if (win && typeof win.clearTimeout === 'function') win.clearTimeout(state.toastTimer);
+      else clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+    if (!els.toast) return;
+    els.toast.hidden = true;
+    els.toast.classList.add('hidden');
+  }
+
+  function showPreviewErrorToast(message) {
+    if (!message || !doc) return;
+    var host = els.surface || els.root || doc.body;
+    if (!host) return;
+    if (!els.toast) {
+      var toast = doc.createElement('div');
+      toast.id = 'photo-map-preview-error-toast';
+      toast.className = 'music-playlist-save-toast photo-map-preview-error-toast hidden';
+      toast.dataset.variant = 'error';
+      toast.setAttribute('role', 'status');
+      toast.setAttribute('aria-live', 'assertive');
+      toast.hidden = true;
+      var textEl = doc.createElement('div');
+      textEl.className = 'music-playlist-save-toast-text';
+      var closeBtn = doc.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'music-playlist-save-toast-close';
+      closeBtn.setAttribute('aria-label', 'Close playback error notification');
+      closeBtn.textContent = 'Close';
+      closeBtn.addEventListener('click', hidePreviewToast);
+      toast.appendChild(textEl);
+      toast.appendChild(closeBtn);
+      host.appendChild(toast);
+      els.toast = toast;
+      els.toastText = textEl;
+    }
+    if (els.toast.parentNode !== host) host.appendChild(els.toast);
+    if (els.toastText) els.toastText.textContent = message;
+    els.toast.dataset.variant = 'error';
+    els.toast.hidden = false;
+    els.toast.classList.remove('hidden');
+    if (state.toastTimer !== null) {
+      if (win && typeof win.clearTimeout === 'function') win.clearTimeout(state.toastTimer);
+      else clearTimeout(state.toastTimer);
+    }
+    state.toastTimer = (win && typeof win.setTimeout === 'function' ? win.setTimeout : setTimeout)(hidePreviewToast, 6500);
+  }
+
+  function currentGlobalTime() {
+    var mediaNow = els.video && Number.isFinite(els.video.currentTime) ? Math.max(0, els.video.currentTime) : 0;
+    return (Number(state.sessionStartSeconds) || 0) + mediaNow;
+  }
+
+  function previewFilename() {
+    var seg = String(state.path || '').split('/').pop();
+    return seg || 'video';
+  }
+
+  function handlePreviewCorruptRecovery(info) {
+    if (!state.active || state.mediaKind !== 'video') return false;
+    var errorAt = Number.isFinite(Number(info && info.errorAtSeconds)) ? Math.max(0, Number(info.errorAtSeconds)) : currentGlobalTime();
+    var resumeAt = info && info.resumeAtSeconds != null ? Number(info.resumeAtSeconds) : NaN;
+    var minForwardFloor = (state.sessionId && info.trigger !== 'session-create-error')
+      ? Math.max(errorAt, Number(state.sessionStartSeconds) || 0, currentGlobalTime())
+      : Math.max(errorAt, Number.isFinite(Number(info.requestedTargetSeconds)) ? Number(info.requestedTargetSeconds) : 0);
+    var canSkip = !info.prematureEof && Number.isFinite(resumeAt) && resumeAt > (minForwardFloor + 0.5) && state.corruptSkipCount < 25;
+    var toastMsg = formatCorruptVideoToastMessage({
+      filename: previewFilename(),
+      path: state.path,
+      errorAtSeconds: errorAt,
+      resumeAtSeconds: canSkip ? resumeAt : null,
+      prematureEof: !canSkip,
+      unplayableFromStart: Boolean(info && info.unplayableFromStart),
+    });
+    showPreviewErrorToast(toastMsg);
+    if (canSkip) {
+      state.corruptSkipCount += 1;
+      setStatus(toastMsg);
+      var oldSession = state.sessionId;
+      state.sessionId = '';
+      void stopSession(oldSession, false).then(function () {
+        return start({startTimeSeconds: resumeAt, skipResetCorruptState: true});
+      });
+      return true;
+    }
+    setStatus(toastMsg, true);
+    if (els.video && typeof els.video.pause === 'function') els.video.pause();
+    return true;
+  }
+
+  function maybeHandlePreviewPendingError(trigger) {
+    var pending = state.pendingMediaError;
+    if (!pending || !pending.detected || !pending.resolved || !state.sessionId) return false;
+    if (pending.sessionId !== state.sessionId) return false;
+    var key = state.sessionId + '|' + (pending.error_at_seconds != null ? Number(pending.error_at_seconds).toFixed(1) : 'unknown');
+    if (state.handledMediaErrors[key]) return false;
+    var globalNow = currentGlobalTime();
+    var errorAt = Number(pending.error_at_seconds);
+    var force = trigger === 'stalled' || trigger === 'ended' || trigger === 'hls-error' || trigger === 'stall-watchdog';
+    if (!force && Number.isFinite(errorAt) && globalNow < (errorAt - 1.5)) return false;
+    state.handledMediaErrors[key] = true;
+    state.pendingMediaError = null;
+    return handlePreviewCorruptRecovery({
+      errorAtSeconds: Number.isFinite(errorAt) ? errorAt : globalNow,
+      resumeAtSeconds: pending.resume_at_seconds,
+      prematureEof: Boolean(pending.premature_eof),
+    });
+  }
+
+  async function probePreviewNextPlayable(afterSeconds) {
+    if (!state.active || !state.path || state.corruptSkipInFlight) return false;
+    state.corruptSkipInFlight = true;
+    var gen = state.generation;
+    try {
+      var params = buildMediaParams(state.path, state.source, state.backend, state.pinnedBackend, state.pinnedVersion);
+      params.set('after_seconds', String(Math.max(0, Number(afterSeconds) || 0)));
+      var resp = await fetchImpl('/video/endpoints/next-playable?' + params.toString());
+      if (!resp.ok || !state.active || gen !== state.generation) return false;
+      var payload = await resp.json();
+      if (!state.active || gen !== state.generation) return false;
+      var resumeAt = payload && payload.resume_at_seconds != null ? Number(payload.resume_at_seconds) : null;
+      var prematureEof = Boolean(payload && payload.premature_eof);
+      if (prematureEof || (Number.isFinite(resumeAt) && resumeAt > (Number(afterSeconds) || 0) + 0.5)) {
+        return handlePreviewCorruptRecovery({
+          errorAtSeconds: payload && payload.error_at_seconds != null ? Number(payload.error_at_seconds) : afterSeconds,
+          resumeAtSeconds: resumeAt,
+          prematureEof: prematureEof,
+        });
+      }
+      return false;
+    } catch (_err) {
+      return false;
+    } finally {
+      state.corruptSkipInFlight = false;
+    }
+  }
+
+  async function pollPreviewSessionStatus() {
+    var sid = String(state.sessionId || '');
+    if (!sid || !state.active) return;
+    try {
+      var resp = await fetchImpl('/video/endpoints/status?id=' + encodeURIComponent(sid));
+      if (!resp.ok || state.sessionId !== sid) return;
+      var payload = await resp.json();
+      var sessions = payload && Array.isArray(payload.active_sessions) ? payload.active_sessions : [];
+      var sess = sessions.length ? sessions[0] : payload && payload.active_session;
+      if (sess && sess.session_id === sid && sess.media_error && sess.media_error.detected) {
+        var prevPending = state.pendingMediaError;
+        var detectedAtMs = (prevPending && prevPending.sessionId === sid && Number.isFinite(prevPending.detectedAtMs))
+          ? prevPending.detectedAtMs
+          : Date.now();
+        state.pendingMediaError = Object.assign({sessionId: sid, detectedAtMs: detectedAtMs}, sess.media_error);
+        if (sess.media_error.resolved) maybeHandlePreviewPendingError('status-poll');
+      }
+    } catch (_err) {}
   }
 
   function bindElements(root) {
@@ -142,11 +301,12 @@ function createPhotoMapPreviewController(options) {
 
   function reportProgress(playbackState) {
     if (!state.sessionId || !els.video) return;
+    var mediaTime = Number.isFinite(els.video.currentTime) ? Math.max(0, els.video.currentTime) : 0;
     var body = encodedForm({
       id: state.sessionId,
       client_id: clientId,
-      playback_seconds: Number.isFinite(els.video.currentTime) ? Math.max(0, els.video.currentTime) : 0,
-      playback_media_seconds: Number.isFinite(els.video.currentTime) ? Math.max(0, els.video.currentTime) : 0,
+      playback_seconds: (Number(state.sessionStartSeconds) || 0) + mediaTime,
+      playback_media_seconds: mediaTime,
       playback_state: playbackState || (els.video.paused ? 'paused' : 'playing'),
     });
     void fetchImpl('/video/endpoints/session/progress', {
@@ -154,6 +314,29 @@ function createPhotoMapPreviewController(options) {
       headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'},
       body: body,
     }).catch(function () {});
+    void pollPreviewSessionStatus();
+    if (!els.video.paused && !els.video.ended) {
+      var nowMs = Date.now();
+      if (state.lastMediaTime === null || Math.abs(mediaTime - state.lastMediaTime) > 0.05) {
+        state.lastMediaTime = mediaTime;
+        state.lastAdvanceMs = nowMs;
+      } else if ((nowMs - (state.lastAdvanceMs || nowMs)) >= 4500) {
+        state.lastAdvanceMs = nowMs;
+        if (!maybeHandlePreviewPendingError('stall-watchdog')) {
+          var pendingErr = state.pendingMediaError;
+          var serverProbeInFlight = Boolean(
+            pendingErr
+            && pendingErr.sessionId === state.sessionId
+            && pendingErr.detected
+            && !pendingErr.resolved
+            && (nowMs - (pendingErr.detectedAtMs || nowMs)) < 25000
+          );
+          if (!serverProbeInFlight) {
+            void probePreviewNextPlayable(currentGlobalTime());
+          }
+        }
+      }
+    }
   }
 
   async function stopSession(id, unloadSafe) {
@@ -179,13 +362,24 @@ function createPhotoMapPreviewController(options) {
     var startOptions = options || {};
     if (!state.active || state.mediaKind !== 'video' || !els.video || !state.path) return;
     var generation = ++state.generation;
+    var requestedStart = Number.isFinite(Number(startOptions.startTimeSeconds)) && Number(startOptions.startTimeSeconds) > 0
+      ? Number(startOptions.startTimeSeconds)
+      : 0;
+    if (!startOptions.skipResetCorruptState) {
+      state.corruptSkipCount = 0;
+      state.handledMediaErrors = Object.create(null);
+    }
+    state.pendingMediaError = null;
+    state.lastMediaTime = null;
+    state.lastAdvanceMs = Date.now();
+    state.sessionStartSeconds = requestedStart;
     log('preview-video-start', {startOptions: startOptions, startGeneration: generation});
     setStatus('Preparing compatible video…');
     els.play.hidden = true;
     els.video.muted = true;
     resetMedia();
     try {
-      var sessionFields = {path: state.path, path_schema: '2', client_id: clientId, start_time_seconds: 0};
+      var sessionFields = {path: state.path, path_schema: '2', client_id: clientId, start_time_seconds: requestedStart};
       if (state.backend || state.pinnedBackend) {
         if (state.backend) sessionFields.backend = state.backend;
         if (state.pinnedBackend) sessionFields.pinned_backend = state.pinnedBackend;
@@ -199,7 +393,44 @@ function createPhotoMapPreviewController(options) {
         body: encodedForm(Object.assign(sessionFields,
           startOptions.forceFallback ? {force_video_transcode: 1, force_audio_transcode: 1} : {})),
       });
-      if (!response.ok) throw new Error('The compatible video session could not be created.');
+      if (!response.ok) {
+        var errJson = null;
+        try {
+          if (response.headers && String(response.headers.get('content-type') || '').indexOf('application/json') >= 0) {
+            errJson = await response.json();
+          }
+        } catch (_parseErr) {}
+        if (
+          errJson
+          && (
+            errJson.error_code === 'premature_eof'
+            || errJson.error_code === 'corrupt_container_data'
+            || errJson.error_code === 'corrupt_decode_error'
+            || errJson.error_code === 'corrupt_media_section'
+            || (errJson.media_error && errJson.media_error.detected)
+          )
+        ) {
+          var me = errJson.media_error && errJson.media_error.resolved ? errJson.media_error : null;
+          var directResume = me && me.resume_at_seconds != null
+            ? Number(me.resume_at_seconds)
+            : (errJson.resume_at_seconds != null ? Number(errJson.resume_at_seconds) : null);
+          var directEof = me ? Boolean(me.premature_eof) : Boolean(errJson.premature_eof);
+          if (me || (directResume != null && Number.isFinite(directResume))) {
+            handlePreviewCorruptRecovery({
+              errorAtSeconds: me && me.error_at_seconds != null ? Number(me.error_at_seconds) : (errJson.error_at_seconds != null ? Number(errJson.error_at_seconds) : requestedStart),
+              resumeAtSeconds: directResume,
+              prematureEof: directEof,
+              requestedTargetSeconds: requestedStart,
+              unplayableFromStart: requestedStart <= 0.5 && (directEof || directResume == null),
+              trigger: 'session-create-error',
+            });
+            return;
+          }
+          var probed = await probePreviewNextPlayable(requestedStart);
+          if (probed) return;
+        }
+        throw new Error((errJson && (errJson.message || errJson.error)) || 'The compatible video session could not be created.');
+      }
       var payload = await response.json();
       if (!state.active || generation !== state.generation) {
         await stopSession(payload && payload.session_id, false);
@@ -218,7 +449,20 @@ function createPhotoMapPreviewController(options) {
       els.video.addEventListener('pause', function () { log('preview-video-paused', {eventGeneration: generation}); reportProgress('paused'); });
       els.video.addEventListener('loadeddata', function () { log('preview-video-loadeddata', {eventGeneration: generation}); if (state.active && generation === state.generation) { els.poster.hidden = true; setStatus(''); } }, {once: true});
       els.video.addEventListener('canplay', function () { log('preview-video-canplay', {eventGeneration: generation}); if (state.active && generation === state.generation) els.poster.hidden = true; }, {once: true});
-      els.video.addEventListener('ended', function () { log('preview-video-ended', {eventGeneration: generation}); if (state.active && generation === state.generation) { setStatus('Playback ended.'); reportProgress('paused'); } });
+      els.video.addEventListener('ended', function () {
+        log('preview-video-ended', {eventGeneration: generation});
+        if (state.active && generation === state.generation) {
+          if (maybeHandlePreviewPendingError('ended')) return;
+          setStatus('Playback ended.');
+          reportProgress('paused');
+        }
+      });
+      els.video.addEventListener('timeupdate', function () {
+        if (state.active && generation === state.generation) maybeHandlePreviewPendingError('timeupdate');
+      });
+      els.video.addEventListener('stalled', function () {
+        if (state.active && generation === state.generation) maybeHandlePreviewPendingError('stalled');
+      });
       if (Hls && typeof Hls.isSupported === 'function' && Hls.isSupported()) {
         els.hls = new Hls({enableWorker: true, lowLatencyMode: false});
         els.hls.on(Hls.Events.MANIFEST_PARSED, function () {
@@ -237,14 +481,25 @@ function createPhotoMapPreviewController(options) {
             details: data && data.details || '',
           });
           if (data && data.fatal && state.active && generation === state.generation) {
+            if (maybeHandlePreviewPendingError('hls-error')) return;
             if (!state.fallbackAttempted) {
               state.fallbackAttempted = true;
               var failedSession = state.sessionId;
               state.sessionId = '';
-              void stopSession(failedSession, false).then(function () { return start({forceFallback: true}); });
+              void stopSession(failedSession, false).then(function () { return start({forceFallback: true, startTimeSeconds: currentGlobalTime(), skipResetCorruptState: true}); });
             } else {
-              setStatus('Compatible playback failed. Use Download Original.', true);
-              els.play.hidden = false;
+              void probePreviewNextPlayable(currentGlobalTime()).then(function (recovered) {
+                if (recovered || !state.active || generation !== state.generation) return;
+                showPreviewErrorToast(formatCorruptVideoToastMessage({
+                  filename: previewFilename(),
+                  path: state.path,
+                  errorAtSeconds: currentGlobalTime(),
+                  resumeAtSeconds: null,
+                  prematureEof: true,
+                }));
+                setStatus('Compatible playback failed. Use Download Original.', true);
+                els.play.hidden = false;
+              });
             }
           }
         });
@@ -267,8 +522,16 @@ function createPhotoMapPreviewController(options) {
         state.fallbackAttempted = true;
         var failedSession = state.sessionId;
         state.sessionId = '';
-        void stopSession(failedSession, false).then(function () { return start({forceFallback: true}); });
+        void stopSession(failedSession, false).then(function () { return start({forceFallback: true, startTimeSeconds: requestedStart, skipResetCorruptState: true}); });
       } else {
+        showPreviewErrorToast(formatCorruptVideoToastMessage({
+          filename: previewFilename(),
+          path: state.path,
+          errorAtSeconds: requestedStart,
+          resumeAtSeconds: null,
+          prematureEof: true,
+          unplayableFromStart: requestedStart <= 0.5,
+        }));
         setStatus(error && error.message ? error.message : 'Unable to prepare video playback.', true);
         els.play.hidden = false;
       }

@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -1999,6 +1999,740 @@ def build_ffmpeg_hls_command(
     return command
 
 
+_MEDIA_ERROR_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "premature_eof",
+        (
+            "file ended prematurely",
+            "unexpected eof",
+        ),
+    ),
+    (
+        "corrupt_container_data",
+        (
+            "invalid as first byte of an ebml number",
+            "ebml header parsing failed",
+            "invalid data found when processing input",
+            "moov atom not found",
+            "read error",
+        ),
+    ),
+    (
+        "corrupt_decode_error",
+        (
+            "error constructing the frame rps",
+            "could not find ref with poc",
+            "error while decoding",
+            "cabac_max_bin",
+            "invalid nal unit size",
+            "missing picture in access unit",
+            "corrupt",
+        ),
+    ),
+)
+
+
+def classify_ffmpeg_media_error(line: str) -> str | None:
+    """Return a normalized media-error reason when an ffmpeg stderr line signals corruption or premature EOF."""
+    lowered = str(line or "").strip().casefold()
+    if not lowered:
+        return None
+    for reason, needles in _MEDIA_ERROR_PATTERNS:
+        for needle in needles:
+            if needle in lowered:
+                return reason
+    return None
+
+
+def _probe_media_packets(
+    ffprobe_exe: Path,
+    input_url: str,
+    read_interval: str,
+    *,
+    timeout_seconds: float = 12.0,
+) -> tuple[list[float], list[float], str, int]:
+    command = [
+        str(ffprobe_exe),
+        "-hide_banner",
+        "-v",
+        "error",
+        *_local_protocol_args(input_url),
+        "-read_intervals",
+        read_interval,
+        "-show_entries",
+        "packet=codec_type,pts_time,flags",
+        "-of",
+        "json",
+        input_url,
+    ]
+    try:
+        proc = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [], [], "", -1
+    stdout_text = proc.stdout.decode("utf-8", "replace")
+    stderr_text = proc.stderr.decode("utf-8", "replace").strip()
+    packets: list[dict[str, Any]] = []
+    if stdout_text.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(stdout_text)
+            raw_packets = parsed.get("packets")
+            if isinstance(raw_packets, list):
+                packets = [p for p in raw_packets if isinstance(p, dict)]
+        except ValueError:
+            packets = []
+    v_pts: list[float] = []
+    a_pts: list[float] = []
+    for pkt in packets:
+        raw_pts = pkt.get("pts_time")
+        if raw_pts is None:
+            continue
+        try:
+            pts_val = float(raw_pts)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(pts_val):
+            continue
+        ctype = str(pkt.get("codec_type") or "").casefold()
+        if ctype == "video":
+            v_pts.append(pts_val)
+        elif ctype == "audio":
+            a_pts.append(pts_val)
+    v_pts.sort()
+    a_pts.sort()
+    return v_pts, a_pts, stderr_text, int(proc.returncode)
+
+
+def _parse_compact_packet_line(line: str) -> tuple[str, float | None, str]:
+    """Parse one `ffprobe -of compact=p=0` packet line (`codec_type=...|pts_time=...|flags=...`)."""
+    ctype = ""
+    pts_val: float | None = None
+    flags = ""
+    for part in line.strip().split("|"):
+        key, sep, val = part.partition("=")
+        if not sep:
+            continue
+        if key == "codec_type":
+            ctype = val.strip().casefold()
+        elif key == "pts_time":
+            try:
+                parsed = float(val.strip())
+                if math.isfinite(parsed):
+                    pts_val = parsed
+            except (TypeError, ValueError):
+                pts_val = None
+        elif key == "flags":
+            flags = val.strip()
+    return ctype, pts_val, flags
+
+
+def find_next_playable_timestamp(
+    ffprobe_exe: Path,
+    input_url: str,
+    *,
+    after_seconds: float,
+    duration_seconds: float | None = None,
+    has_audio: bool = True,
+    max_search_ahead_seconds: float = 0.0,
+    timeout_seconds: float = 45.0,
+    min_playable_run_seconds: float = 4.0,
+    on_process: Any | None = None,
+) -> dict[str, object]:
+    """Locate the exact error boundary and next sustained playable timestamp using a single streaming ffprobe."""
+    after = max(0.0, float(after_seconds))
+    min_run = max(1.0, float(min_playable_run_seconds))
+    dur: float | None = None
+    if duration_seconds is not None and math.isfinite(float(duration_seconds)) and float(duration_seconds) > 0:
+        dur = float(duration_seconds)
+    search_limit = after + max(0.0, float(max_search_ahead_seconds or 0.0))
+    if dur is not None:
+        search_limit = min(search_limit, dur)
+    stop_clean_after = max(after + 35.0, search_limit + 5.0)
+    if dur is not None:
+        stop_clean_after = min(stop_clean_after, max(after + 10.0, dur - 1.0))
+
+    scan_start = max(0.0, after - 4.0)
+    command = [
+        str(ffprobe_exe),
+        "-hide_banner",
+        "-v",
+        "error",
+        *_local_protocol_args(input_url),
+        "-read_intervals",
+        f"{scan_start:.3f}%",
+        "-show_entries",
+        "packet=codec_type,pts_time,flags",
+        "-of",
+        "compact=p=0",
+        input_url,
+    ]
+
+    stderr_lines: list[str] = []
+    stderr_lock = threading.Lock()
+    stderr_first_reason: list[str | None] = [None]
+    stderr_first_message: list[str] = [""]
+
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+        )
+    except OSError as exc:
+        return {
+            "error_at_seconds": round(after, 3),
+            "resume_at_seconds": None,
+            "premature_eof": True,
+            "reason": "probe_launch_failed",
+            "message": str(exc),
+        }
+
+    if callable(on_process):
+        try:
+            on_process(proc)
+        except Exception:
+            pass
+
+    def _drain_stderr() -> None:
+        err_stream = proc.stderr
+        if err_stream is None:
+            return
+        try:
+            for raw in err_stream:
+                text = raw.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                reason = classify_ffmpeg_media_error(text)
+                with stderr_lock:
+                    if len(stderr_lines) < 40:
+                        stderr_lines.append(text)
+                    if reason is not None and stderr_first_reason[0] is None:
+                        stderr_first_reason[0] = reason
+                        stderr_first_message[0] = text
+        except Exception:
+            return
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        _kill_process_tree(proc)
+
+    timer = threading.Timer(max(5.0, float(timeout_seconds)), _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    max_v_pts: float | None = None
+    saw_audio_before_gap = False
+    gap_error_at: float | None = None
+    gap_resume_at: float | None = None
+    gap_resume_is_keyframe = False
+    post_gap_max_v_pts: float | None = None
+    post_gap_video_count = 0
+    post_gap_audio_near = False
+    candidate_confirmed = False
+    stopped_clean_early = False
+    killed_by_us = False
+
+    def _candidate_ready() -> bool:
+        if gap_resume_at is None or post_gap_max_v_pts is None:
+            return False
+        if (post_gap_max_v_pts - gap_resume_at) < min_run:
+            return False
+        if post_gap_video_count < 5:
+            return False
+        expect_audio = bool(has_audio and (saw_audio_before_gap or max_v_pts is None))
+        return (not expect_audio) or post_gap_audio_near
+
+    try:
+        out_stream = proc.stdout
+        if out_stream is not None:
+            for raw_line in out_stream:
+                line = raw_line.decode("utf-8", "replace")
+                ctype, pts, flags = _parse_compact_packet_line(line)
+                if pts is None:
+                    continue
+                if ctype == "video":
+                    if gap_resume_at is None:
+                        if max_v_pts is not None:
+                            gap = pts - max_v_pts
+                            # Only accept a gap whose resume target strictly advances past `after`
+                            # (prevents matching an already-passed gap when seeking back to `scan_start`).
+                            if (
+                                gap > 1.5
+                                and pts > (after + 0.5)
+                                and max_v_pts >= max(0.0, after - 10.0)
+                            ):
+                                gap_error_at = max_v_pts if max_v_pts >= (after - 4.0) else after
+                                gap_resume_at = pts
+                                gap_resume_is_keyframe = "K" in flags
+                                post_gap_max_v_pts = pts
+                                post_gap_video_count = 1
+                                post_gap_audio_near = False
+                            else:
+                                if pts > max_v_pts:
+                                    max_v_pts = pts
+                                if max_v_pts >= stop_clean_after:
+                                    stopped_clean_early = True
+                                    killed_by_us = True
+                                    break
+                        else:
+                            if pts > (after + 2.0) and pts > (scan_start + 5.0):
+                                gap_error_at = after
+                                gap_resume_at = pts
+                                gap_resume_is_keyframe = "K" in flags
+                                post_gap_max_v_pts = pts
+                                post_gap_video_count = 1
+                                post_gap_audio_near = False
+                            else:
+                                max_v_pts = pts
+                    else:
+                        if (
+                            post_gap_max_v_pts is not None
+                            and (pts - post_gap_max_v_pts) > 1.5
+                        ):
+                            # Another corrupt hole appeared before accumulating a sustained playable run:
+                            # discard this shattered island and advance to the next post-gap keyframe,
+                            # preserving the original `gap_error_at` for user reporting.
+                            gap_resume_at = pts
+                            gap_resume_is_keyframe = "K" in flags
+                            post_gap_max_v_pts = pts
+                            post_gap_video_count = 1
+                            post_gap_audio_near = False
+                        else:
+                            if not gap_resume_is_keyframe and "K" in flags and pts <= gap_resume_at + 2.0:
+                                gap_resume_at = pts
+                                gap_resume_is_keyframe = True
+                            post_gap_video_count += 1
+                            if post_gap_max_v_pts is None or pts > post_gap_max_v_pts:
+                                post_gap_max_v_pts = pts
+                        if _candidate_ready():
+                            candidate_confirmed = True
+                            killed_by_us = True
+                            break
+                elif ctype == "audio":
+                    if gap_resume_at is None:
+                        saw_audio_before_gap = True
+                    else:
+                        if (
+                            gap_resume_at is not None
+                            and pts >= (gap_resume_at - 1.0)
+                            and pts <= ((post_gap_max_v_pts or gap_resume_at) + 2.5)
+                        ):
+                            post_gap_audio_near = True
+                            if _candidate_ready():
+                                candidate_confirmed = True
+                                killed_by_us = True
+                                break
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            _kill_process_tree(proc)
+        stderr_thread.join(timeout=1.0)
+        try:
+            if proc.stderr is not None:
+                proc.stderr.close()
+        except OSError:
+            pass
+        if callable(on_process):
+            try:
+                on_process(None)
+            except Exception:
+                pass
+
+    with stderr_lock:
+        stderr_reason = stderr_first_reason[0]
+        stderr_message = stderr_first_message[0] or (stderr_lines[0] if stderr_lines else "")
+
+    tail_run_ok = (
+        not killed_by_us
+        and gap_resume_at is not None
+        and post_gap_max_v_pts is not None
+        and (post_gap_max_v_pts - gap_resume_at) >= 1.5
+        and stderr_reason != "premature_eof"
+    )
+    if (
+        gap_resume_at is not None
+        and gap_error_at is not None
+        and gap_resume_at > (after + 0.5)
+        and (candidate_confirmed or tail_run_ok)
+    ):
+        return {
+            "error_at_seconds": round(gap_error_at, 3),
+            "resume_at_seconds": round(gap_resume_at, 3),
+            "premature_eof": False,
+            "reason": stderr_reason or "corrupt_media_section",
+            "message": stderr_message,
+        }
+
+    reached_clean_end = (
+        not killed_by_us
+        and not timed_out.is_set()
+        and stderr_reason != "premature_eof"
+        and dur is not None
+        and max_v_pts is not None
+        and max_v_pts >= max(after + 1.0, dur - 3.0)
+    )
+    if stopped_clean_early or reached_clean_end:
+        return {
+            "error_at_seconds": round(after, 3),
+            "resume_at_seconds": None,
+            "premature_eof": False,
+            "reason": "no_media_error_found",
+            "message": "",
+        }
+
+    error_at = after
+    if max_v_pts is not None and max_v_pts >= max(0.0, after - 19.0):
+        error_at = max_v_pts
+
+    if stderr_reason == "premature_eof" or timed_out.is_set():
+        return {
+            "error_at_seconds": round(error_at, 3),
+            "resume_at_seconds": None,
+            "premature_eof": True,
+            "reason": "premature_eof" if stderr_reason == "premature_eof" else "probe_timeout",
+            "message": stderr_message or "File ended prematurely",
+        }
+
+    # If the streaming pass exited before EOF on a container that does not auto-resync
+    # (e.g. a non-MKV container with mid-file corruption), run a small bounded seek fallback.
+    min_forward = max(error_at, after) + 0.75
+    if (
+        not killed_by_us
+        and dur is not None
+        and min_forward < (dur - 5.0)
+    ):
+        expect_audio = bool(has_audio and saw_audio_before_gap)
+        remaining = max(0.0, dur - min_forward)
+        for frac in (0.25, 0.5, 0.75):
+            probe_t = min_forward + max(4.0, remaining * frac)
+            if probe_t >= dur - 1.0:
+                continue
+            v2, a2, s2, _ = _probe_media_packets(
+                ffprobe_exe,
+                input_url,
+                f"{probe_t:.3f}%+{min_run + 2.0:.1f}",
+                timeout_seconds=10.0,
+            )
+            after_v = [pt for pt in v2 if pt > min_forward]
+            if after_v:
+                # Verify this fallback window actually contains a continuous gap-free run >= min_run
+                # so it never lands on a tiny shattered island.
+                run_start = after_v[0]
+                run_max = run_start
+                sustained_cand: float | None = None
+                for pt in after_v[1:]:
+                    if (pt - run_max) > 1.5:
+                        run_start = pt
+                        run_max = pt
+                    else:
+                        if pt > run_max:
+                            run_max = pt
+                        if (run_max - run_start) >= min_run:
+                            sustained_cand = run_start
+                            break
+                if sustained_cand is not None:
+                    if (not expect_audio) or any(abs(ap - sustained_cand) < 2.5 for ap in a2):
+                        return {
+                            "error_at_seconds": round(error_at, 3),
+                            "resume_at_seconds": round(sustained_cand, 3),
+                            "premature_eof": False,
+                            "reason": stderr_reason or classify_ffmpeg_media_error(s2) or "corrupt_media_section",
+                            "message": stderr_message or (s2.splitlines()[0] if s2 else ""),
+                        }
+
+    return {
+        "error_at_seconds": round(error_at, 3),
+        "resume_at_seconds": None,
+        "premature_eof": True,
+        "reason": stderr_reason or "premature_eof",
+        "message": stderr_message or "No playable video remaining.",
+    }
+
+
+def _find_next_decodable_keyframe_timestamp(
+    ffprobe_exe: Path,
+    input_url: str,
+    *,
+    after_seconds: float,
+    duration_seconds: float | None = None,
+    timeout_seconds: float = 35.0,
+    max_normal_keyframe_gap_seconds: float = 10.0,
+    on_process: Any | None = None,
+) -> dict[str, object]:
+    """Scan decoded keyframes (`-skip_frame nokey`) to skip zeroed-mdat MP4/AVI bitstream holes."""
+    after = max(0.0, float(after_seconds))
+    dur: float | None = None
+    if duration_seconds is not None and math.isfinite(float(duration_seconds)) and float(duration_seconds) > 0:
+        dur = float(duration_seconds)
+    stop_clean_after = after + 35.0
+    if dur is not None:
+        stop_clean_after = min(stop_clean_after, max(after + 10.0, dur - 1.0))
+
+    scan_start = max(0.0, after - 4.0)
+    command = [
+        str(ffprobe_exe),
+        "-hide_banner",
+        "-v",
+        "quiet",
+        *_local_protocol_args(input_url),
+        "-skip_frame",
+        "nokey",
+        "-select_streams",
+        "v:0",
+        "-read_intervals",
+        f"{scan_start:.3f}%",
+        "-show_entries",
+        "frame=pts_time",
+        "-of",
+        "compact=p=0",
+        input_url,
+    ]
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=False,
+        )
+    except OSError as exc:
+        return {
+            "error_at_seconds": round(after, 3),
+            "resume_at_seconds": None,
+            "premature_eof": False,
+            "reason": "no_media_error_found",
+            "message": str(exc),
+        }
+
+    if callable(on_process):
+        try:
+            on_process(proc)
+        except Exception:
+            pass
+
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        _kill_process_tree(proc)
+
+    timer = threading.Timer(max(5.0, float(timeout_seconds)), _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    last_kf: float | None = None
+    gap_error_at: float | None = None
+    gap_resume_at: float | None = None
+    post_gap_last_kf: float | None = None
+    post_gap_count = 0
+    confirmed = False
+    stopped_clean_early = False
+    killed_by_us = False
+    gap_threshold = max(4.0, float(max_normal_keyframe_gap_seconds))
+
+    try:
+        out_stream = proc.stdout
+        if out_stream is not None:
+            for raw_line in out_stream:
+                line = raw_line.decode("utf-8", "replace")
+                _ct, pts, _fl = _parse_compact_packet_line(line)
+                if pts is None:
+                    continue
+                if gap_resume_at is None:
+                    if last_kf is None:
+                        if pts > (after + 4.0):
+                            gap_error_at = after
+                            gap_resume_at = pts
+                            post_gap_last_kf = pts
+                            post_gap_count = 1
+                        else:
+                            last_kf = pts
+                    else:
+                        if (pts - last_kf) > gap_threshold and pts > (after + 0.5):
+                            gap_error_at = last_kf if last_kf >= (after - 4.0) else after
+                            gap_resume_at = pts
+                            post_gap_last_kf = pts
+                            post_gap_count = 1
+                        else:
+                            if pts > last_kf:
+                                last_kf = pts
+                            if last_kf >= stop_clean_after:
+                                stopped_clean_early = True
+                                killed_by_us = True
+                                break
+                else:
+                    if post_gap_last_kf is not None and (pts - post_gap_last_kf) > gap_threshold:
+                        gap_resume_at = pts
+                        post_gap_last_kf = pts
+                        post_gap_count = 1
+                    else:
+                        post_gap_count += 1
+                        if post_gap_last_kf is None or pts > post_gap_last_kf:
+                            post_gap_last_kf = pts
+                        if post_gap_count >= 2:
+                            confirmed = True
+                            killed_by_us = True
+                            break
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            _kill_process_tree(proc)
+        if callable(on_process):
+            try:
+                on_process(None)
+            except Exception:
+                pass
+
+    if gap_resume_at is not None and gap_error_at is not None and gap_resume_at > (after + 0.5) and (confirmed or not killed_by_us):
+        return {
+            "error_at_seconds": round(gap_error_at, 3),
+            "resume_at_seconds": round(gap_resume_at, 3),
+            "premature_eof": False,
+            "reason": "corrupt_decode_error",
+            "message": "Skipped undecodable bitstream section.",
+        }
+    if stopped_clean_early or (not timed_out.is_set() and last_kf is not None and dur is not None and last_kf >= (dur - gap_threshold)):
+        return {
+            "error_at_seconds": round(after, 3),
+            "resume_at_seconds": None,
+            "premature_eof": False,
+            "reason": "no_media_error_found",
+            "message": "",
+        }
+    if not timed_out.is_set() and not killed_by_us and (last_kf is None or (dur is not None and last_kf < (dur - gap_threshold))):
+        return {
+            "error_at_seconds": round(last_kf if last_kf is not None and last_kf >= max(0.0, after - 10.0) else after, 3),
+            "resume_at_seconds": None,
+            "premature_eof": True,
+            "reason": "premature_eof",
+            "message": "No decodable video remaining.",
+        }
+    return {
+        "error_at_seconds": round(after, 3),
+        "resume_at_seconds": None,
+        "premature_eof": False,
+        "reason": "no_media_error_found",
+        "message": "",
+    }
+
+
+def probe_next_playable_remote_media(
+    app: Any,
+    *,
+    rel_path: str,
+    base_url: str,
+    after_seconds: float,
+    duration_seconds: float | None = None,
+    file_size: int | None = None,
+    backend_id: str | None = None,
+    pinned_backend_id: str | None = None,
+    pinned_version: str | None = None,
+    source_version: str | None = None,
+    backend_fingerprint: str | None = None,
+    local_path: Path | None = None,
+    fallback_used: bool = False,
+    rclone_client: Any = None,
+    rclone_target: str | None = None,
+    preserve_legacy_key: bool = False,
+    loopback_pin: str | None = None,
+) -> dict[str, object]:
+    video_config = getattr(app, "video_tools_config", None)
+    ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
+    if ffprobe_exe is None:
+        raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "ffprobe is not available.")
+    resolved_duration = duration_seconds
+    has_audio = True
+    if resolved_duration is None:
+        try:
+            probe_payload = probe_remote_media(
+                app,
+                rel_path=rel_path,
+                base_url=base_url,
+                file_size=file_size,
+                backend_id=backend_id,
+                pinned_backend_id=pinned_backend_id,
+                pinned_version=pinned_version,
+                source_version=source_version,
+                backend_fingerprint=backend_fingerprint,
+                local_path=local_path,
+                fallback_used=fallback_used,
+                rclone_client=rclone_client,
+                rclone_target=rclone_target,
+                preserve_legacy_key=preserve_legacy_key,
+            )
+            if isinstance(probe_payload, dict):
+                raw_dur = probe_payload.get("duration_seconds")
+                if raw_dur is not None:
+                    resolved_duration = float(raw_dur)
+                audio_streams = probe_payload.get("audio_streams")
+                if isinstance(audio_streams, list):
+                    has_audio = len(audio_streams) > 0
+        except Exception:
+            resolved_duration = None
+    input_url = _media_input_url(
+        base_url,
+        rel_path,
+        local_path=local_path,
+        backend_id=backend_id,
+        pinned_backend_id=pinned_backend_id,
+        pinned_version=pinned_version,
+        loopback_pin=loopback_pin,
+    )
+    result = find_next_playable_timestamp(
+        ffprobe_exe,
+        input_url,
+        after_seconds=after_seconds,
+        duration_seconds=resolved_duration,
+        has_audio=has_audio,
+    )
+    if (
+        result.get("reason") == "no_media_error_found"
+        and Path(rel_path).suffix.casefold() in {".mp4", ".m4v", ".mov", ".avi"}
+    ):
+        kf_result = _find_next_decodable_keyframe_timestamp(
+            ffprobe_exe,
+            input_url,
+            after_seconds=after_seconds,
+            duration_seconds=resolved_duration,
+        )
+        if kf_result.get("resume_at_seconds") is not None or kf_result.get("premature_eof"):
+            result = kf_result
+    return {
+        "status": "ok",
+        "path": clean_rel_path(rel_path),
+        "after_seconds": round(max(0.0, float(after_seconds)), 3),
+        **result,
+    }
+
+
 @dataclass
 class VideoHlsSession:
     session_id: str
@@ -2031,9 +2765,51 @@ class VideoHlsSession:
     fallback_used: bool = False
     is_local: bool = False
     rclone_target: str | None = None
+    duration_seconds: float | None = None
+    has_audio: bool = True
+    tagged_input_url: str = ""
+    untagged_input_url: str = ""
+    media_error_detected: bool = False
+    media_error_resolved: bool = False
+    media_error_reason: str = ""
+    media_error_message: str = ""
+    media_error_at_seconds: float | None = None
+    media_error_resume_seconds: float | None = None
+    media_error_premature_eof: bool = False
+    _stderr_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _stderr_lines: list[str] = field(default_factory=list, repr=False)
+    _media_error_probe_started: bool = field(default=False, repr=False)
+    _recovery_probe_proc: subprocess.Popen[bytes] | None = field(default=None, repr=False)
 
     def touch(self) -> None:
         self.last_accessed_at = time.time()
+
+    def append_stderr_line(self, line: str) -> None:
+        cleaned = str(line or "").rstrip("\r\n")
+        if not cleaned:
+            return
+        with self._stderr_lock:
+            self._stderr_lines.append(cleaned)
+            if len(self._stderr_lines) > 120:
+                self._stderr_lines = self._stderr_lines[-120:]
+
+    def stderr_tail_text(self) -> str:
+        with self._stderr_lock:
+            return "\n".join(self._stderr_lines)
+
+    def media_error_payload(self) -> dict[str, object] | None:
+        with self._stderr_lock:
+            if not self.media_error_detected:
+                return None
+            return {
+                "detected": True,
+                "resolved": bool(self.media_error_resolved),
+                "reason": self.media_error_reason,
+                "message": self.media_error_message,
+                "error_at_seconds": self.media_error_at_seconds,
+                "resume_at_seconds": self.media_error_resume_seconds,
+                "premature_eof": bool(self.media_error_premature_eof),
+            }
 
 
 @dataclass(frozen=True)
@@ -2359,6 +3135,26 @@ class VideoSessionManager:
                 shutil.rmtree(session_dir, ignore_errors=True)
                 raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, f"ffmpeg was not found: {exc}") from exc
 
+            untagged_input_url = _media_input_url(
+                base_url,
+                rel_path,
+                local_path=local_path,
+                backend_id=backend_id,
+                pinned_backend_id=pinned_backend_id,
+                pinned_version=pinned_version,
+            )
+            probe_duration_seconds: float | None = None
+            probe_has_audio = True
+            if isinstance(probe_payload, dict):
+                raw_dur = probe_payload.get("duration_seconds")
+                if raw_dur is not None:
+                    try:
+                        probe_duration_seconds = float(raw_dur)
+                    except (TypeError, ValueError):
+                        probe_duration_seconds = None
+                audio_streams = probe_payload.get("audio_streams")
+                if isinstance(audio_streams, list):
+                    probe_has_audio = len(audio_streams) > 0
             session = VideoHlsSession(
                 session_id=session_id,
                 rel_path=rel_path,
@@ -2385,7 +3181,12 @@ class VideoSessionManager:
                 fallback_used=bool(fallback_used),
                 is_local=(local_path is not None),
                 rclone_target=rclone_target,
+                duration_seconds=probe_duration_seconds,
+                has_audio=probe_has_audio,
+                tagged_input_url=input_url,
+                untagged_input_url=untagged_input_url,
             )
+            self._start_session_stderr_monitor(session)
             with self._lock:
                 self._cleanup_expired_locked()
                 self._pending_session_creations = max(0, self._pending_session_creations - 1)
@@ -2807,6 +3608,8 @@ class VideoSessionManager:
         *,
         ahead_seconds: float | None,
     ) -> VideoInputThrottleDecision:
+        if session.media_error_detected:
+            return VideoInputThrottleDecision(cancel=False, throttle_mode="unthrottled", ahead_seconds=ahead_seconds)
         if ahead_seconds is None:
             return VideoInputThrottleDecision(cancel=False, throttle_mode="unthrottled", ahead_seconds=None)
         low, medium, high, maximum = self._backpressure_thresholds()
@@ -2905,6 +3708,9 @@ class VideoSessionManager:
             payload["source_version"] = session.pinned_version
         payload["source"] = "local" if session.is_local else "remote"
         payload["fallback_used"] = bool(session.fallback_used)
+        media_error = session.media_error_payload()
+        if media_error is not None:
+            payload["media_error"] = media_error
         return payload
 
     def _session_summary_payload(self, session: VideoHlsSession) -> dict[str, object]:
@@ -2928,17 +3734,227 @@ class VideoSessionManager:
             "client_id": session.client_id,
         }
 
+    def _start_session_stderr_monitor(self, session: VideoHlsSession) -> None:
+        stderr_stream = getattr(session.process, "stderr", None)
+        if stderr_stream is None:
+            return
+
+        def _monitor() -> None:
+            try:
+                while True:
+                    raw = stderr_stream.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                    cleaned = line.strip()
+                    if not cleaned:
+                        continue
+                    session.append_stderr_line(cleaned)
+                    reason = classify_ffmpeg_media_error(cleaned)
+                    if reason is not None:
+                        should_probe = False
+                        with session._stderr_lock:
+                            if not session.media_error_detected:
+                                session.media_error_detected = True
+                                session.media_error_reason = reason
+                                session.media_error_message = cleaned
+                                session.media_error_premature_eof = (reason == "premature_eof")
+                            if not session._media_error_probe_started:
+                                session._media_error_probe_started = True
+                                should_probe = True
+                        if should_probe:
+                            self._start_media_error_recovery_probe(session)
+            except Exception:
+                return
+
+        thread = threading.Thread(
+            target=_monitor,
+            daemon=True,
+            name=f"video-stderr-{session.session_id[:8]}",
+        )
+        thread.start()
+
+    def _start_media_error_recovery_probe(self, session: VideoHlsSession) -> None:
+        video_config = getattr(self.app, "video_tools_config", None)
+        ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
+        probe_input_url = session.tagged_input_url or session.untagged_input_url
+        if ffprobe_exe is None or not probe_input_url:
+            with session._stderr_lock:
+                session.media_error_at_seconds = round(
+                    session.start_time_seconds + self._encoded_media_end_seconds(session),
+                    3,
+                )
+                session.media_error_resolved = True
+            return
+
+        def _set_probe_proc(proc: subprocess.Popen[bytes] | None) -> None:
+            with session._stderr_lock:
+                session._recovery_probe_proc = proc
+
+        def _probe_worker() -> None:
+            try:
+                if (
+                    session.reported_playback_seconds is not None
+                    and session.reported_playback_seconds >= session.start_time_seconds
+                ):
+                    hint_seconds = float(session.reported_playback_seconds)
+                else:
+                    hint_seconds = float(session.start_time_seconds)
+                encoded_edge_global = session.start_time_seconds + self._encoded_media_end_seconds(session)
+                search_ahead = max(45.0, (encoded_edge_global - hint_seconds) + 30.0)
+                result = find_next_playable_timestamp(
+                    ffprobe_exe,
+                    probe_input_url,
+                    after_seconds=hint_seconds,
+                    duration_seconds=session.duration_seconds,
+                    has_audio=session.has_audio,
+                    max_search_ahead_seconds=search_ahead,
+                    on_process=_set_probe_proc,
+                )
+                if (
+                    result.get("reason") == "no_media_error_found"
+                    and not result.get("premature_eof")
+                    and result.get("resume_at_seconds") is None
+                    and session.media_error_reason == "corrupt_decode_error"
+                ):
+                    kf_result = _find_next_decodable_keyframe_timestamp(
+                        ffprobe_exe,
+                        probe_input_url,
+                        after_seconds=hint_seconds,
+                        duration_seconds=session.duration_seconds,
+                        on_process=_set_probe_proc,
+                    )
+                    if kf_result.get("resume_at_seconds") is not None or kf_result.get("premature_eof"):
+                        result = kf_result
+                if (
+                    result.get("reason") == "no_media_error_found"
+                    and not result.get("premature_eof")
+                    and result.get("resume_at_seconds") is None
+                ):
+                    with session._stderr_lock:
+                        session.media_error_detected = False
+                        session.media_error_resolved = False
+                        session.media_error_reason = ""
+                        session.media_error_message = ""
+                        session.media_error_at_seconds = None
+                        session.media_error_resume_seconds = None
+                        session.media_error_premature_eof = False
+                        session._media_error_probe_started = False
+                    log_video_debug(
+                        self.app,
+                        "session_media_error_non_fatal_cleared",
+                        session_id=session.session_id,
+                        path=session.rel_path,
+                        after_seconds=hint_seconds,
+                    )
+                    return
+                with session._stderr_lock:
+                    session.media_error_at_seconds = (
+                        float(result["error_at_seconds"])
+                        if result.get("error_at_seconds") is not None
+                        else round(hint_seconds, 3)
+                    )
+                    resume_val = result.get("resume_at_seconds")
+                    session.media_error_resume_seconds = (
+                        float(resume_val) if resume_val is not None else None
+                    )
+                    session.media_error_premature_eof = bool(result.get("premature_eof"))
+                    if result.get("reason"):
+                        session.media_error_reason = str(result["reason"])
+                    session.media_error_resolved = True
+                log_video_debug(
+                    self.app,
+                    "session_media_error_resolved",
+                    session_id=session.session_id,
+                    path=session.rel_path,
+                    error_at_seconds=session.media_error_at_seconds,
+                    resume_at_seconds=session.media_error_resume_seconds,
+                    premature_eof=session.media_error_premature_eof,
+                    reason=session.media_error_reason,
+                )
+            except Exception as exc:
+                with session._stderr_lock:
+                    if session.media_error_at_seconds is None:
+                        session.media_error_at_seconds = round(
+                            session.start_time_seconds + self._encoded_media_end_seconds(session),
+                            3,
+                        )
+                    session.media_error_resolved = True
+                log_video_debug(
+                    self.app,
+                    "session_media_error_probe_failed",
+                    session_id=session.session_id,
+                    path=session.rel_path,
+                    error=str(exc),
+                )
+
+        threading.Thread(
+            target=_probe_worker,
+            daemon=True,
+            name=f"video-errprobe-{session.session_id[:8]}",
+        ).start()
+
+    def _raise_if_session_media_error_resolved(self, session: VideoHlsSession) -> None:
+        media_error = session.media_error_payload()
+        if not isinstance(media_error, dict) or not media_error.get("resolved"):
+            return
+        if media_error.get("resume_at_seconds") is None and not media_error.get("premature_eof"):
+            return
+        reason = str(media_error.get("reason") or "corrupt_container_data")
+        message = str(media_error.get("message") or "Corrupted media section encountered.")
+        raise BrowserError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            message,
+            details={
+                "error_code": reason,
+                "media_error": media_error,
+                "error_at_seconds": media_error.get("error_at_seconds"),
+                "resume_at_seconds": media_error.get("resume_at_seconds"),
+                "premature_eof": bool(media_error.get("premature_eof")),
+            },
+        )
+
     def _wait_for_playlist(self, session: VideoHlsSession, timeout_seconds: float = HLS_READY_TIMEOUT_SECONDS) -> bool:
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             if _playlist_ready_for_playback(session):
+                pinfo = _playlist_info(session.playlist_path)
+                if (
+                    pinfo.get("playlist_has_endlist")
+                    and float(pinfo.get("playlist_edge_seconds") or 0.0) <= 0.05
+                    and session.process.poll() is not None
+                ):
+                    message = session.stderr_tail_text() or "Video ended prematurely before the requested position."
+                    raise BrowserError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        message,
+                        details={
+                            "error_code": "premature_eof",
+                            "premature_eof": True,
+                            "error_at_seconds": session.start_time_seconds,
+                        },
+                    )
                 return True
+            self._raise_if_session_media_error_resolved(session)
             return_code = session.process.poll()
             if return_code is not None:
-                stderr = b""
-                if session.process.stderr is not None:
-                    stderr = session.process.stderr.read()
-                message = stderr.decode("utf-8", "replace").strip() or "ffmpeg exited before HLS output was ready."
+                # Give stderr monitor thread a brief moment to flush final lines.
+                time.sleep(0.05)
+                if session.media_error_detected:
+                    probe_deadline = min(deadline, time.monotonic() + 10.0)
+                    while time.monotonic() < probe_deadline:
+                        self._raise_if_session_media_error_resolved(session)
+                        if not session.media_error_detected:
+                            break
+                        time.sleep(0.05)
+                message = session.stderr_tail_text().strip()
+                if not message and session.process.stderr is not None:
+                    try:
+                        stderr = session.process.stderr.read()
+                        message = stderr.decode("utf-8", "replace").strip() if isinstance(stderr, (bytes, bytearray)) else str(stderr or "").strip()
+                    except Exception:
+                        message = ""
+                message = message or "ffmpeg exited before HLS output was ready."
                 log_video_debug(
                     self.app,
                     "session_create_ffmpeg_exit",
@@ -2946,8 +3962,38 @@ class VideoSessionManager:
                     returncode=return_code,
                     stderr=message[-4000:],
                 )
+                reason = classify_ffmpeg_media_error(message)
+                if reason is not None:
+                    raise BrowserError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        message,
+                        details={
+                            "error_code": reason,
+                            "premature_eof": (reason == "premature_eof"),
+                            "error_at_seconds": session.start_time_seconds,
+                        },
+                    )
                 raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
             time.sleep(0.05)
+        if session.media_error_detected:
+            extra_deadline = time.monotonic() + 6.0
+            while time.monotonic() < extra_deadline:
+                if _playlist_ready_for_playback(session):
+                    return True
+                self._raise_if_session_media_error_resolved(session)
+                if not session.media_error_detected:
+                    break
+                time.sleep(0.05)
+            if session.media_error_detected:
+                raise BrowserError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    session.media_error_message or "Corrupted media section encountered before playback could start.",
+                    details={
+                        "error_code": session.media_error_reason or "corrupt_container_data",
+                        "error_at_seconds": session.start_time_seconds,
+                        "premature_eof": bool(session.media_error_premature_eof),
+                    },
+                )
         return False
 
     def _asset_wait_timeout_seconds(self, session: VideoHlsSession) -> float:
@@ -3081,6 +4127,11 @@ class VideoSessionManager:
             self._stop_session_resources(session)
 
     def _stop_session_resources(self, session: VideoHlsSession) -> None:
+        with session._stderr_lock:
+            probe_proc = session._recovery_probe_proc
+            session._recovery_probe_proc = None
+        if probe_proc is not None and probe_proc.poll() is None:
+            _kill_process_tree(probe_proc)
         if session.process.poll() is None:
             try:
                 session.process.kill()
@@ -3637,6 +4688,7 @@ def build_internal_file_url(
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
     video_session_id: str | None = None,
+    loopback_pin: str | None = None,
 ) -> str:
     """Build an internal loopback ``/file`` URL pinned to one exact backend/version."""
     params: dict[str, Any] = {"path": rel_path}
@@ -3654,6 +4706,8 @@ def build_internal_file_url(
         params["path_schema"] = PATH_SCHEMA_CANONICAL
     if video_session_id:
         params["video_session_id"] = video_session_id
+    if loopback_pin:
+        params["loopback_pin"] = loopback_pin
     return base_url + "/file?" + urlencode(params)
 
 
@@ -3666,6 +4720,7 @@ def _media_input_url(
     pinned_backend_id: str | None = None,
     pinned_version: str | None = None,
     video_session_id: str | None = None,
+    loopback_pin: str | None = None,
 ) -> str:
     if local_path is not None:
         return _local_file_input_url(local_path)
@@ -3676,6 +4731,7 @@ def _media_input_url(
         pinned_backend_id=pinned_backend_id,
         pinned_version=pinned_version,
         video_session_id=video_session_id,
+        loopback_pin=loopback_pin,
     )
 
 

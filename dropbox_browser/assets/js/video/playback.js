@@ -3,6 +3,7 @@ import {
   createBoundedSkipState,
   resolveMediaPinViaHead,
 } from '../media-library/backend-playback.js';
+import {formatCorruptVideoToastMessage} from '../video-core.js';
 
 export function initPlayback(ctx) {
 function exitExpandedLayoutWhenPlaybackIsUnavailable() {
@@ -18,6 +19,13 @@ function resetPlaybackSurface(preservePendingProgress) {
   ctx.clearCompatibilityRecoveryTimer();
   ctx.clearCompatibilitySessionStatusPoll();
   ctx.clearCompatibilitySessionProgressReport();
+  if (typeof ctx.clearCompatibilityStallWatchdog === 'function') {
+    ctx.clearCompatibilityStallWatchdog();
+  }
+  ctx.state.compatibilityPendingMediaError = null;
+  ctx.state.compatibilityHandledMediaErrorKeys = Object.create(null);
+  ctx.state.compatibilityMediaErrorSkipCount = 0;
+  ctx.state.compatibilityNextPlayableProbeInFlight = false;
   ctx.hideLoadingOverlay();
   ctx.flushNativeSubtitleRenderSurface();
   ctx.resetCompatibilityRecoveryState();
@@ -220,6 +228,22 @@ async function syncPlaybackForActiveItem(options) {
     var unavailableMsg = effectiveRequestedBackend && probeErr && probeErr.kind === 'unavailable'
       ? 'No playable videos available on ' + effectiveRequestedBackend + ' or Local.'
       : 'Could not inspect video tracks for compatibility playback.';
+    if (!(effectiveRequestedBackend && probeErr && probeErr.kind === 'unavailable')) {
+      var probeFailToast = formatCorruptVideoToastMessage({
+        filename: ctx.activeItemTitle(active),
+        path: activePath,
+        errorAtSeconds: 0,
+        resumeAtSeconds: null,
+        prematureEof: true,
+        unplayableFromStart: true,
+        formatTime: ctx.formatPlaybackTime,
+      });
+      if (typeof ctx.showVideoPlaybackErrorToast === 'function') {
+        ctx.showVideoPlaybackErrorToast(probeFailToast);
+      } else if (ctx.playlistApi && typeof ctx.playlistApi.showPlaylistErrorToast === 'function') {
+        ctx.playlistApi.showPlaylistErrorToast(probeFailToast);
+      }
+    }
     ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), unavailableMsg);
     ctx.setStatus(unavailableMsg);
     ctx.resetPlaybackProgress();

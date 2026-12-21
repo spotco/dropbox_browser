@@ -244,14 +244,39 @@ class SimulatedRclone:
             return CompletedProcess(list(args), 0, b"", b"")
         raise AssertionError(f"Unsupported simulated rclone command: {args!r}")
 
-    def lsjson(self, target: str) -> list[dict[str, Any]]:
-        response = self._execute_lsjson(target, ("lsjson", "--", target), cancel_token=None)
+    def lsjson(
+        self,
+        target: str,
+        *,
+        flight_key: Any | None = None,
+        bypass_singleflight: bool = False,
+        extra_args: tuple[str, ...] | list[str] = (),
+        include_hash: bool = False,
+        recursive: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        del flight_key, bypass_singleflight, timeout_seconds
+        cmd_args: list[str] = ["lsjson", *extra_args]
+        if recursive and "-R" not in cmd_args and "--recursive" not in cmd_args:
+            cmd_args.append("-R")
+        if include_hash and "--hash" not in cmd_args:
+            cmd_args.append("--hash")
+        cmd_args.extend(["--", target])
+        response = self._execute_lsjson(target, tuple(cmd_args), cancel_token=None)
         if response.returncode != 0:
             message = response.stderr.decode("utf-8", "replace").strip() or "Could not list Dropbox folder."
             raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
         return copy.deepcopy(response.items) or []
 
-    def stat(self, target: str) -> dict[str, Any]:
+    def stat(
+        self,
+        target: str,
+        *,
+        include_hash: bool = False,
+        include_modtime: bool = False,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> dict[str, Any]:
+        del include_hash, include_modtime, extra_args
         with self._lock:
             scripted = bool(self._responses.get(target))
             uploaded = self.cat_data.get(target)

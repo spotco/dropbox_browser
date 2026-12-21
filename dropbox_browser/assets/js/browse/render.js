@@ -28,7 +28,13 @@ function renderCellScrollWrap(key, innerHtml) {
 function renderSyncCell(row, context) {
   var attrs = ' data-sync-path="' + esc(row.path) + '" data-sync-kind="' + esc(row.kind) + '"';
   var html = '';
-  var canRender = (row.sync && row.sync.allowed) || (row.replicas && row.kind === 'file');
+  var hashDiffEnabled = (
+    typeof window !== 'undefined'
+    && window.SyncControls
+    && typeof window.SyncControls.isHashDiffEnabled === 'function'
+    && window.SyncControls.isHashDiffEnabled()
+  );
+  var canRender = (row.sync && row.sync.allowed) || (row.replicas && row.kind === 'file') || (hashDiffEnabled && row.kind === 'file');
   if (canRender && typeof window !== 'undefined' && window.SyncControls && typeof window.SyncControls.renderCell === 'function') {
     html = window.SyncControls.renderCell(row.path, row.kind, row.status_label, row, context);
   }

@@ -162,8 +162,41 @@ export function compatibilityRecoveryRequiresSessionRestart(reason) {
     || normalized === 'media-element-error'
     || normalized === 'media-element-copy-fallback'
     || normalized === 'media-element-audio-copy-fallback'
+    || normalized === 'corrupt-media-skip'
     || normalized === 'restart-failed'
     || normalized === 'initial-start-failed';
+}
+
+export function formatVideoErrorTimestamp(seconds) {
+  var numeric = Number(seconds);
+  if (!Number.isFinite(numeric) || numeric < 0) numeric = 0;
+  var totalSeconds = Math.floor(numeric);
+  var hours = Math.floor(totalSeconds / 3600);
+  var minutes = Math.floor((totalSeconds % 3600) / 60);
+  var secs = totalSeconds % 60;
+  if (hours > 0) {
+    return String(hours) + ':' + String(minutes).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
+  }
+  return String(minutes) + ':' + String(secs).padStart(2, '0');
+}
+
+export function formatCorruptVideoToastMessage(options) {
+  var opts = options || {};
+  var rawName = String(opts.filename || '').trim();
+  if (!rawName && opts.path) {
+    rawName = String(opts.path).split('/').pop() || String(opts.path);
+  }
+  var filename = rawName || 'video';
+  var formatFn = typeof opts.formatTime === 'function' ? opts.formatTime : formatVideoErrorTimestamp;
+  var errorTimeText = formatFn(Number.isFinite(Number(opts.errorAtSeconds)) ? Number(opts.errorAtSeconds) : 0);
+  var resumeNum = opts.resumeAtSeconds == null ? NaN : Number(opts.resumeAtSeconds);
+  if (!opts.prematureEof && Number.isFinite(resumeNum) && resumeNum >= 0) {
+    return 'Video error at ' + errorTimeText + ' in ' + filename + ' — skipped to ' + formatFn(resumeNum) + '.';
+  }
+  if (opts.unplayableFromStart) {
+    return 'Video error at ' + errorTimeText + ' in ' + filename + ' — file could not be decoded.';
+  }
+  return 'Video error at ' + errorTimeText + ' in ' + filename + ' — no playable video remaining.';
 }
 
 export function shouldApplyDeferredCompatibilitySeek(

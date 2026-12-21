@@ -43,7 +43,7 @@ GROUPS: dict[str, list[str]] = {
     "foldercache-compute": ["tests.test_foldercache_compute"],
     "foldercache-records": ["tests.test_foldercache_records"],
     "foldercache-state": ["tests.test_foldercache_state"],
-    "diff": ["tests.test_folderdiff", "tests.test_diff_status", "tests.test_canonical_paths"],
+    "diff": ["tests.test_folderdiff", "tests.test_diff_status", "tests.test_canonical_paths", "tests.test_hash_diff"],
     "folderdiff": ["tests.test_folderdiff"],
     "status": ["tests.test_diff_status"],
     "cache": ["tests.test_cache_invalidation", "tests.test_m0a3_services_search", "tests.test_m0a4_batch_sync"],
@@ -60,7 +60,7 @@ GROUPS: dict[str, list[str]] = {
     "rclone": ["tests.test_rclone", "tests.test_canonical_path_runtime"],
     "thumbnails": ["tests.test_thumbnails"],
     "video-thumbnails": ["tests.test_video_thumbnails"],
-    "video": ["tests.test_video_endpoints", "tests.test_video_benchmark", "tests.test_video_burnin"],
+    "video": ["tests.test_video_endpoints", "tests.test_video_benchmark", "tests.test_video_burnin", "tests.test_video_corrupt_recovery"],
     "video-endpoints": ["tests.test_video_endpoints"],
 }
 

@@ -1953,6 +1953,52 @@ body.has-log-panel .browse-horizontal-scrollbar {
   color: #52606d;
   margin: 2px 0 6px;
 }
+.row-hash-diff-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+.row-hash-diff-btn {
+  background: #edf2f7;
+  border: 1px solid #9aa9b8;
+  border-radius: 4px;
+  color: #1f2933;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+.row-hash-diff-btn:hover:not(:disabled) {
+  background: #dde7f0;
+  border-color: #6b8196;
+}
+.row-hash-diff-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.row-hash-diff-badge {
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.row-hash-diff-badge.is-match {
+  background: #d8f3dc;
+  color: #1b4332;
+}
+.row-hash-diff-badge.is-mismatch,
+.row-hash-diff-badge.is-error {
+  background: #fde2e2;
+  color: #8a1f1f;
+}
+.row-hash-diff-badge.is-missing {
+  background: #fef3c7;
+  color: #7c4a03;
+}
 
 @media (max-width: 760px) {
   .browse-backend-picker-label {

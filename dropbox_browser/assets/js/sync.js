@@ -26,6 +26,8 @@
   var activeSyncForm = null;
   var activeOpId = '';
   var popupGeneration = 0;
+  var hashDiffDebugEnabled = false;
+  var hashDiffResultsByKey = Object.create(null);
   var POPUP_SUCCESS_HIDE_MS = 1800;
   var SERVER_RENDER_RELOAD_DELAY_MS = 700;
   var UNRESOLVED_DEST_STATES = {
@@ -252,22 +254,106 @@
     return html;
   }
 
+  function preferredHashDiffTargetBackend(context) {
+    var active = (context && context.activeBackend) ? String(context.activeBackend) : currentActiveBackend();
+    var backends = context && Array.isArray(context.backends) ? context.backends : [];
+    var localId = context && context.localBackend ? String(context.localBackend) : 'local';
+    if (active && active !== localId) return active;
+    for (var i = 0; i < backends.length; i += 1) {
+      if (backends[i] && backends[i].id === 'dropbox' && !backends[i].is_local) return 'dropbox';
+    }
+    for (var j = 0; j < backends.length; j += 1) {
+      if (backends[j] && !backends[j].is_local && backends[j].id) return String(backends[j].id);
+    }
+    return 'dropbox';
+  }
+
+  function hashDiffCacheKey(relPath, targetBackend) {
+    return String(targetBackend || 'dropbox') + '|' + String(relPath || '');
+  }
+
+  function formatHashDiffBadge(result) {
+    if (!result) return '';
+    var state = String(result.diff_state || 'error');
+    var cls = 'row-hash-diff-badge';
+    var label = state;
+    if (state === 'match') {
+      cls += ' is-match';
+      label = 'Match';
+    } else if (state === 'hash_mismatch') {
+      cls += ' is-mismatch';
+      label = 'Hash Mismatch';
+    } else if (state === 'size_mismatch') {
+      cls += ' is-mismatch';
+      label = 'Size Mismatch';
+    } else if (state === 'local_missing') {
+      cls += ' is-missing';
+      label = 'No Local';
+    } else if (state === 'remote_missing') {
+      cls += ' is-missing';
+      label = 'No Remote';
+    } else if (state === 'unsupported') {
+      cls += ' is-missing';
+      label = 'No Hash';
+    } else {
+      cls += ' is-error';
+      label = 'Error';
+    }
+    var tipParts = [];
+    if (result.target_label || result.target_backend) tipParts.push('Target: ' + (result.target_label || result.target_backend));
+    if (result.algorithm) tipParts.push('Alg: ' + result.algorithm);
+    if (result.local_size != null || result.remote_size != null) {
+      tipParts.push('Size L/R: ' + String(result.local_size) + ' / ' + String(result.remote_size));
+    }
+    if (result.local_hash) tipParts.push('Local: ' + result.local_hash);
+    if (result.remote_hash) tipParts.push('Remote: ' + result.remote_hash);
+    if (result.error) tipParts.push(String(result.error));
+    return '<span class="' + cls + '" data-hash-diff-state="' + esc(state) + '" title="' + esc(tipParts.join(' | ')) + '">' + esc(label) + '</span>';
+  }
+
+  function renderHashDiffControl(relPath, context) {
+    if (!hashDiffDebugEnabled) return '';
+    var targetBackend = preferredHashDiffTargetBackend(context);
+    var cached = hashDiffResultsByKey[hashDiffCacheKey(relPath, targetBackend)] || null;
+    return '<span class="row-hash-diff-wrap" data-hash-diff-wrap>' +
+      '<button type="button" class="row-hash-diff-btn" data-hash-diff-path="' + esc(relPath) + '" data-hash-diff-backend="' + esc(targetBackend) + '" title="Compare local file binary hash against ' + esc(targetBackend) + '">Check Diff</button>' +
+      formatHashDiffBadge(cached) +
+      '</span>';
+  }
+
+  function setHashDiffEnabled(enabled) {
+    var next = arguments.length === 0 ? true : Boolean(enabled);
+    hashDiffDebugEnabled = next;
+    if (typeof document !== 'undefined' && document.body && document.body.dataset) {
+      document.body.dataset.hashDiffDebug = next ? '1' : '0';
+    }
+    if (typeof window !== 'undefined' && window.DropboxBrowseClient && typeof window.DropboxBrowseClient.rerenderCurrentRows === 'function') {
+      window.DropboxBrowseClient.rerenderCurrentRows();
+    }
+    return hashDiffDebugEnabled;
+  }
+
+  function isHashDiffEnabled() {
+    return hashDiffDebugEnabled;
+  }
+
   function renderCell(relPath, kind, status, row, context) {
     if (kind !== 'file') return '';
+    var hashDiffHtml = renderHashDiffControl(relPath, context);
     var backends = context && Array.isArray(context.backends) ? context.backends : [];
     var hasLegacyPair = !!(context && context.defaultBackend === 'dropbox' && context.localBackend);
     var isLegacyOnly = !row || !row.replicas || (backends.length === 2 && hasLegacyPair);
     if (isLegacyOnly && (!row || !row.replicas)) {
-      return renderLegacySyncForms(relPath, kind, directionsForStatus(status));
+      return renderLegacySyncForms(relPath, kind, directionsForStatus(status)) + hashDiffHtml;
     }
     var actions = computeRowSyncActions(row, context);
-    if (!actions.length) return '';
+    if (!actions.length) return hashDiffHtml;
     if (isLegacyOnly) {
       var legacyOnlyDirs = actions
         .filter(function (item) { return item.legacyDirection; })
         .map(function (item) { return item.legacyDirection; });
       if (legacyOnlyDirs.length === actions.length) {
-        return renderLegacySyncForms(relPath, kind, legacyOnlyDirs);
+        return renderLegacySyncForms(relPath, kind, legacyOnlyDirs) + hashDiffHtml;
       }
     }
     var menuItems = actions.map(function (item) {
@@ -276,7 +362,7 @@
     return '<div class="row-sync-menu" data-row-sync-menu>' +
       '<button type="button" class="row-sync-menu-trigger" aria-expanded="false" aria-haspopup="menu" title="Available sync targets">Sync &#9662;</button>' +
       '<div class="ui-popover row-sync-menu-popover hidden" role="menu" hidden>' + menuItems + '</div>' +
-      '</div>';
+      '</div>' + hashDiffHtml;
   }
 
   window.SyncControls = {
@@ -284,6 +370,17 @@
     isDestinationGateEnabled: isDestinationGateEnabled,
     computeRowSyncActions: computeRowSyncActions,
     applyToggle: applyToggle,
+    setHashDiffEnabled: setHashDiffEnabled,
+    isHashDiffEnabled: isHashDiffEnabled,
+  };
+  window.DropboxBrowseDebug = Object.assign(window.DropboxBrowseDebug || {}, {
+    setHashDiffEnabled: setHashDiffEnabled,
+    isHashDiffEnabled: isHashDiffEnabled,
+    enableHashDiff: function () { return setHashDiffEnabled(true); },
+    disableHashDiff: function () { return setHashDiffEnabled(false); },
+  });
+  window.enableHashDiffCheck = function (enabled) {
+    return setHashDiffEnabled(arguments.length === 0 ? true : Boolean(enabled));
   };
 
   function applySyncBusyState() {
@@ -1186,6 +1283,64 @@
   }
 
   document.addEventListener('click', function (event) {
+    var hashBtn = event.target && event.target.closest ? event.target.closest('.row-hash-diff-btn') : null;
+    if (hashBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (hashBtn.disabled) return;
+      var relPath = hashBtn.getAttribute('data-hash-diff-path') || '';
+      var targetBackend = hashBtn.getAttribute('data-hash-diff-backend') || 'dropbox';
+      if (!relPath) return;
+      var wrap = hashBtn.closest('[data-hash-diff-wrap]');
+      hashBtn.disabled = true;
+      hashBtn.textContent = 'Checking...';
+      showPopup('Checking binary hash diff', relPath + ' (local vs ' + targetBackend + ')');
+      fetch('/browse/endpoints/hash-diff', {
+        method: 'POST',
+        body: formBody({ path: relPath, target_backend: targetBackend }),
+      })
+        .then(function (r) {
+          return r.json().then(function (payload) {
+            if (!r.ok) {
+              throw new Error((payload && (payload.error || payload.message)) || ('HTTP ' + r.status));
+            }
+            return payload;
+          });
+        })
+        .then(function (payload) {
+          hashDiffResultsByKey[hashDiffCacheKey(relPath, targetBackend)] = payload;
+          hashBtn.disabled = false;
+          hashBtn.textContent = 'Check Diff';
+          if (wrap) {
+            var oldBadge = wrap.querySelector('.row-hash-diff-badge');
+            if (oldBadge) oldBadge.remove();
+            wrap.insertAdjacentHTML('beforeend', formatHashDiffBadge(payload));
+          }
+          var ok = payload && payload.diff_state === 'match';
+          var summary = (payload.diff_state || 'done')
+            + (payload.algorithm ? (' [' + payload.algorithm + ']') : '')
+            + ' — ' + relPath;
+          var detail = payload.local_hash || payload.remote_hash
+            ? ('local=' + (payload.local_hash || 'none') + ' | ' + targetBackend + '=' + (payload.remote_hash || 'none'))
+            : ('size local=' + String(payload.local_size) + ' | ' + targetBackend + '=' + String(payload.remote_size));
+          finishPopup(summary, detail, ok);
+        })
+        .catch(function (err) {
+          var errMsg = (err && err.message) || 'Hash diff check failed';
+          var errPayload = { diff_state: 'error', error: errMsg, target_backend: targetBackend };
+          hashDiffResultsByKey[hashDiffCacheKey(relPath, targetBackend)] = errPayload;
+          hashBtn.disabled = false;
+          hashBtn.textContent = 'Check Diff';
+          if (wrap) {
+            var oldBadge = wrap.querySelector('.row-hash-diff-badge');
+            if (oldBadge) oldBadge.remove();
+            wrap.insertAdjacentHTML('beforeend', formatHashDiffBadge(errPayload));
+          }
+          finishPopup('Hash diff check failed: ' + errMsg, relPath, false);
+        });
+      return;
+    }
+
     var button = event.target;
     if (!button || !button.classList || !button.classList.contains('copy-path')) return;
     var path = button.getAttribute('data-copy-path') || '';

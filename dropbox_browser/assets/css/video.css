@@ -288,6 +288,16 @@
   background: #000;
 }
 
+.video-playback-stage > .video-stage-toast-portal {
+  bottom: 64px;
+  left: 14px;
+  max-width: min(560px, calc(100% - 28px));
+  pointer-events: auto;
+  position: absolute;
+  right: auto;
+  z-index: 12;
+}
+
 /* Full-window mode (CSS viewport takeover; not Fullscreen API).
    Classes applied by controls.js: body.video-full-window-mode,
    #video-player-pane.video-full-window, .video-playback-stage.video-full-window */
