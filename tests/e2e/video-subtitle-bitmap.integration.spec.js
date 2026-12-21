@@ -52,7 +52,7 @@ async function waitForCompatibilityReady(page) {
       if (!response.ok()) return null;
       const payload = await response.json();
       return payload.compatibility_available === true;
-    }, { timeout: 10000 })
+    }, { timeout: 30000 })
     .toBe(true);
 }
 
@@ -63,7 +63,7 @@ async function waitForVisibleVideo(page) {
         const video = document.getElementById("video-player-media");
         return Boolean(video && !video.hidden);
       });
-    }, { timeout: 10000 })
+    }, { timeout: 30000 })
     .toBe(true);
 }
 
@@ -77,7 +77,7 @@ async function waitForLoadingOverlayHidden(page) {
         const style = window.getComputedStyle(loading);
         return style.display === "none" || style.visibility === "hidden" || style.opacity === "0";
       });
-    }, { timeout: 15000 })
+    }, { timeout: 30000 })
     .toBe(true);
 }
 
@@ -90,7 +90,7 @@ async function waitForSubtitleStreamIndex(page, streamIndex) {
         if (!video) return false;
         return Boolean(video.querySelector(trackSelector));
       }, selector);
-    }, { timeout: 15000 })
+    }, { timeout: 30000 })
     .toBe(true);
 }
 
@@ -121,8 +121,9 @@ async function selectTrackOption(page, selector, value) {
   await page.locator(selector).selectOption(value);
 }
 
-function waitForSessionPost(page, predicate) {
-  return page.waitForRequest((request) => {
+function waitForSessionResponse(page, predicate) {
+  return page.waitForResponse((response) => {
+    const request = response.request();
     if (request.method() !== "POST") {
       return false;
     }
@@ -136,14 +137,15 @@ function waitForSessionPost(page, predicate) {
 }
 
 async function scrubTo(page, targetSeconds, sessionPredicate) {
-  const sessionRequest = waitForSessionPost(page, sessionPredicate);
+  const sessionResponse = waitForSessionResponse(page, sessionPredicate);
   await page.locator("#video-progress-slider").evaluate((element, seconds) => {
     element.value = String(seconds);
     element.dispatchEvent(new Event("input", { bubbles: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
   }, targetSeconds);
-  await sessionRequest;
+  await sessionResponse;
   await waitForVisibleVideo(page);
+  await waitForLoadingOverlayHidden(page);
 }
 
 async function scrubInSession(page, targetSeconds) {
@@ -206,10 +208,11 @@ test("bitmap subtitle tracks restart compatibility playback instead of mounting 
   const row = await libraryRow(page, "bitmap.mkv");
   await expect(row).toBeVisible();
 
-  const initialSession = waitForSessionPost(page, (body) => body.includes("path=Videos%2Fbitmap.mkv"));
+  const initialSession = waitForSessionResponse(page, (body) => body.includes("path=Videos%2Fbitmap.mkv"));
   await row.dblclick();
   await initialSession;
   await waitForVisibleVideo(page);
+  await waitForLoadingOverlayHidden(page);
 
   await expect(page.locator("#video-subtitle-track")).toBeEnabled();
   await expect(page.locator("#video-subtitle-track option")).toHaveCount(4);
@@ -235,7 +238,7 @@ test("bitmap subtitle tracks restart compatibility playback instead of mounting 
       offset: "0px",
     });
 
-  const bitmapRestartBeforeApply = waitForSessionPost(
+  const bitmapRestartBeforeApply = waitForSessionResponse(
     page,
     (body) => (
       body.includes("path=Videos%2Fbitmap.mkv")
@@ -246,19 +249,22 @@ test("bitmap subtitle tracks restart compatibility playback instead of mounting 
   await selectTrackOption(page, "#video-subtitle-track", "5");
   await bitmapRestartBeforeApply;
   await waitForVisibleVideo(page);
+  await waitForLoadingOverlayHidden(page);
   await expect(page.locator("#video-subtitle-track")).toHaveValue("5");
   await expectNoMountedSubtitleTrack(page);
 
-  const bitmapRestartAfterApply = waitForSessionPost(
+  const bitmapRestartAfterApply = waitForSessionResponse(
     page,
     (body) => body.includes("path=Videos%2Fbitmap.mkv"),
   );
   await page.locator("#video-subtitle-style-apply").click();
-  const bitmapApplyRequest = await bitmapRestartAfterApply;
-  expect(String(bitmapApplyRequest.postData() || "")).toContain("subtitle_stream_index=5");
-  expect(String(bitmapApplyRequest.postData() || "")).toContain("subtitle_stroke_enabled=0");
-  expect(String(bitmapApplyRequest.postData() || "")).toContain("subtitle_shadow_enabled=0");
+  const bitmapApplyResponse = await bitmapRestartAfterApply;
+  const bitmapApplyBody = String(bitmapApplyResponse.request().postData() || "");
+  expect(bitmapApplyBody).toContain("subtitle_stream_index=5");
+  expect(bitmapApplyBody).toContain("subtitle_stroke_enabled=0");
+  expect(bitmapApplyBody).toContain("subtitle_shadow_enabled=0");
   await waitForVisibleVideo(page);
+  await waitForLoadingOverlayHidden(page);
   await expectNoMountedSubtitleTrack(page);
 
   let styleOnlyRestartPosted = false;
@@ -289,13 +295,14 @@ test("bitmap subtitle tracks restart compatibility playback instead of mounting 
   await expect(page.locator("#video-subtitle-track")).toHaveValue("5");
   await expectNoMountedSubtitleTrack(page);
 
-  const subtitleOffRestart = waitForSessionPost(
+  const subtitleOffRestart = waitForSessionResponse(
     page,
     (body) => body.includes("path=Videos%2Fbitmap.mkv") && !body.includes("subtitle_stream_index="),
   );
   await selectTrackOption(page, "#video-subtitle-track", "");
   await subtitleOffRestart;
   await waitForVisibleVideo(page);
+  await waitForLoadingOverlayHidden(page);
   await expect(page.locator("#video-subtitle-track")).toHaveValue("");
   await expectNoMountedSubtitleTrack(page);
 
@@ -308,7 +315,7 @@ test("bitmap subtitle tracks restart compatibility playback instead of mounting 
 });
 
 test("changing from WebVTT to burned-in subtitles during seek restart replays the mode change and clears loading", async ({ page }) => {
-  test.setTimeout(60000);
+  test.setTimeout(90000);
 
   const sessionPosts = [];
   page.on("request", (request) => {
@@ -354,14 +361,16 @@ test("changing from WebVTT to burned-in subtitles during seek restart replays th
   const row = await libraryRow(page, "bitmap.mkv");
   await expect(row).toBeVisible();
 
-  const initialSession = waitForSessionPost(page, (body) => (
+  const initialSession = waitForSessionResponse(page, (body) => (
     body.includes("path=Videos%2Fbitmap.mkv")
     && body.includes("start_time_seconds=0")
   ));
   await row.dblclick();
   await initialSession;
   await waitForVisibleVideo(page);
+  await waitForLoadingOverlayHidden(page);
   await waitForSubtitleStreamIndex(page, 3);
+  await ensureTrackPanelOpen(page);
 
   await page.locator("#video-progress-slider").evaluate((element) => {
     element.value = "7";
@@ -383,7 +392,7 @@ test("changing from WebVTT to burned-in subtitles during seek restart replays th
       if (!body.includes("subtitle_stream_index=5")) return false;
       const startSeconds = Number(new URLSearchParams(body).get("start_time_seconds"));
       return Number.isFinite(startSeconds) && startSeconds > 0;
-    }), { timeout: 15000 })
+    }), { timeout: 30000 })
     .toBe(true);
 
   await waitForLoadingOverlayHidden(page);

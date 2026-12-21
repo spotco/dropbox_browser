@@ -1924,6 +1924,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
       return;
     }
     if (shouldApplyDeferredCompatibilitySeek(deferredSeekSeconds, clampedTarget, 0.05)) {
+      ctx.state.pendingSubtitleTrackChange = false;
       ctx.reportVideoDiagnostic({
         level: 'info',
         message: 'Compatibility deferred seek requested after restart',

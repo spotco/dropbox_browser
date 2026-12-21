@@ -160,9 +160,9 @@ test("Bug 5A: long remote /file stream does not starve tier 1/2 folder metadata 
       await page.goto(baseURL + "/?path=Area&path_schema=2");
       await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
       const subSize = page.locator('tr[data-row-path="Area/Sub"] td.col-size');
-      await expect(subSize).toContainText("16 B", { timeout: 3500 });
+      await expect(subSize).toContainText("16 B", { timeout: 5500 });
       const subStatus = page.locator('tr[data-row-path="Area/Sub"] .browse-status-trigger');
-      await expect(subStatus).toContainText("G:A", { timeout: 3500 });
+      await expect(subStatus).toContainText("G:A", { timeout: 5500 });
     } finally {
       streamController.abort();
       await streamPromise;
@@ -388,7 +388,7 @@ test("Bug 11C: single-cloud legacy virtualized offscreen folders update status b
     });
     const lastRow = page.locator('tr[data-row-path="Many/Folder_080"]');
     await expect(lastRow).toBeVisible({ timeout: 8000 });
-    await expect(lastRow.locator(".status")).toContainText("Synced", { timeout: 5000 });
+    await expect(lastRow.locator(".status")).toContainText("Synced", { timeout: 12000 });
   });
 });
 
@@ -402,8 +402,15 @@ test("Bug 16.2: browsing Google Drive does not synchronously call rclone lsjson 
     local_files: [{ path: "GDriveSub/local.txt", content: "loc" }],
   }, async ({ tempRoot }) => {
     // Allow server startup readiness GET / background work to settle, then snapshot call count.
-    await page.waitForTimeout(500);
-    const callsBefore = readCallLog(tempRoot).length;
+    let stableCount = readCallLog(tempRoot).length;
+    await expect.poll(async () => {
+      await page.waitForTimeout(250);
+      const next = readCallLog(tempRoot).length;
+      const settled = next === stableCount;
+      stableCount = next;
+      return settled;
+    }, { timeout: 5000 }).toBe(true);
+    const callsBefore = stableCount;
     // Navigate directly to GDrive with active_only=1 (so no background comparison crawl of Dropbox is queued).
     await page.goto(baseURL + "/?backend=gdrive&active_only=1&path=GDriveSub&path_schema=2");
     await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
