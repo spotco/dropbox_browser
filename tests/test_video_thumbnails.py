@@ -302,3 +302,80 @@ class VideoThumbnailHttpTests(AppTestCase):
                 urlopen(server.base_url + "/video/endpoints/thumbnail?path=cover.jpg&source=local", timeout=5)
         self.assertEqual(raised.exception.code, HTTPStatus.NOT_FOUND)
         raised.exception.close()
+
+    def test_video_thumbnail_service_caps_concurrent_generations_and_skips_cancelled_waiters(self) -> None:
+        import threading
+        import time
+
+        local_root = self.create_local_root({
+            "a.mov": b"vid-a",
+            "b.mov": b"vid-b",
+            "c.mov": b"vid-c",
+        })
+        service = VideoThumbnailService(
+            SimulatedRclone(),
+            "dropbox:",
+            local_root,
+            self._video_config(),
+            cache_dir=self.root / "ThumbnailCache",
+            max_concurrent_generations=1,
+        )
+        descs = [service.descriptor_for_path(f"{name}.mov", "local") for name in ("a", "b", "c")]
+        assert all(d is not None for d in descs)
+
+        active = 0
+        max_active = 0
+        generated_paths: list[str] = []
+        guard = threading.Lock()
+        first_started = threading.Event()
+        release = threading.Event()
+
+        def fake_generate(descriptor, **_kwargs):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+                generated_paths.append(descriptor.rel_path)
+                first_started.set()
+            try:
+                release.wait(timeout=5.0)
+                descriptor.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                descriptor.cache_path.write_bytes(b"jpg-bytes")
+                return video_thumbnails_module.VideoThumbnailResult(
+                    "generated", descriptor, descriptor.cache_path, False
+                )
+            finally:
+                with guard:
+                    active -= 1
+
+        cancelled_c = threading.Event()
+        results: dict[str, video_thumbnails_module.VideoThumbnailResult] = {}
+
+        def run_one(name: str, desc, cancel_ev: threading.Event | None = None) -> None:
+            results[name] = service.ensure_thumbnail(
+                desc,
+                is_cancelled=(cancel_ev.is_set if cancel_ev is not None else None),
+            )
+
+        with patch.object(service, "_generate", side_effect=fake_generate):
+            ta = threading.Thread(target=run_one, args=("a", descs[0]))
+            tb = threading.Thread(target=run_one, args=("b", descs[1]))
+            tc = threading.Thread(target=run_one, args=("c", descs[2], cancelled_c))
+            ta.start()
+            self.assertTrue(first_started.wait(timeout=2.0))
+            tb.start()
+            tc.start()
+            time.sleep(0.08)
+            cancelled_c.set()
+            tc.join(timeout=2.0)
+            self.assertFalse(tc.is_alive())
+            self.assertEqual(results["c"].status, "cancelled")
+
+            release.set()
+            ta.join(timeout=5.0)
+            tb.join(timeout=5.0)
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(results["a"].status, "generated")
+        self.assertEqual(results["b"].status, "generated")
+        self.assertNotIn("c.mov", generated_paths)

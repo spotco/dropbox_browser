@@ -728,6 +728,94 @@ class ThumbnailHttpTests(AppTestCase):
         self.assertEqual(raised.exception.code, HTTPStatus.NOT_FOUND)
         raised.exception.close()
 
+    def test_thumbnail_service_caps_concurrent_generations_and_skips_cancelled_waiters(self) -> None:
+        import time
+
+        local_root = self.create_local_root({
+            "photos/a.png": b"img-a",
+            "photos/b.png": b"img-b",
+            "photos/c.png": b"img-c",
+            "photos/d.png": b"img-d",
+        })
+        magick_exe = self.root / "ImageMagick" / "magick.exe"
+        magick_exe.parent.mkdir(parents=True, exist_ok=True)
+        magick_exe.write_bytes(b"")
+        service = ThumbnailService(
+            SimulatedRclone({}),
+            "dropbox:",
+            local_root,
+            self._thumbnail_config(magick_exe),
+            max_concurrent_generations=2,
+        )
+        descs = [service.descriptor_for_path(f"photos/{name}.png", "local") for name in ("a", "b", "c", "d")]
+        assert all(d is not None for d in descs)
+
+        active = 0
+        max_active = 0
+        generated_paths: list[str] = []
+        guard = threading.Lock()
+        two_started = threading.Event()
+        release = threading.Event()
+
+        def fake_generate(descriptor, **_kwargs):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+                generated_paths.append(descriptor.rel_path)
+                if active >= 2:
+                    two_started.set()
+            try:
+                release.wait(timeout=5.0)
+                descriptor.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                descriptor.cache_path.write_bytes(b"png-bytes")
+                return thumbnails_module.ThumbnailResult(
+                    status="generated",
+                    descriptor=descriptor,
+                    path=descriptor.cache_path,
+                    cache_hit=False,
+                )
+            finally:
+                with guard:
+                    active -= 1
+
+        cancelled_d = threading.Event()
+        results: dict[str, thumbnails_module.ThumbnailResult] = {}
+
+        def run_one(name: str, desc, cancel_ev: threading.Event | None = None) -> None:
+            results[name] = service.ensure_thumbnail(
+                desc,
+                is_cancelled=(cancel_ev.is_set if cancel_ev is not None else None),
+            )
+
+        with patch.object(service, "_generate_thumbnail", side_effect=fake_generate):
+            ta = threading.Thread(target=run_one, args=("a", descs[0]))
+            tb = threading.Thread(target=run_one, args=("b", descs[1]))
+            tc = threading.Thread(target=run_one, args=("c", descs[2]))
+            td = threading.Thread(target=run_one, args=("d", descs[3], cancelled_d))
+            ta.start()
+            tb.start()
+            self.assertTrue(two_started.wait(timeout=2.0))
+            tc.start()
+            td.start()
+            time.sleep(0.08)
+            # Cancel d while it is queued waiting on the semaphore.
+            cancelled_d.set()
+            td.join(timeout=2.0)
+            self.assertFalse(td.is_alive())
+            self.assertEqual(results["d"].status, "cancelled")
+
+            release.set()
+            ta.join(timeout=5.0)
+            tb.join(timeout=5.0)
+            tc.join(timeout=5.0)
+
+        self.assertEqual(max_active, 2)
+        self.assertEqual(results["a"].status, "generated")
+        self.assertEqual(results["b"].status, "generated")
+        self.assertEqual(results["c"].status, "generated")
+        self.assertNotIn("photos/d.png", generated_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

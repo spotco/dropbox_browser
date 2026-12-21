@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 
 from .cacheio import copy_file_atomic
@@ -106,6 +107,8 @@ def build_video_thumbnail_cache_key(
 
 
 class VideoThumbnailService:
+    DEFAULT_MAX_CONCURRENT_GENERATIONS = 2
+
     def __init__(
         self,
         rclone: RcloneClient,
@@ -115,6 +118,7 @@ class VideoThumbnailService:
         *,
         cache_dir: Path,
         local_resolver: Callable[[str], PhysicalSource] | None = None,
+        max_concurrent_generations: int = DEFAULT_MAX_CONCURRENT_GENERATIONS,
     ) -> None:
         self.rclone = rclone
         self.remote = remote
@@ -124,6 +128,7 @@ class VideoThumbnailService:
         self.local_resolver = local_resolver
         self._inflight_guard = threading.Lock()
         self._inflight: dict[str, dict[str, Any]] = {}
+        self._gen_semaphore = threading.Semaphore(max(1, int(max_concurrent_generations)))
 
     def descriptor_for_path(self, rel_path: str, source: str) -> VideoThumbnailDescriptor | None:
         normalized = clean_rel_path(rel_path)
@@ -141,12 +146,21 @@ class VideoThumbnailService:
         descriptor: VideoThumbnailDescriptor | None,
         *,
         remote_input_url: str | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> VideoThumbnailResult:
         if descriptor is None:
             return VideoThumbnailResult("unsupported", None, None, False)
         if descriptor.cache_path.exists():
             self._trace("video_thumbnail_cache_hit", descriptor)
             return VideoThumbnailResult("ready", descriptor, descriptor.cache_path, True)
+        if callable(is_cancelled) and is_cancelled():
+            return VideoThumbnailResult(
+                "cancelled",
+                descriptor,
+                None,
+                False,
+                "Client disconnected before video thumbnail generation started.",
+            )
         if not self.video_tools_config.video_thumbnail_enabled or self.video_tools_config.ffmpeg_exe is None:
             return VideoThumbnailResult("disabled", descriptor, None, False, "ffmpeg video thumbnails are unavailable.")
         max_input = int(self.video_tools_config.video_thumbnail_max_input_bytes or 0)
@@ -166,19 +180,55 @@ class VideoThumbnailService:
                 5.0,
                 float(getattr(self.video_tools_config, "video_thumbnail_timeout_seconds", 20.0)) * 3.0 + 10.0,
             )
-            if not state["event"].wait(timeout=wait_timeout):
-                return VideoThumbnailResult(
-                    "timeout", descriptor, None, False, "Timed out waiting for in-flight video thumbnail generation."
-                )
+            deadline = time.monotonic() + wait_timeout
+            while not state["event"].wait(timeout=0.05):
+                if callable(is_cancelled) and is_cancelled():
+                    return VideoThumbnailResult(
+                        "cancelled",
+                        descriptor,
+                        None,
+                        False,
+                        "Client disconnected while waiting for video thumbnail generation.",
+                    )
+                if time.monotonic() >= deadline:
+                    return VideoThumbnailResult(
+                        "timeout", descriptor, None, False, "Timed out waiting for in-flight video thumbnail generation."
+                    )
             result = state.get("result")
             return result if isinstance(result, VideoThumbnailResult) else VideoThumbnailResult(
                 "failed", descriptor, None, False, "Video thumbnail generation failed."
             )
+        acquired = False
         try:
+            while not acquired:
+                if callable(is_cancelled) and is_cancelled():
+                    return VideoThumbnailResult(
+                        "cancelled",
+                        descriptor,
+                        None,
+                        False,
+                        "Client disconnected before video thumbnail generation started.",
+                    )
+                acquired = self._gen_semaphore.acquire(timeout=0.05)
+            if callable(is_cancelled) and is_cancelled():
+                return VideoThumbnailResult(
+                    "cancelled",
+                    descriptor,
+                    None,
+                    False,
+                    "Client disconnected before video thumbnail generation started.",
+                )
+            if descriptor.cache_path.exists():
+                self._trace("video_thumbnail_cache_hit", descriptor)
+                result = VideoThumbnailResult("ready", descriptor, descriptor.cache_path, True)
+                state["result"] = result
+                return result
             result = self._generate(descriptor, remote_input_url=remote_input_url)
             state["result"] = result
             return result
         finally:
+            if acquired:
+                self._gen_semaphore.release()
             state["event"].set()
             with self._inflight_guard:
                 self._inflight.pop(descriptor.cache_key, None)

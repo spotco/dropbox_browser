@@ -38,6 +38,7 @@ THUMBNAILABLE_IMAGE_EXTENSIONS = frozenset({
 
 THUMBNAIL_OUTPUT_FORMAT = "png"
 THUMBNAILER_VERSION = "imagick-v1"
+DEFAULT_MAX_CONCURRENT_THUMBNAIL_GENERATIONS = 6
 _IMAGE_MAGICK_INPUT_PREFIX = "thumbnail-src-"
 _IMAGE_MAGICK_OUTPUT_PREFIX = "thumbnail-out-"
 _IMAGE_MAGICK_OUTPUT_SUFFIX = ".png"
@@ -253,6 +254,8 @@ class ThumbnailService:
         local_root: Path | None,
         thumbnail_config: ThumbnailConfig,
         local_resolver: Callable[[str], PhysicalSource] | None = None,
+        *,
+        max_concurrent_generations: int = DEFAULT_MAX_CONCURRENT_THUMBNAIL_GENERATIONS,
     ) -> None:
         self.rclone = rclone
         self.remote = remote
@@ -261,6 +264,7 @@ class ThumbnailService:
         self.local_resolver = local_resolver
         self._inflight_guard = threading.Lock()
         self._inflight: dict[str, dict[str, Any]] = {}
+        self._gen_semaphore = threading.Semaphore(max(1, int(max_concurrent_generations)))
 
     def descriptor_for_path(self, rel_path: str, source: str) -> ThumbnailDescriptor | None:
         normalized_rel_path = clean_rel_path(rel_path)
@@ -320,12 +324,21 @@ class ThumbnailService:
         *,
         rclone_client: RcloneClient | None = None,
         extra_args: tuple[str, ...] = (),
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> ThumbnailResult:
         if descriptor is None:
             return ThumbnailResult(status="unsupported", descriptor=None, path=None, cache_hit=False)
         if descriptor.cache_path.exists():
             self._trace_event("thumbnail_cache_hit", descriptor)
             return ThumbnailResult(status="ready", descriptor=descriptor, path=descriptor.cache_path, cache_hit=True)
+        if callable(is_cancelled) and is_cancelled():
+            return ThumbnailResult(
+                status="cancelled",
+                descriptor=descriptor,
+                path=None,
+                cache_hit=False,
+                error_message="Client disconnected before thumbnail generation started.",
+            )
         if not self.thumbnail_config.enabled or self.thumbnail_config.magick_exe is None:
             self._trace_event("thumbnail_magick_missing", descriptor)
             return ThumbnailResult(
@@ -357,14 +370,24 @@ class ThumbnailService:
                 owner = False
         if not owner:
             wait_timeout = max(5.0, float(self.thumbnail_config.timeout_seconds) * 3.0 + 10.0)
-            if not inflight["event"].wait(timeout=wait_timeout):
-                return ThumbnailResult(
-                    status="timeout",
-                    descriptor=descriptor,
-                    path=None,
-                    cache_hit=False,
-                    error_message="Timed out waiting for in-flight thumbnail generation.",
-                )
+            deadline = time.monotonic() + wait_timeout
+            while not inflight["event"].wait(timeout=0.05):
+                if callable(is_cancelled) and is_cancelled():
+                    return ThumbnailResult(
+                        status="cancelled",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Client disconnected while waiting for thumbnail generation.",
+                    )
+                if time.monotonic() >= deadline:
+                    return ThumbnailResult(
+                        status="timeout",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Timed out waiting for in-flight thumbnail generation.",
+                    )
             result = inflight.get("result")
             return result if isinstance(result, ThumbnailResult) else ThumbnailResult(
                 status="failed",
@@ -373,7 +396,31 @@ class ThumbnailService:
                 cache_hit=False,
                 error_message="Thumbnail generation failed.",
             )
+        acquired = False
         try:
+            while not acquired:
+                if callable(is_cancelled) and is_cancelled():
+                    return ThumbnailResult(
+                        status="cancelled",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Client disconnected before thumbnail generation started.",
+                    )
+                acquired = self._gen_semaphore.acquire(timeout=0.05)
+            if callable(is_cancelled) and is_cancelled():
+                return ThumbnailResult(
+                    status="cancelled",
+                    descriptor=descriptor,
+                    path=None,
+                    cache_hit=False,
+                    error_message="Client disconnected before thumbnail generation started.",
+                )
+            if descriptor.cache_path.exists():
+                self._trace_event("thumbnail_cache_hit", descriptor)
+                result = ThumbnailResult(status="ready", descriptor=descriptor, path=descriptor.cache_path, cache_hit=True)
+                inflight["result"] = result
+                return result
             self._trace_event("thumbnail_cache_miss", descriptor)
             gen_kwargs: dict[str, Any] = {}
             if rclone_client is not None and rclone_client is not self.rclone:
@@ -384,6 +431,8 @@ class ThumbnailService:
             inflight["result"] = result
             return result
         finally:
+            if acquired:
+                self._gen_semaphore.release()
             inflight["event"].set()
             with self._inflight_guard:
                 self._inflight.pop(descriptor.cache_key, None)

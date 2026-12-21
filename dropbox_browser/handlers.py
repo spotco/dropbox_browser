@@ -7,6 +7,8 @@ import ipaddress
 import mimetypes
 from pathlib import Path
 import re
+import select
+import socket
 import stat
 import subprocess
 import sys
@@ -1433,6 +1435,24 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         return pause_bg(backend_id=backend_id) if callable(pause_bg) else nullcontext()
 
+    def _is_client_disconnected(self) -> bool:
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return False
+        try:
+            fileno = sock.fileno()
+            if fileno < 0:
+                return True
+            readable, _, _ = select.select([sock], [], [], 0.0)
+            if not readable:
+                return False
+            peek = sock.recv(1, socket.MSG_PEEK)
+            return peek == b""
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return True
+        except Exception:
+            return False
+
     def _send_thumbnail_bytes(
         self,
         result: ThumbnailResult | VideoThumbnailResult,
@@ -1441,6 +1461,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         label: str,
         head_only: bool = False,
     ) -> None:
+        if result.status == "cancelled":
+            self.close_connection = True
+            return
         if result.ok:
             assert result.path is not None
             body = None if head_only else result.path.read_bytes()
@@ -1488,9 +1511,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         with self._thumbnail_pause_ctx(descriptor, resolved.resolved_backend_id):
             try:
-                result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client, extra_args=thumb_extra_args)
+                result = service.ensure_thumbnail(
+                    descriptor,
+                    rclone_client=rclone_client,
+                    extra_args=thumb_extra_args,
+                    is_cancelled=self._is_client_disconnected,
+                )
             except TypeError:
-                result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
+                try:
+                    result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client, extra_args=thumb_extra_args)
+                except TypeError:
+                    result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
         self._send_thumbnail_bytes(result, content_type="image/png", label="Thumbnail", head_only=head_only)
 
     def serve_video_thumbnail(self, query: str, head_only: bool = False) -> None:
@@ -1526,7 +1557,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             input_url = self._internal_http_base_url() + "/file?" + urlencode(input_params)
         try:
             with self._thumbnail_pause_ctx(descriptor, resolved.resolved_backend_id):
-                result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
+                try:
+                    result = service.ensure_thumbnail(
+                        descriptor,
+                        remote_input_url=input_url,
+                        is_cancelled=self._is_client_disconnected,
+                    )
+                except TypeError:
+                    result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         finally:
             if pin_token:
                 _unregister_ephemeral_read_pin(self.app, pin_token)

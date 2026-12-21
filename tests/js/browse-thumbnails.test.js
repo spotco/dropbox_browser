@@ -519,3 +519,114 @@ test("browse thumbnails does not permanently cache transient 503/504 errors in f
 
   controller.cleanup();
 });
+
+test("browse thumbnails debounces uncached fetches during scroll settle while restoring cached immediately", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.setTimeout = setTimeout;
+  win.clearTimeout = clearTimeout;
+  win.URL = {
+    createObjectURL: () => `blob:settle-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    const entry = { url, signal: opts.signal, resolve, reject, aborted: false };
+    opts.signal.addEventListener("abort", () => {
+      entry.aborted = true;
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    });
+    fetchCalls.push(entry);
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const cachedIcon = new FakeIcon(iconHref, "/thumbnail?path=cached.jpg&backend=dropbox");
+  const uncachedIcon = new FakeIcon(iconHref, "/thumbnail?path=uncached.jpg&backend=dropbox");
+  const root = new FakeRoot([cachedIcon, uncachedIcon]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root, settleDelayMs: 40 });
+
+  // Pre-load cachedIcon when not scrolling (starts immediately at 0ms).
+  controller.refresh();
+  win.ioInstances[0].trigger(cachedIcon, true);
+  assert.equal(fetchCalls.length, 1);
+  fetchCalls[0].resolve({ ok: true, status: 200, blob: async () => ({ size: 8 }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cachedIcon.getAttribute("src"), "blob:settle-1");
+
+  // Simulate active scrolling: cachedIcon restores immediately on remount, uncachedIcon waits for settle.
+  cachedIcon.setAttribute("src", iconHref);
+  cachedIcon.setAttribute("data-thumbnail-state", "idle");
+  win.dispatchEvent({ type: "scroll" });
+  win.ioInstances[0].trigger(cachedIcon, true);
+  win.ioInstances[0].trigger(uncachedIcon, true);
+
+  assert.equal(cachedIcon.getAttribute("src"), "blob:settle-1");
+  assert.equal(fetchCalls.length, 1, "uncached fetch must wait for scroll settle");
+
+  // After settleDelayMs, uncachedIcon starts fetching.
+  await new Promise((r) => setTimeout(r, 65));
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].url, "/thumbnail?path=uncached.jpg&backend=dropbox");
+
+  controller.cleanup();
+});
+
+test("browse thumbnails prioritizes images ahead of videos and caps concurrent video thumbnails", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.URL = {
+    createObjectURL: () => `blob:prio-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    fetchCalls.push({ url, signal: opts.signal, resolve, reject });
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const v1 = new FakeIcon(iconHref, "/video/endpoints/thumbnail?path=v1.mov&backend=dropbox");
+  const v2 = new FakeIcon(iconHref, "/video/endpoints/thumbnail?path=v2.mov&backend=dropbox");
+  const v3 = new FakeIcon(iconHref, "/video/endpoints/thumbnail?path=v3.mov&backend=dropbox");
+  const img1 = new FakeIcon(iconHref, "/thumbnail?path=img1.jpg&backend=dropbox");
+  const img2 = new FakeIcon(iconHref, "/thumbnail?path=img2.jpg&backend=dropbox");
+  const root = new FakeRoot([v1, v2, v3, img1, img2]);
+  const controller = mod.initBrowseThumbnails({
+    document: {},
+    window: win,
+    root,
+    maxConcurrentLoads: 4,
+    maxConcurrentVideoLoads: 1,
+  });
+
+  controller.refresh();
+  // Queue 3 videos first, then 2 images.
+  win.ioInstances[0].trigger(v1, true);
+  win.ioInstances[0].trigger(v2, true);
+  win.ioInstances[0].trigger(v3, true);
+  win.ioInstances[0].trigger(img1, true);
+  win.ioInstances[0].trigger(img2, true);
+
+  // Only 1 video may be in flight at once, so v1 + img1 + img2 start immediately (3 active, v2 & v3 queued).
+  assert.deepEqual(
+    fetchCalls.map((c) => c.url),
+    [
+      "/video/endpoints/thumbnail?path=v1.mov&backend=dropbox",
+      "/thumbnail?path=img1.jpg&backend=dropbox",
+      "/thumbnail?path=img2.jpg&backend=dropbox",
+    ],
+  );
+
+  // Once v1 finishes, v2 starts (still at most 1 video active).
+  fetchCalls[0].resolve({ ok: true, status: 200, blob: async () => ({ size: 10 }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls.length, 4);
+  assert.equal(fetchCalls[3].url, "/video/endpoints/thumbnail?path=v2.mov&backend=dropbox");
+
+  controller.cleanup();
+});

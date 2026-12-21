@@ -1,6 +1,12 @@
 export const DEFAULT_THUMBNAIL_ROOT_MARGIN = "88px 0px";
 export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 4;
+export const DEFAULT_MAX_CONCURRENT_VIDEO_THUMBNAILS = 1;
+export const DEFAULT_THUMBNAIL_SETTLE_DELAY_MS = 120;
 const MAX_OBJECT_URL_CACHE = 250;
+
+function isVideoThumbnailHref(href) {
+  return typeof href === "string" && href.indexOf("/video/endpoints/thumbnail") !== -1;
+}
 
 function readThumbnailHref(element) {
   if (!element || typeof element.getAttribute !== "function") return "";
@@ -20,6 +26,14 @@ export function initBrowseThumbnails(options) {
   const rootNode = options && options.root ? options.root : doc;
   const rootMargin = options && options.rootMargin ? String(options.rootMargin) : DEFAULT_THUMBNAIL_ROOT_MARGIN;
   const maxConcurrent = Math.max(1, Number(options && options.maxConcurrentLoads) || DEFAULT_MAX_CONCURRENT_THUMBNAILS);
+  const rawMaxVideo = options && options.maxConcurrentVideoLoads !== undefined
+    ? Number(options.maxConcurrentVideoLoads)
+    : DEFAULT_MAX_CONCURRENT_VIDEO_THUMBNAILS;
+  const maxConcurrentVideo = Math.max(1, Math.min(maxConcurrent, rawMaxVideo || DEFAULT_MAX_CONCURRENT_VIDEO_THUMBNAILS));
+  const rawSettleDelay = options && options.settleDelayMs !== undefined
+    ? Number(options.settleDelayMs)
+    : DEFAULT_THUMBNAIL_SETTLE_DELAY_MS;
+  const settleDelayMs = Number.isFinite(rawSettleDelay) && rawSettleDelay > 0 ? rawSettleDelay : 0;
   if (!doc || !win || !rootNode) {
     return {
       refresh() {},
@@ -38,7 +52,10 @@ export function initBrowseThumbnails(options) {
   let observer = null;
   let generation = 0;
   let activeLoads = 0;
+  let activeVideoLoads = 0;
   let paused = false;
+  let scrollSettling = false;
+  let scrollSettleTimer = null;
   let pending = [];
   let failedUrls = new Set();
   let loadedUrls = new Set();
@@ -169,6 +186,7 @@ export function initBrowseThumbnails(options) {
 
   function finishLoadSuccess(nextItem) {
     activeLoads = Math.max(0, activeLoads - 1);
+    if (nextItem.isVideo) activeVideoLoads = Math.max(0, activeVideoLoads - 1);
     inflightUrls.delete(nextItem.href);
     inflightControllers.delete(nextItem.href);
     loadedUrls.add(nextItem.href);
@@ -187,6 +205,7 @@ export function initBrowseThumbnails(options) {
 
   function finishLoadFailure(nextItem, aborted, retryable) {
     activeLoads = Math.max(0, activeLoads - 1);
+    if (nextItem.isVideo) activeVideoLoads = Math.max(0, activeVideoLoads - 1);
     inflightUrls.delete(nextItem.href);
     inflightControllers.delete(nextItem.href);
     if (!aborted && !retryable) {
@@ -212,11 +231,35 @@ export function initBrowseThumbnails(options) {
     processQueue();
   }
 
+  function dequeueNextEligibleItem() {
+    // Prefer image thumbnails ahead of slower video thumbnails, and cap concurrent videos.
+    let videoCandidateIndex = -1;
+    for (let i = 0; i < pending.length; i += 1) {
+      const candidate = pending[i];
+      if (!candidate) {
+        pending.splice(i, 1);
+        i -= 1;
+        continue;
+      }
+      if (!candidate.isVideo) {
+        pending.splice(i, 1);
+        return candidate;
+      }
+      if (videoCandidateIndex === -1 && activeVideoLoads < maxConcurrentVideo) {
+        videoCandidateIndex = i;
+      }
+    }
+    if (videoCandidateIndex !== -1) {
+      return pending.splice(videoCandidateIndex, 1)[0];
+    }
+    return null;
+  }
+
   function processQueue() {
-    if (paused) return;
+    if (paused || scrollSettling) return;
     while (activeLoads < maxConcurrent && pending.length > 0) {
-      const nextItem = pending.shift();
-      if (!nextItem) continue;
+      const nextItem = dequeueNextEligibleItem();
+      if (!nextItem) break;
       queuedUrls.delete(nextItem.href);
       if (nextItem.generation !== generation) continue;
       if (!nextItem.element || !nextItem.element.isConnected) continue;
@@ -232,6 +275,7 @@ export function initBrowseThumbnails(options) {
         nextItem.element.setAttribute("data-thumbnail-state", "loading");
       }
       activeLoads += 1;
+      if (nextItem.isVideo) activeVideoLoads += 1;
       if (useFetchObjectUrls) {
         const controller = new win.AbortController();
         inflightControllers.set(nextItem.href, controller);
@@ -286,6 +330,7 @@ export function initBrowseThumbnails(options) {
       element: element,
       href: href,
       generation: generation,
+      isVideo: isVideoThumbnailHref(href),
     });
     queuedUrls.add(href);
     processQueue();
@@ -384,12 +429,35 @@ export function initBrowseThumbnails(options) {
     }
   }
 
+  function clearScrollSettleTimer() {
+    if (scrollSettleTimer !== null && typeof win.clearTimeout === "function") {
+      win.clearTimeout(scrollSettleTimer);
+    }
+    scrollSettleTimer = null;
+    scrollSettling = false;
+  }
+
+  function onScrollActivity() {
+    if (settleDelayMs <= 0 || typeof win.setTimeout !== "function") return;
+    scrollSettling = true;
+    if (scrollSettleTimer !== null && typeof win.clearTimeout === "function") {
+      win.clearTimeout(scrollSettleTimer);
+    }
+    scrollSettleTimer = win.setTimeout(function () {
+      scrollSettleTimer = null;
+      scrollSettling = false;
+      processQueue();
+    }, settleDelayMs);
+  }
+
   function abortInflight() {
+    clearScrollSettleTimer();
     clearPending();
     abortAllInflight();
   }
 
   function onBrowseFolderChanged() {
+    clearScrollSettleTimer();
     resetPageState();
   }
 
@@ -400,6 +468,10 @@ export function initBrowseThumbnails(options) {
   if (typeof win.addEventListener === "function") {
     win.addEventListener("browse-folder-changed", onBrowseFolderChanged);
     win.addEventListener("browse-navigation-start", onBrowseNavigationStart);
+    win.addEventListener("scroll", onScrollActivity, { passive: true });
+  }
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("scroll", onScrollActivity, { passive: true, capture: true });
   }
 
   return {
@@ -408,11 +480,16 @@ export function initBrowseThumbnails(options) {
     abortInflight: abortInflight,
     cleanup: function cleanup() {
       paused = false;
+      clearScrollSettleTimer();
       resetPageState();
       disconnectObserver();
       if (typeof win.removeEventListener === "function") {
         win.removeEventListener("browse-folder-changed", onBrowseFolderChanged);
         win.removeEventListener("browse-navigation-start", onBrowseNavigationStart);
+        win.removeEventListener("scroll", onScrollActivity, { passive: true });
+      }
+      if (typeof doc.removeEventListener === "function") {
+        doc.removeEventListener("scroll", onScrollActivity, { passive: true, capture: true });
       }
     },
   };
