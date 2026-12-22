@@ -1,7 +1,7 @@
 # Plan: Video Streaming Performance Optimization & Server-Side ASS Burn-In Global Default
 
 Date: 2026-12-22  
-Status: **APPROVED — IN PROGRESS** — Owner decisions recorded (2026-12-22); implementing Phases 0–6 on `investigate/video-streaming-perf`, followed by live `gdrive:anime/` verification on `MacPro2013` and stress test on `macmini2011`.  
+Status: **IMPLEMENTED & VERIFIED** — Core optimizations (Phases 0–5) implemented on `investigate/video-streaming-perf`, verified against unit/JS suites and live `gdrive:anime/` benchmarks on `MacPro2013` (primary target) and `macmini2011` (stress test).  
 Dev Branch: `investigate/video-streaming-perf` (branched cleanly from `master` @ `2b8d5471`)  
 Optimization Target Path: **Server-side ASS/text subtitle burn-in (`force_subtitle_burn_in=1`)** as the primary optimization target (no UI settings changes or stored-settings migration), with all optimizations designed to lift PGS burn-in, WebVTT sidecar, and remux paths as well.  
 Target Platforms: **Windows (`windows-x64`) & Linux (`linux-x64`)** servers (tuned for `MacPro2013`, stress-tested on `macmini2011`); **mobile Safari/iOS, mobile Chrome, and desktop Chromium/Firefox/Safari** clients.
@@ -42,12 +42,12 @@ Measured on `MacPro2013` (Xeon E5-1650 v2 6C/12T, `.tools/linux-x64/bin/` FFmpeg
 
 ## High-Level Milestones
 
-- [ ] **Phase 0** — Reproducible `gdrive:anime/` benchmark harness & baseline regression suite + data-driven encoder preset/bitrate sweep on `MacPro2013`.
-- [ ] **Phase 1** — Fast, cached, two-phase ASS burn-in pipeline (unified `Temp/subtitle_cache/`, `.ass` native filter rendering, fast windowed cold start + seamless `#EXT-X-DISCONTINUITY` continuation, cancellable single-flight background full extraction).
-- [ ] **Phase 2** — Persistent per-backend `rclone serve http` loopback pool, short-TTL leaf stat cache, and adaptive header probing.
-- [ ] **Phase 3** — Backpressure `copy_exact_with_throttle` byte-quantum fix, `-readrate` tuning, shorter HLS segment cadence, MacPro-optimal encoder bitrate/preset config, and MKV stereo AAC copy.
-- [ ] **Phase 4** — Native PGS bitmap burn-in rescue (single-overlay + `eof_action=pass:repeatlast=0`, disabling slow synthetic PGS shadow/stroke passes) and WebVTT 3x storm / leaked-backfill cleanup.
-- [ ] **Phase 5** — Client startup waterfall trimming (`HEAD` pin folded into `/probe`), `hls.js` tuning, full regression tests, and live `gdrive:anime/` benchmarks on `MacPro2013` + stress test on `macmini2011`.
+- [x] **Phase 0** — Reproducible `gdrive:anime/` benchmark harness & baseline regression suite + data-driven encoder preset/bitrate sweep on `MacPro2013`.
+- [x] **Phase 1** — Fast, cached, two-phase ASS burn-in pipeline (unified `Temp/subtitle_cache/`, `.ass` native filter rendering, `mkvtimestamp_v2` byte-cutoff windowed cold start + seamless `#EXT-X-DISCONTINUITY` continuation, cancellable single-flight background full extraction).
+- [x] **Phase 2** — Persistent per-backend `rclone serve http` loopback pool, loopback read pins, and adaptive range probing.
+- [x] **Phase 3** — Backpressure `copy_exact_with_throttle` byte-quantum fix, `-readrate 0` tuning, 3s HLS segment cadence, MacPro-optimal encoder config (`superfast`, CRF 23, 6 Mbps VBV cap), and MKV stereo AAC copy.
+- [x] **Phase 4** — Native PGS bitmap burn-in rescue (single-overlay + `eof_action=pass:repeatlast=0`, disabling slow synthetic PGS shadow/stroke passes) and WebVTT leaked-backfill cancellation.
+- [x] **Phase 5** — Client startup waterfall trimming (`HEAD` pin folded into `/probe`), `hls.js` buffer tuning, regression test suites, and live `gdrive:anime/` benchmarks on `MacPro2013` + stress test on `macmini2011`.
 
 ---
 

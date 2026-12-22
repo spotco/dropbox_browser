@@ -1161,6 +1161,7 @@ class WebUiTests(AppTestCase):
         self.assertIn('id="video-shuffle-toggle"', html)
         self.assertIn('id="video-player-status"', html)
         self.assertIn('id="video-player-media"', html)
+        self.assertIn('id="video-player-media" class="video-player-media hidden" preload="metadata" playsinline webkit-playsinline hidden', html)
         self.assertIn('preload="metadata"', html)
         self.assertNotIn('controls preload="metadata"', html)
         self.assertIn('id="video-playback-surface"', html)

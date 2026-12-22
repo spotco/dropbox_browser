@@ -1275,6 +1275,21 @@ async function postStopCompatibilitySession(sessionId, options) {
   if (transitionToken != null && Number.isFinite(Number(transitionToken))) {
     body += '&transition_token=' + encodeURIComponent(String(Math.max(0, Math.trunc(Number(transitionToken)))));
   }
+  if (unloadSafe && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    try {
+      // Prefer URLSearchParams (or plain string) over Blob: Blob-backed beacons
+      // depend on renderer BlobRegistry IPC surviving teardown during pagehide/unload.
+      var beaconBody = typeof URLSearchParams === 'function'
+        ? new URLSearchParams(body)
+        : body;
+      if (navigator.sendBeacon('/video/endpoints/session/stop', beaconBody)) {
+        return;
+      }
+    }
+    catch (_beaconError) {
+      // Fall through to keepalive fetch when sendBeacon fails.
+    }
+  }
   try {
     await fetch('/video/endpoints/session/stop', {
       method: 'POST',
@@ -1284,16 +1299,7 @@ async function postStopCompatibilitySession(sessionId, options) {
     });
   }
   catch (_error) {
-    if (!unloadSafe || typeof navigator === 'undefined' || typeof navigator.sendBeacon !== 'function') return;
-    try {
-      var beaconBody = typeof Blob === 'function'
-        ? new Blob([body], {type: 'application/x-www-form-urlencoded; charset=UTF-8'})
-        : body;
-      navigator.sendBeacon('/video/endpoints/session/stop', beaconBody);
-    }
-    catch (_beaconError) {
-      return;
-    }
+    return;
   }
 }
 
@@ -1332,6 +1338,11 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
   ctx.state.compatibilityStartSeconds = normalizedStartSeconds;
   ctx.els.videoEl.controls = false;
   ctx.els.videoEl.removeAttribute('controls');
+  ctx.els.videoEl.playsInline = true;
+  if (typeof ctx.els.videoEl.setAttribute === 'function') {
+    ctx.els.videoEl.setAttribute('playsinline', '');
+    ctx.els.videoEl.setAttribute('webkit-playsinline', '');
+  }
   resetCompatibilityRecoveryState();
   ctx.state.playbackMode = 'compatibility';
   scheduleCompatibilitySessionStatusPoll();
@@ -1343,6 +1354,8 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
       lowLatencyMode: false,
       maxLiveSyncPlaybackRate: 1,
       startFragPrefetch: true,
+      maxBufferLength: 60,
+      maxMaxBufferLength: 120,
     });
     ctx.state.hlsController.on(Hls.Events.MANIFEST_LOADING, function (_eventName, data) {
       if (!ctx.playbackSyncTokenIsCurrent(surfaceSyncToken)) return;

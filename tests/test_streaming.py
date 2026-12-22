@@ -177,6 +177,43 @@ class StreamPlanningTests(unittest.TestCase):
         self.assertEqual(ctx.exception.decision.throttle_mode, "session_replaced")
         self.assertEqual(ctx.exception.decision.ahead_seconds, 18.0)
 
+    def test_copy_exact_with_throttle_paces_by_byte_quantum_on_short_pipe_reads(self) -> None:
+        # Simulate Linux pipe read1() returning 64 KiB chunks when buffer_size is 2 MiB:
+        # throttling must sleep once per 2 MiB quantum, NOT once per 64 KiB read!
+        class _ShortChunkReader:
+            def __init__(self, total_bytes: int, chunk_size: int) -> None:
+                self._remaining = total_bytes
+                self._chunk_size = chunk_size
+
+            def read(self, size: int = -1) -> bytes:
+                if self._remaining <= 0:
+                    return b""
+                n = min(self._remaining, self._chunk_size, size if size > 0 else self._chunk_size)
+                self._remaining -= n
+                return b"x" * n
+
+        total = 4 * 1024 * 1024  # 4 MiB (2 quanta of 2 MiB, 64 short reads of 64 KiB)
+        src = _ShortChunkReader(total, 64 * 1024)
+        dst = io.BytesIO()
+        sleeps: list[float] = []
+
+        stats = copy_exact_with_throttle(
+            src,  # type: ignore[arg-type]
+            dst,
+            total,
+            buffer_size=2 * 1024 * 1024,
+            decision_fn=lambda: StreamCopyThrottleDecision(
+                sleep_seconds=0.15,
+                throttle_mode="slow_background",
+                ahead_seconds=160.0,
+            ),
+            sleep_fn=sleeps.append,
+        )
+
+        self.assertEqual(stats.bytes_copied, total)
+        self.assertEqual(len(sleeps), 2)
+        self.assertAlmostEqual(stats.sleep_seconds_total, 0.30, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

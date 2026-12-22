@@ -557,21 +557,25 @@ Two subtitle paths:
 - **Burned-in** — selected bitmap or burn-in-required tracks set
   `subtitle_stream_index` on session create; ffmpeg embeds subtitles in the HLS output.
 
-A third path, **forced burn-in**, is opt-in via the "Force Subtitle Burn-in"
-switch in the Subtitle Style section. When applied, a selected
+A third path, **forced burn-in**, is enabled via the "Force Subtitle Burn-in"
+switch in the Subtitle Style section (and is the server's primary optimization
+target path for consistent mobile playback). When applied, a selected
 WebVTT-compatible (text) stream is rendered as burned-in subtitles instead of a
-sidecar overlay. Server-side (`video_burnin.py`) the selected stream is first
-extracted to an SRT file in the session directory using an untagged `/file`
-input (the session is not yet registered, so tagged input would be cancelled),
-and the main command's filter graph becomes
-`[0:v:0]subtitles=filename='burnin.srt':force_style='...'[vout]`. The
-`force_style` string maps every subtitle style option for text streams:
-stroke toggle (`BorderStyle=1` with `Outline=2`, or `Outline=0` when
-disabled), shadow toggle (`Shadow=2`/`Shadow=0`), text size (`Fontsize`), and
-height offset (`MarginV`, positive moves up like the overlay; negative values
-clamp to the bottom edge). Bitmap (PGS) streams cannot be extracted to SRT, so
-with Force checked they keep the legacy bitmap overlay graph, which consumes
-only the stroke and shadow toggles.
+sidecar overlay. Server-side (`video_burnin.py` + `video.py`), the extracted
+subtitle stream is sanitized (stripping font-override tags), cached in
+`Temp/subtitle_cache/` keyed by content identity so replays and mid-video seeks
+have zero extraction latency, rebased for the requested `start_time_seconds`,
+and written as a pre-styled `.ass` file rendered with
+`[0:v:0]format=yuv420p,ass=filename='burnin.ass'[vout]`. For cold remote files
+larger than 64 MiB, the server uses a **two-phase HLS pipeline**: Phase 0
+extracts a 60-second startup window and launches HLS immediately while a
+cancellable single-flight background job extracts the full subtitle track into
+`Temp/subtitle_cache/`, then hands off seamlessly to Phase 1+ via
+server-stitched `#EXT-X-DISCONTINUITY` playlists. Bitmap (PGS) streams cannot
+be extracted to text, so they use a single-pass
+`[0:v:0][0:<idx>]overlay=eof_action=pass:repeatlast=0[vout]` filter graph
+(disabling expensive multi-pass synthetic shadow/stroke overlays so 1080p PGS
+streams stay well above realtime and delayed first cues never stall startup).
 
 A "Enable background box" subtitle-style toggle (default off, persisted with
 the other style options) controls an opaque black box behind burned-in

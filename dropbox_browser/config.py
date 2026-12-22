@@ -43,16 +43,19 @@ _APP_CONFIG_DEFAULTS: dict = {
     "MagickPath": "",
     "FFMpegPath": "",
     "FFProbePath": "",
-    "VideoFFmpegReadRate": 1.1,
+    "VideoFFmpegReadRate": 0.0,
     "VideoFFmpegInitialBurstSeconds": 18.0,
     "VideoFFmpegCatchupReadRate": 1.3,
     "VideoFFmpegThreads": 0,
     "VideoFFmpegFilterThreads": 0,
     "VideoFFmpegProcessPriority": "below_normal",
+    "VideoFFmpegPreset": "superfast",
+    "VideoFFmpegCrf": 23,
+    "VideoFFmpegMaxBitrateKbps": 6000,
     "VideoMaxConcurrentSessions": 8,
     "VideoSessionIdleTTLSeconds": 15 * 60,
-    "VideoBackpressureLowWaterSeconds": 45.0,
-    "VideoBackpressureMediumWaterSeconds": 120.0,
+    "VideoBackpressureLowWaterSeconds": 90.0,
+    "VideoBackpressureMediumWaterSeconds": 150.0,
     "VideoBackpressureHighWaterSeconds": 300.0,
     "VideoBackpressureMaxWaterSeconds": 600.0,
     "VideoSubtitleFontFamily": "Arial, Helvetica, sans-serif",
@@ -65,6 +68,7 @@ _APP_CONFIG_DEFAULTS: dict = {
     "VideoHeaderCacheTTLSeconds": 24 * 60 * 60,
     "VideoHeaderCacheMaxBytes": 500 * 1024 * 1024,
     "VideoHeaderCacheBytes": 8 * 1024 * 1024,
+    "VideoRcloneServeHttpEnabled": True,
     "MusicWaveformCacheEntryLimit": MUSIC_WAVEFORM_CACHE_ENTRY_LIMIT_DEFAULT,
     "MusicWaveformMaxResolution": MUSIC_WAVEFORM_MAX_RESOLUTION_DEFAULT,
     "VideoProbeProbeSizeBytes": 2 * 1024 * 1024,
@@ -118,6 +122,14 @@ _VIDEO_FFMPEG_THREADS_MAX = 64
 _VIDEO_SESSION_IDLE_TTL_SECONDS_MAX = 7 * 24 * 60 * 60.0
 _VIDEO_BACKPRESSURE_SECONDS_MAX = 24 * 60 * 60.0
 _VIDEO_FFMPEG_PROCESS_PRIORITIES = {"idle", "below_normal", "normal"}
+_VIDEO_FFMPEG_PRESETS = {
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+}
 
 
 def normalize_music_waveform_cache_entry_limit(value: object) -> int:
@@ -163,10 +175,13 @@ class VideoToolsConfig:
     ffmpeg_threads: int = 0
     ffmpeg_filter_threads: int = 0
     ffmpeg_process_priority: str = "below_normal"
+    ffmpeg_preset: str = "superfast"
+    ffmpeg_crf: int = 23
+    ffmpeg_max_bitrate_kbps: int = 6000
     max_concurrent_sessions: int = 8
     session_idle_ttl_seconds: float = 15 * 60.0
-    backpressure_low_water_seconds: float = 45.0
-    backpressure_medium_water_seconds: float = 120.0
+    backpressure_low_water_seconds: float = 90.0
+    backpressure_medium_water_seconds: float = 150.0
     backpressure_high_water_seconds: float = 300.0
     backpressure_max_water_seconds: float = 600.0
     video_thumbnail_enabled: bool = True
@@ -627,6 +642,28 @@ def load_video_tools_config(app_config: dict | None = None) -> VideoToolsConfig:
                 _APP_CONFIG_DEFAULTS["VideoFFmpegProcessPriority"],
             ),
             default=str(_APP_CONFIG_DEFAULTS["VideoFFmpegProcessPriority"]),
+        ),
+        ffmpeg_preset=(
+            str(config.get("VideoFFmpegPreset") or _APP_CONFIG_DEFAULTS["VideoFFmpegPreset"]).strip().lower()
+            if str(config.get("VideoFFmpegPreset") or "").strip().lower() in _VIDEO_FFMPEG_PRESETS
+            else str(_APP_CONFIG_DEFAULTS["VideoFFmpegPreset"])
+        ),
+        ffmpeg_crf=max(
+            14,
+            min(
+                35,
+                _clamp_non_negative_int(
+                    config.get("VideoFFmpegCrf", _APP_CONFIG_DEFAULTS["VideoFFmpegCrf"]),
+                    default=int(_APP_CONFIG_DEFAULTS["VideoFFmpegCrf"]),
+                    maximum=51,
+                )
+                or int(_APP_CONFIG_DEFAULTS["VideoFFmpegCrf"]),
+            ),
+        ),
+        ffmpeg_max_bitrate_kbps=_clamp_non_negative_int(
+            config.get("VideoFFmpegMaxBitrateKbps", _APP_CONFIG_DEFAULTS["VideoFFmpegMaxBitrateKbps"]),
+            default=int(_APP_CONFIG_DEFAULTS["VideoFFmpegMaxBitrateKbps"]),
+            maximum=50000,
         ),
         max_concurrent_sessions=max(
             1,

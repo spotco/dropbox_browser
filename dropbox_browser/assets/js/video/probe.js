@@ -110,6 +110,23 @@ function setProbeInSessionStorage(path, payload) {
   writeProbeStorageIndex(index);
 }
 
+function hasCachedProbeForBackendPath(backend, path) {
+  if (!backend || !path) return false;
+  var prefix = backend + '|';
+  var suffix = '|' + path;
+  var index = readProbeStorageIndex();
+  var pruned = pruneExpiredProbeStorage(index);
+  var found = Object.keys(index.entries).some(function (key) {
+    if (key.indexOf(prefix) !== 0 || key.slice(-suffix.length) !== suffix) return false;
+    var version = key.slice(prefix.length, key.length - suffix.length);
+    if (!version || version === 'unpinned') return false;
+    var entry = index.entries[key];
+    return Boolean(entry && entry.payload);
+  });
+  if (pruned) writeProbeStorageIndex(index);
+  return found;
+}
+
 function removeProbeStorageEntry(path) {
   var index = readProbeStorageIndex();
   if (index.entries[path]) {
@@ -120,6 +137,24 @@ function removeProbeStorageEntry(path) {
     delete index.entries[path];
     writeProbeStorageIndex(index);
   }
+}
+
+function removeProbeStorageEntriesForPath(path) {
+  if (!path) return;
+  var suffix = '|' + path;
+  var index = readProbeStorageIndex();
+  var changed = false;
+  Object.keys(index.entries).forEach(function (key) {
+    if (key === path || key.slice(-suffix.length) === suffix) {
+      index.totalBytes = Math.max(
+        0,
+        (index.totalBytes || 0) - probeStorageEntrySize(key, index.entries[key])
+      );
+      delete index.entries[key];
+      changed = true;
+    }
+  });
+  if (changed) writeProbeStorageIndex(index);
 }
 
 function videoBackendQueryParts(item) {
@@ -293,7 +328,7 @@ async function reloadProbeMetadata(item) {
   delete ctx.state.probeFailures[storageKey];
   delete ctx.state.probeFailures[path];
   removeProbeStorageEntry(storageKey);
-  removeProbeStorageEntry(path);
+  removeProbeStorageEntriesForPath(path);
   try {
     return await fetchProbeMetadata(path, {forceReload: true, expectedPin: expectedPin});
   }
@@ -348,6 +383,7 @@ async function ensureSubtitleTracksForItem(item) {
   ctx.evictProbeStorageForSize = evictProbeStorageForSize;
   ctx.pruneExpiredProbeStorage = pruneExpiredProbeStorage;
   ctx.getProbeFromSessionStorage = getProbeFromSessionStorage;
+  ctx.hasCachedProbeForBackendPath = hasCachedProbeForBackendPath;
   ctx.setProbeInSessionStorage = setProbeInSessionStorage;
   ctx.removeProbeStorageEntry = removeProbeStorageEntry;
   ctx.fetchProbeMetadata = fetchProbeMetadata;

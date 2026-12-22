@@ -411,10 +411,20 @@ def is_directory_not_found_message(message: str) -> bool:
 
 
 class RcloneClient:
-    def __init__(self, executable: str, config: str | None, log_commands: bool = True):
+    def __init__(
+        self,
+        executable: str,
+        config: str | None,
+        log_commands: bool = True,
+        *,
+        serve_http_enabled: bool = True,
+    ):
         self.executable = executable
         self.config = config
         self.log_commands = log_commands
+        self.serve_http_enabled = bool(serve_http_enabled)
+        self._http_serve_pool_guard = threading.Lock()
+        self._http_serve_pool: Any = None
         self.write_retry_policy = DEFAULT_WRITE_RETRY_POLICY
         # Optional callback returning (completed, dispatched) for the current page.
         # Set externally after construction.
@@ -506,11 +516,70 @@ class RcloneClient:
             if acquired:
                 probe_lock.release()
 
+    def _get_http_serve_pool(self) -> Any:
+        if not self.serve_http_enabled or self._shutdown_event.is_set():
+            return None
+        pool = self._http_serve_pool
+        if pool is not None:
+            return pool
+        with self._http_serve_pool_guard:
+            if self._http_serve_pool is None and self.serve_http_enabled and not self._shutdown_event.is_set():
+                from .rclone_http_pool import RcloneHttpServePool
+
+                self._http_serve_pool = RcloneHttpServePool(
+                    self,
+                    request_timeout_seconds=float(self.STREAM_IDLE_TIMEOUT_SECONDS),
+                )
+            return self._http_serve_pool
+
+    def ensure_http_serve_ready(
+        self,
+        target: str | None,
+        *,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> bool:
+        if not target or not self.serve_http_enabled:
+            return False
+        pool = self._get_http_serve_pool()
+        if pool is None:
+            return False
+        return pool.ensure_sidecar(target, extra_args=extra_args) is not None
+
+    def open_http_range_stream(
+        self,
+        target: str,
+        *,
+        offset: int | None = None,
+        count: int | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+        timeout_seconds: float | None = None,
+    ) -> Any:
+        if not self.serve_http_enabled:
+            return None
+        pool = self._get_http_serve_pool()
+        if pool is None:
+            return None
+        return pool.open_range_stream(
+            target,
+            offset=offset,
+            count=count,
+            extra_args=extra_args,
+            timeout_seconds=timeout_seconds,
+        )
+
     def shutdown(self) -> None:
         with self._shutdown_guard:
             if self._shutdown_event.is_set():
                 return
             self._shutdown_event.set()
+        with self._http_serve_pool_guard:
+            http_pool = self._http_serve_pool
+            self._http_serve_pool = None
+        if http_pool is not None:
+            try:
+                http_pool.shutdown()
+            except Exception:
+                pass
         with self._active_process_guard:
             active_processes = list(self._active_processes)
         for process in active_processes:

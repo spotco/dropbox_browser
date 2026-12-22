@@ -2558,6 +2558,37 @@ test("automatic playlist next clears old subtitles and mounts the next video tra
 test("video playback never shows loading or placeholder copy on top of active playback during real HLS switching", async ({ page }) => {
   test.setTimeout(90000);
 
+  // Hold each real POST /video/endpoints/session response until the test finishes
+  // checking the transient loading overlay + controls usability, so fast unthrottled
+  // transcoding cannot complete and hide the overlay before the assertions run.
+  let releaseAlphaSession = null;
+  let releaseBravoSession = null;
+  const alphaSessionGate = new Promise((resolve) => {
+    releaseAlphaSession = resolve;
+  });
+  const bravoSessionGate = new Promise((resolve) => {
+    releaseBravoSession = resolve;
+  });
+  await page.route("**/video/endpoints/session", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    const body = route.request().postData() || "";
+    const response = await route.fetch();
+    const payload = await response.body();
+    if (body.includes("path=Videos%2Falpha.mkv")) {
+      await alphaSessionGate;
+    } else if (body.includes("path=Videos%2Fbravo.mkv")) {
+      await bravoSessionGate;
+    }
+    await route.fulfill({
+      status: response.status(),
+      headers: response.headers(),
+      body: payload,
+    });
+  });
+
   await installPlaybackSurfaceMonitor(page);
   await openVideoPane(page);
 
@@ -2573,6 +2604,7 @@ test("video playback never shows loading or placeholder copy on top of active pl
   expect(alphaLoadingText).not.toContain("Preparing an HLS compatibility session for this queue item.");
   expect(countOccurrences(alphaLoadingText, "alpha.mkv")).toBe(1);
   await expectControlsOverlayUsableDuringLoading(page, "Creating the local HLS compatibility session.");
+  releaseAlphaSession();
 
   await waitForPlaybackSurfaceWithoutOverlay(page);
   const alphaPlayText = await playbackStageInnerText(page);
@@ -2584,11 +2616,13 @@ test("video playback never shows loading or placeholder copy on top of active pl
 
   await scrubInSessionForward(page, 1);
 
+  const bravoSession = waitForSessionPost(page, (body) => body.includes("path=Videos%2Fbravo.mkv"));
   const bravoRow = await libraryRow(page, "bravo.mkv");
   await expect(bravoRow).toBeVisible();
   await bravoRow.dblclick();
   await waitForLoadingOverlayWithoutPlaceholder(page);
   await expectActiveQueueTitle(page, "bravo.mkv");
+  await bravoSession;
   await expect
     .poll(async () => playbackStageInnerText(page), { timeout: 10000 })
     .toContain("Creating the local HLS compatibility session.");
@@ -2596,6 +2630,7 @@ test("video playback never shows loading or placeholder copy on top of active pl
   expect(bravoLoadingText).not.toContain("Preparing an HLS compatibility session for this queue item.");
   expect(countOccurrences(bravoLoadingText, "bravo.mkv")).toBe(1);
   await expectControlsOverlayUsableDuringLoading(page, "Creating the local HLS compatibility session.");
+  releaseBravoSession();
 
   await waitForPlaybackSurfaceWithoutOverlay(page);
   const bravoPlayText = await playbackStageInnerText(page);
@@ -2790,6 +2825,75 @@ test("displayed loaded seek band matches actual instant-seek range during real H
     }
   });
 
+  let initialSeekWindowSessionId = "";
+  await page.route("**/video/endpoints/session", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    const body = route.request().postData() || "";
+    const response = await route.fetch();
+    const payload = await response.json();
+    if (
+      body.includes("path=Videos%2Fseek-window.mkv")
+      && body.includes("start_time_seconds=0")
+      && payload
+      && payload.session_id
+    ) {
+      initialSeekWindowSessionId = String(payload.session_id);
+      payload.encoded_media_end_seconds = 12;
+    }
+    await route.fulfill({
+      status: response.status(),
+      headers: response.headers(),
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+    });
+  });
+
+  await page.route("**/video/endpoints/session/file**", async (route) => {
+    const reqUrl = new URL(route.request().url());
+    const reqId = reqUrl.searchParams.get("id") || "";
+    const reqName = reqUrl.searchParams.get("name") || "";
+    if (!initialSeekWindowSessionId || reqId !== initialSeekWindowSessionId || reqName !== "stream.m3u8") {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    const text = await response.text();
+    // Truncate the initial start=0 playlist to <= 12s (and strip ENDLIST) so fast
+    // unthrottled transcoding still produces a genuinely partial in-session seekable window.
+    const outLines = [];
+    let accSeconds = 0;
+    let keepNextUri = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith("#EXT-X-ENDLIST")) continue;
+      if (line.startsWith("#EXTINF:")) {
+        const dur = Number.parseFloat(line.slice("#EXTINF:".length)) || 0;
+        if (accSeconds + dur > 12.5 && accSeconds >= 6) {
+          keepNextUri = false;
+          break;
+        }
+        accSeconds += dur;
+        outLines.push(line);
+        keepNextUri = true;
+      } else if (keepNextUri && line && !line.startsWith("#")) {
+        outLines.push(line);
+        keepNextUri = false;
+      } else if (!line.startsWith("#") && line.trim()) {
+        // skip unmatched uri
+      } else {
+        outLines.push(line);
+      }
+    }
+    await route.fulfill({
+      status: response.status(),
+      headers: response.headers(),
+      contentType: response.headers()["content-type"] || "application/vnd.apple.mpegurl",
+      body: outLines.join("\n") + "\n",
+    });
+  });
+
   await page.route("**/video/endpoints/status**", async (route) => {
     const response = await route.fetch();
     const payload = await response.json();
@@ -2797,8 +2901,9 @@ test("displayed loaded seek band matches actual instant-seek range during real H
       payload
       && payload.active_session
       && payload.active_session.path === "Videos/seek-window.mkv"
+      && (!initialSeekWindowSessionId || payload.active_session.session_id === initialSeekWindowSessionId)
     ) {
-      payload.active_session.encoded_media_end_seconds = 18;
+      payload.active_session.encoded_media_end_seconds = 12;
     }
     await route.fulfill({
       status: response.status(),

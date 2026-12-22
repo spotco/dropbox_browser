@@ -327,7 +327,12 @@ def main() -> int:
     if args.local_root and local_root.exists() and not local_root.is_dir():
         print(f"DropboxFolder is not a directory: {local_root}", file=sys.stderr)
         return 2
-    rclone = RcloneClient(args.rclone, args.rclone_config, log_commands=bool(app_config["LogRcloneCommands"]))
+    rclone = RcloneClient(
+        args.rclone,
+        args.rclone_config,
+        log_commands=bool(app_config["LogRcloneCommands"]),
+        serve_http_enabled=bool(app_config.get("VideoRcloneServeHttpEnabled", True)),
+    )
     rclone.write_retry_policy = write_retry_policy_from_config(app_config)
     try:
         backend_registry = build_backend_registry_from_config(

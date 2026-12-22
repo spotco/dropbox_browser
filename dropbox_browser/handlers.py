@@ -72,6 +72,7 @@ from .thumbnails import ThumbnailResult, is_thumbnailable_image, sniff_image_con
 from .video_thumbnails import VideoThumbnailResult, is_video_thumbnailable, video_thumbnail_source_for_row
 from .video import (
     HLS_INIT_SEGMENT_NAME,
+    HLS_PLAYLIST_NAME,
     VIDEO_ENDPOINT_PREFIX,
     clear_video_disk_caches,
     extract_all_remote_subtitles_to_webvtt,
@@ -1236,22 +1237,36 @@ class RequestHandler(BaseHTTPRequestHandler):
                 timer.cancel()
             pause_bg_ctx.__exit__(None, None, None)
 
+        http_stream: Any = None
+        proc: Any = None
         try:
             open_cat_started = time.monotonic()
             cat_flags = rclone_flags_for_adapter(stream_adapter) if stream_adapter is not None else ()
-            try:
-                proc = rclone_client.open_cat(
-                    rclone_target,
-                    offset=plan.start if plan.is_partial else None,
-                    count=plan.length if plan.is_partial else None,
-                    extra_args=cat_flags,
-                )
-            except TypeError:
-                proc = rclone_client.open_cat(
-                    rclone_target,
-                    offset=plan.start if plan.is_partial else None,
-                    count=plan.length if plan.is_partial else None,
-                )
+            open_http_fn = getattr(rclone_client, "open_http_range_stream", None)
+            if callable(open_http_fn):
+                try:
+                    http_stream = open_http_fn(
+                        rclone_target,
+                        offset=plan.start if plan.is_partial else None,
+                        count=plan.length if plan.is_partial else None,
+                        extra_args=cat_flags,
+                    )
+                except Exception:
+                    http_stream = None
+            if http_stream is None:
+                try:
+                    proc = rclone_client.open_cat(
+                        rclone_target,
+                        offset=plan.start if plan.is_partial else None,
+                        count=plan.length if plan.is_partial else None,
+                        extra_args=cat_flags,
+                    )
+                except TypeError:
+                    proc = rclone_client.open_cat(
+                        rclone_target,
+                        offset=plan.start if plan.is_partial else None,
+                        count=plan.length if plan.is_partial else None,
+                    )
         except Exception:
             _release_pause_bg()
             raise
@@ -1262,14 +1277,22 @@ class RequestHandler(BaseHTTPRequestHandler):
         pause_bg_safety_timer.daemon = True
         pause_bg_safety_timer.start()
         open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
-        assert proc.stdout is not None
+        raw_stdout = http_stream.stdout if http_stream is not None else proc.stdout
+        assert raw_stdout is not None
         stream_idle_timeout = float(getattr(rclone_client, "STREAM_IDLE_TIMEOUT_SECONDS", 30.0))
+
+        def _abort_remote_stream() -> None:
+            if http_stream is not None:
+                http_stream.abort()
+            elif proc is not None and getattr(proc, "poll", lambda: None)() is None:
+                _kill_process_tree(proc)
+
         timed_stdout = StallGuardedReader(
-            proc.stdout,
+            raw_stdout,
             started_at=open_cat_started,
             on_first_read=_release_pause_bg,
             idle_timeout=stream_idle_timeout,
-            on_stall=lambda: _kill_process_tree(proc),
+            on_stall=_abort_remote_stream,
         )
         stream_error: Exception | None = None
         wait_error: Exception | None = None
@@ -1303,35 +1326,39 @@ class RequestHandler(BaseHTTPRequestHandler):
                     ahead_seconds=exc.decision.ahead_seconds,
                     sleep_seconds=float(exc.decision.sleep_seconds or 0.0),
                 )
-                if getattr(proc, "poll", lambda: None)() is None:
-                    _kill_process_tree(proc)
+                _abort_remote_stream()
                 return
             if is_client_disconnect(exc):
                 outcome = "client_disconnect"
-                if getattr(proc, "poll", lambda: None)() is None:
-                    _kill_process_tree(proc)
+                _abort_remote_stream()
                 return
-            if getattr(proc, "poll", lambda: None)() is None:
-                _kill_process_tree(proc)
+            _abort_remote_stream()
             outcome = "stream_error"
             raise
         finally:
             _release_pause_bg()
             timed_stdout.close()
-            try:
-                proc.wait(timeout=10.0)
-            except Exception as exc:
-                wait_error = exc
-                outcome = "wait_error"
-                _kill_process_tree(proc)
-            finally:
-                rclone_client.finish_cat(proc, stream_error or wait_error)
+            if http_stream is not None:
+                http_stream.close()
+            elif proc is not None:
+                try:
+                    proc.wait(timeout=10.0)
+                except Exception as exc:
+                    wait_error = exc
+                    outcome = "wait_error"
+                    _kill_process_tree(proc)
+                finally:
+                    rclone_client.finish_cat(proc, stream_error or wait_error)
             if tagged_request:
                 bytes_copied = (
                     stream_stats.bytes_copied
                     if stream_stats is not None
                     else timed_stdout.bytes_read
                 )
+                if http_stream is not None:
+                    rclone_form = "serve_http_range" if plan.is_partial else "serve_http_full"
+                else:
+                    rclone_form = "cat_offset_count" if plan.is_partial else "cat_full"
                 log_video_debug(
                     self.app,
                     "tagged_input_http_complete",
@@ -1344,7 +1371,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     selected_start=plan.start,
                     selected_count=plan.length,
                     file_size=file_size,
-                    rclone_command_form=("cat_offset_count" if plan.is_partial else "cat_full"),
+                    rclone_command_form=rclone_form,
                     open_cat_duration_ms=open_cat_duration_ms,
                     open_cat_to_first_byte_ms=timed_stdout.first_byte_elapsed_ms,
                     bytes_copied=bytes_copied,
@@ -3236,14 +3263,25 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if endpoint == "probe":
             params = parse_qs(query, keep_blank_values=True)
-            vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/probe")
+            vkw, resolved = self._video_resolve_kwargs_with_source(
+                params,
+                operation="/video/endpoints/probe",
+            )
             base_url = self._internal_http_base_url()
-            with self._pause_background_io("video_probe", backend_id=self._video_pause_backend_id(vkw)):
-                payload = probe_remote_media(
-                    self.app,
-                    base_url=base_url,
-                    **vkw,
-                )
+            pin_token = ""
+            if not resolved.is_local:
+                pin_token = _register_ephemeral_read_pin(self.app, resolved)
+            try:
+                with self._pause_background_io("video_probe", backend_id=self._video_pause_backend_id(vkw)):
+                    payload = probe_remote_media(
+                        self.app,
+                        base_url=base_url,
+                        loopback_pin=(pin_token or None),
+                        **vkw,
+                    )
+            finally:
+                if pin_token:
+                    _unregister_ephemeral_read_pin(self.app, pin_token)
             status = HTTPStatus.OK
         elif endpoint == "next-playable":
             params = parse_qs(query, keep_blank_values=True)
@@ -3338,27 +3376,37 @@ class RequestHandler(BaseHTTPRequestHandler):
             params = parse_qs(query, keep_blank_values=True)
             session_id = params.get("id", [""])[0]
             name = params.get("name", [""])[0]
-            asset_path, content_type = video_session_manager(self.app).session_asset(session_id, name)
-            body = asset_path.read_bytes()
-            if asset_path.suffix.casefold() == ".m3u8":
-                init_url = "/video/endpoints/session/file?" + urlencode({
-                    "id": session_id,
-                    "name": HLS_INIT_SEGMENT_NAME,
-                })
-                body = body.replace(
-                    f'#EXT-X-MAP:URI="{HLS_INIT_SEGMENT_NAME}"'.encode("utf-8"),
-                    f'#EXT-X-MAP:URI="{init_url}"'.encode("utf-8"),
-                )
-                if b"#EXT-X-START:" not in body:
-                    newline = b"\r\n" if b"\r\n" in body else b"\n"
-                    start_tag = b"#EXT-X-START:TIME-OFFSET=0,PRECISE=YES" + newline
-                    if b"#EXT-X-INDEPENDENT-SEGMENTS" + newline in body:
-                        body = body.replace(
-                            b"#EXT-X-INDEPENDENT-SEGMENTS" + newline,
-                            b"#EXT-X-INDEPENDENT-SEGMENTS" + newline + start_tag,
-                        )
-                    else:
-                        body = body.replace(b"#EXTM3U" + newline, b"#EXTM3U" + newline + start_tag)
+            manager = video_session_manager(self.app)
+            stitched_playlist = (
+                manager.session_playlist_bytes(session_id)
+                if name == HLS_PLAYLIST_NAME
+                else None
+            )
+            if stitched_playlist is not None:
+                body = stitched_playlist
+                content_type = "application/vnd.apple.mpegurl"
+            else:
+                asset_path, content_type = manager.session_asset(session_id, name)
+                body = asset_path.read_bytes()
+                if asset_path.suffix.casefold() == ".m3u8":
+                    init_url = "/video/endpoints/session/file?" + urlencode({
+                        "id": session_id,
+                        "name": HLS_INIT_SEGMENT_NAME,
+                    })
+                    body = body.replace(
+                        f'#EXT-X-MAP:URI="{HLS_INIT_SEGMENT_NAME}"'.encode("utf-8"),
+                        f'#EXT-X-MAP:URI="{init_url}"'.encode("utf-8"),
+                    )
+                    if b"#EXT-X-START:" not in body:
+                        newline = b"\r\n" if b"\r\n" in body else b"\n"
+                        start_tag = b"#EXT-X-START:TIME-OFFSET=0,PRECISE=YES" + newline
+                        if b"#EXT-X-INDEPENDENT-SEGMENTS" + newline in body:
+                            body = body.replace(
+                                b"#EXT-X-INDEPENDENT-SEGMENTS" + newline,
+                                b"#EXT-X-INDEPENDENT-SEGMENTS" + newline + start_tag,
+                            )
+                        else:
+                            body = body.replace(b"#EXTM3U" + newline, b"#EXTM3U" + newline + start_tag)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", content_type)
             self._send_no_store_headers()
@@ -3385,7 +3433,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             endpoint = path.removeprefix(VIDEO_ENDPOINT_PREFIX)
             params = self._read_form(skip_backend_guard=True)
             if endpoint == "session":
-                vkw = self._video_resolve_kwargs(params, operation="/video/endpoints/session")
+                vkw, resolved = self._video_resolve_kwargs_with_source(
+                    params,
+                    operation="/video/endpoints/session",
+                )
                 client_id = params.get("client_id", [""])[0].strip()[:128]
                 audio_stream_index_raw = params.get("audio_stream_index", [""])[0].strip()
                 audio_stream_index = int(audio_stream_index_raw) if audio_stream_index_raw else None
@@ -3406,30 +3457,47 @@ class RequestHandler(BaseHTTPRequestHandler):
                 force_audio_transcode = params.get("force_audio_transcode", [""])[0].strip() == "1"
                 transition_token = parse_video_transition_token(params.get("transition_token", [""])[0])
                 base_url = self._internal_http_base_url()
+                pin_token = ""
+                if not resolved.is_local:
+                    pin_token = _register_ephemeral_read_pin(self.app, resolved)
+                pin_released = False
+
+                def _release_session_pin() -> None:
+                    nonlocal pin_released
+                    if pin_token and not pin_released:
+                        pin_released = True
+                        _unregister_ephemeral_read_pin(self.app, pin_token)
+
                 session_pause_ctx = (
                     self._pause_background_io("video_session", backend_id=self._video_pause_backend_id(vkw))
                     if vkw.get("local_path") is None
                     else nullcontext()
                 )
-                with session_pause_ctx:
-                    payload = video_session_manager(self.app).create_session(
-                        base_url=base_url,
-                        client_id=client_id,
-                        audio_stream_index=audio_stream_index,
-                        subtitle_stream_index=subtitle_stream_index,
-                        subtitle_stroke_enabled=subtitle_stroke_enabled,
-                        subtitle_shadow_enabled=subtitle_shadow_enabled,
-                        subtitle_font_size_px=subtitle_font_size_px,
-                        subtitle_offset_px=subtitle_offset_px,
-                        subtitle_display_height_px=subtitle_display_height_px,
-                        subtitle_background_enabled=subtitle_background_enabled,
-                        force_subtitle_burn_in=force_subtitle_burn_in,
-                        start_time_seconds=start_time_seconds,
-                        force_video_transcode=force_video_transcode,
-                        force_audio_transcode=force_audio_transcode,
-                        transition_token=transition_token,
-                        **vkw,
-                    )
+                try:
+                    with session_pause_ctx:
+                        payload = video_session_manager(self.app).create_session(
+                            base_url=base_url,
+                            client_id=client_id,
+                            audio_stream_index=audio_stream_index,
+                            subtitle_stream_index=subtitle_stream_index,
+                            subtitle_stroke_enabled=subtitle_stroke_enabled,
+                            subtitle_shadow_enabled=subtitle_shadow_enabled,
+                            subtitle_font_size_px=subtitle_font_size_px,
+                            subtitle_offset_px=subtitle_offset_px,
+                            subtitle_display_height_px=subtitle_display_height_px,
+                            subtitle_background_enabled=subtitle_background_enabled,
+                            force_subtitle_burn_in=force_subtitle_burn_in,
+                            start_time_seconds=start_time_seconds,
+                            force_video_transcode=force_video_transcode,
+                            force_audio_transcode=force_audio_transcode,
+                            transition_token=transition_token,
+                            loopback_pin=(pin_token or None),
+                            release_loopback_pin=(_release_session_pin if pin_token else None),
+                            **vkw,
+                        )
+                except BaseException:
+                    _release_session_pin()
+                    raise
                 status = HTTPStatus.OK
             elif endpoint == "session/stop":
                 session_id = params.get("id", [""])[0].strip() or None

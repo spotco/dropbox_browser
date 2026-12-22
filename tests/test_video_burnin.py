@@ -9,17 +9,22 @@ from unittest.mock import patch
 
 from dropbox_browser.video_burnin import (
     SUBTITLE_BURNIN_PLAYRES_Y,
+    build_ass_burnin_filter,
     build_force_style_arg,
     build_srt_extraction_command,
+    build_srt_window_extraction_command,
     build_text_subtitle_burnin_filter,
     extract_subtitle_stream_to_srt,
     forced_burnin_requested,
+    parse_hls_phase_playlist,
     rebase_srt_file,
     rebase_srt_text,
     sanitize_srt_file,
     sanitize_srt_text,
     scale_burnin_font_size,
     scale_burnin_offset_px,
+    srt_to_burnin_ass_text,
+    stitch_hls_phase_playlists,
 )
 
 
@@ -333,6 +338,88 @@ class SanitizeSrtFileTests(unittest.TestCase):
     def test_missing_file_returns_false(self) -> None:
         from pathlib import Path
         self.assertFalse(sanitize_srt_file(Path("Z:/nope/missing.srt")))
+
+
+class AssConversionAndMultiPhaseTests(unittest.TestCase):
+    def test_sanitize_strips_ass_font_overrides_keeps_basic_style(self) -> None:
+        raw = r"{\fnCarbona\fs60\pos(100,200)\b1\i1}Hello{\b0\i0\fn}"
+        cleaned = sanitize_srt_text(raw)
+        self.assertNotIn("Carbona", cleaned)
+        self.assertNotIn("pos", cleaned)
+        self.assertIn(r"\b1", cleaned)
+        self.assertIn("Hello", cleaned)
+
+    def test_srt_to_burnin_ass_text_generates_styled_script(self) -> None:
+        srt = "1\n00:00:01,250 --> 00:00:03,500\n<b>Hello</b>\n<i>World</i>\n"
+        ass = srt_to_burnin_ass_text(
+            srt,
+            stroke_enabled=True,
+            shadow_enabled=False,
+            font_size_px=18,
+            offset_px=12,
+        )
+        self.assertIsNotNone(ass)
+        assert ass is not None
+        self.assertIn("PlayResY: 288", ass)
+        self.assertIn("Style: Default,Arial,18,", ass)
+        self.assertIn(",1,2,0,2,10,10,12,1", ass)
+        self.assertIn(r"Dialogue: 0,0:00:01.25,0:00:03.50,Default,,0,0,0,,{\b1}Hello{\b0}\N{\i1}World{\i0}", ass)
+
+    def test_build_ass_burnin_filter_prepends_yuv420p(self) -> None:
+        self.assertEqual(
+            build_ass_burnin_filter("burnin.ass"),
+            "format=yuv420p,ass=filename='burnin.ass'",
+        )
+
+    def test_windowed_extraction_command_adds_ss_t_copyts_and_vn_an_dn(self) -> None:
+        cmd = build_srt_extraction_command(
+            "ffmpeg",
+            "http://127.0.0.1/file",
+            "out.srt",
+            subtitle_stream_index=2,
+            start_time_seconds=595.0,
+            duration_seconds=75.0,
+        )
+        self.assertIn("-ss", cmd)
+        self.assertIn("-t", cmd)
+        self.assertIn("-copyts", cmd)
+        self.assertLess(cmd.index("-ss"), cmd.index("-i"))
+        self.assertIn("-vn", cmd)
+        self.assertIn("-an", cmd)
+        self.assertIn("-dn", cmd)
+
+    def test_windowed_streaming_extraction_command_uses_mkvtimestamp_v2_and_srt_pipe(self) -> None:
+        cmd = build_srt_window_extraction_command(
+            "ffmpeg",
+            "http://127.0.0.1/file",
+            subtitle_stream_index=3,
+            start_time_seconds=595.0,
+        )
+        self.assertIn("-ss", cmd)
+        self.assertIn("-copyts", cmd)
+        self.assertIn("mkvtimestamp_v2", cmd)
+        self.assertIn("pipe:2", cmd)
+        self.assertIn("0:3", cmd)
+        self.assertIn("pipe:1", cmd)
+
+    def test_stitch_hls_phase_playlists_inserts_discontinuity_and_defers_endlist(self) -> None:
+        p0 = parse_hls_phase_playlist(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:3\n"
+            '#EXT-X-MAP:URI="init_0.mp4"\n'
+            "#EXTINF:3.000000,\nseg_0_00000.m4s\n#EXT-X-ENDLIST\n"
+        )
+        p1 = parse_hls_phase_playlist(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:3\n"
+            '#EXT-X-MAP:URI="init_1.mp4"\n'
+            "#EXTINF:3.000000,\nseg_1_00000.m4s\n"
+        )
+        in_progress = stitch_hls_phase_playlists("sid1", [p0, p1], all_complete=False).decode("utf-8")
+        self.assertIn("#EXT-X-DISCONTINUITY", in_progress)
+        self.assertIn("name=init_0.mp4", in_progress)
+        self.assertIn("name=init_1.mp4", in_progress)
+        self.assertNotIn("#EXT-X-ENDLIST", in_progress)
+        finished = stitch_hls_phase_playlists("sid1", [p0, p1], all_complete=True).decode("utf-8")
+        self.assertIn("#EXT-X-ENDLIST", finished)
 
 
 if __name__ == "__main__":

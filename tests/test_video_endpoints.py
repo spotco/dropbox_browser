@@ -236,8 +236,8 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(payload["session_count"], 0)
         self.assertEqual(payload["max_session_count"], 8)
         self.assertEqual(payload["backpressure_thresholds"], {
-            "low_water_seconds": 45.0,
-            "medium_water_seconds": 120.0,
+            "low_water_seconds": 90.0,
+            "medium_water_seconds": 150.0,
             "high_water_seconds": 300.0,
             "max_water_seconds": 600.0,
         })
@@ -269,8 +269,8 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(payload["session_count"], 0)
         self.assertEqual(payload["max_session_count"], 4)
         self.assertEqual(payload["backpressure_thresholds"], {
-            "low_water_seconds": 45.0,
-            "medium_water_seconds": 120.0,
+            "low_water_seconds": 90.0,
+            "medium_water_seconds": 150.0,
             "high_water_seconds": 300.0,
             "max_water_seconds": 600.0,
         })
@@ -821,7 +821,35 @@ class VideoEndpointTests(AppTestCase):
                 rel_path="movie.mkv",
                 audio_stream_index=1,
             ),
+            ("audio_copy", "selected_aac_stream_copy_safe"),
+        )
+        self.assertEqual(
+            compatibility_audio_mode_for_probe(
+                probe_payload,
+                rel_path="movie.avi",
+                audio_stream_index=1,
+            ),
             ("audio_transcode", "audio_container_not_copy_safe"),
+        )
+        surround_payload = {
+            "audio_streams": [
+                {
+                    "index": 1,
+                    "codec_name": "aac",
+                    "channels": 6,
+                    "hls_audio_copy_compatible": True,
+                    "hls_audio_copy_reason": "selected_aac_stream_copy_safe",
+                },
+            ],
+            "default_audio_stream_index": 1,
+        }
+        self.assertEqual(
+            compatibility_audio_mode_for_probe(
+                surround_payload,
+                rel_path="movie.mkv",
+                audio_stream_index=1,
+            ),
+            ("audio_transcode", "audio_channels_require_downmix"),
         )
 
     def test_probe_cache_key_changes_when_file_size_changes(self) -> None:
@@ -1278,7 +1306,7 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(payload["client_id"], "client-a")
         self.assertEqual(payload["start_time_seconds"], 120.5)
         self.assertEqual(payload["encoded_media_end_seconds"], HLS_MIN_READY_SEGMENTS * 6.0)
-        self.assertEqual(payload["hls_segment_duration_seconds"], 6.0)
+        self.assertEqual(payload["hls_segment_duration_seconds"], 3.0)
         self.assertEqual(payload["ffmpeg_pid"], 12345)
         self.assertTrue(payload["session_id"])
         self.assertEqual(
@@ -2299,7 +2327,8 @@ class VideoEndpointTests(AppTestCase):
 
             def write_segments() -> None:
                 time.sleep(0.1)
-                (playlist_path.parent / "segment_00000.m4s").write_bytes(b"segment0")
+                for idx in range(HLS_MIN_READY_SEGMENTS):
+                    (playlist_path.parent / f"segment_{idx:05d}.m4s").write_bytes(f"segment{idx}".encode())
 
             threading.Thread(target=write_segments, daemon=True).start()
             return FakeFfmpegProcess(command)
@@ -3253,7 +3282,7 @@ class VideoEndpointTests(AppTestCase):
             })
             legacy_command = spawned[1].command
             self.assertNotIn("subtitles=", " ".join(legacy_command))
-            self.assertIn("colorchannelmixer", " ".join(legacy_command))
+            self.assertIn("overlay=eof_action=pass:repeatlast=0[vout]", " ".join(legacy_command))
             self.assertEqual(payload_off["video_mode"], "video_transcode")
             self.assertEqual(payload_off["video_mode_reason"], "subtitle_burn_in_requires_filter")
 
@@ -3357,8 +3386,8 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(extract_calls, [])
         command = spawned[0].command
         joined = " ".join(command)
-        # Falls through to the legacy bitmap overlay graph.
-        self.assertIn("colorchannelmixer", joined)
+        # Falls through to the fast single-overlay bitmap graph.
+        self.assertIn("overlay=eof_action=pass:repeatlast=0[vout]", joined)
         self.assertNotIn("subtitles=", joined)
 
     def test_session_endpoint_force_burn_in_empty_extraction_returns_service_unavailable(self) -> None:
@@ -3442,14 +3471,14 @@ class VideoEndpointTests(AppTestCase):
             self.assertEqual(payload["status"], "ok")
             command = spawned[0].command
             filter_value = command[command.index("-filter_complex") + 1]
-            self.assertIn("subtitles=filename='burnin.srt'", filter_value)
-            # Locate the SRT through the playlist path's directory.
+            self.assertIn("ass=filename='burnin.ass'", filter_value)
+            # Locate the generated ASS file through the playlist path's directory.
             playlist_path = Path(command[-1])
-            srt_file = playlist_path.parent / "burnin.srt"
-            text = srt_file.read_text(encoding="utf-8")
-            self.assertIn("00:00:10,000 --> 00:00:11,000", text)
+            ass_file = playlist_path.parent / "burnin.ass"
+            text = ass_file.read_text(encoding="utf-8")
+            self.assertIn("0:00:10.00,0:00:11.00", text)
             self.assertIn("Shifted cue", text)
-            self.assertNotIn("00:02:10,000", text)
+            self.assertNotIn("0:02:10.00", text)
 
     def test_session_endpoint_force_burn_in_rebase_past_all_cues_succeeds_without_filter(self) -> None:
         rclone = self._remote_media_rclone()
@@ -3754,12 +3783,7 @@ class VideoEndpointTests(AppTestCase):
         self.assertEqual(payload["subtitle_stream_index"], 4)
         self.assertIn("-filter_complex", spawned[0].command)
         filter_graph = spawned[0].command[spawned[0].command.index("-filter_complex") + 1]
-        self.assertIn("[0:4]format=rgba,split=6[sub_main][sub_shadow_src][sub_stroke_left_src][sub_stroke_right_src][sub_stroke_up_src][sub_stroke_down_src]", filter_graph)
-        self.assertIn("colorchannelmixer=rr=0:gg=0:bb=0:aa=0.85[sub_shadow]", filter_graph)
-        self.assertIn("[sub_stroke_left_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_left]", filter_graph)
-        self.assertIn("[0:v:0][sub_stroke_left]overlay=-1:0[tmp1]", filter_graph)
-        self.assertIn("[tmp4][sub_shadow]overlay=2:2[tmp5]", filter_graph)
-        self.assertIn("[tmp5][sub_main]overlay[vout]", filter_graph)
+        self.assertEqual(filter_graph, "[0:v:0][0:4]overlay=eof_action=pass:repeatlast=0[vout]")
         self.assertIn("[vout]", spawned[0].command)
 
     def test_session_endpoint_rejects_negative_start_time(self) -> None:
@@ -3812,6 +3836,15 @@ class VideoEndpointTests(AppTestCase):
 
         self.assertFalse(_playlist_ready_for_playback(session))
         (session_dir / "segment_00000.m4s").write_bytes(b"segment0")
+        self.assertFalse(_playlist_ready_for_playback(session))
+        (session_dir / "segment_00001.m4s").write_bytes(b"segment1")
+        self.assertTrue(_playlist_ready_for_playback(session))
+        # Short clips (< 6s) with #EXT-X-ENDLIST are ready with 1 segment.
+        playlist_path.write_text(
+            '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2.5,\nsegment_00000.m4s\n#EXT-X-ENDLIST\n',
+            encoding="utf-8",
+        )
+        (session_dir / "segment_00001.m4s").unlink(missing_ok=True)
         self.assertTrue(_playlist_ready_for_playback(session))
         write_hls_session_fixture(playlist_path, segment_count=2)
         self.assertEqual(
@@ -3835,7 +3868,7 @@ class VideoEndpointTests(AppTestCase):
         self.assertIn("0:5?", command)
         self.assertNotIn("0:a:5?", command)
         self.assertIn("/video/endpoints/session/file?id=test&name=", command)
-        self.assertIn("expr:gte(t,n_forced*6)", command)
+        self.assertIn("expr:gte(t,n_forced*3)", command)
         self.assertIn("independent_segments+temp_file", command)
         self.assertIn("-hls_segment_type", command)
         self.assertIn("fmp4", command)
@@ -3981,12 +4014,7 @@ class VideoEndpointTests(AppTestCase):
         self.assertLess(command.index("-ss"), command.index("-i"))
         self.assertIn("-filter_complex", command)
         filter_graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("[0:4]format=rgba,split=6[sub_main][sub_shadow_src][sub_stroke_left_src][sub_stroke_right_src][sub_stroke_up_src][sub_stroke_down_src]", filter_graph)
-        self.assertIn("colorchannelmixer=rr=0:gg=0:bb=0:aa=0.85[sub_shadow]", filter_graph)
-        self.assertIn("[sub_stroke_left_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_left]", filter_graph)
-        self.assertIn("[0:v:0][sub_stroke_left]overlay=-1:0[tmp1]", filter_graph)
-        self.assertIn("[tmp4][sub_shadow]overlay=2:2[tmp5]", filter_graph)
-        self.assertIn("[tmp5][sub_main]overlay[vout]", filter_graph)
+        self.assertEqual(filter_graph, "[0:v:0][0:4]overlay=eof_action=pass:repeatlast=0[vout]")
         self.assertIn("[vout]", command)
         self.assertNotIn("0:v:0", [item for item in command if item == "0:v:0"])
         self.assertIn("0:5?", command)
@@ -4004,10 +4032,7 @@ class VideoEndpointTests(AppTestCase):
         )
 
         filter_graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("[0:4]format=rgba,split=2[sub_main][sub_shadow_src]", filter_graph)
-        self.assertNotIn("sub_stroke_left", filter_graph)
-        self.assertIn("[0:v:0][sub_shadow]overlay=2:2[tmp]", filter_graph)
-        self.assertIn("[tmp][sub_main]overlay[vout]", filter_graph)
+        self.assertEqual(filter_graph, "[0:v:0][0:4]overlay=eof_action=pass:repeatlast=0[vout]")
 
     def test_build_ffmpeg_hls_command_can_disable_burned_in_subtitle_shadow(self) -> None:
         command = build_ffmpeg_hls_command(
@@ -4020,12 +4045,7 @@ class VideoEndpointTests(AppTestCase):
         )
 
         filter_graph = command[command.index("-filter_complex") + 1]
-        self.assertIn(
-            "[0:4]format=rgba,split=5[sub_main][sub_stroke_left_src][sub_stroke_right_src][sub_stroke_up_src][sub_stroke_down_src]",
-            filter_graph,
-        )
-        self.assertNotIn("sub_shadow", filter_graph)
-        self.assertIn("[tmp4][sub_main]overlay[vout]", filter_graph)
+        self.assertEqual(filter_graph, "[0:v:0][0:4]overlay=eof_action=pass:repeatlast=0[vout]")
 
     def test_build_ffmpeg_hls_command_can_disable_burned_in_subtitle_shadow_and_stroke(self) -> None:
         command = build_ffmpeg_hls_command(
@@ -4039,7 +4059,7 @@ class VideoEndpointTests(AppTestCase):
         )
 
         filter_graph = command[command.index("-filter_complex") + 1]
-        self.assertEqual(filter_graph, "[0:4]format=rgba[sub_main];[0:v:0][sub_main]overlay[vout]")
+        self.assertEqual(filter_graph, "[0:v:0][0:4]overlay=eof_action=pass:repeatlast=0[vout]")
 
     def test_subtitle_window_end_seconds_adds_start_and_duration(self) -> None:
         self.assertEqual(subtitle_window_end_seconds(12.5, 30.0), 42.5)

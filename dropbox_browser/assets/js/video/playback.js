@@ -165,45 +165,27 @@ async function syncPlaybackForActiveItem(options) {
     0.22
   ));
   ctx.setStatus(ctx.compatibilityNeededStatus());
+  // Only issue HEAD /file to verify (pinnedBackend, pinnedVersion) when a
+  // client sessionStorage probe entry already exists for this backend+path.
+  // On cold starts (no client cache entry), skip HEAD /file completely so
+  // /video/endpoints/probe resolves the pin + metadata in one round-trip.
   if (
     effectiveRequestedBackend
     && activePin
     && !activePin.pinnedVersion
     && typeof fetch === 'function'
+    && typeof ctx.hasCachedProbeForBackendPath === 'function'
+    && ctx.hasCachedProbeForBackendPath(effectiveRequestedBackend, activePath)
   ) {
     var headPin = await resolveMediaPinViaHead(fetch, {
       path: activePath,
       backend: effectiveRequestedBackend,
     });
     if (syncToken !== ctx.state.playbackSyncToken || ctx.state.activeVideoPin !== activePin) return;
-    if (!headPin.ok || !headPin.pin) {
-      if (headPin.kind === 'unavailable' && trySkipUnavailablePlaylistVideo(active, effectiveRequestedBackend, opts.skipState)) {
-        return;
-      }
-      ctx.state.pendingAutoplay = false;
-      ctx.state.transportWantsPlay = false;
-      ctx.state.playbackMode = 'compatibility-error';
-      var headErrMsg = headPin.kind === 'transient'
-        ? 'Backend "' + effectiveRequestedBackend + '" is temporarily unavailable (HTTP ' + (headPin.status || 'network') + ').'
-        : 'No playable videos available on ' + effectiveRequestedBackend + ' or Local.';
-      ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), headErrMsg);
-      ctx.setStatus(headErrMsg);
-      ctx.resetPlaybackProgress();
-      return;
-    }
-    activePin.requestedBackend = headPin.pin.requestedBackend || effectiveRequestedBackend;
-    activePin.pinnedBackend = headPin.pin.pinnedBackend;
-    activePin.pinnedVersion = headPin.pin.pinnedVersion;
-    if (ctx.recentApi && typeof ctx.recentApi.recordPlaybackStart === 'function' && headPin.pin.pinnedBackend) {
-      var activePlaylistItem = ctx.state.playlist && ctx.state.playlist[ctx.state.currentPlaylistIndex];
-      if (activePlaylistItem) {
-        ctx.recentApi.recordPlaybackStart(
-          activePlaylistItem,
-          ctx.state.activePlaylist && ctx.state.activePlaylist.name ? ctx.state.activePlaylist.name : 'New Playlist',
-          undefined,
-          {backend: headPin.pin.pinnedBackend, updateResolvedBackend: true}
-        );
-      }
+    if (headPin.ok && headPin.pin) {
+      activePin.requestedBackend = headPin.pin.requestedBackend || effectiveRequestedBackend;
+      activePin.pinnedBackend = headPin.pin.pinnedBackend;
+      activePin.pinnedVersion = headPin.pin.pinnedVersion;
     }
   }
   ctx.reportPlaybackTiming('probe_start', {probe_cache_hit: Boolean(ctx.state.probeCache[active.path || ''])});
@@ -248,6 +230,22 @@ async function syncPlaybackForActiveItem(options) {
     ctx.setStatus(unavailableMsg);
     ctx.resetPlaybackProgress();
     return;
+  }
+  if (
+    activePin
+    && activePin.pinnedBackend
+    && ctx.recentApi
+    && typeof ctx.recentApi.recordPlaybackStart === 'function'
+  ) {
+    var activePlaylistItem = ctx.state.playlist && ctx.state.playlist[ctx.state.currentPlaylistIndex];
+    if (activePlaylistItem) {
+      ctx.recentApi.recordPlaybackStart(
+        activePlaylistItem,
+        ctx.state.activePlaylist && ctx.state.activePlaylist.name ? ctx.state.activePlaylist.name : 'New Playlist',
+        undefined,
+        {backend: activePin.pinnedBackend, updateResolvedBackend: true}
+      );
+    }
   }
   var audioStreamIndex = ctx.selectedAudioStreamIndex(active, probePayload);
   var burnedInSubtitleStreamIndex = ctx.selectedBurnedInSubtitleStreamIndex(active, probePayload);

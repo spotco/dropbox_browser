@@ -503,6 +503,13 @@ Dropbox (`rclone`) access:
      regression test, restart the live server, and re-run until all 9/9 scenarios
      pass cleanly.
 
+### Chaos Monkey Interaction Principles (Human Speed & Obvious UI Actions)
+
+All live Chaos Monkey suites (`tools/live_chaos_monkey.mjs`, `tools/live_chaos_camera_uploads_perf.mjs`, and `tools/live_chaos_video_player.mjs`) must follow two strict interaction rules:
+
+1. **Human speed**: Perform clicks, typing, scrolling, track switches, episode skips, and scrubbing at realistic human pacing (e.g., pausing ~0.6–1.8 s between deliberate UI actions, typing with human keystroke delays, and letting playback or loaded views run for a few seconds before reacting). Do not fire machine-speed bursts (100–350 ms synthetic loops) that no human could produce unless specifically reproducing a documented user double-click/impatient-skip behavior.
+2. **Obvious human UI interactions**: Always drive visible UI controls the way a user does — hover over overlays before clicking hidden transport controls, click or drag directly on `#video-progress-slider` using real mouse pointer coordinates, type into visible inputs, select dropdown options, click real buttons/links, and scroll the real viewport. Never bypass UI chrome with private JS internals, synthetic `dispatchEvent` slider hacks, or hit-test-bypassing `{ force: true }` clicks on obscured controls.
+
 ### Hard Read-Only Safeguard
 
 The runner installs a Playwright network interceptor that aborts and fails the
@@ -522,3 +529,22 @@ panes only; it never modifies remote or local user files.
 7. **Keyboard navigation & deep `reveal=`** — `ArrowDown`, `PageDown`, `End` (exact last row keeps focus, never drops to `BODY`), `Home` (returns to row `0`), and direct `reveal=` URL navigation.
 8. **History navigation chaos & mobile viewport** — real parent (`#browse-up-level`)/sibling folder navigation, rapid browser `Back` bounces, and narrow (`390×844`) viewport scrubbing.
 9. **Global audit** — zero JS/page errors, zero HTTP `5xx`, and zero read-only safeguard violations.
+
+## Video Player Live Read-Only Chaos Monkey (`tools/live_chaos_video_player.mjs`)
+
+For real-world browser verification of video playback, forced ASS burn-in, PGS bitmap burn-in, dual-audio switching, human-speed scrubbing, episode skipping, and mobile viewport behavior against live `gdrive:` `/anime` folders, use [`tools/live_chaos_video_player.mjs`](../tools/live_chaos_video_player.mjs):
+
+```bash
+node tools/live_chaos_video_player.mjs --url http://127.0.0.1:8000 --backend gdrive --path "anime/[bonkai77] Eureka Seven [BD-1080p] [DUAL-AUDIO] [x265] [HEVC] [AAC] [10bit] {FILTERED}" --json-out Temp/video_chaos_report.json
+```
+
+It follows the **Human Speed & Obvious UI Actions** principles above (hovering `#video-playback-stage` to reveal controls, clicking real `#video-progress-slider` coordinates with mouse pointer events, typing at human cadence, and pausing/watching at human intervals), enforces the same network-level read-only safeguard (blocking `/sync`, `/sync-batch`, `/sync-batch-plan`, `/upload`, `/local-only-delete-bat`, and playlist push routes), and exercises 9 real-UI scenarios:
+1. Open Video Player on `gdrive`, load recursive library (`#video-library-load`), expand folders, and queue a multi-episode playlist via real context-menu clicks.
+2. Open Tracks, enable Force ASS Burn-In, double-click episode 1, verify real `<video>` frame advancement across a 5 s watch window, trimmed probe waterfall (zero blocking `HEAD /file` before `/probe`), and zero WebVTT sidecar storm.
+3. Human-speed transport & scrubbing: hover to reveal controls, click `+15s`/`-15s` buttons, click real positions along `#video-progress-slider` (OP skip and mid-episode jumps), and verify clean session teardown and playback recovery.
+4. Dual-audio track switching, subtitle track switching (`Off → PGS → ASS`), and live Subtitle Style typing/apply/reset (`font-size`, background box).
+5. Human-paced Next/Previous episode browsing (clicking Next, Next, Previous with realistic reaction pauses and verifying final-track playback and zero leaked sessions).
+6. `Space` play/pause shortcut (with text-input exemption), full-window enter/exit via real button clicks, and mobile portrait (`390×844`) layout + real pointer scrub on `#video-progress-slider`.
+7. WebVTT opt-out toggle and restore to forced burn-in.
+8. Debug Clear Cache, bottom-pane switch teardown, quiet-settle soak, recovery playback, and post-unload server session leak audit (`session_count === 0`).
+9. Global audit: zero JS/console errors, zero HTTP `5xx`, zero unexpected `4xx`, and zero read-only violations.

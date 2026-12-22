@@ -532,6 +532,7 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
     var unloadSessionId = String(ctx.state.compatibilitySessionId || '');
     void ctx.compatibilityApi.stopSession(unloadSessionId, {
       unloadSafe: true,
+      clientOwned: true,
       transitionToken: ctx.state.playbackSyncToken,
     });
   }

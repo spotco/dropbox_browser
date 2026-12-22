@@ -1,4 +1,4 @@
-export const HLS_SEGMENT_DURATION_SECONDS = 6;
+export const HLS_SEGMENT_DURATION_SECONDS = 3;
 
 export function playbackDurationSeconds(mediaDuration, probePayload, playbackMode) {
   if (playbackMode === 'compatibility' && probePayload) {

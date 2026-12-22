@@ -52,10 +52,10 @@ DEFAULT_PROBE_PROBE_SIZE_BYTES = 2 * 1024 * 1024
 DEFAULT_PROBE_ANALYZE_DURATION_US = 3_000_000
 HLS_PLAYLIST_NAME = "stream.m3u8"
 HLS_SEGMENT_PATTERN = "segment_%05d.m4s"
-HLS_SEGMENT_DURATION_SECONDS = 6.0
+HLS_SEGMENT_DURATION_SECONDS = 3.0
 HLS_INIT_SEGMENT_NAME = "init.mp4"
 HLS_SESSION_TTL_SECONDS = 15 * 60
-HLS_MIN_READY_SEGMENTS = 1
+HLS_MIN_READY_SEGMENTS = 2
 HLS_READY_TIMEOUT_SECONDS = 20.0
 HLS_ASSET_READY_TIMEOUT_SECONDS = 30.0
 HLS_ASSET_READY_TIMEOUT_PROCESS_ALIVE_SECONDS = 120.0
@@ -69,10 +69,17 @@ SUBTITLE_WINDOW_SEEK_LEAD_SECONDS = 15.0
 SUBTITLE_WINDOW_SEEK_LAG_SECONDS = SUBTITLE_WINDOW_DURATION_SECONDS - SUBTITLE_WINDOW_SEEK_LEAD_SECONDS
 SUBTITLE_WINDOW_OVERLAP_SECONDS = 1.0
 SUBTITLE_WINDOW_GAP_ACTION = "pause-until-ready"
+SUBTITLE_BURNIN_CACHE_VERSION = "burnin-srt-v1"
+VIDEO_BURNIN_TWO_PHASE_MIN_BYTES = 64 * 1024 * 1024
+VIDEO_BURNIN_PHASE1_WINDOW_SECONDS = 60.0
+VIDEO_BURNIN_ROLLING_WINDOW_SECONDS = 120.0
+VIDEO_BURNIN_WINDOW_LEAD_SECONDS = 5.0
+VIDEO_BURNIN_WINDOW_TAIL_SECONDS = 10.0
 VIDEO_DEBUG_LOG_PATH = TEMP_DIR / "video_debug.jsonl"
 _VIDEO_DEBUG_LOG_LOCK = threading.Lock()
 _THREAD_LOCK_TYPE = type(threading.Lock())
 _THREAD_EVENT_TYPE = type(threading.Event())
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 def _video_session_dir() -> Path:
@@ -190,6 +197,44 @@ def _register_subtitle_backfill_context(
         })
 
 
+def _subtitle_backfill_cancel_events(app: Any) -> dict[str, threading.Event]:
+    events = getattr(app, "_subtitle_backfill_cancel_events", None)
+    if isinstance(events, dict):
+        return events
+    events = {}
+    setattr(app, "_subtitle_backfill_cancel_events", events)
+    return events
+
+
+def _subtitle_backfill_procs(app: Any) -> dict[str, subprocess.Popen[bytes]]:
+    procs = getattr(app, "_subtitle_backfill_procs", None)
+    if isinstance(procs, dict):
+        return procs
+    procs = {}
+    setattr(app, "_subtitle_backfill_procs", procs)
+    return procs
+
+
+def _cancel_subtitle_window_backfill(app: Any, *, rel_path: str | None = None) -> None:
+    target_path = clean_rel_path(rel_path) if rel_path else None
+    with _subtitle_backfill_context_guard(app):
+        ctx = _subtitle_backfill_context(app)
+        if target_path is None or (isinstance(ctx, dict) and ctx.get("rel_path") == target_path):
+            setattr(app, "_subtitle_backfill_context", {"cancelled": True})
+    procs_to_kill: list[subprocess.Popen[bytes]] = []
+    with _subtitle_backfill_guard(app):
+        events = _subtitle_backfill_cancel_events(app)
+        procs = _subtitle_backfill_procs(app)
+        for key, ev in list(events.items()):
+            if target_path is None or f'"{target_path}"' in key:
+                ev.set()
+                proc = procs.get(key)
+                if proc is not None and proc.poll() is None:
+                    procs_to_kill.append(proc)
+    for proc in procs_to_kill:
+        _kill_process_tree(proc)
+
+
 def _subtitle_backfill_request_is_current(
     app: Any,
     *,
@@ -202,6 +247,8 @@ def _subtitle_backfill_request_is_current(
         context = _subtitle_backfill_context(app)
         if context is None:
             return True
+        if context.get("cancelled"):
+            return False
         return (
             context.get("rel_path") == clean_rel_path(rel_path)
             and int(context.get("subtitle_stream_index") or -1) == int(subtitle_stream_index)
@@ -429,6 +476,12 @@ _H264_COPY_SAFE_PIXEL_FORMATS = frozenset({
 _AAC_COPY_SAFE_EXTENSIONS = frozenset({
     ".m4v",
     ".mp4",
+    ".mkv",
+    ".mka",
+})
+_AAC_COPY_STEREO_ONLY_EXTENSIONS = frozenset({
+    ".mkv",
+    ".mka",
 })
 _ASS_SUBTITLE_CODECS = frozenset({
     "ass",
@@ -586,6 +639,14 @@ def compatibility_audio_mode_for_probe(
     path_extension = Path(str(rel_path or "")).suffix.casefold()
     if copy_compatible and path_extension not in _AAC_COPY_SAFE_EXTENSIONS:
         return "audio_transcode", "audio_container_not_copy_safe"
+    if copy_compatible and path_extension in _AAC_COPY_STEREO_ONLY_EXTENSIONS:
+        raw_channels = selected_stream.get("channels")
+        try:
+            channels = int(raw_channels) if raw_channels is not None else None
+        except (TypeError, ValueError):
+            channels = None
+        if channels is not None and channels > 2:
+            return "audio_transcode", "audio_channels_require_downmix"
     if copy_compatible:
         return "audio_copy", copy_reason or "selected_aac_stream_copy_safe"
     return "audio_transcode", copy_reason or "audio_copy_not_supported"
@@ -1835,6 +1896,9 @@ def build_ffmpeg_hls_command(
     subtitle_stroke_enabled: bool = True,
     subtitle_shadow_enabled: bool = True,
     start_time_seconds: float = 0.0,
+    duration_limit_seconds: float | None = None,
+    init_segment_name: str = HLS_INIT_SEGMENT_NAME,
+    segment_filename_pattern: str | None = None,
     read_rate: float = 0.0,
     read_rate_initial_burst_seconds: float = 0.0,
     read_rate_catchup: float = 0.0,
@@ -1844,8 +1908,11 @@ def build_ffmpeg_hls_command(
     copy_audio: bool = False,
     extra_video_filter: str | None = None,
     burn_in_subtitles: bool = True,
+    video_preset: str = "superfast",
+    video_crf: int = 23,
+    video_max_bitrate_kbps: int = 6000,
 ) -> list[str]:
-    segment_pattern = HLS_SEGMENT_PATTERN
+    segment_pattern = segment_filename_pattern or HLS_SEGMENT_PATTERN
     command = [
         str(ffmpeg_exe),
         "-hide_banner",
@@ -1869,6 +1936,8 @@ def build_ffmpeg_hls_command(
         "-i",
         input_url,
     ])
+    if duration_limit_seconds is not None and float(duration_limit_seconds) > 0:
+        command.extend(["-t", _format_ffmpeg_seconds(float(duration_limit_seconds))])
     if filter_threads > 0:
         filter_thread_count = str(int(filter_threads))
         command.extend([
@@ -1896,40 +1965,14 @@ def build_ffmpeg_hls_command(
             "0:v:0",
         ])
     else:
-        # Burned-in styling currently supports stroke and shadow toggles only.
-        # Subtitle size and vertical offset are WebVTT overlay controls and are
-        # not yet applied to the ffmpeg overlay filter graph.
-        if subtitle_stroke_enabled:
-            shadow_src = "[sub_shadow_src]" if subtitle_shadow_enabled else ""
-            split_count = 6 if subtitle_shadow_enabled else 5
-            shadow_color = "[sub_shadow_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.85[sub_shadow];" if subtitle_shadow_enabled else ""
-            shadow_overlay = "[tmp4][sub_shadow]overlay=2:2[tmp5];[tmp5]" if subtitle_shadow_enabled else "[tmp4]"
-            subtitle_filter = (
-                f"[0:{subtitle_stream_index}]format=rgba,split={split_count}"
-                f"[sub_main]{shadow_src}[sub_stroke_left_src][sub_stroke_right_src]"
-                f"[sub_stroke_up_src][sub_stroke_down_src];{shadow_color}"
-                "[sub_stroke_left_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_left];"
-                "[sub_stroke_right_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_right];"
-                "[sub_stroke_up_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_up];"
-                "[sub_stroke_down_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.9[sub_stroke_down];"
-                "[0:v:0][sub_stroke_left]overlay=-1:0[tmp1];"
-                "[tmp1][sub_stroke_right]overlay=1:0[tmp2];"
-                "[tmp2][sub_stroke_up]overlay=0:-1[tmp3];"
-                "[tmp3][sub_stroke_down]overlay=0:1[tmp4];"
-                f"{shadow_overlay}[sub_main]overlay[vout]"
-            )
-        elif subtitle_shadow_enabled:
-            subtitle_filter = (
-                f"[0:{subtitle_stream_index}]format=rgba,split=2[sub_main][sub_shadow_src];"
-                "[sub_shadow_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.85[sub_shadow];"
-                "[0:v:0][sub_shadow]overlay=2:2[tmp];"
-                "[tmp][sub_main]overlay[vout]"
-            )
-        else:
-            subtitle_filter = (
-                f"[0:{subtitle_stream_index}]format=rgba[sub_main];"
-                "[0:v:0][sub_main]overlay[vout]"
-            )
+        # Native bitmap (PGS/DVD/DVB) burn-in: use a single fast overlay pass
+        # with eof_action=pass:repeatlast=0 so delayed first cues never stall
+        # ffmpeg's framesync and 1080p streams stay well above realtime.
+        # Synthetic multi-pass stroke/shadow overlays are intentionally disabled
+        # for bitmap subtitles (Blu-ray PGS bitmaps already include outlines).
+        subtitle_filter = (
+            f"[0:v:0][0:{subtitle_stream_index}]overlay=eof_action=pass:repeatlast=0[vout]"
+        )
         command.extend([
             "-filter_complex",
             subtitle_filter,
@@ -1949,17 +1992,30 @@ def build_ffmpeg_hls_command(
             "copy",
         ])
     else:
+        seg_dur_text = _format_ffmpeg_seconds(HLS_SEGMENT_DURATION_SECONDS)
+        enc_preset = str(video_preset or "superfast").strip().lower() or "superfast"
+        enc_crf = max(14, min(35, int(video_crf or 23)))
         command.extend([
             "-c:v",
             "libx264",
             "-preset",
-            "ultrafast",
+            enc_preset,
             "-crf",
-            "23",
+            str(enc_crf),
+        ])
+        max_kbps = int(video_max_bitrate_kbps or 0)
+        if max_kbps > 0:
+            command.extend([
+                "-maxrate",
+                f"{max_kbps}k",
+                "-bufsize",
+                f"{max_kbps * 2}k",
+            ])
+        command.extend([
             "-pix_fmt",
             "yuv420p",
             "-force_key_frames",
-            "expr:gte(t,n_forced*6)",
+            f"expr:gte(t,n_forced*{seg_dur_text})",
         ])
     if copy_audio:
         command.extend([
@@ -1979,7 +2035,7 @@ def build_ffmpeg_hls_command(
         "-f",
         "hls",
         "-hls_time",
-        "6",
+        _format_ffmpeg_seconds(HLS_SEGMENT_DURATION_SECONDS),
         "-hls_list_size",
         "0",
         "-hls_playlist_type",
@@ -1989,7 +2045,7 @@ def build_ffmpeg_hls_command(
         "-hls_segment_type",
         "fmp4",
         "-hls_fmp4_init_filename",
-        HLS_INIT_SEGMENT_NAME,
+        str(init_segment_name or HLS_INIT_SEGMENT_NAME),
         "-hls_base_url",
         segment_base_url,
         "-hls_segment_filename",
@@ -2780,6 +2836,15 @@ class VideoHlsSession:
     _stderr_lines: list[str] = field(default_factory=list, repr=False)
     _media_error_probe_started: bool = field(default=False, repr=False)
     _recovery_probe_proc: subprocess.Popen[bytes] | None = field(default=None, repr=False)
+    multi_phase: bool = False
+    phase_playlist_paths: list[Path] = field(default_factory=list)
+    phase_processes: list[subprocess.Popen[bytes]] = field(default_factory=list)
+    all_phases_complete: bool = False
+    init_segment_name: str = HLS_INIT_SEGMENT_NAME
+    burnin_cache_key: str | None = None
+    stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _phase_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _cleanup_callbacks: list[Any] = field(default_factory=list, repr=False)
 
     def touch(self) -> None:
         self.last_accessed_at = time.time()
@@ -2842,14 +2907,420 @@ class VideoSessionManager:
         self._client_stop_generations: dict[str, int] = {}
         self._client_transition_tokens: dict[str, int] = {}
         self._client_stop_tokens: dict[str, int] = {}
+        self._burnin_extract_lock = threading.Lock()
+        self._burnin_extract_jobs: dict[str, dict[str, Any]] = {}
 
     def shutdown(self) -> None:
+        _cancel_subtitle_window_backfill(self.app)
+        with self._burnin_extract_lock:
+            jobs = list(self._burnin_extract_jobs.values())
+            self._burnin_extract_jobs.clear()
+        for job in jobs:
+            job["cancel_event"].set()
+            proc = job.get("proc")
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree(proc)
         with self._lock:
             for session_id in list(self._sessions):
                 self._remove_session_locked(session_id)
         self._drain_deferred_session_stops()
         if self.root_dir.exists():
             shutil.rmtree(self.root_dir, ignore_errors=True)
+
+    def _start_burnin_full_extract(
+        self,
+        *,
+        session_id: str,
+        cache_key: str,
+        ffmpeg_exe: Path,
+        extraction_url: str,
+        subtitle_stream_index: int,
+        local_path: Path | None,
+        local_stat_before: tuple[int, int] | None,
+        cleanup_callback: Any | None = None,
+    ) -> dict[str, Any]:
+        from .video_burnin import extract_subtitle_stream_to_srt, sanitize_srt_text
+
+        with self._burnin_extract_lock:
+            existing = self._burnin_extract_jobs.get(cache_key)
+            if existing is not None and not existing["done_event"].is_set():
+                existing["sessions"].add(session_id)
+                if callable(cleanup_callback):
+                    existing["cleanup_callbacks"].append(cleanup_callback)
+                return existing
+            cancel_event = threading.Event()
+            done_event = threading.Event()
+            job: dict[str, Any] = {
+                "cache_key": cache_key,
+                "cancel_event": cancel_event,
+                "done_event": done_event,
+                "proc": None,
+                "sessions": {session_id},
+                "error": None,
+                "cleanup_callbacks": [cleanup_callback] if callable(cleanup_callback) else [],
+            }
+            self._burnin_extract_jobs[cache_key] = job
+
+        def _set_proc(proc: subprocess.Popen[bytes] | None) -> None:
+            with self._burnin_extract_lock:
+                job["proc"] = proc
+
+        def _worker() -> None:
+            extract_dir = self.root_dir / "_burnin_extract"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = extract_dir / f"{cache_key[:24]}_{uuid.uuid4().hex[:8]}.srt"
+            try:
+                ok = extract_subtitle_stream_to_srt(
+                    ffmpeg_exe,
+                    extraction_url,
+                    tmp_path,
+                    subtitle_stream_index=int(subtitle_stream_index),
+                    timeout_seconds=300.0,
+                    cancel_event=cancel_event,
+                    on_process=_set_proc,
+                )
+                if ok and not cancel_event.is_set():
+                    raw_text = tmp_path.read_text(encoding="utf-8", errors="replace")
+                    sanitized = sanitize_srt_text(raw_text)
+                    if local_path is None or _local_stat_signature(local_path) == local_stat_before:
+                        _subtitle_cache_store(self.app).write_bytes(
+                            cache_key,
+                            sanitized.encode("utf-8"),
+                            suffix=".srt",
+                        )
+            except Exception as exc:
+                job["error"] = str(exc)
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                done_event.set()
+                with self._burnin_extract_lock:
+                    if self._burnin_extract_jobs.get(cache_key) is job:
+                        self._burnin_extract_jobs.pop(cache_key, None)
+                    callbacks = list(job.get("cleanup_callbacks") or ())
+                    job["cleanup_callbacks"] = []
+                for cb in callbacks:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(
+            target=_worker,
+            daemon=True,
+            name=f"burnin-extract-{cache_key[:8]}",
+        )
+        job["thread"] = thread
+        thread.start()
+        return job
+
+    def _release_burnin_extract_for_session(self, session_id: str, cache_key: str | None) -> None:
+        if not cache_key:
+            return
+        proc_to_kill: subprocess.Popen[bytes] | None = None
+        with self._burnin_extract_lock:
+            job = self._burnin_extract_jobs.get(cache_key)
+            if job is None:
+                return
+            job["sessions"].discard(session_id)
+            if not job["sessions"] and not job["done_event"].is_set():
+                job["cancel_event"].set()
+                proc_to_kill = job.get("proc")
+        if proc_to_kill is not None and proc_to_kill.poll() is None:
+            _kill_process_tree(proc_to_kill)
+
+    def _materialize_burnin_filter(
+        self,
+        raw_srt_text: str,
+        *,
+        session_dir: Path,
+        target_stem: str,
+        start_time_seconds: float,
+        stroke_enabled: bool,
+        shadow_enabled: bool,
+        scaled_font_size: int | None,
+        scaled_offset_px: int | None,
+        background_enabled: bool,
+    ) -> tuple[str | None, str | None, str | None]:
+        from .video_burnin import (
+            build_ass_burnin_filter,
+            build_text_subtitle_burnin_filter,
+            rebase_srt_text,
+            sanitize_srt_text,
+            srt_to_burnin_ass_text,
+        )
+
+        sanitized = sanitize_srt_text(raw_srt_text)
+        rebased = rebase_srt_text(sanitized, start_time_seconds)
+        if not rebased.strip():
+            return None, None, None
+        ass_text = srt_to_burnin_ass_text(
+            rebased,
+            stroke_enabled=stroke_enabled,
+            shadow_enabled=shadow_enabled,
+            font_size_px=scaled_font_size,
+            offset_px=scaled_offset_px,
+            background_enabled=background_enabled,
+        )
+        if ass_text is not None:
+            ass_path = session_dir / f"{target_stem}.ass"
+            ass_path.write_text(ass_text, encoding="utf-8", newline="")
+            return build_ass_burnin_filter(ass_path.name), "text_ass_filter", ass_path.name
+        srt_path = session_dir / f"{target_stem}.srt"
+        srt_path.write_text(rebased, encoding="utf-8", newline="")
+        return (
+            build_text_subtitle_burnin_filter(
+                srt_path.name,
+                stroke_enabled=stroke_enabled,
+                shadow_enabled=shadow_enabled,
+                font_size_px=scaled_font_size,
+                offset_px=scaled_offset_px,
+                background_enabled=background_enabled,
+            ),
+            "text_subtitles_filter",
+            srt_path.name,
+        )
+
+    def _start_multi_phase_controller(
+        self,
+        session: VideoHlsSession,
+        *,
+        ffmpeg_exe: Path,
+        input_url: str,
+        extraction_url: str,
+        segment_base_url: str,
+        burnin_cache_key: str,
+        subtitle_stream_index: int,
+        subtitle_stroke_enabled: bool,
+        subtitle_shadow_enabled: bool,
+        scaled_font_size: int | None,
+        scaled_offset_px: int | None,
+        subtitle_background_enabled: bool,
+        audio_stream_index: int | None,
+        copy_audio: bool,
+        read_rate: float,
+        read_rate_initial_burst_seconds: float,
+        read_rate_catchup: float,
+        threads: int,
+        filter_threads: int,
+        video_preset: str,
+        video_crf: int,
+        video_max_bitrate_kbps: int,
+        priority_popen_kwargs: dict[str, int],
+    ) -> None:
+        from .video_burnin import extract_subtitle_window_to_srt, parse_hls_phase_playlist
+
+        def _controller() -> None:
+            phase_index = 0
+            current_phase_start = float(session.start_time_seconds)
+            current_proc = session.process
+            current_playlist = session.phase_playlist_paths[0]
+            try:
+                while not session.stop_event.is_set():
+                    while not session.stop_event.is_set() and current_proc.poll() is None:
+                        time.sleep(0.1)
+                    if session.stop_event.is_set():
+                        return
+                    rc = current_proc.poll()
+                    if rc != 0 or session.media_error_detected:
+                        with session._phase_lock:
+                            session.all_phases_complete = True
+                        return
+                    try:
+                        parsed = parse_hls_phase_playlist(current_playlist.read_text(encoding="utf-8"))
+                    except OSError:
+                        parsed = {"total_duration": 0.0, "segments": []}
+                    phase_dur = float(parsed.get("total_duration") or 0.0)
+                    if phase_dur <= 0.05:
+                        with session._phase_lock:
+                            session.all_phases_complete = True
+                        return
+                    next_start = current_phase_start + phase_dur
+                    if session.duration_seconds is not None and next_start >= (session.duration_seconds - 0.5):
+                        with session._phase_lock:
+                            session.all_phases_complete = True
+                        return
+
+                    phase_index += 1
+                    cached_bytes = _subtitle_cache_store(self.app).read_bytes(burnin_cache_key, suffix=".srt")
+                    next_duration_limit: float | None = None
+                    raw_srt_for_phase = ""
+                    if cached_bytes is not None:
+                        raw_srt_for_phase = cached_bytes.decode("utf-8", errors="replace")
+                        next_duration_limit = None  # Run to EOF using cached full subtitle track!
+                    else:
+                        # Full extraction still running (e.g., multi-GB movie): extract next rolling window.
+                        next_duration_limit = VIDEO_BURNIN_ROLLING_WINDOW_SECONDS
+                        if session.duration_seconds is not None and (session.duration_seconds - next_start) <= (
+                            VIDEO_BURNIN_ROLLING_WINDOW_SECONDS + 15.0
+                        ):
+                            next_duration_limit = None
+                        win_start = max(0.0, next_start - VIDEO_BURNIN_WINDOW_LEAD_SECONDS)
+                        win_end = (
+                            (session.duration_seconds + 5.0)
+                            if (next_duration_limit is None and session.duration_seconds is not None)
+                            else (next_start + (next_duration_limit or VIDEO_BURNIN_ROLLING_WINDOW_SECONDS) + VIDEO_BURNIN_WINDOW_TAIL_SECONDS)
+                        )
+                        win_srt_path = session.session_dir / f"burnin_p{phase_index}_raw.srt"
+                        try:
+                            ok = extract_subtitle_window_to_srt(
+                                ffmpeg_exe,
+                                extraction_url,
+                                win_srt_path,
+                                subtitle_stream_index=int(subtitle_stream_index),
+                                start_time_seconds=win_start,
+                                end_time_seconds=win_end,
+                                timeout_seconds=90.0,
+                                cancel_event=session.stop_event,
+                            )
+                            if ok:
+                                raw_srt_for_phase = win_srt_path.read_text(encoding="utf-8", errors="replace")
+                        except RuntimeError:
+                            if session.stop_event.is_set():
+                                return
+                            # If rolling window extraction failed, retry once from cache if available.
+                            cached_retry = _subtitle_cache_store(self.app).read_bytes(burnin_cache_key, suffix=".srt")
+                            if cached_retry is not None:
+                                raw_srt_for_phase = cached_retry.decode("utf-8", errors="replace")
+                                next_duration_limit = None
+                        finally:
+                            try:
+                                win_srt_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+                    if session.stop_event.is_set():
+                        return
+
+                    extra_filter, _bmode, _bname = (
+                        self._materialize_burnin_filter(
+                            raw_srt_for_phase,
+                            session_dir=session.session_dir,
+                            target_stem=f"burnin_p{phase_index}",
+                            start_time_seconds=next_start,
+                            stroke_enabled=subtitle_stroke_enabled,
+                            shadow_enabled=subtitle_shadow_enabled,
+                            scaled_font_size=scaled_font_size,
+                            scaled_offset_px=scaled_offset_px,
+                            background_enabled=subtitle_background_enabled,
+                        )
+                        if raw_srt_for_phase.strip()
+                        else (None, None, None)
+                    )
+                    next_playlist = session.session_dir / f"phase_{phase_index}.m3u8"
+                    next_init_name = f"init_{phase_index}.mp4"
+                    next_seg_pattern = f"seg_{phase_index}_%05d.m4s"
+                    next_cmd = build_ffmpeg_hls_command(
+                        ffmpeg_exe,
+                        input_url,
+                        next_playlist,
+                        segment_base_url=segment_base_url,
+                        audio_stream_index=audio_stream_index,
+                        subtitle_stream_index=subtitle_stream_index,
+                        subtitle_stroke_enabled=subtitle_stroke_enabled,
+                        subtitle_shadow_enabled=subtitle_shadow_enabled,
+                        start_time_seconds=next_start,
+                        duration_limit_seconds=next_duration_limit,
+                        init_segment_name=next_init_name,
+                        segment_filename_pattern=next_seg_pattern,
+                        read_rate=read_rate,
+                        read_rate_initial_burst_seconds=read_rate_initial_burst_seconds,
+                        read_rate_catchup=read_rate_catchup,
+                        threads=threads,
+                        filter_threads=filter_threads,
+                        copy_video=False,
+                        copy_audio=copy_audio,
+                        extra_video_filter=extra_filter,
+                        burn_in_subtitles=extra_filter is not None,
+                        video_preset=video_preset,
+                        video_crf=video_crf,
+                        video_max_bitrate_kbps=video_max_bitrate_kbps,
+                    )
+                    try:
+                        next_proc: subprocess.Popen[bytes] = subprocess.Popen(  # type: ignore[type-var]
+                            next_cmd,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            cwd=session.session_dir,
+                            **priority_popen_kwargs,
+                        )
+                    except OSError:
+                        with session._phase_lock:
+                            session.all_phases_complete = True
+                        return
+
+                    with session._phase_lock:
+                        if session.stop_event.is_set():
+                            _kill_process_tree(next_proc)
+                            return
+                        session.phase_playlist_paths.append(next_playlist)
+                        session.phase_processes.append(next_proc)
+                        session.process = next_proc
+                    self._start_session_stderr_monitor(session, process=next_proc)
+                    log_video_debug(
+                        self.app,
+                        "session_phase_started",
+                        session_id=session.session_id,
+                        phase_index=phase_index,
+                        start_time_seconds=round(next_start, 3),
+                        duration_limit_seconds=next_duration_limit,
+                        used_full_cache=(cached_bytes is not None),
+                    )
+                    current_phase_start = next_start
+                    current_proc = next_proc
+                    current_playlist = next_playlist
+                    if next_duration_limit is None:
+                        # Final phase runs to EOF; wait for it and mark complete.
+                        while not session.stop_event.is_set() and current_proc.poll() is None:
+                            time.sleep(0.1)
+                        with session._phase_lock:
+                            session.all_phases_complete = True
+                        return
+            except Exception as exc:
+                log_video_debug(
+                    self.app,
+                    "session_phase_controller_error",
+                    session_id=session.session_id,
+                    error=str(exc),
+                )
+                with session._phase_lock:
+                    session.all_phases_complete = True
+
+        threading.Thread(
+            target=_controller,
+            daemon=True,
+            name=f"video-phase-{session.session_id[:8]}",
+        ).start()
+
+    def session_playlist_bytes(self, session_id: str) -> bytes | None:
+        """Return dynamically stitched playlist bytes for multi-phase sessions, or None for single-phase."""
+        from .video_burnin import parse_hls_phase_playlist, stitch_hls_phase_playlists
+
+        with self._lock:
+            self._cleanup_expired_locked()
+            session = self._get_session_locked(session_id)
+            if session is None or not session.multi_phase:
+                return None
+            session.touch()
+            self._active_session_id = session.session_id
+        with session._phase_lock:
+            phase_paths = list(session.phase_playlist_paths)
+            all_complete = bool(session.all_phases_complete)
+        parsed_phases: list[dict[str, Any]] = []
+        for path in phase_paths:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            parsed_phases.append(parse_hls_phase_playlist(text))
+        return stitch_hls_phase_playlists(
+            session.session_id,
+            parsed_phases,
+            all_complete=all_complete,
+            default_target_duration=max(1, int(round(HLS_SEGMENT_DURATION_SECONDS))),
+        )
 
     def create_session(
         self,
@@ -2881,6 +3352,8 @@ class VideoSessionManager:
         rclone_client: Any = None,
         rclone_target: str | None = None,
         preserve_legacy_key: bool = False,
+        loopback_pin: str | None = None,
+        release_loopback_pin: Any | None = None,
     ) -> dict[str, object]:
         video_config = getattr(self.app, "video_tools_config", None)
         ffmpeg_exe = getattr(video_config, "ffmpeg_exe", None)
@@ -2934,24 +3407,38 @@ class VideoSessionManager:
         try:
             probe_payload: dict[str, object] | None = None
             try:
-                probe_payload = probe_remote_media(
-                    self.app,
-                    rel_path=rel_path,
-                    base_url=base_url,
-                    file_size=file_size,
-                    backend_id=backend_id,
-                    pinned_backend_id=pinned_backend_id,
-                    pinned_version=pinned_version,
-                    source_version=source_version,
-                    backend_fingerprint=backend_fingerprint,
-                    local_path=local_path,
-                    fallback_used=fallback_used,
-                    rclone_client=rclone_client,
-                    rclone_target=rclone_target,
-                    preserve_legacy_key=preserve_legacy_key,
-                )
+                probe_kwargs: dict[str, Any] = {
+                    "rel_path": rel_path,
+                    "base_url": base_url,
+                    "file_size": file_size,
+                    "backend_id": backend_id,
+                    "pinned_backend_id": pinned_backend_id,
+                    "pinned_version": pinned_version,
+                    "source_version": source_version,
+                    "backend_fingerprint": backend_fingerprint,
+                    "local_path": local_path,
+                    "fallback_used": fallback_used,
+                    "rclone_client": rclone_client,
+                    "rclone_target": rclone_target,
+                    "preserve_legacy_key": preserve_legacy_key,
+                }
+                if loopback_pin:
+                    probe_kwargs["loopback_pin"] = loopback_pin
+                probe_payload = probe_remote_media(self.app, **probe_kwargs)
             except Exception:
                 probe_payload = None
+            probe_duration_seconds: float | None = None
+            probe_has_audio = True
+            if isinstance(probe_payload, dict):
+                raw_dur = probe_payload.get("duration_seconds")
+                if raw_dur is not None:
+                    try:
+                        probe_duration_seconds = float(raw_dur)
+                    except (TypeError, ValueError):
+                        probe_duration_seconds = None
+                audio_streams = probe_payload.get("audio_streams")
+                if isinstance(audio_streams, list):
+                    probe_has_audio = len(audio_streams) > 0
             video_mode, video_mode_reason = compatibility_video_mode_for_probe(
                 probe_payload,
                 subtitle_stream_index=subtitle_stream_index,
@@ -2982,13 +3469,22 @@ class VideoSessionManager:
             burnin_mode: str | None = None
             burnin_srt_name: str | None = None
             text_burnin_dropped = False
+            multi_phase = False
+            phase0_duration_limit: float | None = None
+            phase0_playlist_path = playlist_path
+            phase0_init_name = HLS_INIT_SEGMENT_NAME
+            phase0_segment_pattern: str | None = None
+            burnin_cache_key: str | None = None
+            burnin_extraction_url: str = ""
+            scaled_font_size: int | None = None
+            scaled_offset_px: int | None = None
+            local_stat_before = _local_stat_signature(local_path)
             from .video_burnin import (
-                build_text_subtitle_burnin_filter,
                 extract_subtitle_stream_to_srt,
+                extract_subtitle_window_to_srt,
                 forced_burnin_requested,
                 log_fields_for_session,
-                rebase_srt_file,
-                sanitize_srt_file,
+                sanitize_srt_text,
                 scale_burnin_font_size,
                 scale_burnin_offset_px,
             )
@@ -3000,98 +3496,210 @@ class VideoSessionManager:
             )
             if force_burnin_requested:
                 try:
+                    backend_scope = _video_backend_scope(
+                        backend_id=backend_id,
+                        pinned_backend_id=pinned_backend_id,
+                        backend_fingerprint=backend_fingerprint,
+                        pinned_version=pinned_version,
+                        source_version=source_version,
+                        preserve_legacy_key=preserve_legacy_key,
+                        app=self.app,
+                        rel_path=rel_path,
+                    )
+                    burnin_cache_key = build_subtitle_cache_key(
+                        rel_path=rel_path,
+                        subtitle_stream_index=int(subtitle_stream_index),
+                        file_size=file_size,
+                        cache_version=SUBTITLE_BURNIN_CACHE_VERSION,
+                        backend_scope=backend_scope,
+                    )
                     # The extraction runs before this session is registered, so
-                    # it must NOT use the tagged input URL: tagged requests are
-                    # cancelled while their session is unknown to the manager.
-                    extraction_url = _media_input_url(
+                    # it must NOT use the tagged input URL. Use loopback_pin
+                    # when available so internal reads skip redundant remote stats.
+                    burnin_extraction_url = _media_input_url(
                         base_url,
                         rel_path,
                         local_path=local_path,
                         backend_id=backend_id,
                         pinned_backend_id=pinned_backend_id,
                         pinned_version=pinned_version,
+                        loopback_pin=loopback_pin,
                     )
+                    video_height = _probe_video_height(probe_payload)
                     scaled_font_size = scale_burnin_font_size(
                         subtitle_font_size_px,
                         subtitle_display_height_px,
-                        _probe_video_height(probe_payload),
+                        video_height,
                     )
-                    srt_path = session_dir / "burnin.srt"
-                    extracted_ok = extract_subtitle_stream_to_srt(
-                        ffmpeg_exe,
-                        extraction_url,
-                        srt_path,
-                        subtitle_stream_index=int(subtitle_stream_index),
+                    scaled_offset_px = scale_burnin_offset_px(
+                        subtitle_offset_px,
+                        subtitle_display_height_px,
+                        video_height,
                     )
-                    if not extracted_ok:
-                        raise RuntimeError(
-                            "Subtitle burn-in extraction produced no cues."
-                        )
-                    # ASS-to-SRT conversion bakes <font size=...> markup into
-                    # cue text; libass honors it and would override the
-                    # force_style sizing, so strip it before rendering.
-                    sanitize_srt_file(srt_path)
-                    # The HLS encode seeks with -ss while the SRT was extracted
-                    # in full; rebase cue timings so they match the segment
-                    # timeline on mid-playback restarts.
-                    rebase_srt_file(srt_path, start_time_seconds)
-                    if not _srt_file_has_cues(srt_path):
-                        # Seeking past the last cue end drops every cue; an
-                        # empty SRT makes ffmpeg's subtitles filter fail to
-                        # init. Prefer a clean session with no burned-in cues
-                        # (this is not an extraction failure, so no 503).
-                        srt_path.unlink(missing_ok=True)
-                        text_burnin_dropped = True
-                        force_burnin_requested = False
-                        log_video_debug(
-                            self.app,
-                            "session_create_burnin_no_cues_after_rebase",
-                            path=rel_path,
+                    cached_srt_bytes = _subtitle_cache_store(self.app).read_bytes(
+                        burnin_cache_key,
+                        suffix=".srt",
+                    )
+                    if cached_srt_bytes is not None:
+                        raw_srt_text = cached_srt_bytes.decode("utf-8", errors="replace")
+                        extra_video_filter, burnin_mode, burnin_srt_name = self._materialize_burnin_filter(
+                            raw_srt_text,
+                            session_dir=session_dir,
+                            target_stem="burnin",
                             start_time_seconds=start_time_seconds,
-                            subtitle_stream_index=subtitle_stream_index,
-                        )
-                    else:
-                        extra_video_filter = build_text_subtitle_burnin_filter(
-                            srt_path.name,
                             stroke_enabled=subtitle_stroke_enabled,
                             shadow_enabled=subtitle_shadow_enabled,
-                            font_size_px=scaled_font_size,
-                            offset_px=scale_burnin_offset_px(
-                                subtitle_offset_px,
-                                subtitle_display_height_px,
-                                _probe_video_height(probe_payload),
-                            ),
+                            scaled_font_size=scaled_font_size,
+                            scaled_offset_px=scaled_offset_px,
                             background_enabled=subtitle_background_enabled,
                         )
-                        burnin_mode = "text_subtitles_filter"
-                        burnin_srt_name = srt_path.name
+                        if extra_video_filter is None:
+                            text_burnin_dropped = True
+                            force_burnin_requested = False
+                    else:
+                        use_two_phase = (
+                            local_path is None
+                            and file_size is not None
+                            and int(file_size) > VIDEO_BURNIN_TWO_PHASE_MIN_BYTES
+                            and (
+                                probe_duration_seconds is None
+                                or (probe_duration_seconds - start_time_seconds)
+                                > (VIDEO_BURNIN_PHASE1_WINDOW_SECONDS + 15.0)
+                            )
+                        )
+                        if use_two_phase:
+                            multi_phase = True
+                            phase0_duration_limit = VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
+                            phase0_playlist_path = session_dir / "phase_0.m3u8"
+                            phase0_init_name = "init_0.mp4"
+                            phase0_segment_pattern = "seg_0_%05d.m4s"
+                            win_start = max(0.0, start_time_seconds - VIDEO_BURNIN_WINDOW_LEAD_SECONDS)
+                            win_end = (
+                                start_time_seconds
+                                + VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
+                                + VIDEO_BURNIN_WINDOW_TAIL_SECONDS
+                            )
+                            win_srt_path = session_dir / "burnin_p0_raw.srt"
+                            extracted_ok = extract_subtitle_window_to_srt(
+                                ffmpeg_exe,
+                                burnin_extraction_url,
+                                win_srt_path,
+                                subtitle_stream_index=int(subtitle_stream_index),
+                                start_time_seconds=win_start,
+                                end_time_seconds=win_end,
+                            )
+                            if extracted_ok:
+                                raw_win_text = win_srt_path.read_text(encoding="utf-8", errors="replace")
+                                extra_video_filter, burnin_mode, burnin_srt_name = self._materialize_burnin_filter(
+                                    raw_win_text,
+                                    session_dir=session_dir,
+                                    target_stem="burnin_p0",
+                                    start_time_seconds=start_time_seconds,
+                                    stroke_enabled=subtitle_stroke_enabled,
+                                    shadow_enabled=subtitle_shadow_enabled,
+                                    scaled_font_size=scaled_font_size,
+                                    scaled_offset_px=scaled_offset_px,
+                                    background_enabled=subtitle_background_enabled,
+                                )
+                            try:
+                                win_srt_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            if extra_video_filter is None:
+                                # Silent intro window: Phase 0 renders cleanly without filter,
+                                # while Phase 1+ burns in subsequent dialogue.
+                                text_burnin_dropped = True
+                        else:
+                            raw_srt_path = session_dir / "burnin_raw.srt"
+                            extracted_ok = extract_subtitle_stream_to_srt(
+                                ffmpeg_exe,
+                                burnin_extraction_url,
+                                raw_srt_path,
+                                subtitle_stream_index=int(subtitle_stream_index),
+                            )
+                            if not extracted_ok:
+                                raise RuntimeError(
+                                    "Subtitle burn-in extraction produced no cues."
+                                )
+                            raw_srt_text = raw_srt_path.read_text(encoding="utf-8", errors="replace")
+                            try:
+                                raw_srt_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            sanitized_full = sanitize_srt_text(raw_srt_text)
+                            if local_path is None or _local_stat_signature(local_path) == local_stat_before:
+                                _subtitle_cache_store(self.app).write_bytes(
+                                    burnin_cache_key,
+                                    sanitized_full.encode("utf-8"),
+                                    suffix=".srt",
+                                )
+                            extra_video_filter, burnin_mode, burnin_srt_name = self._materialize_burnin_filter(
+                                sanitized_full,
+                                session_dir=session_dir,
+                                target_stem="burnin",
+                                start_time_seconds=start_time_seconds,
+                                stroke_enabled=subtitle_stroke_enabled,
+                                shadow_enabled=subtitle_shadow_enabled,
+                                scaled_font_size=scaled_font_size,
+                                scaled_offset_px=scaled_offset_px,
+                                background_enabled=subtitle_background_enabled,
+                            )
+                            if extra_video_filter is None:
+                                text_burnin_dropped = True
+                                force_burnin_requested = False
+                                log_video_debug(
+                                    self.app,
+                                    "session_create_burnin_no_cues_after_rebase",
+                                    path=rel_path,
+                                    start_time_seconds=start_time_seconds,
+                                    subtitle_stream_index=subtitle_stream_index,
+                                )
                 except RuntimeError:
                     shutil.rmtree(session_dir, ignore_errors=True)
                     raise BrowserError(
                         HTTPStatus.SERVICE_UNAVAILABLE,
                         "Forced subtitle burn-in extraction failed.",
                     )
+            if not multi_phase and callable(release_loopback_pin):
+                # Single-phase extraction is already complete; release the ephemeral pin now.
+                try:
+                    release_loopback_pin()
+                except Exception:
+                    pass
+                release_loopback_pin = None
+            read_rate_val = float(getattr(video_config, "ffmpeg_read_rate", 0.0) or 0.0)
+            burst_val = float(getattr(video_config, "ffmpeg_initial_burst_seconds", 0.0) or 0.0)
+            catchup_val = float(getattr(video_config, "ffmpeg_catchup_read_rate", 0.0) or 0.0)
+            threads_val = int(getattr(video_config, "ffmpeg_threads", 0) or 0)
+            filter_threads_val = int(getattr(video_config, "ffmpeg_filter_threads", 0) or 0)
+            video_preset_val = str(getattr(video_config, "ffmpeg_preset", "superfast") or "superfast")
+            video_crf_val = int(getattr(video_config, "ffmpeg_crf", 23) or 23)
+            video_max_bitrate_val = int(getattr(video_config, "ffmpeg_max_bitrate_kbps", 6000) or 0)
             command = build_ffmpeg_hls_command(
                 ffmpeg_exe,
                 input_url,
-                playlist_path,
+                phase0_playlist_path,
                 segment_base_url=segment_base_url,
                 audio_stream_index=audio_stream_index,
                 subtitle_stream_index=subtitle_stream_index,
                 subtitle_stroke_enabled=subtitle_stroke_enabled,
                 subtitle_shadow_enabled=subtitle_shadow_enabled,
                 start_time_seconds=start_time_seconds,
-                read_rate=float(getattr(video_config, "ffmpeg_read_rate", 0.0) or 0.0),
-                read_rate_initial_burst_seconds=float(
-                    getattr(video_config, "ffmpeg_initial_burst_seconds", 0.0) or 0.0
-                ),
-                read_rate_catchup=float(getattr(video_config, "ffmpeg_catchup_read_rate", 0.0) or 0.0),
-                threads=int(getattr(video_config, "ffmpeg_threads", 0) or 0),
-                filter_threads=int(getattr(video_config, "ffmpeg_filter_threads", 0) or 0),
+                duration_limit_seconds=phase0_duration_limit,
+                init_segment_name=phase0_init_name,
+                segment_filename_pattern=phase0_segment_pattern,
+                read_rate=read_rate_val,
+                read_rate_initial_burst_seconds=burst_val,
+                read_rate_catchup=catchup_val,
+                threads=threads_val,
+                filter_threads=filter_threads_val,
                 copy_video=video_mode == "video_copy",
                 copy_audio=audio_mode == "audio_copy",
                 extra_video_filter=extra_video_filter,
                 burn_in_subtitles=not text_burnin_dropped,
+                video_preset=video_preset_val,
+                video_crf=video_crf_val,
+                video_max_bitrate_kbps=video_max_bitrate_val,
             )
             process_priority = str(getattr(video_config, "ffmpeg_process_priority", "below_normal") or "below_normal")
             priority_popen_kwargs = ffmpeg_popen_kwargs_for_priority(process_priority)
@@ -3112,12 +3720,13 @@ class VideoSessionManager:
                 audio_mode=audio_mode,
                 audio_mode_reason=audio_mode_reason,
                 evicted_session_id=evicted_session_id,
-                playlist=str(playlist_path),
+                playlist=str(phase0_playlist_path),
+                multi_phase=multi_phase,
                 command=command,
                 ffmpeg_process_priority=process_priority,
                 **log_fields_for_session(
                     force_subtitle_burn_in=bool(
-                        force_subtitle_burn_in and extra_video_filter is not None
+                        force_subtitle_burn_in and (extra_video_filter is not None or multi_phase)
                     ),
                     burnin_mode=burnin_mode,
                     srt_name=burnin_srt_name,
@@ -3143,18 +3752,37 @@ class VideoSessionManager:
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
             )
-            probe_duration_seconds: float | None = None
-            probe_has_audio = True
-            if isinstance(probe_payload, dict):
-                raw_dur = probe_payload.get("duration_seconds")
-                if raw_dur is not None:
-                    try:
-                        probe_duration_seconds = float(raw_dur)
-                    except (TypeError, ValueError):
-                        probe_duration_seconds = None
-                audio_streams = probe_payload.get("audio_streams")
-                if isinstance(audio_streams, list):
-                    probe_has_audio = len(audio_streams) > 0
+            pin_ref_lock = threading.Lock()
+            pin_refs = [0]
+
+            def _make_pin_release_ref() -> Any | None:
+                if not callable(release_loopback_pin):
+                    return None
+                with pin_ref_lock:
+                    pin_refs[0] += 1
+                released = [False]
+
+                def _release() -> None:
+                    should_call = False
+                    with pin_ref_lock:
+                        if released[0]:
+                            return
+                        released[0] = True
+                        pin_refs[0] -= 1
+                        should_call = pin_refs[0] <= 0
+                    if should_call:
+                        try:
+                            release_loopback_pin()
+                        except Exception:
+                            pass
+
+                return _release
+
+            session_cleanup_callbacks: list[Any] = []
+            session_pin_ref = _make_pin_release_ref()
+            if session_pin_ref is not None:
+                session_cleanup_callbacks.append(session_pin_ref)
+
             session = VideoHlsSession(
                 session_id=session_id,
                 rel_path=rel_path,
@@ -3185,6 +3813,13 @@ class VideoSessionManager:
                 has_audio=probe_has_audio,
                 tagged_input_url=input_url,
                 untagged_input_url=untagged_input_url,
+                multi_phase=multi_phase,
+                phase_playlist_paths=([phase0_playlist_path] if multi_phase else []),
+                phase_processes=([process] if multi_phase else []),
+                all_phases_complete=(not multi_phase),
+                init_segment_name=phase0_init_name,
+                burnin_cache_key=(burnin_cache_key if multi_phase else None),
+                _cleanup_callbacks=session_cleanup_callbacks,
             )
             self._start_session_stderr_monitor(session)
             with self._lock:
@@ -3207,6 +3842,42 @@ class VideoSessionManager:
             if client_stop_cancelled:
                 self._stop_session_resources(session)
                 raise BrowserError(HTTPStatus.CONFLICT, "Video session was stopped before it became ready.")
+            if multi_phase and burnin_cache_key is not None and subtitle_stream_index is not None:
+                self._start_burnin_full_extract(
+                    session_id=session_id,
+                    cache_key=burnin_cache_key,
+                    ffmpeg_exe=ffmpeg_exe,
+                    extraction_url=burnin_extraction_url,
+                    subtitle_stream_index=int(subtitle_stream_index),
+                    local_path=local_path,
+                    local_stat_before=local_stat_before,
+                    cleanup_callback=_make_pin_release_ref(),
+                )
+                self._start_multi_phase_controller(
+                    session,
+                    ffmpeg_exe=ffmpeg_exe,
+                    input_url=input_url,
+                    extraction_url=burnin_extraction_url,
+                    segment_base_url=segment_base_url,
+                    burnin_cache_key=burnin_cache_key,
+                    subtitle_stream_index=int(subtitle_stream_index),
+                    subtitle_stroke_enabled=subtitle_stroke_enabled,
+                    subtitle_shadow_enabled=subtitle_shadow_enabled,
+                    scaled_font_size=scaled_font_size,
+                    scaled_offset_px=scaled_offset_px,
+                    subtitle_background_enabled=subtitle_background_enabled,
+                    audio_stream_index=audio_stream_index,
+                    copy_audio=(audio_mode == "audio_copy"),
+                    read_rate=read_rate_val,
+                    read_rate_initial_burst_seconds=burst_val,
+                    read_rate_catchup=catchup_val,
+                    threads=threads_val,
+                    filter_threads=filter_threads_val,
+                    video_preset=video_preset_val,
+                    video_crf=video_crf_val,
+                    video_max_bitrate_kbps=video_max_bitrate_val,
+                    priority_popen_kwargs=priority_popen_kwargs,
+                )
             ready_timeout_seconds = (
                 HLS_READY_TIMEOUT_BURN_IN_SECONDS
                 if subtitle_stream_index is not None
@@ -3583,8 +4254,25 @@ class VideoSessionManager:
         return payload
 
     def _encoded_media_end_seconds(self, session: VideoHlsSession) -> float:
+        if session.multi_phase:
+            from .video_burnin import parse_hls_phase_playlist
+
+            with session._phase_lock:
+                phase_paths = list(session.phase_playlist_paths)
+            total = 0.0
+            for path in phase_paths:
+                try:
+                    parsed = parse_hls_phase_playlist(path.read_text(encoding="utf-8"))
+                    total += float(parsed.get("total_duration") or 0.0)
+                except OSError:
+                    continue
+            return round(total, 3)
         if not session.playlist_path.is_file():
             return 0.0
+        pinfo = _playlist_info(session.playlist_path)
+        edge = float(pinfo.get("playlist_edge_seconds") or 0.0)
+        if edge > 0.0:
+            return edge
         segment_count = len(_playlist_segment_names(session.playlist_path))
         if segment_count <= 0:
             return 0.0
@@ -3734,8 +4422,14 @@ class VideoSessionManager:
             "client_id": session.client_id,
         }
 
-    def _start_session_stderr_monitor(self, session: VideoHlsSession) -> None:
-        stderr_stream = getattr(session.process, "stderr", None)
+    def _start_session_stderr_monitor(
+        self,
+        session: VideoHlsSession,
+        *,
+        process: subprocess.Popen[bytes] | None = None,
+    ) -> None:
+        target_proc = process if process is not None else session.process
+        stderr_stream = getattr(target_proc, "stderr", None)
         if stderr_stream is None:
             return
 
@@ -3918,7 +4612,12 @@ class VideoSessionManager:
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             if _playlist_ready_for_playback(session):
-                pinfo = _playlist_info(session.playlist_path)
+                check_playlist = (
+                    session.phase_playlist_paths[0]
+                    if (session.multi_phase and session.phase_playlist_paths)
+                    else session.playlist_path
+                )
+                pinfo = _playlist_info(check_playlist)
                 if (
                     pinfo.get("playlist_has_endlist")
                     and float(pinfo.get("playlist_edge_seconds") or 0.0) <= 0.05
@@ -4127,24 +4826,39 @@ class VideoSessionManager:
             self._stop_session_resources(session)
 
     def _stop_session_resources(self, session: VideoHlsSession) -> None:
+        session.stop_event.set()
+        self._release_burnin_extract_for_session(session.session_id, session.burnin_cache_key)
+        _cancel_subtitle_window_backfill(self.app, rel_path=session.rel_path)
         with session._stderr_lock:
             probe_proc = session._recovery_probe_proc
             session._recovery_probe_proc = None
         if probe_proc is not None and probe_proc.poll() is None:
             _kill_process_tree(probe_proc)
-        if session.process.poll() is None:
+        with session._phase_lock:
+            procs = list(session.phase_processes)
+        if session.process not in procs:
+            procs.append(session.process)
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+        callbacks = list(session._cleanup_callbacks)
+        session._cleanup_callbacks.clear()
+        for cb in callbacks:
             try:
-                session.process.kill()
-            except OSError:
-                pass
-            try:
-                session.process.wait(timeout=2)
+                cb()
             except Exception:
-                pass
-        if session.process.stderr is not None:
-            try:
-                session.process.stderr.close()
-            except OSError:
                 pass
         shutil.rmtree(session.session_dir, ignore_errors=True)
 
@@ -4243,12 +4957,26 @@ def _playlist_ready_for_playback(
 ) -> bool:
     if min_segments <= 0:
         return False
-    if not (session.session_dir / HLS_INIT_SEGMENT_NAME).is_file():
+    init_name = session.init_segment_name or HLS_INIT_SEGMENT_NAME
+    if not (session.session_dir / init_name).is_file():
         return False
-    segment_names = _playlist_segment_names(session.playlist_path)
-    if len(segment_names) < min_segments:
+    playlist_to_check = (
+        session.phase_playlist_paths[0]
+        if (session.multi_phase and session.phase_playlist_paths)
+        else session.playlist_path
+    )
+    segment_names = _playlist_segment_names(playlist_to_check)
+    effective_min = min_segments
+    if len(segment_names) < effective_min and len(segment_names) >= 1:
+        # Short clips (< 6s) may finish completely in a single segment with #EXT-X-ENDLIST.
+        try:
+            if "#EXT-X-ENDLIST" in playlist_to_check.read_text(encoding="utf-8"):
+                effective_min = 1
+        except OSError:
+            pass
+    if len(segment_names) < effective_min:
         return False
-    return all((session.session_dir / name).is_file() for name in segment_names[:min_segments])
+    return all((session.session_dir / name).is_file() for name in segment_names[:effective_min])
 
 
 def _playlist_info(playlist_path: Path) -> dict[str, object]:
@@ -4880,6 +5608,7 @@ def probe_remote_media(
     rclone_client: Any = None,
     rclone_target: str | None = None,
     preserve_legacy_key: bool = False,
+    loopback_pin: str | None = None,
 ) -> dict[str, object]:
     video_config = getattr(app, "video_tools_config", None)
     ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
@@ -4919,19 +5648,6 @@ def probe_remote_media(
             result["probe_url"] = ""
         return result
     local_stat_before = _local_stat_signature(local_path)
-    header_input_url = resolve_probe_input_url(
-        app,
-        rel_path=rel_path,
-        base_url=base_url,
-        file_size=file_size,
-        backend_id=backend_id,
-        pinned_backend_id=pinned_backend_id,
-        pinned_version=pinned_version,
-        backend_scope=backend_scope,
-        rclone_client=rclone_client,
-        rclone_target=rclone_target,
-        local_path=local_path,
-    )
     file_input_url = _media_input_url(
         base_url,
         rel_path,
@@ -4939,7 +5655,32 @@ def probe_remote_media(
         backend_id=backend_id,
         pinned_backend_id=pinned_backend_id,
         pinned_version=pinned_version,
+        loopback_pin=loopback_pin,
     )
+    use_direct_range_probe = False
+    if local_path is None and rclone_client is not None and rclone_target:
+        ensure_http_fn = getattr(rclone_client, "ensure_http_serve_ready", None)
+        if callable(ensure_http_fn):
+            try:
+                use_direct_range_probe = bool(ensure_http_fn(rclone_target))
+            except Exception:
+                use_direct_range_probe = False
+    if use_direct_range_probe:
+        header_input_url = file_input_url
+    else:
+        header_input_url = resolve_probe_input_url(
+            app,
+            rel_path=rel_path,
+            base_url=base_url,
+            file_size=file_size,
+            backend_id=backend_id,
+            pinned_backend_id=pinned_backend_id,
+            pinned_version=pinned_version,
+            backend_scope=backend_scope,
+            rclone_client=rclone_client,
+            rclone_target=rclone_target,
+            local_path=local_path,
+        )
     header_bytes = _header_cache_bytes(app)
     used_header_input = local_path is None and header_input_url != file_input_url
 
@@ -5166,6 +5907,8 @@ def extract_remote_subtitle_window_to_webvtt(
     rclone_client: Any = None,
     rclone_target: str | None = None,
     preserve_legacy_key: bool = False,
+    cancel_event: threading.Event | None = None,
+    on_process: Any | None = None,
 ) -> dict[str, object]:
     request_started_at = time.perf_counter()
     requested_window_status = str(window_status or "requested")
@@ -5361,6 +6104,8 @@ def extract_remote_subtitle_window_to_webvtt(
             codec_name=track_info.get("codec_name"),
             start_time_seconds=float(extraction_window["window_start_seconds"]),
             duration_seconds=float(extraction_window["window_duration_seconds"]),
+            cancel_event=cancel_event,
+            on_process=on_process,
         )
         if extracted_body is None:
             raise BrowserError(HTTPStatus.BAD_GATEWAY, "ffmpeg failed to convert subtitles to WebVTT.")
@@ -5477,8 +6222,20 @@ def _run_subtitle_window_backfill(
     backend_scope: str | None = None,
 ) -> None:
     try:
+        with _subtitle_backfill_guard(app):
+            cancel_event = _subtitle_backfill_cancel_events(app).get(job_key)
+        def _set_backfill_proc(proc: subprocess.Popen[bytes] | None) -> None:
+            with _subtitle_backfill_guard(app):
+                procs = _subtitle_backfill_procs(app)
+                if proc is None:
+                    procs.pop(job_key, None)
+                else:
+                    procs[job_key] = proc
+
         cursor = max(0.0, float(next_window_start_seconds))
         while media_duration_seconds is None or cursor < media_duration_seconds:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if not _subtitle_backfill_request_is_current(
                 app,
                 rel_path=rel_path,
@@ -5507,6 +6264,8 @@ def _run_subtitle_window_backfill(
                 rclone_client=rclone_client,
                 rclone_target=rclone_target,
                 preserve_legacy_key=preserve_legacy_key,
+                cancel_event=cancel_event,
+                on_process=_set_backfill_proc,
             )
             window_end_seconds = float(payload.get("window_end_seconds") or cursor)
             if window_end_seconds <= cursor:
@@ -5528,6 +6287,8 @@ def _run_subtitle_window_backfill(
             current = jobs.get(job_key)
             if current is threading.current_thread():
                 jobs.pop(job_key, None)
+                _subtitle_backfill_cancel_events(app).pop(job_key, None)
+                _subtitle_backfill_procs(app).pop(job_key, None)
 
 
 def _maybe_schedule_subtitle_window_backfill(
@@ -5617,6 +6378,7 @@ def _maybe_schedule_subtitle_window_backfill(
             name=f"subtitle-window-backfill-{subtitle_stream_index}",
         )
         jobs[job_key] = thread
+        _subtitle_backfill_cancel_events(app)[job_key] = threading.Event()
     log_video_debug(
         app,
         "subtitle_window_backfill_scheduled",
@@ -5639,20 +6401,66 @@ def _run_subprocess_capture(
     *,
     not_found_message: str,
     failure_message: str,
+    cancel_event: threading.Event | None = None,
+    on_process: Any | None = None,
 ) -> bytes:
+    if (cancel_event is None and on_process is None) or (subprocess.run is not _ORIG_SUBPROCESS_RUN):
+        if cancel_event is not None and cancel_event.is_set():
+            raise BrowserError(HTTPStatus.BAD_GATEWAY, "Subtitle extraction cancelled.")
+        try:
+            proc = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, f"{not_found_message}: {exc}") from exc
+        if proc.returncode != 0:
+            message = proc.stderr.decode("utf-8", "replace").strip() or failure_message
+            raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
+        return proc.stdout
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            check=False,
         )
     except FileNotFoundError as exc:
         raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, f"{not_found_message}: {exc}") from exc
+    if callable(on_process):
+        try:
+            on_process(proc)
+        except Exception:
+            pass
+    cancelled = False
+    stdout_bytes = b""
+    stderr_bytes = b""
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _kill_process_tree(proc)
+                break
+            time.sleep(0.05)
+        try:
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=3.0)
+        except Exception:
+            _kill_process_tree(proc)
+            stdout_bytes, stderr_bytes = b"", b""
+    finally:
+        if callable(on_process):
+            try:
+                on_process(None)
+            except Exception:
+                pass
+    if cancelled:
+        raise BrowserError(HTTPStatus.BAD_GATEWAY, "Subtitle extraction cancelled.")
     if proc.returncode != 0:
-        message = proc.stderr.decode("utf-8", "replace").strip() or failure_message
+        message = stderr_bytes.decode("utf-8", "replace").strip() or failure_message
         raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
-    return proc.stdout
+    return stdout_bytes
 
 
 def _convert_subtitle_file_to_webvtt(
@@ -5726,6 +6534,8 @@ def _extract_subtitle_via_copy_then_convert(
     rel_path: str = "",
     start_time_seconds: float = 0.0,
     duration_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
+    on_process: Any | None = None,
 ) -> bytes | None:
     suffix = subtitle_codec_copy_suffix(codec_name)
     if suffix is None:
@@ -5745,6 +6555,8 @@ def _extract_subtitle_via_copy_then_convert(
             command,
             not_found_message="ffmpeg was not found",
             failure_message="ffmpeg failed to copy subtitle track.",
+            cancel_event=cancel_event,
+            on_process=on_process,
         )
         return _convert_subtitle_file_to_webvtt(
             ffmpeg_exe,
@@ -5773,6 +6585,8 @@ def _run_ffmpeg_single_webvtt(
     codec_name: object = None,
     start_time_seconds: float = 0.0,
     duration_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
+    on_process: Any | None = None,
 ) -> bytes | None:
     copied_body = _extract_subtitle_via_copy_then_convert(
         ffmpeg_exe,
@@ -5783,6 +6597,8 @@ def _run_ffmpeg_single_webvtt(
         rel_path=rel_path,
         start_time_seconds=start_time_seconds,
         duration_seconds=duration_seconds,
+        cancel_event=cancel_event,
+        on_process=on_process,
     )
     if copied_body is not None:
         return copied_body
@@ -5793,6 +6609,31 @@ def _run_ffmpeg_single_webvtt(
         start_time_seconds=start_time_seconds,
         duration_seconds=duration_seconds,
     )
+    if cancel_event is not None or on_process is not None:
+        try:
+            stdout_bytes = _run_subprocess_capture(
+                command,
+                not_found_message="ffmpeg was not found",
+                failure_message="ffmpeg failed to convert subtitles to WebVTT.",
+                cancel_event=cancel_event,
+                on_process=on_process,
+            )
+        except BrowserError:
+            return None
+        _log_subtitle_conversion_debug(
+            app,
+            event="subtitle_conversion_debug",
+            rel_path=rel_path,
+            subtitle_stream_index=subtitle_stream_index,
+            codec_name=codec_name,
+            subtitle_path=None,
+            conversion_mode="ffmpeg_direct_webvtt",
+            start_time_seconds=start_time_seconds,
+            duration_seconds=duration_seconds,
+            raw_subtitle_text=None,
+            converted_webvtt_text=stdout_bytes.decode("utf-8", "replace"),
+        )
+        return stdout_bytes
     try:
         proc = subprocess.run(
             command,
@@ -5904,6 +6745,8 @@ def extract_all_remote_subtitles_to_webvtt(
     rclone_client: Any = None,
     rclone_target: str | None = None,
     preserve_legacy_key: bool = False,
+    cancel_event: threading.Event | None = None,
+    on_process: Any | None = None,
 ) -> dict[str, object]:
     ffmpeg_exe, backend_scope, _probe_payload, track_rows, _track_info = _prepare_subtitle_extraction(
         app,

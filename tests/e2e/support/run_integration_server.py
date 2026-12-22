@@ -28,6 +28,7 @@ except FileNotFoundError:
 import dropbox_browser.artifact_identity as artifact_identity_module
 import dropbox_browser.config as config_module
 import dropbox_browser.foldercache as foldercache_module
+import dropbox_browser.index_db as index_db_module
 import dropbox_browser.listingcache as listingcache_module
 import dropbox_browser.workertrace as workertrace_module
 from dropbox_browser import logoutput
@@ -510,7 +511,9 @@ def _patch_isolated_paths(temp_root: Path) -> None:
     listing_cache_dir = temp_root / "Cache" / "ListingCache"
     temp_dir = temp_root / "Temp"
     config_module.TEMP_DIR = temp_dir
+    config_module.CACHE_DIR = temp_root / "Cache"
     foldercache_module.CACHE_DIR = folder_cache_dir
+    index_db_module.CACHE_DIR = temp_root / "Cache"
     listingcache_module.CACHE_DIR = listing_cache_dir
     artifact_identity_module.CACHE_DIR = temp_root / "Cache"
     workertrace_module.TEMP_DIR = temp_dir

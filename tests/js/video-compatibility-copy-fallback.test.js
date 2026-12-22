@@ -953,7 +953,7 @@ test("stopCompatibilitySession posts session id and client id", async () => {
   assert.match(requests[0].body, /client_id=client-123/);
 });
 
-test("unload-safe session stop enables keepalive", async () => {
+test("unload-safe session stop enables keepalive when sendBeacon is unavailable", async () => {
   const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
   const item = {path: "Videos/copy.mkv"};
   const ctx = createCtx(item);
@@ -976,6 +976,56 @@ test("unload-safe session stop enables keepalive", async () => {
     body: "id=session-beforeunload&client_id=client-123",
     keepalive: true,
   }]);
+});
+
+test("unload-safe session stop prefers synchronous sendBeacon when available and falls back to keepalive fetch when sendBeacon returns false", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = {path: "Videos/copy.mkv"};
+  const ctx = createCtx(item);
+  const beacons = [];
+  const fetches = [];
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(global, "navigator");
+  let beaconReturn = true;
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      sendBeacon(url, data) {
+        beacons.push({ url: String(url || ""), data });
+        return beaconReturn;
+      },
+    },
+  });
+  global.fetch = async function (url, options) {
+    fetches.push({
+      url: String(url || ""),
+      body: String(options && options.body || ""),
+      keepalive: Boolean(options && options.keepalive),
+    });
+    return { ok: true, async json() { return {status: "ok"}; } };
+  };
+  global.window = { setTimeout, clearTimeout };
+  try {
+    initCompatibility(ctx);
+    await ctx.stopCompatibilitySession("session-beacon", {unloadSafe: true});
+    assert.equal(beacons.length, 1);
+    assert.equal(beacons[0].url, "/video/endpoints/session/stop");
+    assert.equal(fetches.length, 0);
+
+    beaconReturn = false;
+    await ctx.stopCompatibilitySession("session-fallback", {unloadSafe: true});
+    assert.equal(beacons.length, 2);
+    assert.deepEqual(fetches, [{
+      url: "/video/endpoints/session/stop",
+      body: "id=session-fallback&client_id=client-123",
+      keepalive: true,
+    }]);
+  } finally {
+    if (prevNavigatorDesc) {
+      Object.defineProperty(global, "navigator", prevNavigatorDesc);
+    } else {
+      delete global.navigator;
+    }
+  }
 });
 
 test("unload-safe session stop can identify a session still being created by client id", async () => {

@@ -228,27 +228,51 @@ def copy_exact_with_throttle(
 ) -> StreamCopyStats:
     remaining = count
     bytes_copied = 0
+    bytes_since_throttle = 0
+    need_initial_decision = True
+    last_decision_at = time.monotonic()
     sleep_seconds_total = 0.0
     decision_samples = 0
     last_throttle_mode = "unthrottled"
     last_ahead_seconds: float | None = None
+    quantum = max(1, int(buffer_size))
     while remaining > 0:
-        decision = decision_fn()
-        decision_samples += 1
-        last_throttle_mode = str(decision.throttle_mode or "unthrottled")
-        last_ahead_seconds = decision.ahead_seconds
-        if decision.cancel:
-            raise StreamCopyCancelled(decision)
-        sleep_seconds = max(0.0, float(decision.sleep_seconds or 0.0))
-        if sleep_seconds > 0:
-            sleep_fn(sleep_seconds)
-            sleep_seconds_total += sleep_seconds
-        chunk = src.read(min(buffer_size, remaining))
+        now = time.monotonic()
+        if need_initial_decision or bytes_since_throttle >= quantum:
+            decision = decision_fn()
+            decision_samples += 1
+            last_decision_at = now
+            last_throttle_mode = str(decision.throttle_mode or "unthrottled")
+            last_ahead_seconds = decision.ahead_seconds
+            if decision.cancel:
+                raise StreamCopyCancelled(decision)
+            sleep_seconds = max(0.0, float(decision.sleep_seconds or 0.0))
+            if sleep_seconds > 0:
+                sleep_fn(sleep_seconds)
+                sleep_seconds_total += sleep_seconds
+            if need_initial_decision:
+                need_initial_decision = False
+                bytes_since_throttle = 0
+            else:
+                bytes_since_throttle -= quantum
+        elif (now - last_decision_at) >= 0.5:
+            # Stay responsive to cancellation on slow links without sleeping
+            # again until a full byte quantum has been transferred.
+            decision = decision_fn()
+            decision_samples += 1
+            last_decision_at = now
+            last_throttle_mode = str(decision.throttle_mode or "unthrottled")
+            last_ahead_seconds = decision.ahead_seconds
+            if decision.cancel:
+                raise StreamCopyCancelled(decision)
+        chunk = src.read(min(quantum, remaining))
         if not chunk:
             break
         dst.write(chunk)
-        remaining -= len(chunk)
-        bytes_copied += len(chunk)
+        chunk_len = len(chunk)
+        remaining -= chunk_len
+        bytes_copied += chunk_len
+        bytes_since_throttle += chunk_len
     return StreamCopyStats(
         bytes_copied=bytes_copied,
         sleep_seconds_total=sleep_seconds_total,
