@@ -61,12 +61,20 @@ export function resolvePhotoMapDateBounds(range, nowMs) {
   };
 }
 
-export function buildPhotoMapListingEndpoint(folderPath, refresh, backend) {
+export function buildPhotoMapListingEndpoint(folderPath, refresh, backend, pageOptions) {
   var opts = {
     path: normalizedPath(folderPath) || '',
     refresh: refresh === true,
   };
   if (backend) opts.backend = String(backend);
+  if (pageOptions && typeof pageOptions === 'object') {
+    if (pageOptions.sort) opts.sort = pageOptions.sort;
+    if (pageOptions.dir) opts.dir = pageOptions.dir;
+    return buildBrowseListingEndpoint(opts, {
+      offset: pageOptions.offset,
+      limit: pageOptions.limit,
+    });
+  }
   return buildBrowseListingEndpoint(opts);
 }
 

@@ -18,6 +18,13 @@ export function createBrowseState(initialState) {
     backendStates: {},
     refresh: normalized.refresh,
     rows: [],
+    windowed: false,
+    windowTotalCount: 0,
+    windowUnfilteredTotalCount: 0,
+    windowRevision: '',
+    windowPageSize: 200,
+    windowTypeOptions: [],
+    windowRevealIndex: null,
     pendingMetadataPaths: [],
     pollCurrentFileStatuses: false,
     filters: normalized.filters,
@@ -78,6 +85,26 @@ export function applyBrowseSnapshot(state, payload) {
     Array.isArray(payload && payload.rows) ? payload.rows : [],
     {activeBackend: state.backend, activeOnly: state.activeOnly},
   );
+  if (payload && payload.windowed === true && payload.window && typeof payload.window === 'object') {
+    var win = payload.window;
+    state.windowed = true;
+    state.windowTotalCount = Math.max(0, Number(win.total_count) || 0);
+    state.windowUnfilteredTotalCount = Math.max(0, Number(win.unfiltered_total_count) || state.windowTotalCount);
+    state.windowRevision = String(win.window_revision || '');
+    state.windowPageSize = Math.max(1, Number(win.limit) || 200);
+    state.windowTypeOptions = Array.isArray(win.type_options) ? win.type_options.slice() : [];
+    state.windowRevealIndex = typeof win.reveal_index === 'number' && isFinite(win.reveal_index)
+      ? Math.max(0, Math.floor(win.reveal_index))
+      : null;
+  } else {
+    state.windowed = false;
+    state.windowTotalCount = state.rows.length;
+    state.windowUnfilteredTotalCount = state.rows.length;
+    state.windowRevision = '';
+    state.windowPageSize = 200;
+    state.windowTypeOptions = [];
+    state.windowRevealIndex = null;
+  }
   state.pendingMetadataPaths = Array.isArray(payload && payload.pending_metadata_paths)
     ? payload.pending_metadata_paths.slice()
     : [];

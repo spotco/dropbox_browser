@@ -1,6 +1,8 @@
+import {hydrateBrowseListingPayload} from './browse/compact.js';
 import {
   PHOTO_MAP_DATE_PRESETS,
   buildPhotoMapListingEndpoint,
+  resolvePhotoMapDateBounds,
   selectPhotoMapCandidates,
 } from './photo-map/listing.js';
 import {readPhotoMapItemMetadata} from './photo-map/parsers.js';
@@ -595,24 +597,85 @@ export function initPhotoMap(options) {
       });
     }
     function fetchListingSnapshot() {
-      return fetchImpl(buildPhotoMapListingEndpoint(expectedPath, false, activeBackendId()), {signal: signal})
-        .then(function (response) {
-          if (!response.ok) throw new Error('Could not load the current folder listing.');
-          return response.json();
-        })
-        .then(function (payload) {
-          var page = payload && payload.page ? payload.page : {};
-          return {
-            path: typeof page.path === 'string' ? page.path : expectedPath,
-            rows: Array.isArray(payload && payload.rows) ? payload.rows : [],
+      var pageLimit = 1000;
+      var activeBackend = activeBackendId();
+      var rangeBounds = resolvePhotoMapDateBounds(currentRange(), Date.now());
+      function fetchPage(offset, useWindowParams) {
+        var endpoint = useWindowParams
+          ? buildPhotoMapListingEndpoint(expectedPath, false, activeBackend, {
+              offset: offset,
+              limit: pageLimit,
+              sort: 'date',
+              dir: 'desc',
+            })
+          : buildPhotoMapListingEndpoint(expectedPath, false, activeBackend);
+        var opts = {signal: signal};
+        if (useWindowParams) opts.headers = {'X-Browse-Compact': '2'};
+        return fetchImpl(endpoint, opts)
+          .then(function (response) {
+            if (!response.ok) throw new Error('Could not load the current folder listing.');
+            return response.json();
+          })
+          .then(function (rawPayload) {
+            return hydrateBrowseListingPayload(rawPayload);
+          });
+      }
+      function collectWindowedPages(firstPayload) {
+        var page = firstPayload && firstPayload.page ? firstPayload.page : {};
+        var resolvedPath = typeof page.path === 'string' ? page.path : expectedPath;
+        var allRows = Array.isArray(firstPayload && firstPayload.rows) ? firstPayload.rows.slice() : [];
+        if (!firstPayload || firstPayload.windowed !== true || !firstPayload.window) {
+          return Promise.resolve({
+            path: resolvedPath,
+            rows: allRows,
             loading: false,
             error: null,
-          };
-        });
+          });
+        }
+        var win = firstPayload.window;
+        var total = Math.max(0, Number(win.total_count) || 0);
+        var nextOffset = (Number(win.offset) || 0) + allRows.length;
+        function reachedDateCutoff(rowsBatch) {
+          if (rangeBounds.minMs === null || !rowsBatch || rowsBatch.length === 0) return false;
+          var lastRow = rowsBatch[rowsBatch.length - 1];
+          if (!lastRow || lastRow.kind !== 'file') return false;
+          var d = Number(lastRow.sort_date);
+          return Number.isFinite(d) && d > 0 && (d * 1000) < rangeBounds.minMs;
+        }
+        function loop() {
+          if ((signal && signal.aborted) || nextOffset >= total || reachedDateCutoff(allRows)) {
+            return Promise.resolve({
+              path: resolvedPath,
+              rows: allRows,
+              loading: false,
+              error: null,
+            });
+          }
+          return fetchPage(nextOffset, true).then(function (nextPayload) {
+            var batch = Array.isArray(nextPayload && nextPayload.rows) ? nextPayload.rows : [];
+            if (batch.length === 0) {
+              return {path: resolvedPath, rows: allRows, loading: false, error: null};
+            }
+            for (var i = 0; i < batch.length; i += 1) allRows.push(batch[i]);
+            nextOffset += batch.length;
+            if (reachedDateCutoff(batch)) {
+              return {path: resolvedPath, rows: allRows, loading: false, error: null};
+            }
+            return loop();
+          });
+        }
+        return loop();
+      }
+      return fetchPage(0, false).then(function (firstPayload) {
+        if (firstPayload && firstPayload.windowed === true) {
+          return fetchPage(0, true).then(collectWindowedPages);
+        }
+        return collectWindowedPages(firstPayload);
+      });
     }
     if (browseClient && typeof browseClient.getCurrentListing === 'function') {
       var snapshot = browseClient.getCurrentListing();
-      if (snapshot && snapshot.path === expectedPath && !snapshot.loading && Array.isArray(snapshot.rows)) {
+      if (snapshot && snapshot.path === expectedPath && !snapshot.loading && !snapshot.windowed && Array.isArray(snapshot.rows)) {
         return Promise.resolve(snapshot);
       }
       if (snapshot && snapshot.path === expectedPath && snapshot.loading &&
@@ -622,7 +685,7 @@ export function initPhotoMap(options) {
           return listingPromise.then(function () {
             var readySnapshot = browseClient.getCurrentListing();
             if (readySnapshot && readySnapshot.path === expectedPath && !readySnapshot.loading &&
-                Array.isArray(readySnapshot.rows)) return readySnapshot;
+                !readySnapshot.windowed && Array.isArray(readySnapshot.rows)) return readySnapshot;
             return fetchListingSnapshot();
           });
         }

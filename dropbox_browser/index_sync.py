@@ -104,14 +104,15 @@ class IndexSyncCoordinator:
         return adapter.rclone if adapter.rclone is not None else self._default_rclone
 
     def _scope_lock(self, key: tuple[str, str, str]) -> threading.Lock:
-        # Serialize all cursor scopes (root and folder) per backend fingerprint so
-        # folder bootstrap and root bootstrap never interleave writes or resets.
-        backend_key = (key[0], "", "")
+        # Lock per (backend_fingerprint, scope, scope_path) so foreground targeted
+        # folder bootstraps (e.g. Camera Uploads) run immediately instead of blocking
+        # for minutes behind a background drive-wide root bootstrap, while duplicate
+        # requests for the same scope still coalesce cleanly.
         with self._lock:
-            lock = self._scope_locks.get(backend_key)
+            lock = self._scope_locks.get(key)
             if lock is None:
                 lock = threading.Lock()
-                self._scope_locks[backend_key] = lock
+                self._scope_locks[key] = lock
             return lock
 
     def is_supported(self, adapter: BaseBackendAdapter | None) -> bool:
@@ -258,6 +259,7 @@ class IndexSyncCoordinator:
             if is_fresh_start:
                 saved_cursor = ""
                 list_page_token = ""
+            bootstrap_started_wall = time.time()
 
             while True:
                 if self._shutdown_event.is_set() or token.cancelled:
@@ -337,6 +339,7 @@ class IndexSyncCoordinator:
                     has_more=still_more,
                     status=batch_status,
                     reset=is_fresh_start,
+                    preserve_newer_than=bootstrap_started_wall if is_fresh_start else None,
                 )
                 is_fresh_start = False
                 total_upserts += stats["upserts"]
@@ -417,6 +420,24 @@ class IndexSyncCoordinator:
             batches = 0
             resets = 0
             try:
+                # If drive-wide root indexing already completed while we waited or
+                # before we started, reuse it instead of wiping and re-fetching the folder.
+                indexed, scope_kind, _synced_at = self.index_db.has_indexed_scope(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    norm_path,
+                    case_sensitive=False,
+                )
+                if indexed and scope_kind == "root":
+                    return {
+                        "ok": True,
+                        "scope": "root",
+                        "scope_path": "",
+                        "skipped": True,
+                        "upserts": 0,
+                        "deletes": 0,
+                        "batches": 0,
+                    }
                 existing = self.index_db.get_cursor(adapter.backend_id, adapter.fingerprint, "folder", norm_path)
                 if existing and existing.get("status") == "ready" and existing.get("cursor"):
                     return self._poll_delta_locked(
@@ -623,7 +644,7 @@ class IndexSyncCoordinator:
                     root_id=root_id,
                     drive_id=drive_id,
                     has_more=still_more,
-                    status="ready",
+                    status="bootstrapping" if still_more else "ready",
                 )
                 total_upserts += stats["upserts"]
                 total_deletes += stats["deletes"]

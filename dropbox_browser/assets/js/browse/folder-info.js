@@ -46,8 +46,12 @@ function findSyncCell(relPath) {
   return document.querySelector(selector);
 }
 
-function findStateRow(rows, relPath) {
-  return (rows || []).find(function (row) { return row.path === relPath; });
+function findStateRow(state, relPath) {
+  if (state && state.windowed && state.windowStore && typeof state.windowStore.findRowByPath === 'function') {
+    var fromWindow = state.windowStore.findRowByPath(relPath);
+    if (fromWindow) return fromWindow;
+  }
+  return (state && Array.isArray(state.rows) ? state.rows : []).find(function (row) { return row && row.path === relPath; });
 }
 
 function findMountedRow(selectorPrefix, relPath) {
@@ -110,7 +114,7 @@ export function isActiveFolderMetadataPending(info) {
 }
 
 function applyFolderResult(relPath, info, state) {
-  var stateRow = findStateRow(state.rows, relPath);
+  var stateRow = findStateRow(state, relPath);
   var row = findMountedRow('tr[data-folder-path="', relPath);
   if (!row && !stateRow) return false;
   var sizeCell = row ? row.querySelector('.col-size') : null;
@@ -197,7 +201,10 @@ function applyCurrentResult(info, state) {
   }
   var waiting = currentFolderPollWaiting(info);
   var affected = {};
-  (state.rows || []).forEach(function (stateRow) {
+  var targetRows = (state && state.windowed && state.windowStore && typeof state.windowStore.getCachedRowsSnapshot === 'function')
+    ? state.windowStore.getCachedRowsSnapshot()
+    : (state.rows || []);
+  targetRows.forEach(function (stateRow) {
     if (stateRow.replicas && typeof stateRow.replicas === 'object') return;
     if (!(stateRow.kind === 'file' && stateRow.remote && stateRow.local)) return;
     var relPath = stateRow.path || '';

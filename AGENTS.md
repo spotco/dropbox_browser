@@ -200,8 +200,10 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/ -TimeoutSec 30
 
 Focused groups include `web`, `streaming`, `file-sync`, `background-file-info`,
 `diff`, `cache`, `names`, `rclone`, `thumbnails`, `photo-map`, `music`,
-`video`, and `client-log`. See [Testing](docs/testing.md) for aliases and
-Playwright projects.
+`video`, and `client-log`. See [Testing](docs/testing.md) for aliases,
+Playwright projects, and the read-only live chaos monkey setup
+(`tools/live_chaos_monkey.mjs`, backed up at
+`dropbox:dropbox_browser/live_chaos_monkey/`).
 
 When fixing a regression, add a focused failing test when practical, make the
 smallest fix, rerun it, run the relevant group, and run the full suite before a

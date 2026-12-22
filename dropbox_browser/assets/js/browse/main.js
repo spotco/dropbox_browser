@@ -36,8 +36,14 @@ import {
   insertBeforeChild,
   readTableViewport,
   rowIndexForScrollPosition,
+  scrollOffsetForVirtualRow,
   shouldVirtualizeRows,
 } from './virtual-list.js';
+import {
+  buildWindowQueryKey,
+  createBrowseWindowStore,
+  createPlaceholderBrowseRow,
+} from './window-store.js';
 
 function escapeHtml(value) {
   return String(value == null ? '' : value)
@@ -465,8 +471,15 @@ function updateBodyDataset(state) {
   body.dataset.currentSortKey = state.sort;
   body.dataset.currentSortDirection = state.dir;
   body.dataset.browseEndpoint = buildBrowseListingEndpoint(state);
-  body.dataset.browseRowCount = String((state.rows || []).length);
+  body.dataset.browseRowCount = String(
+    state.windowed ? state.windowUnfilteredTotalCount : (state.rows || []).length,
+  );
   body.dataset.browseFilterActive = hasActiveBrowseFilters(effectiveFilters) ? '1' : '0';
+  body.dataset.browseWindowed = state.windowed ? '1' : '0';
+  body.dataset.browseWindowRevision = state.windowed ? String(state.windowRevision || '') : '';
+  body.dataset.browseWindowCachedPages = (state.windowed && state.windowStore)
+    ? String(state.windowStore.getStats().cachedPages)
+    : '0';
   updateBackendControlsAndGuards(state);
 }
 
@@ -633,9 +646,15 @@ function updateFilterControls(state, visibleCountOverride) {
   var count = document.getElementById('browse-filter-count');
   var reset = document.getElementById('browse-filter-reset');
   if (!bar || !toggle || !query || !kind || !status || !type || !count || !reset) return;
-  var visibleCount = typeof visibleCountOverride === 'number' ? visibleCountOverride : getFilteredRows(state).length;
-  var totalRows = Array.isArray(state.rows) ? state.rows.length : 0;
-  var typeOptions = collectBrowseTypeOptions(state.rows);
+  var visibleCount = typeof visibleCountOverride === 'number'
+    ? visibleCountOverride
+    : (state.windowed ? state.windowTotalCount : getFilteredRows(state).length);
+  var totalRows = state.windowed
+    ? state.windowUnfilteredTotalCount
+    : (Array.isArray(state.rows) ? state.rows.length : 0);
+  var typeOptions = state.windowed
+    ? (Array.isArray(state.windowTypeOptions) ? state.windowTypeOptions : [])
+    : collectBrowseTypeOptions(state.rows);
   bar.hidden = !state.filterBarVisible;
   bar.classList.toggle('hidden', !state.filterBarVisible);
   toggle.textContent = state.filterBarVisible ? 'Hide Filters' : 'Show Filters';
@@ -669,8 +688,79 @@ function setBrowseSpacerHeight(spacer, height) {
 
 function renderRows(mount, state, virtualState, options) {
   var body = document.body;
-  var sortedRows = getSortedFilteredRows(state);
   var force = !!(options && options.force);
+  var skipWindowFetch = !!(options && options.skipWindowFetch);
+  if (state.windowed && state.windowStore) {
+    var totalCount = Math.max(0, Number(state.windowTotalCount) || 0);
+    var unfilteredCount = Math.max(0, Number(state.windowUnfilteredTotalCount) || 0);
+    updateFilterControls(state, totalCount);
+    if (totalCount === 0) {
+      closePopoverIfInside(mount);
+      destroyBrowseVirtualRecycler(virtualState);
+      mount.innerHTML = emptyRowHtml(
+        unfilteredCount > 0
+          ? 'No rows match the current filters.'
+          : 'This folder is empty.',
+      );
+      virtualState.enabled = false;
+      virtualState.windowKey = 'empty:0:' + String(unfilteredCount);
+      setVirtualizationDataset(body, virtualState, null, 0);
+      updateBodyDataset(state);
+      updateRefreshHref(state);
+      updateSortControls(state);
+      body.dataset.browseFilteredRowCount = '0';
+      return;
+    }
+    if (shouldVirtualizeRows(totalCount, {threshold: virtualState.threshold})) {
+      virtualState.enabled = true;
+      if (virtualState.recycler && virtualState.bottomSpacer && virtualState.bottomSpacer.parentNode !== mount) {
+        destroyBrowseVirtualRecycler(virtualState);
+      }
+      if (!virtualState.recycler) {
+        if (typeof virtualState.createRecycler !== 'function') {
+          throw new Error('browse virtual recycler factory is not installed');
+        }
+        closePopoverIfInside(mount);
+        mount.innerHTML = '';
+        virtualState.recycler = virtualState.createRecycler(mount);
+      }
+      virtualState.recycler.setData(totalCount, function (index) {
+        return state.windowStore.getRow(index) || createPlaceholderBrowseRow(index);
+      });
+      var winWindowState = virtualState.recycler.render(force);
+      setVirtualizationDataset(body, virtualState, winWindowState, winWindowState ? (winWindowState.endIndex - winWindowState.startIndex) : 0);
+      if (!skipWindowFetch && winWindowState && typeof virtualState.onWindowRange === 'function') {
+        virtualState.onWindowRange(winWindowState.startIndex, winWindowState.endIndex);
+      }
+    } else {
+      closePopoverIfInside(mount);
+      destroyBrowseVirtualRecycler(virtualState);
+      var smallRows = [];
+      var hasPlaceholder = false;
+      for (var si = 0; si < totalCount; si += 1) {
+        var cachedRow = state.windowStore.getRow(si);
+        if (!cachedRow) {
+          hasPlaceholder = true;
+          cachedRow = createPlaceholderBrowseRow(si);
+        }
+        smallRows.push(cachedRow);
+      }
+      mount.innerHTML = renderBrowseRowsBody(smallRows, browseRenderContext(state));
+      virtualState.enabled = false;
+      virtualState.windowKey = 'window-small:' + String(totalCount);
+      setVirtualizationDataset(body, virtualState, null, totalCount);
+      if (!skipWindowFetch && hasPlaceholder && typeof virtualState.onWindowRange === 'function') {
+        virtualState.onWindowRange(0, totalCount);
+      }
+    }
+    body.dataset.browseFilteredRowCount = String(totalCount);
+    updateBodyDataset(state);
+    updateRefreshHref(state);
+    updateSortControls(state);
+    return;
+  }
+
+  var sortedRows = getSortedFilteredRows(state);
   updateFilterControls(state, sortedRows.length);
   if (sortedRows.length === 0) {
     closePopoverIfInside(mount);
@@ -723,6 +813,17 @@ function renderRows(mount, state, virtualState, options) {
 
 function renderSnapshot(mount, state, payload, virtualState, onRendered, options) {
   applyBrowseSnapshot(state, payload);
+  if (state.windowStore) {
+    if (state.windowed) {
+      state.windowStore.configureFromPayload(
+        payload,
+        buildWindowQueryKey(state, getEffectiveBrowseFilters(state)),
+        {forceClear: !!(options && options.forceClearWindowStore)},
+      );
+    } else {
+      state.windowStore.reset();
+    }
+  }
   updatePageShell(payload);
   // An in-place refresh keeps the measured row height: resetting it to the
   // default would shift the virtual spacers and with them the visible rows.
@@ -826,11 +927,21 @@ function initBrowse() {
   state.sort = initialSortState.key;
   state.dir = initialSortState.direction;
   var browseListingCache = createBrowseListingCache();
+  var browseWindowStore = createBrowseWindowStore();
+  state.windowStore = browseWindowStore;
   var requestVersion = 0;
   var currentController = null;
   var currentListingPromise = null;
   var stopFolderPolling = function () {};
   var virtualState = createVirtualState();
+  var windowFetchTimer = null;
+  var windowFilterFetchTimer = null;
+  var windowRetryTimer = null;
+  var lastRequestedRange = null;
+  var pendingKeyboardFocusIndex = null;
+  var WINDOW_SCRUB_FETCH_DEBOUNCE_MS = 40;
+  var WINDOW_QUERY_DEBOUNCE_MS = 160;
+  var WINDOW_MAX_AUTO_RETRIES = 2;
   var revealFrameRequested = false;
   var revealAttemptCount = 0;
   var filterUrlTimer = null;
@@ -1024,6 +1135,203 @@ function initBrowse() {
     }
   }
 
+  function cancelWindowTimers() {
+    if (windowFetchTimer !== null) {
+      window.clearTimeout(windowFetchTimer);
+      windowFetchTimer = null;
+    }
+    if (windowFilterFetchTimer !== null) {
+      window.clearTimeout(windowFilterFetchTimer);
+      windowFilterFetchTimer = null;
+    }
+    if (windowRetryTimer !== null) {
+      window.clearTimeout(windowRetryTimer);
+      windowRetryTimer = null;
+    }
+  }
+
+  function focusMountedRowByIndex(targetIndex) {
+    if (targetIndex === null || targetIndex === undefined || !mount) return false;
+    var rowEl = mount.querySelector('tr[data-row-index="' + String(targetIndex) + '"]:not([data-browse-placeholder="1"]):not([hidden])');
+    if (!rowEl) return false;
+    var targetLink = rowEl.querySelector('a.name, .browse-status-trigger');
+    if (targetLink && typeof targetLink.focus === 'function') {
+      targetLink.focus();
+    }
+    if (typeof rowEl.scrollIntoView === 'function') {
+      rowEl.scrollIntoView({block: 'nearest'});
+    }
+    return true;
+  }
+
+  function mergeWindowPendingMetadataPaths(payload) {
+    var incoming = payload && Array.isArray(payload.pending_metadata_paths) ? payload.pending_metadata_paths : [];
+    if (incoming.length === 0) return;
+    var existing = Array.isArray(state.pendingMetadataPaths) ? state.pendingMetadataPaths : [];
+    var seen = {};
+    existing.forEach(function (p) { seen[p] = true; });
+    var added = false;
+    incoming.forEach(function (p) {
+      if (p && !seen[p]) {
+        seen[p] = true;
+        existing.push(p);
+        added = true;
+      }
+    });
+    if (!added) return;
+    state.pendingMetadataPaths = existing;
+    stopFolderPolling();
+    stopFolderPolling = startFolderInfoPolling(state, {
+      onRowsChanged: function (affectedKeys) {
+        var filters = normalizeBrowseFilters(state.filters);
+        var filterSensitive =
+          (filters.status !== 'all' && affectedKeys.status) ||
+          (filters.type !== 'all' && affectedKeys.type) ||
+          filters.kind !== 'all';
+        if (!affectedKeys[state.sort] && !filterSensitive) return;
+        renderAndRefresh({force: true, reason: 'folder-info'});
+      },
+      onCurrentComparisonProgressed: function (progress) {
+        if (!progress || progress.path !== state.path || progress.backend !== state.backend) return;
+        if (window.DropboxBrowseClient && typeof window.DropboxBrowseClient.refreshCurrentFolderInPlace === 'function') {
+          window.DropboxBrowseClient.refreshCurrentFolderInPlace({
+            expectedPath: progress.path,
+            expectedBackend: progress.backend,
+            refresh: false,
+          });
+        }
+      },
+    });
+  }
+
+  function handleWindowPageError(err, _pageIndex, attempts) {
+    if (!state.windowed || state.loading) return;
+    var attemptNum = Number(attempts) || 1;
+    if (attemptNum <= WINDOW_MAX_AUTO_RETRIES) {
+      var delayMs = attemptNum === 1 ? 500 : 1500;
+      if (windowRetryTimer !== null) window.clearTimeout(windowRetryTimer);
+      windowRetryTimer = window.setTimeout(function () {
+        windowRetryTimer = null;
+        if (!state.windowed || state.loading || !lastRequestedRange) return;
+        executeWindowRangeFetch(lastRequestedRange.startIndex, lastRequestedRange.endIndex);
+      }, delayMs);
+      return;
+    }
+    showListingRefreshFailedWarning(err && err.message ? err.message : 'Could not load folder window.');
+  }
+
+  function fetchWindowPageFromServer(req) {
+    var effectiveFilters = getEffectiveBrowseFilters(state);
+    var endpoint = buildBrowseListingEndpoint({
+      path: state.path,
+      backend: state.backend,
+      defaultBackend: state.defaultBackend,
+      activeOnly: state.activeOnly,
+      sort: state.sort,
+      dir: state.dir,
+      filters: effectiveFilters,
+    }, {
+      offset: req.offset,
+      limit: req.limit,
+      includeFilters: true,
+      filters: effectiveFilters,
+      clientId: state.clientId,
+      navSeq: state.navSeq,
+    });
+    var fetchOpts = {headers: {'X-Browse-Compact': '2'}};
+    if (req.signal) fetchOpts.signal = req.signal;
+    return fetch(endpoint, fetchOpts).then(function (response) {
+      if (!response.ok) throw new Error('Could not load folder window.');
+      return response.json().then(function (rawPayload) {
+        return hydrateBrowseListingPayload(rawPayload);
+      });
+    });
+  }
+
+  function handleWindowPageLoaded(result) {
+    if (!state.windowed || state.loading) return;
+    if (result && result.payload && result.payload.window) {
+      var win = result.payload.window;
+      state.windowTotalCount = Math.max(0, Number(win.total_count) || 0);
+      state.windowUnfilteredTotalCount = Math.max(0, Number(win.unfiltered_total_count) || state.windowTotalCount);
+      state.windowRevision = String(win.window_revision || '');
+      if (Array.isArray(win.type_options)) {
+        state.windowTypeOptions = win.type_options.slice();
+      }
+      mergeWindowPendingMetadataPaths(result.payload);
+    }
+    renderAndRefresh({force: true, keepMeasurement: true, skipWindowFetch: !(result && result.revisionChanged)});
+    if (pendingKeyboardFocusIndex !== null && focusMountedRowByIndex(pendingKeyboardFocusIndex)) {
+      pendingKeyboardFocusIndex = null;
+    }
+    if (body && state.windowStore) {
+      body.dataset.browseWindowCachedPages = String(state.windowStore.getStats().cachedPages);
+      body.dataset.browseWindowRevision = String(state.windowRevision || '');
+    }
+  }
+
+  function executeWindowRangeFetch(startIndex, endIndex) {
+    if (!state.windowed || state.loading || !state.windowStore || state.windowTotalCount <= 0) return;
+    state.windowStore.ensureRange(
+      startIndex,
+      endIndex,
+      fetchWindowPageFromServer,
+      handleWindowPageLoaded,
+      handleWindowPageError,
+    );
+  }
+
+  function requestWindowPagesForRange(startIndex, endIndex) {
+    if (!state.windowed || state.loading || !state.windowStore || state.windowTotalCount <= 0) return;
+    lastRequestedRange = {startIndex: startIndex, endIndex: endIndex};
+    var isScrubbing = previewScrollbarDragActive || touchScrollbarController.isDragging();
+    if (isScrubbing) {
+      if (windowFetchTimer !== null) window.clearTimeout(windowFetchTimer);
+      windowFetchTimer = window.setTimeout(function () {
+        windowFetchTimer = null;
+        if (lastRequestedRange) {
+          executeWindowRangeFetch(lastRequestedRange.startIndex, lastRequestedRange.endIndex);
+        }
+      }, WINDOW_SCRUB_FETCH_DEBOUNCE_MS);
+      return;
+    }
+    if (windowFetchTimer !== null) {
+      window.clearTimeout(windowFetchTimer);
+      windowFetchTimer = null;
+    }
+    executeWindowRangeFetch(startIndex, endIndex);
+  }
+
+  function flushPendingWindowRangeFetch() {
+    if (windowFetchTimer !== null) {
+      window.clearTimeout(windowFetchTimer);
+      windowFetchTimer = null;
+    }
+    if (lastRequestedRange) {
+      executeWindowRangeFetch(lastRequestedRange.startIndex, lastRequestedRange.endIndex);
+    }
+  }
+
+  function reloadWindowedCurrentView(opts) {
+    var settings = opts || {};
+    var effectiveFilters = getEffectiveBrowseFilters(state);
+    return loadBrowseState({
+      path: state.path,
+      backend: state.backend,
+      activeOnly: state.activeOnly,
+      sort: state.sort,
+      dir: state.dir,
+      filters: effectiveFilters,
+      refresh: !!settings.refresh,
+    }, {
+      history: 'none',
+      inPlace: true,
+      resetScrollToTop: settings.resetScrollToTop !== false,
+      explicitOffset: typeof settings.explicitOffset === 'number' ? settings.explicitOffset : 0,
+      includeFilters: true,
+    });
+  }
+
   function cancelPreviewHideTimer() {
     if (previewHideTimer !== null) {
       window.clearTimeout(previewHideTimer);
@@ -1054,6 +1362,7 @@ function initBrowse() {
       if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
         thumbnailLoader.setPaused(false);
       }
+      flushPendingWindowRangeFetch();
       if (cancelled) {
         hideScrollPreview();
       } else if (body.dataset.browseScrollPreview === 'visible') {
@@ -1093,31 +1402,39 @@ function initBrowse() {
       hideScrollPreview();
       return;
     }
-    var rows = getSortedFilteredRows(state);
-    if (!Array.isArray(rows) || rows.length === 0) {
+    var rows = state.windowed ? null : getSortedFilteredRows(state);
+    var totalCount = state.windowed ? state.windowTotalCount : (Array.isArray(rows) ? rows.length : 0);
+    if (totalCount <= 0) {
       hideScrollPreview();
       return;
     }
     var viewport = readTableViewport(mount, virtualState.rowHeight);
     var rowIndex = rowIndexForScrollPosition({
-      rowCount: rows.length,
+      rowCount: totalCount,
       rowHeight: virtualState.rowHeight,
       scrollTop: viewport.scrollTop,
       viewportHeight: viewport.viewportHeight,
     });
-    if (rowIndex < 0 || rowIndex >= rows.length) {
+    if (rowIndex < 0 || rowIndex >= totalCount) {
       hideScrollPreview();
       return;
     }
-    var row = rows[rowIndex];
-    var detailText = browsePreviewDetailText(row, state.sort);
+    var row = state.windowed ? (state.windowStore ? state.windowStore.getRow(rowIndex) : null) : rows[rowIndex];
     body.dataset.browseScrollPreview = 'visible';
     body.dataset.browseScrollPreviewIndex = String(rowIndex);
-    scrollPreviewIndex.textContent = String(rowIndex + 1) + ' / ' + String(rows.length);
-    scrollPreviewName.textContent = row.display_name || row.path || '';
-    scrollPreviewMeta.textContent = browsePreviewMetaText(row);
-    scrollPreviewDetail.textContent = detailText;
-    scrollPreviewDetail.hidden = !detailText;
+    scrollPreviewIndex.textContent = String(rowIndex + 1) + ' / ' + String(totalCount);
+    if (row) {
+      var detailText = browsePreviewDetailText(row, state.sort);
+      scrollPreviewName.textContent = row.display_name || row.path || '';
+      scrollPreviewMeta.textContent = browsePreviewMetaText(row);
+      scrollPreviewDetail.textContent = detailText;
+      scrollPreviewDetail.hidden = !detailText;
+    } else {
+      scrollPreviewName.textContent = 'Loading\u2026';
+      scrollPreviewMeta.textContent = '';
+      scrollPreviewDetail.textContent = '';
+      scrollPreviewDetail.hidden = true;
+    }
     scrollPreview.classList.remove('hidden');
     scrollPreview.setAttribute('aria-hidden', 'false');
     if (options && options.persistent) {
@@ -1169,7 +1486,13 @@ function initBrowse() {
         }
         if (row.hidden) row.hidden = false;
       },
-      updateRow: function (element, row) { return updateBrowseRow(element, row, browseRenderContext(state)); },
+      updateRow: function (element, row, itemIndex) {
+        var updated = updateBrowseRow(element, row, browseRenderContext(state));
+        if (updated && typeof updated.setAttribute === 'function' && typeof itemIndex === 'number') {
+          updated.setAttribute('data-row-index', String(itemIndex));
+        }
+        return updated;
+      },
       measureRowHeight: function (row) {
         if (!row || typeof row.getBoundingClientRect !== 'function') return 0;
         return Number(row.getBoundingClientRect().height) || 0;
@@ -1182,13 +1505,19 @@ function initBrowse() {
         setBrowseSpacerHeight(bottomSpacer, windowState.bottomSpacerHeight);
         setVirtualizationDataset(document.body, virtualState, windowState, _mountedCount);
       },
-      afterRender: function (_windowState, _mountedCount, _pool, recyclerState) {
+      afterRender: function (windowState, _mountedCount, _pool, recyclerState) {
         if (recyclerState && Array.isArray(recyclerState.changedRows)) {
           if (recyclerState.changedRows.length > 0) {
             thumbnailLoader.refresh(recyclerState.changedRows);
           }
         } else {
           thumbnailLoader.refresh();
+        }
+        if (state.windowed && windowState) {
+          requestWindowPagesForRange(windowState.startIndex, windowState.endIndex);
+        }
+        if (pendingKeyboardFocusIndex !== null && focusMountedRowByIndex(pendingKeyboardFocusIndex)) {
+          pendingKeyboardFocusIndex = null;
         }
         if (body.dataset.browseScrollPreview === 'visible') {
           updateScrollPreview({persistent: previewScrollbarDragActive});
@@ -1199,10 +1528,11 @@ function initBrowse() {
   }
 
   virtualState.createRecycler = createBrowseVirtualRecycler;
+  virtualState.onWindowRange = requestWindowPagesForRange;
 
   function renderAndRefresh(options) {
     var nextOptions = Object.assign({reason: 'render-refresh'}, options || {});
-    if (nextOptions.force) resetVirtualMeasurement(virtualState);
+    if (nextOptions.force && !nextOptions.keepMeasurement) resetVirtualMeasurement(virtualState);
     renderRows(mount, state, virtualState, nextOptions);
     if (!virtualState.enabled || !nextOptions.force) {
       thumbnailLoader.refresh();
@@ -1263,9 +1593,20 @@ function initBrowse() {
 
   function scrollVirtualRowIntoViewport(rowIndex) {
     var tableRect = mount.getBoundingClientRect();
-    var targetOffset = rowIndex * virtualState.rowHeight;
+    var totalRows = state.windowed ? state.windowTotalCount : getSortedFilteredRows(state).length;
+    var usingMain = !!(pageScrollEl && pageScrollEl.scrollHeight > pageScrollEl.clientHeight);
+    var viewportHeight = usingMain
+      ? (pageScrollEl.clientHeight || virtualState.rowHeight)
+      : (window.innerHeight || virtualState.rowHeight);
+    var targetOffset = scrollOffsetForVirtualRow({
+      rowIndex: rowIndex,
+      rowCount: totalRows,
+      rowHeight: virtualState.rowHeight,
+      viewportHeight: viewportHeight,
+    });
     logRevealDebug('debug', 'scroll virtual row into viewport', {
       rowIndex: rowIndex,
+      totalRows: totalRows,
       rowHeight: virtualState.rowHeight,
       targetOffset: targetOffset,
       tableRectTop: tableRect.top,
@@ -1276,21 +1617,48 @@ function initBrowse() {
       windowInnerHeight: window.innerHeight || null,
       windowScrollY: typeof window.scrollY === 'number' ? window.scrollY : null,
     });
-    if (pageScrollEl && pageScrollEl.scrollHeight > pageScrollEl.clientHeight) {
+    if (usingMain) {
+      if (totalRows > 0 && rowIndex >= totalRows - 1) {
+        setBrowseScrollTop(Math.max(0, pageScrollEl.scrollHeight - pageScrollEl.clientHeight));
+        return;
+      }
       var parentRect = pageScrollEl.getBoundingClientRect();
       var tableTop = tableRect.top - parentRect.top + pageScrollEl.scrollTop;
-      var centeredTop = tableTop + targetOffset - Math.max(0, (pageScrollEl.clientHeight - virtualState.rowHeight) / 2);
-      setBrowseScrollTop(centeredTop);
+      setBrowseScrollTop(tableTop + targetOffset);
       return;
     }
-    var windowHeight = window.innerHeight || virtualState.rowHeight;
+    if (totalRows > 0 && rowIndex >= totalRows - 1 && typeof document !== 'undefined' && document.documentElement) {
+      setBrowseScrollTop(Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0)));
+      return;
+    }
     var absoluteTableTop = tableRect.top + window.scrollY;
-    var targetTop = absoluteTableTop + targetOffset - Math.max(0, (windowHeight - virtualState.rowHeight) / 2);
-    setBrowseScrollTop(targetTop);
+    setBrowseScrollTop(absoluteTableTop + targetOffset);
   }
 
   function attemptRevealBrowsePath(relPath) {
     if (!relPath) return true;
+    var mountedRow = findMountedRowByPath(relPath);
+    if (mountedRow && typeof mountedRow.scrollIntoView === 'function') {
+      logRevealDebug('debug', 'scroll mounted row into view', {
+        reveal: relPath,
+      });
+      mountedRow.scrollIntoView({block: 'nearest'});
+      consumeRevealTarget();
+      return true;
+    }
+    if (state.windowed) {
+      var winIdx = state.windowRevealIndex;
+      if (typeof winIdx !== 'number' || winIdx < 0 || winIdx >= state.windowTotalCount) {
+        consumeRevealTarget();
+        return true;
+      }
+      if (virtualState.enabled) {
+        scrollVirtualRowIntoViewport(winIdx);
+        renderAndRefresh({force: false});
+        return false;
+      }
+      return false;
+    }
     var rows = getSortedFilteredRows(state);
     var rowIndex = rows.findIndex(function (row) {
       return row && row.path === relPath;
@@ -1316,19 +1684,6 @@ function initBrowse() {
       consumeRevealTarget();
       return true;
     }
-    var mountedRow = findMountedRowByPath(relPath);
-    logRevealDebug('debug', 'mounted row lookup', {
-      reveal: relPath,
-      mounted: !!mountedRow,
-    });
-    if (mountedRow && typeof mountedRow.scrollIntoView === 'function') {
-      logRevealDebug('debug', 'scroll mounted row into view', {
-        reveal: relPath,
-      });
-      mountedRow.scrollIntoView({block: 'nearest'});
-      consumeRevealTarget();
-      return true;
-    }
     if (virtualState.enabled) {
       scrollVirtualRowIntoViewport(rowIndex);
       renderAndRefresh({force: false});
@@ -1350,7 +1705,8 @@ function initBrowse() {
       if (!state.reveal) return;
       revealAttemptCount += 1;
       if (attemptRevealBrowsePath(state.reveal)) return;
-      if (revealAttemptCount < 8) {
+      var maxAttempts = state.windowed ? 24 : 8;
+      if (revealAttemptCount < maxAttempts) {
         scheduleRevealAttempt();
         return;
       }
@@ -1537,6 +1893,8 @@ function initBrowse() {
       window.UIPopover.closeAll();
     }
     cancelFilterUrlTimer();
+    cancelWindowTimers();
+    if (state.windowStore) state.windowStore.abortInflight();
     previewScrollbarDragActive = false;
     endTouchScrollbarDrag(true);
     hideScrollPreview();
@@ -1606,8 +1964,17 @@ function initBrowse() {
     // re-render them at the same scroll offset. Nothing outside the table is
     // rebuilt, so the bottom panel and its media players are untouched.
     var inPlace = !!(options && options.inPlace);
+    var resetScrollToTop = !!(options && options.resetScrollToTop);
+    var explicitOffset = (options && typeof options.explicitOffset === 'number' && isFinite(options.explicitOffset))
+      ? Math.max(0, Math.floor(options.explicitOffset))
+      : null;
+    var includeFilters = !!(
+      (options && options.includeFilters)
+      || hasActiveBrowseFilters(normalized.filters)
+      || (inPlace && state.windowed)
+    );
     var revealPath = inPlace && options && typeof options.revealPath === 'string' ? options.revealPath : '';
-    var preservedScrollTop = inPlace ? readBrowseScrollTop() : null;
+    var preservedScrollTop = (inPlace && !resetScrollToTop) ? readBrowseScrollTop() : null;
     var scrollAnchor = null;
     var version = requestVersion + 1;
     logRevealDebug('debug', 'load browse state', {
@@ -1630,6 +1997,8 @@ function initBrowse() {
     if (inPlace) {
       // Supersede any in-flight load, but keep folder-info polling for the
       // rows still shown until the new listing arrives.
+      cancelWindowTimers();
+      if (state.windowStore) state.windowStore.abortInflight();
       if (currentController) {
         currentController.abort();
         currentController = null;
@@ -1640,6 +2009,7 @@ function initBrowse() {
       body.dataset.browseInPlaceRefresh = 'running';
     } else {
       stopActiveWork();
+      if (state.windowStore) state.windowStore.reset();
       renderLoading(normalized);
     }
     currentController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1647,15 +2017,25 @@ function initBrowse() {
     if (normalized.refresh || inPlace) {
       browseListingCache.invalidatePath(normalized.path);
     }
-    var cachedListing = (!normalized.refresh && !inPlace) ? browseListingCache.get(cacheKey) : null;
+    var useResponseCache = !normalized.refresh && !inPlace && !includeFilters && explicitOffset === null && !normalized.reveal;
+    var cachedListing = useResponseCache ? browseListingCache.get(cacheKey) : null;
     var reqHeaders = {'X-Browse-Compact': '2'};
     if (cachedListing && cachedListing.etag) {
       reqHeaders['If-None-Match'] = cachedListing.etag;
     }
     var fetchOptions = {headers: reqHeaders};
     if (currentController) fetchOptions.signal = currentController.signal;
+    var endpointOpts = {clientId: state.clientId, navSeq: version};
+    if (includeFilters) {
+      endpointOpts.includeFilters = true;
+      endpointOpts.filters = normalized.filters;
+    }
+    if (explicitOffset !== null) {
+      endpointOpts.offset = explicitOffset;
+      endpointOpts.limit = state.windowPageSize || 200;
+    }
     var listingPromise = fetch(
-      buildBrowseListingEndpoint(normalized, {clientId: state.clientId, navSeq: version}),
+      buildBrowseListingEndpoint(normalized, endpointOpts),
       fetchOptions,
     )
       .then(function (response) {
@@ -1673,7 +2053,7 @@ function initBrowse() {
       .then(function (fetched) {
         if (version !== requestVersion) return false;
         var payload = fetched.fromCache ? fetched.payload : hydrateBrowseListingPayload(fetched.payload);
-        if (!fetched.fromCache && fetched.etag && cacheKey) {
+        if (!fetched.fromCache && fetched.etag && cacheKey && useResponseCache && payload.windowed !== true) {
           browseListingCache.set(cacheKey, fetched.etag, payload);
         }
         currentController = null;
@@ -1681,10 +2061,12 @@ function initBrowse() {
         if (inPlace) {
           stopFolderPolling();
           stopFolderPolling = function () {};
-          // Measured right before the re-render so scrolling during the fetch
-          // counts.
-          preservedScrollTop = readBrowseScrollTop();
-          scrollAnchor = captureBrowseScrollAnchor(revealPath);
+          if (!resetScrollToTop) {
+            // Measured right before the re-render so scrolling during the fetch
+            // counts.
+            preservedScrollTop = readBrowseScrollTop();
+            scrollAnchor = captureBrowseScrollAnchor(revealPath);
+          }
           var openTrigger = mount.querySelector('.row-sync-menu-trigger[aria-expanded="true"]');
           var openTr = openTrigger && typeof openTrigger.closest === 'function' ? openTrigger.closest('tr[data-row-path]') : null;
           if (openTr) {
@@ -1716,6 +2098,7 @@ function initBrowse() {
           hideScrollPreview();
         }, {
           keepMeasurement: inPlace,
+          forceClearWindowStore: !!(inPlace && normalized.refresh),
           onCurrentComparisonProgressed: function (progress) {
             if (version !== requestVersion) return;
             if (!progress || progress.path !== state.path || progress.backend !== state.backend) return;
@@ -1731,9 +2114,14 @@ function initBrowse() {
         body.dataset.browseClient = 'ready';
         notifyBrowseFolderChanged(previousPath, state.path);
         if (inPlace) {
-          restoreBrowseScrollTop(preservedScrollTop);
-          restoreBrowseScrollAnchor(scrollAnchor);
-          if (revealPath) keepBrowseRowVisible(revealPath);
+          if (resetScrollToTop) {
+            scrollPageToTop();
+            renderAndRefresh({force: false});
+          } else {
+            restoreBrowseScrollTop(preservedScrollTop);
+            restoreBrowseScrollAnchor(scrollAnchor);
+            if (revealPath) keepBrowseRowVisible(revealPath);
+          }
           if (openRowSyncMenuPath) {
             var restoredRow = findMountedRowByPath(openRowSyncMenuPath);
             var restoredTrigger = restoredRow ? restoredRow.querySelector('.row-sync-menu-trigger') : null;
@@ -1781,13 +2169,21 @@ function initBrowse() {
       return !!(body && body.dataset.clientRender === '1');
     },
     getCurrentListing: function () {
+      var sourceRows = state.windowed && state.windowStore
+        ? state.windowStore.getCachedRowsSnapshot()
+        : (Array.isArray(state.rows) ? state.rows : []);
       return {
         path: state.path,
         backend: state.backend,
         defaultBackend: state.defaultBackend,
         activeOnly: !!state.activeOnly,
         backends: Array.isArray(state.backends) ? state.backends.slice() : [],
-        rows: Array.isArray(state.rows) ? state.rows.map(materializeBrowseRow) : [],
+        rows: sourceRows.map(materializeBrowseRow),
+        windowed: !!state.windowed,
+        totalCount: state.windowed ? state.windowTotalCount : sourceRows.length,
+        unfilteredTotalCount: state.windowed ? state.windowUnfilteredTotalCount : sourceRows.length,
+        windowRevision: state.windowed ? state.windowRevision : '',
+        windowStats: state.windowStore ? state.windowStore.getStats() : null,
         loading: !!state.loading,
         error: state.error || null,
       };
@@ -1833,17 +2229,31 @@ function initBrowse() {
       if (state.loading && currentListingPromise) {
         return Promise.resolve(currentListingPromise).then(function (loaded) { return !!loaded; });
       }
-      return loadBrowseState({
-        path: state.path,
-        backend: state.backend,
-        activeOnly: state.activeOnly,
-        filters: state.filters,
-        refresh: settings.refresh === true,
-      }, {
+      var refreshOpts = {
         history: 'none',
         inPlace: true,
         revealPath: typeof settings.revealPath === 'string' ? settings.revealPath : '',
-      });
+      };
+      if (state.windowed) {
+        var viewport = readTableViewport(mount, virtualState.rowHeight);
+        var visibleIdx = Math.max(0, rowIndexForScrollPosition({
+          rowCount: state.windowTotalCount,
+          rowHeight: virtualState.rowHeight,
+          scrollTop: viewport.scrollTop,
+          viewportHeight: viewport.viewportHeight,
+        }));
+        var pageSize = Math.max(1, Number(state.windowPageSize) || 200);
+        refreshOpts.explicitOffset = Math.floor(visibleIdx / pageSize) * pageSize;
+        refreshOpts.includeFilters = true;
+      }
+      return loadBrowseState({
+        path: state.path,
+        reveal: (state.windowed && refreshOpts.revealPath) ? refreshOpts.revealPath : '',
+        backend: state.backend,
+        activeOnly: state.activeOnly,
+        filters: getEffectiveBrowseFilters(state),
+        refresh: settings.refresh === true,
+      }, refreshOpts);
     },
   };
 
@@ -1890,6 +2300,14 @@ function initBrowse() {
       return;
     }
     if (!virtualState.enabled) return;
+    if (state.windowed) {
+      var winIdx = state.windowRevealIndex;
+      if (typeof winIdx === 'number' && winIdx >= 0 && winIdx < state.windowTotalCount) {
+        scrollVirtualRowIntoViewport(winIdx);
+        renderAndRefresh({force: false});
+      }
+      return;
+    }
     var rows = getSortedFilteredRows(state);
     var rowIndex = rows.findIndex(function (row) {
       return row && row.path === relPath;
@@ -1921,7 +2339,23 @@ function initBrowse() {
       visible: state.filterBarVisible,
       filters: state.filters,
     });
-    renderAndRefresh({force: true});
+    if (state.windowed) {
+      updateFilterControls(state);
+      if (windowFilterFetchTimer !== null) {
+        window.clearTimeout(windowFilterFetchTimer);
+        windowFilterFetchTimer = null;
+      }
+      if (historyMode === 'debounced-replace') {
+        windowFilterFetchTimer = window.setTimeout(function () {
+          windowFilterFetchTimer = null;
+          reloadWindowedCurrentView({resetScrollToTop: true});
+        }, WINDOW_QUERY_DEBOUNCE_MS);
+      } else {
+        reloadWindowedCurrentView({resetScrollToTop: true});
+      }
+    } else {
+      renderAndRefresh({force: true});
+    }
     if (historyMode === 'push') {
       cancelFilterUrlTimer();
       syncBrowseUrl('push');
@@ -1938,9 +2372,15 @@ function initBrowse() {
     rememberBrowseScrollPosition();
     state.filterBarVisible = !!visible;
     if (!state.filterBarVisible) {
+      var hadFilters = hasActiveBrowseFilters(state.filters);
       state.filters = emptyBrowseFilters();
       writePersistedBrowseFilterState(state.path, {visible: false});
-      renderAndRefresh({force: true});
+      if (state.windowed) {
+        updateFilterControls(state);
+        if (hadFilters) reloadWindowedCurrentView({resetScrollToTop: true});
+      } else {
+        renderAndRefresh({force: true});
+      }
       syncBrowseUrl('push');
       return;
     }
@@ -2029,7 +2469,9 @@ function initBrowse() {
       event.preventDefault();
       event.stopPropagation();
       var rowId = statusTrigger.getAttribute('data-row-id') || '';
-      var matchedRow = (state.rows || []).find(function (r) { return r && r.id === rowId; });
+      var matchedRow = (state.windowed && state.windowStore)
+        ? state.windowStore.findRowById(rowId)
+        : (state.rows || []).find(function (r) { return r && r.id === rowId; });
       if (matchedRow) openStatusPopover(statusTrigger, matchedRow, event.detail === 0);
       return;
     }
@@ -2064,8 +2506,12 @@ function initBrowse() {
       state.sort = nextSortState.sort;
       state.dir = nextSortState.dir;
       persistBrowseSortState(state.path, state.sort, state.dir);
-      renderAndRefresh({force: true});
       pushBrowseHistoryEntry(currentBrowsePageHref(state));
+      if (state.windowed) {
+        reloadWindowedCurrentView({resetScrollToTop: true});
+      } else {
+        renderAndRefresh({force: true});
+      }
       return;
     }
 
@@ -2092,6 +2538,60 @@ function initBrowse() {
 
   document.addEventListener('keydown', function (event) {
     if (!window.UIPopover && event.key === 'Escape') closeStatusPopover();
+    if (state.loading) return;
+    if (
+      event.key !== 'ArrowDown'
+      && event.key !== 'ArrowUp'
+      && event.key !== 'Home'
+      && event.key !== 'End'
+      && event.key !== 'PageDown'
+      && event.key !== 'PageUp'
+    ) return;
+    var active = document.activeElement;
+    if (!active || !mount || !mount.contains(active)) return;
+    var currentTr = active.closest ? active.closest('tr[data-row-path]') : null;
+    if (!currentTr) return;
+    var totalCount = state.windowed ? state.windowTotalCount : getSortedFilteredRows(state).length;
+    if (totalCount <= 0) return;
+    var rawIdx = currentTr.getAttribute('data-row-index');
+    var currentIndex = rawIdx !== null && rawIdx !== '' ? Number(rawIdx) : -1;
+    if (!isFinite(currentIndex) || currentIndex < 0) {
+      var visibleRows = Array.prototype.slice.call(mount.querySelectorAll('tr[data-row-path]:not([hidden])'));
+      var pos = visibleRows.indexOf(currentTr);
+      if (pos < 0) return;
+      var fallbackDelta = event.key === 'ArrowDown' ? 1 : (event.key === 'ArrowUp' ? -1 : 0);
+      var nextEl = visibleRows[pos + fallbackDelta];
+      if (!nextEl) return;
+      var fallbackLink = nextEl.querySelector('a.name, .browse-status-trigger');
+      if (fallbackLink && typeof fallbackLink.focus === 'function') {
+        event.preventDefault();
+        fallbackLink.focus();
+        if (typeof nextEl.scrollIntoView === 'function') nextEl.scrollIntoView({block: 'nearest'});
+      }
+      return;
+    }
+    var pageStep = 10;
+    var nextIndex = currentIndex;
+    if (event.key === 'ArrowDown') nextIndex = Math.min(totalCount - 1, currentIndex + 1);
+    else if (event.key === 'ArrowUp') nextIndex = Math.max(0, currentIndex - 1);
+    else if (event.key === 'PageDown') nextIndex = Math.min(totalCount - 1, currentIndex + pageStep);
+    else if (event.key === 'PageUp') nextIndex = Math.max(0, currentIndex - pageStep);
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = totalCount - 1;
+    if (nextIndex === currentIndex) return;
+    event.preventDefault();
+    if (focusMountedRowByIndex(nextIndex)) {
+      pendingKeyboardFocusIndex = null;
+      return;
+    }
+    if (virtualState.enabled) {
+      pendingKeyboardFocusIndex = nextIndex;
+      scrollVirtualRowIntoViewport(nextIndex);
+      renderAndRefresh({force: false});
+      if (focusMountedRowByIndex(nextIndex)) {
+        pendingKeyboardFocusIndex = null;
+      }
+    }
   });
 
   window.addEventListener('popstate', function (event) {
@@ -2133,6 +2633,7 @@ function initBrowse() {
     if (thumbnailLoader && typeof thumbnailLoader.setPaused === 'function') {
       thumbnailLoader.setPaused(false);
     }
+    flushPendingWindowRangeFetch();
     if (body.dataset.browseScrollPreview === 'visible') scheduleScrollPreviewHide(PREVIEW_DRAG_RELEASE_DELAY_MS);
   }, {passive: true});
   window.addEventListener('pointercancel', function () {

@@ -80,6 +80,7 @@ from .sync_service import (
 )
 from .thumbnails import ThumbnailService
 from .video_thumbnails import VideoThumbnailService
+from .windowed_browse import WINDOWED_BROWSE_ROW_THRESHOLD, invalidate_local_dir_sig_cache
 from .windows_names import resolve_local_source
 
 __all__ = [
@@ -157,6 +158,7 @@ class DropboxBrowser:
         self.artifact_identity = artifact_identity or ArtifactIdentityStore.default_store()
         self.listing_retry_delay_seconds = self.LISTING_RETRY_DELAY_SECONDS
         self.stale_while_revalidate_min_items = STALE_WHILE_REVALIDATE_MIN_ITEMS
+        self.windowed_browse_threshold = WINDOWED_BROWSE_ROW_THRESHOLD
         self.video_debug_logs = False
         self.music_waveform_cache_entry_limit = MUSIC_WAVEFORM_CACHE_ENTRY_LIMIT_DEFAULT
         self.music_waveform_max_resolution = MUSIC_WAVEFORM_MAX_RESOLUTION_DEFAULT
@@ -489,6 +491,7 @@ class DropboxBrowser:
 
     def invalidate_folder_metadata(self, rel_path: str, *, backend_id: str | None = None) -> None:
         """Invalidate cached folder totals for this folder and its ancestors on one backend."""
+        invalidate_local_dir_sig_cache(self, rel_path)
         if not self.folder_cache:
             return
         segments = logical_segments(rel_path) if rel_path else []
@@ -521,6 +524,7 @@ class DropboxBrowser:
         invalidate_ancestor_listings: bool = False,
         invalidate_listing: bool = True,
         invalidate_artifact_identity: bool = True,
+        invalidate_window_views: bool = True,
     ) -> list[str]:
         """Invalidate listing and folder caches for one backend without touching other instances."""
         adapter = self.backend_registry.get(backend_id)
@@ -573,6 +577,12 @@ class DropboxBrowser:
                         self.folder_cache.invalidate_for_backend(backend_id, ancestor)
                     elif not adapter.is_local:
                         self.folder_cache.invalidate(remote_target(adapter.root, ancestor))
+        invalidate_local_dir_sig_cache(self, None if recursive else rel_path)
+        if invalidate_window_views and (invalidate_listing or recursive) and getattr(self, "index_db", None) is not None:
+            try:
+                self.index_db.invalidate_window_views(rel_path, recursive=recursive)
+            except Exception:
+                pass
         return sorted(set(invalidated), key=str.casefold)
 
     # ------------------------------------------------------------------

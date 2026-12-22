@@ -103,16 +103,16 @@ Scale Dropbox Browser (`Camera Uploads` and other massive flat folders from 27k 
 
 ### Step 3 — Server-Side Windowed Browsing for Huge Folders (Dev Branch)
 
-- [ ] **Windowed browse API & SQLite query engine (`browse_service.py`, `comparison.py`, `handlers.py`):**
-  - [ ] Preserve existing compact-v2 full-folder payload for normal folders (`<= 5,000` rows).
-  - [ ] For huge folders (`> 5,000` rows, e.g. `Camera Uploads`), serve SQLite-backed windowed responses (`offset`, `limit`, `total_count`, `window_revision`) supporting SQL `ORDER BY` (`name`, `type`, `status`, `size`, `date`) and `WHERE` (`query`, `kind`, `status`, `type`).
-  - [ ] Pre-materialize or incrementally maintain multi-backend comparison status in SQLite for huge folders so `status` sort/filter stays O(log N) in SQL.
-- [ ] **Client windowed virtual-list integration (`assets/js/browse/virtual-list.js`, `main.js`, `compact.js`):**
-  - [ ] Fetch viewport windows on scroll/scrub with small overscan and bounded LRU page cache (preventing JS heap blowup on mobile Safari at 100k–500k rows).
-  - [ ] Preserve selection, reveal/focus, keyboard navigation, filter/sort resets, and in-place sync refresh semantics.
-- [ ] **Tests & benchmarks:**
-  - [ ] Add unit + JS + Playwright E2E tests with synthetic 50k–100k-row SQLite fixtures verifying `<20 ms` windowed server latency, bounded wire size (`~10–30 KB`), and smooth scrolling/sorting/filtering.
-  - [ ] Run full regression suite and independent read-only review.
+- [x] **Windowed browse API & SQLite query engine (`browse_service.py`, `comparison.py`, `handlers.py`):**
+  - [x] Preserve existing compact-v2 full-folder payload for normal folders (`<= 5,000` rows).
+  - [x] For huge folders (`> 5,000` rows, e.g. `Camera Uploads`), serve SQLite-backed windowed responses (`offset`, `limit`, `total_count`, `window_revision`) supporting SQL `ORDER BY` (`name`, `type`, `status`, `size`, `date`) and `WHERE` (`query`, `kind`, `status`, `type`).
+  - [x] Pre-materialize or incrementally maintain multi-backend comparison status in SQLite for huge folders so `status` sort/filter stays O(log N) in SQL.
+- [x] **Client windowed virtual-list integration (`assets/js/browse/virtual-list.js`, `main.js`, `compact.js`):**
+  - [x] Fetch viewport windows on scroll/scrub with small overscan and bounded LRU page cache (preventing JS heap blowup on mobile Safari at 100k–500k rows).
+  - [x] Preserve selection, reveal/focus, keyboard navigation, filter/sort resets, and in-place sync refresh semantics.
+- [x] **Tests & benchmarks:**
+  - [x] Add unit + JS + Playwright E2E tests with synthetic 50k–100k-row SQLite fixtures verifying `<20 ms` windowed server latency, bounded wire size (`~10–30 KB`), and smooth scrolling/sorting/filtering.
+  - [x] Run full regression suite and independent read-only review.
 
 ---
 

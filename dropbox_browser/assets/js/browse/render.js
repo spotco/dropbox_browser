@@ -196,7 +196,22 @@ function renderBrowseRowCells(row, context) {
     renderSyncCell(row, context);
 }
 
+function renderPlaceholderRowCells() {
+  return '<td class="col-name"><div class="browse-cell-scroll browse-cell-scroll-name"><span class="browse-placeholder-bar browse-placeholder-name">Loading\u2026</span></div></td>' +
+    '<td class="col-type"><div class="browse-cell-scroll browse-cell-scroll-type"><span class="browse-placeholder-bar browse-placeholder-short"></span></div></td>' +
+    '<td class="col-status"><div class="browse-cell-scroll browse-cell-scroll-status"><span class="browse-placeholder-bar browse-placeholder-short"></span></div></td>' +
+    '<td class="col-size"><div class="browse-cell-scroll browse-cell-scroll-size"><span class="browse-placeholder-bar browse-placeholder-short"></span></div></td>' +
+    '<td class="col-date"><div class="browse-cell-scroll browse-cell-scroll-date"><span class="browse-placeholder-bar browse-placeholder-med"></span></div></td>' +
+    '<td class="view-actions"><div class="browse-cell-scroll browse-cell-scroll-view"></div></td>' +
+    '<td class="sync"><div class="browse-cell-scroll browse-cell-scroll-sync"></div></td>';
+}
+
 function renderBrowseRow(row, context) {
+  if (row && row.__placeholder) {
+    return '<tr class="browse-row-placeholder" data-browse-placeholder="1" data-browse-row-id="' + esc(row.id) + '" data-row-index="' + esc(row.index) + '">' +
+      renderPlaceholderRowCells() +
+      '</tr>';
+  }
   var rowClass = row && row.readable_in_active_view === false ? ' class="browse-row-inactive-only"' : '';
   return '<tr' + rowClass + browseRowAttributes(row).join('') + '>' +
     renderBrowseRowCells(row, context) +
@@ -209,9 +224,43 @@ export function createBrowseRow() {
 
 export function updateBrowseRow(element, row, context) {
   if (!element || !row) return element;
+  if (row.__placeholder) {
+    if (typeof window !== 'undefined' && window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
+      window.UIPopover.closeIfInside(element);
+    }
+    element.className = 'browse-row-placeholder';
+    element.setAttribute('data-browse-placeholder', '1');
+    element.setAttribute('data-browse-row-id', String(row.id || ''));
+    element.setAttribute('data-row-index', String(row.index != null ? row.index : ''));
+    element.removeAttribute('data-row-path');
+    element.removeAttribute('data-row-kind');
+    element.removeAttribute('data-sort-name');
+    element.removeAttribute('data-sort-date');
+    element.removeAttribute('data-readable-in-active-view');
+    element.removeAttribute('data-folder-path');
+    element.removeAttribute('data-file-status-path');
+    element.innerHTML = renderPlaceholderRowCells();
+    return element;
+  }
+  element.removeAttribute('data-browse-placeholder');
+  element.removeAttribute('data-row-index');
   var prevId = typeof element.getAttribute === 'function' ? element.getAttribute('data-browse-row-id') : '';
   var sameRow = !!(prevId && prevId === row.id);
   var savedScrollOffsets = sameRow ? captureRowCellScrollOffsets(element) : null;
+  var focusedSelector = null;
+  if (
+    sameRow
+    && typeof document !== 'undefined'
+    && document.activeElement
+    && typeof element.contains === 'function'
+    && element.contains(document.activeElement)
+  ) {
+    if (document.activeElement.classList && document.activeElement.classList.contains('browse-status-trigger')) {
+      focusedSelector = '.browse-status-trigger';
+    } else if (document.activeElement.classList && document.activeElement.classList.contains('name')) {
+      focusedSelector = 'a.name';
+    }
+  }
   if (typeof window !== 'undefined' && window.UIPopover && typeof window.UIPopover.closeIfInside === 'function') {
     window.UIPopover.closeIfInside(element);
   }
@@ -227,6 +276,16 @@ export function updateBrowseRow(element, row, context) {
   // here would force a synchronous layout on every recycled row for no effect.
   if (sameRow && savedScrollOffsets) {
     restoreRowCellScrollOffsets(element, savedScrollOffsets);
+  }
+  if (focusedSelector && typeof element.querySelector === 'function') {
+    var restoreFocusEl = element.querySelector(focusedSelector);
+    if (restoreFocusEl && typeof restoreFocusEl.focus === 'function') {
+      try {
+        restoreFocusEl.focus({preventScroll: true});
+      } catch (_err) {
+        restoreFocusEl.focus();
+      }
+    }
   }
   return element;
 }

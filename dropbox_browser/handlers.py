@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import gzip
+import hashlib
 import json as _json
 import ipaddress
 import mimetypes
@@ -98,6 +99,14 @@ from .views import (
     page_html,
     preview_html,
     remote_web_link_for_backend,
+)
+from .windowed_browse import (
+    BrowseWindowQuery,
+    DEFAULT_WINDOW_LIMIT,
+    MAX_WINDOW_LIMIT,
+    build_window_view_key,
+    resolve_browse_window,
+    windowed_browse_threshold,
 )
 
 
@@ -1972,6 +1981,83 @@ class RequestHandler(BaseHTTPRequestHandler):
             return 1
         return 0
 
+    def _parse_browse_window_query(
+        self,
+        params: dict[str, list[str]],
+        *,
+        path_remote: str | None = None,
+    ) -> BrowseWindowQuery:
+        raw_offset = params.get("offset", [""])[0].strip()
+        raw_limit = params.get("limit", [""])[0].strip()
+        explicit_offset = bool(raw_offset)
+        explicit_limit = bool(raw_limit)
+        offset = 0
+        if explicit_offset:
+            try:
+                offset = max(0, int(raw_offset))
+            except ValueError:
+                raise BrowserError(HTTPStatus.BAD_REQUEST, f"Invalid offset: {raw_offset!r}.")
+        limit = DEFAULT_WINDOW_LIMIT
+        if explicit_limit:
+            try:
+                limit = max(1, min(MAX_WINDOW_LIMIT, int(raw_limit)))
+            except ValueError:
+                raise BrowserError(HTTPStatus.BAD_REQUEST, f"Invalid limit: {raw_limit!r}.")
+        query_text = params.get("q", [""])[0]
+        raw_kind = params.get("kind", ["all"])[0].strip().lower()
+        kind = raw_kind if raw_kind in {"all", "folder", "file"} else "all"
+        raw_status = params.get("status", ["all"])[0].strip()
+        status = raw_status if raw_status and raw_status != "all" else "all"
+        raw_type = params.get("type", ["all"])[0].strip()
+        file_type_val = raw_type if raw_type and raw_type != "all" else "all"
+        raw_reveal = params.get("reveal", [""])[0].strip()
+        reveal = ""
+        if raw_reveal:
+            try:
+                reveal = parse_http_path(
+                    raw_reveal,
+                    schema=http_path_schema(params),
+                    remote=path_remote,
+                )
+            except (BrowserError, CanonicalPathError):
+                reveal = ""
+        return BrowseWindowQuery(
+            offset=offset,
+            limit=limit,
+            explicit_offset=explicit_offset,
+            explicit_limit=explicit_limit,
+            query=query_text,
+            kind=kind,
+            status=status,
+            file_type=file_type_val,
+            reveal=reveal,
+        )
+
+    @staticmethod
+    def _window_etag(
+        window_meta: dict[str, Any],
+        *,
+        sort_key: str,
+        direction: str,
+        window_query: BrowseWindowQuery,
+        compact_version: int,
+    ) -> str:
+        sig = (
+            window_meta.get("window_revision"),
+            window_meta.get("offset"),
+            window_meta.get("limit"),
+            sort_key,
+            direction,
+            window_query.query,
+            window_query.kind,
+            window_query.status,
+            window_query.file_type,
+            window_query.reveal,
+            compact_version,
+        )
+        digest = hashlib.blake2b(repr(sig).encode("utf-8", "surrogateescape"), digest_size=8).hexdigest()
+        return f'W/"w-{digest}"'
+
     def serve_browse_listing_endpoint(self, query: str) -> None:
         started = time.perf_counter()
         params = parse_qs(query, keep_blank_values=True)
@@ -1987,8 +2073,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         force_refresh = params.get("refresh", [""])[0] == "1"
         client_id, nav_seq = self._browse_client_context(params)
         compact_version = self._parse_compact_version(params)
+        window_query = self._parse_browse_window_query(params, path_remote=path_remote)
         response_cache = get_listing_response_cache(self.app)
-        if not force_refresh:
+
+        index_db = getattr(self.app, "index_db", None)
+        view_key = build_window_view_key(rel_path, active_adapter.backend_id, active_only)
+        has_materialized_window = False
+        if index_db is not None and not force_refresh:
+            try:
+                has_materialized_window = index_db.get_window_view(view_key) is not None
+            except Exception:
+                has_materialized_window = False
+
+        if not force_refresh and not window_query.explicit_offset and not window_query.explicit_limit and not has_materialized_window:
             response_cache_key = response_cache.build_cache_key(
                 self.app,
                 rel_path,
@@ -1999,8 +2096,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 compact_version,
             )
             if response_cache_key is not None:
+                cached_resp = response_cache.get(response_cache_key)
                 expected_etag = response_cache.etag_for_key(response_cache_key)
-                if self._etag_matches_if_none_match(expected_etag):
+                # Only non-windowed (<= 5,000 row) folders are stored in BrowseListingResponseCache.
+                # When cached_resp exists (or no filter/reveal params could alter a huge folder),
+                # serve 304 / response_cache directly even with reveal= or q= on small folders.
+                if (cached_resp is not None or (not window_query.has_window_params and not window_query.reveal)) and self._etag_matches_if_none_match(expected_etag):
                     self._notify_browse_page_load(active_adapter, rel_path, client_id, nav_seq)
                     elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
                     workertrace.append(
@@ -2015,7 +2116,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                     )
                     self._send_not_modified(expected_etag)
                     return
-                cached_resp = response_cache.get(response_cache_key)
                 if cached_resp is not None:
                     raw_cached, gz_cached, cached_row_count, cached_etag = cached_resp
                     self._notify_browse_page_load(active_adapter, rel_path, client_id, nav_seq)
@@ -2052,10 +2152,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                 active_only=active_only,
                 compact_version=compact_version,
                 response_cache=response_cache,
+                window_query=window_query,
             )
 
-        if force_refresh:
+        if force_refresh or has_materialized_window or window_query.has_window_params or window_query.reveal:
             raw_body, gz_body, _row_count, etag = _produce_listing_response()
+            if not force_refresh and etag and self._etag_matches_if_none_match(etag):
+                self._send_not_modified(etag)
+                return
             self._send_raw_json_bytes(HTTPStatus.OK, raw_body, gzipped_body=gz_body, etag=etag)
             return
 
@@ -2104,20 +2208,27 @@ class RequestHandler(BaseHTTPRequestHandler):
         active_only: bool,
         compact_version: int,
         response_cache: Any,
+        window_query: BrowseWindowQuery | None = None,
     ) -> tuple[bytes, bytes | None, int, str | None]:
-        snapshot = self.app.build_browse_snapshot(
+        effective_window_query = window_query or BrowseWindowQuery()
+        window_result = resolve_browse_window(
+            self.app,
             rel_path,
             sort_key,
             direction,
+            window_query=effective_window_query,
             force_refresh=force_refresh,
             page_time=time.time(),
-            queue_current_folder_metadata=True,
-            load_child_folder_metadata=True,
             client_id=client_id,
             nav_seq=nav_seq,
             backend_id=backend_id,
+            active_adapter=active_adapter,
             active_only=active_only,
+            notify_page_load_fn=lambda: self._notify_browse_page_load(active_adapter, rel_path, client_id, nav_seq),
         )
+        snapshot = window_result.snapshot
+        is_windowed = bool(window_result.windowed and window_result.window_meta is not None)
+        window_meta = window_result.window_meta if is_windowed else None
         current_local_folder = None
         local_note = "Local comparison disabled"
         local_root_prefix = None
@@ -2281,7 +2392,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             "pending_metadata_paths": pending_metadata_paths,
             "current_folder_info": {
                 "path": snapshot.rel_path,
-                "poll_current_file_statuses": bool(self.app.local_root) or bool(snapshot.pending_comparison_backends),
+                "poll_current_file_statuses": (
+                    (bool(self.app.local_root) and window_meta is None)
+                    or bool(snapshot.pending_comparison_backends)
+                ),
                 "pending_comparison_backends": list(snapshot.pending_comparison_backends),
             },
             "sort": {
@@ -2293,7 +2407,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             "listing": {
                 "source": snapshot.listing_source,
                 "force_refresh": snapshot.force_refresh,
-                "row_count": len(snapshot.entries),
+                "row_count": int(window_meta["total_count"]) if window_meta is not None else len(snapshot.entries),
+                "unfiltered_row_count": (
+                    int(window_meta["unfiltered_total_count"]) if window_meta is not None else len(snapshot.entries)
+                ),
                 "remote_folder_count": snapshot.remote_folder_count,
                 "remote_error": snapshot.remote_error,
                 "stale": bool(snapshot.listing_stale),
@@ -2302,6 +2419,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             },
             "timings_ms": dict(snapshot.timings_ms),
         }
+        if is_windowed and window_meta is not None:
+            payload["windowed"] = True
+            payload["window"] = window_meta
         if compact_version in (1, 2) and compact_meta is not None:
             payload["compact_schema"] = compact_version
             payload["compact_meta"] = compact_meta
@@ -2332,6 +2452,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             force_refresh=snapshot.force_refresh,
             listing_source=snapshot.listing_source,
             row_count=len(snapshot.entries),
+            windowed=is_windowed,
             remote_folder_count=snapshot.remote_folder_count,
             folder_cache_hits=snapshot.folder_cache_hits,
             folder_cache_missing=snapshot.folder_cache_missing,
@@ -2348,8 +2469,21 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw_body = _json.dumps(payload, separators=(",", ":")).encode("utf-8")
         gz_body: bytes | None = None
         etag: str | None = None
+        if is_windowed and window_meta is not None:
+            etag = self._window_etag(
+                window_meta,
+                sort_key=snapshot.sort_key,
+                direction=snapshot.direction,
+                window_query=effective_window_query,
+                compact_version=compact_version,
+            )
+            if len(raw_body) >= 1024 and self._client_accepts_gzip():
+                gz_body = gzip.compress(raw_body, compresslevel=1)
+            return raw_body, gz_body, len(snapshot.entries), etag
         cacheable = (
             not force_refresh
+            and not effective_window_query.explicit_offset
+            and not effective_window_query.explicit_limit
             and len(snapshot.entries) >= 50
             and not snapshot.listing_stale
             and snapshot.listing_source != "stale_while_revalidate"
@@ -2668,7 +2802,22 @@ class RequestHandler(BaseHTTPRequestHandler):
                 sz = data.get("size")
                 fc = data.get("file_count")
                 file_statuses = data.get("file_statuses", {})
-                if rel_path == current_rel and self.app.local_root:
+                is_windowed_current = False
+                if rel_path == current_rel:
+                    threshold = windowed_browse_threshold(self.app)
+                    idx_db = getattr(self.app, "index_db", None)
+                    if idx_db is not None:
+                        try:
+                            wviews = idx_db.list_window_views_for_path(rel_path)
+                            if any(int(v.get("total_count") or 0) > threshold for v in wviews):
+                                is_windowed_current = True
+                        except Exception:
+                            pass
+                    if not is_windowed_current and isinstance(fc, int) and fc > threshold:
+                        is_windowed_current = True
+                if is_windowed_current:
+                    file_statuses = {}
+                elif rel_path == current_rel and self.app.local_root:
                     file_statuses = self.app.file_statuses_for_entries(self.app.list_entries(rel_path))
                 results[rel_path] = {
                     "status": st,
@@ -4050,6 +4199,41 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not active_adapter.is_local
             else f"{active_adapter.backend_id}:{rel_path}"
         )
+        # When the client-rendered UI clicks non-recursive `refresh` (`defer_reload=1`),
+        # the follow-up `GET /browse/endpoints/listing?refresh=1` runs `poll_delta` on
+        # every cursor-indexed remote backend and rescans local disk. Preserve existing
+        # SQLite materialized window views here so zero-change refreshes reuse them in
+        # <1s instead of forcing an unnecessary 27k-row FTS5 rebuild (while any real
+        # delta or local change immediately updates `source_sig` and rematerializes).
+        preserve_window_views = False
+        if not recursive and defer_reload:
+            idx_db = getattr(self.app, "index_db", None)
+            idx_sync = getattr(self.app, "index_sync", None)
+            if idx_db is not None and idx_sync is not None:
+                remote_readable = [
+                    a for a in self.app.backend_registry.backends
+                    if a.capabilities.readable and not a.is_local
+                ]
+                if remote_readable:
+                    all_indexed = True
+                    for radapter in remote_readable:
+                        if not idx_sync.is_supported(radapter):
+                            all_indexed = False
+                            break
+                        try:
+                            indexed, scope_kind, _ = idx_db.has_indexed_scope(
+                                radapter.backend_id,
+                                radapter.fingerprint,
+                                rel_path,
+                                case_sensitive=bool(radapter.capabilities.case_sensitive),
+                            )
+                        except Exception:
+                            indexed, scope_kind = False, ""
+                        if not (indexed and scope_kind in {"root", "folder"}):
+                            all_indexed = False
+                            break
+                    preserve_window_views = all_indexed
+
         if all_backends:
             invalidated = []
             for adapter in self.app.backend_registry.backends:
@@ -4062,6 +4246,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         recursive=recursive,
                         include_ancestors=True,
                         invalidate_ancestor_listings=False,
+                        invalidate_window_views=not preserve_window_views,
                     )
                 )
         else:
@@ -4071,6 +4256,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 recursive=recursive,
                 include_ancestors=bool(backend_id is not None),
                 invalidate_ancestor_listings=False,
+                invalidate_window_views=not preserve_window_views,
             )
         cache = self.app.folder_cache
         page_time = time.time()

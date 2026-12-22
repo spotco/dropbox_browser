@@ -1,0 +1,40 @@
+{
+  "entries": [
+    {
+      "path": "Camera Uploads",
+      "type": "dir",
+      "mod_time": "2024-03-01T10:00:00Z"
+    },
+    {
+      "path": "Small Folder",
+      "type": "dir",
+      "mod_time": "2024-03-01T10:00:00Z"
+    },
+    {
+      "path": "Small Folder/hello.txt",
+      "type": "file",
+      "mod_time": "2024-03-01T10:00:00Z",
+      "content": "hello world\n"
+    }
+  ],
+  "local_files": [
+    {
+      "path": "Camera Uploads/IMG_000000.jpg",
+      "content": "synced-1024-bytes-placeholder"
+    },
+    {
+      "path": "Camera Uploads/LOCAL_ONLY_E2E.txt",
+      "content": "local only file in huge folder"
+    }
+  ],
+  "seed_sqlite_index": [
+    {
+      "backend_id": "dropbox",
+      "remote_root": "dropbox:",
+      "kind": "dropbox",
+      "rel_dir": "Camera Uploads",
+      "num_files": 50000,
+      "num_folders": 2
+    }
+  ]
+}

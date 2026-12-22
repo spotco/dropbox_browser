@@ -15,6 +15,7 @@ Provides:
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -24,7 +25,7 @@ from typing import Any, Iterable
 import weakref
 
 from . import config
-from .formatting import parse_rclone_time
+from .formatting import file_type, parse_rclone_time
 from .ignored import is_ignored_name
 from .namekeys import filename_compare_key
 from .paths import (
@@ -217,6 +218,12 @@ class IndexDB:
         self._initialized = False
         self._closed = False
         self._revision = 0
+        self._window_seq = 0
+        self._global_entry_epoch = 0
+        self._parent_revisions: dict[str, int] = {}
+        self._view_access_times: dict[str, float] = {}
+        self._window_landmarks: dict[tuple[str, int, str, str], dict[int, tuple[Any, ...]]] = {}
+        self._has_fts5 = False
         self._revision_lock = threading.Lock()
         with _ACTIVE_INSTANCES_LOCK:
             _ACTIVE_INSTANCES.add(self)
@@ -242,6 +249,76 @@ class IndexDB:
         with self._revision_lock:
             self._revision += 1
             return self._revision
+
+    def folder_revision(self, rel_path: str) -> tuple[int, int]:
+        """Return ``(global_epoch, parent_rev)`` for one directory so unrelated folder edits don't churn its window."""
+        self._ensure_ready()
+        norm = _safe_clean_rel_path(rel_path)
+        key = path_compare_key(norm)
+        with self._revision_lock:
+            return (self._global_entry_epoch, self._parent_revisions.get(key, 0))
+
+    def _bump_parent_revisions(self, parents: Iterable[str] | None = None, *, global_reset: bool = False) -> None:
+        with self._revision_lock:
+            if global_reset:
+                self._global_entry_epoch += 1
+                self._parent_revisions.clear()
+                return
+            if parents is not None:
+                for p in parents:
+                    key = path_compare_key(_safe_clean_rel_path(p))
+                    self._parent_revisions[key] = self._parent_revisions.get(key, 0) + 1
+
+    def _bump_parent_revisions_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        parents: Iterable[str] | None = None,
+        *,
+        global_reset: bool = False,
+    ) -> None:
+        if global_reset:
+            with self._revision_lock:
+                self._global_entry_epoch += 1
+                epoch = self._global_entry_epoch
+                self._parent_revisions.clear()
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('global_entry_epoch', ?)",
+                (str(epoch),),
+            )
+            conn.execute("DELETE FROM parent_revisions")
+            return
+        if parents is not None:
+            unique_keys = {path_compare_key(_safe_clean_rel_path(p)) for p in parents}
+            if not unique_keys:
+                return
+            updates: list[tuple[str, int]] = []
+            with self._revision_lock:
+                for key in unique_keys:
+                    new_val = self._parent_revisions.get(key, 0) + 1
+                    self._parent_revisions[key] = new_val
+                    updates.append((key, new_val))
+            conn.executemany(
+                "INSERT OR REPLACE INTO parent_revisions (parent_path_key, rev) VALUES (?, ?)",
+                updates,
+            )
+
+    def _clear_window_landmarks(self, view_key: str | None = None) -> None:
+        with self._revision_lock:
+            if view_key is None:
+                self._window_landmarks.clear()
+            else:
+                for k in [k for k in self._window_landmarks if k[0] == view_key]:
+                    self._window_landmarks.pop(k, None)
+
+    def _next_window_revision(self, view_key: str, source_sig: str) -> str:
+        with self._revision_lock:
+            self._window_seq += 1
+            seq = self._window_seq
+        digest = hashlib.blake2b(
+            f"{view_key}\x00{source_sig}\x00{seq}".encode("utf-8", "surrogateescape"),
+            digest_size=8,
+        ).hexdigest()
+        return f"w-{seq}-{digest}"
 
     def _open_connection(self, *, read_only: bool = False) -> sqlite3.Connection:
         path = self.db_path
@@ -394,12 +471,84 @@ class IndexDB:
                 cached_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (backend_id, backend_fingerprint, rel_path, local_root)
             );
+
+            CREATE TABLE IF NOT EXISTS browse_window_views (
+                view_key TEXT PRIMARY KEY,
+                rel_path TEXT NOT NULL DEFAULT '',
+                active_backend_id TEXT NOT NULL DEFAULT '',
+                active_only INTEGER NOT NULL DEFAULT 0,
+                source_sig TEXT NOT NULL DEFAULT '',
+                window_revision TEXT NOT NULL DEFAULT '',
+                total_count INTEGER NOT NULL DEFAULT 0,
+                folder_count INTEGER NOT NULL DEFAULT 0,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                remote_folder_count INTEGER NOT NULL DEFAULT 0,
+                type_options_json TEXT NOT NULL DEFAULT '[]',
+                snapshot_meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL DEFAULT 0,
+                last_accessed_at REAL NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS browse_window_rows (
+                view_key TEXT NOT NULL,
+                row_key TEXT NOT NULL,
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                name TEXT NOT NULL DEFAULT '',
+                name_key TEXT NOT NULL DEFAULT '',
+                rel_path TEXT NOT NULL DEFAULT '',
+                type_label TEXT NOT NULL DEFAULT '',
+                status_label TEXT NOT NULL DEFAULT '',
+                size_sort INTEGER NOT NULL DEFAULT 0,
+                date_sort REAL NOT NULL DEFAULT 0,
+                row_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (view_key, row_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bwr_name
+                ON browse_window_rows (view_key, is_dir, name_key, row_key);
+            CREATE INDEX IF NOT EXISTS idx_bwr_type
+                ON browse_window_rows (view_key, is_dir, type_label, name_key, row_key);
+            CREATE INDEX IF NOT EXISTS idx_bwr_status
+                ON browse_window_rows (view_key, is_dir, status_label, name_key, row_key);
+            CREATE INDEX IF NOT EXISTS idx_bwr_size
+                ON browse_window_rows (view_key, is_dir, size_sort, name_key, row_key);
+            CREATE INDEX IF NOT EXISTS idx_bwr_date
+                ON browse_window_rows (view_key, is_dir, date_sort, name_key, row_key);
+            CREATE INDEX IF NOT EXISTS idx_bwr_rel_path
+                ON browse_window_rows (view_key, rel_path);
+            CREATE INDEX IF NOT EXISTS idx_bwr_status_filter
+                ON browse_window_rows (view_key, status_label, is_dir, name_key, row_key);
+            CREATE INDEX IF NOT EXISTS idx_bwr_type_filter
+                ON browse_window_rows (view_key, type_label, is_dir, name_key, row_key);
+            CREATE TABLE IF NOT EXISTS parent_revisions (
+                parent_path_key TEXT PRIMARY KEY,
+                rev INTEGER NOT NULL
+            );
             """
         )
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
             (str(INDEX_SCHEMA_VERSION),),
         )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('data_revision', '0')"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('window_seq', '0')"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('global_entry_epoch', '0')"
+        )
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS browse_window_fts
+                USING fts5(name_key, tokenize='trigram')
+                """
+            )
+            self._has_fts5 = True
+        except sqlite3.OperationalError:
+            self._has_fts5 = False
 
     def _init_writer_locked(self) -> sqlite3.Connection:
         if self._closed:
@@ -427,6 +576,48 @@ class IndexDB:
                     # Unexpected tables without meta -> recreate cleanly.
                     raise sqlite3.DatabaseError("IndexDB missing meta table")
                 self._create_schema(conn)
+                if self._has_fts5:
+                    try:
+                        fts_count = int(conn.execute("SELECT COUNT(*) FROM browse_window_fts").fetchone()[0])
+                        row_count = int(conn.execute("SELECT COUNT(*) FROM browse_window_rows").fetchone()[0])
+                        if fts_count != row_count:
+                            self._resync_window_fts_in_tx(conn)
+                            conn.commit()
+                    except sqlite3.DatabaseError:
+                        pass
+                rev_row = conn.execute(
+                    "SELECT value FROM meta WHERE key='data_revision'"
+                ).fetchone()
+                wseq_row = conn.execute(
+                    "SELECT value FROM meta WHERE key='window_seq'"
+                ).fetchone()
+                epoch_row = conn.execute(
+                    "SELECT value FROM meta WHERE key='global_entry_epoch'"
+                ).fetchone()
+                prev_rows = conn.execute(
+                    "SELECT parent_path_key, rev FROM parent_revisions"
+                ).fetchall()
+                with self._revision_lock:
+                    if rev_row is not None:
+                        try:
+                            self._revision = max(self._revision, int(rev_row[0]))
+                        except (TypeError, ValueError):
+                            pass
+                    if wseq_row is not None:
+                        try:
+                            self._window_seq = max(self._window_seq, int(wseq_row[0]))
+                        except (TypeError, ValueError):
+                            pass
+                    if epoch_row is not None:
+                        try:
+                            self._global_entry_epoch = max(self._global_entry_epoch, int(epoch_row[0]))
+                        except (TypeError, ValueError):
+                            pass
+                    for prow in prev_rows:
+                        pkey = str(prow["parent_path_key"])
+                        pval = int(prow["rev"] or 0)
+                        if pval > self._parent_revisions.get(pkey, 0):
+                            self._parent_revisions[pkey] = pval
                 self._writer_conn = conn
                 self._initialized = True
                 return conn
@@ -446,6 +637,8 @@ class IndexDB:
             self._unlink_db_files()
             self._init_writer_locked()
             self._bump_revision()
+            self._bump_parent_revisions(global_reset=True)
+            self._clear_window_landmarks(None)
 
     def _ensure_ready(self) -> None:
         if self._initialized and self._writer_conn is not None:
@@ -482,15 +675,20 @@ class IndexDB:
                 raise
         return default
 
-    def _run_write(self, fn):
+    def _run_write(self, fn, *, bump_revision: bool = True):
         for attempt in range(3):
             with self._write_lock:
                 conn = self._init_writer_locked()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     result = fn(conn)
+                    if bump_revision:
+                        new_rev = self._bump_revision()
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('data_revision', ?)",
+                            (str(new_rev),),
+                        )
                     conn.execute("COMMIT")
-                    self._bump_revision()
                     return result
                 except sqlite3.DatabaseError as exc:
                     try:
@@ -618,6 +816,10 @@ class IndexDB:
                 norm_scope_path,
                 case_sensitive=case_sensitive,
             )
+            if scope == "root" or not norm_scope_path:
+                self._bump_parent_revisions_in_tx(conn, global_reset=True)
+            else:
+                self._bump_parent_revisions_in_tx(conn, [norm_scope_path])
 
         self._run_write(_write)
 
@@ -630,16 +832,31 @@ class IndexDB:
         norm_scope_path: str,
         *,
         case_sensitive: bool = False,
+        preserve_newer_than: float | None = None,
     ) -> None:
         if scope == "root" or not norm_scope_path:
-            conn.execute(
-                "DELETE FROM entries WHERE backend_id = ? AND backend_fingerprint = ?",
-                (backend_id, backend_fingerprint),
-            )
-            conn.execute(
-                "DELETE FROM cursors WHERE backend_id = ? AND backend_fingerprint = ?",
-                (backend_id, backend_fingerprint),
-            )
+            if preserve_newer_than is not None:
+                conn.execute(
+                    "DELETE FROM entries WHERE backend_id = ? AND backend_fingerprint = ? AND updated_at < ?",
+                    (backend_id, backend_fingerprint, float(preserve_newer_than)),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM cursors
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND (scope != 'folder' OR updated_at < ?)
+                    """,
+                    (backend_id, backend_fingerprint, float(preserve_newer_than)),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM entries WHERE backend_id = ? AND backend_fingerprint = ?",
+                    (backend_id, backend_fingerprint),
+                )
+                conn.execute(
+                    "DELETE FROM cursors WHERE backend_id = ? AND backend_fingerprint = ?",
+                    (backend_id, backend_fingerprint),
+                )
             conn.execute(
                 "DELETE FROM folder_aggregates WHERE backend_id = ? AND backend_fingerprint = ?",
                 (backend_id, backend_fingerprint),
@@ -699,7 +916,7 @@ class IndexDB:
                 """
                 SELECT status, synced_at FROM cursors
                 WHERE backend_id = ? AND backend_fingerprint = ?
-                  AND scope = 'root' AND scope_path = '' AND status = 'ready'
+                  AND scope = 'root' AND scope_path = '' AND status = 'ready' AND has_more = 0
                 """,
                 (backend_id, backend_fingerprint),
             ).fetchone()
@@ -710,7 +927,7 @@ class IndexDB:
                 """
                 SELECT scope_path, synced_at FROM cursors
                 WHERE backend_id = ? AND backend_fingerprint = ?
-                  AND scope = 'folder' AND status = 'ready'
+                  AND scope = 'folder' AND status = 'ready' AND has_more = 0
                 """,
                 (backend_id, backend_fingerprint),
             ).fetchall()
@@ -726,7 +943,7 @@ class IndexDB:
                     """
                     SELECT synced_at FROM cursors
                     WHERE backend_id = ? AND backend_fingerprint = ?
-                      AND scope = 'lsjson' AND scope_path = ? AND status = 'ready'
+                      AND scope = 'lsjson' AND scope_path = ? AND status = 'ready' AND has_more = 0
                     """,
                     (backend_id, backend_fingerprint, norm_dir),
                 ).fetchone()
@@ -803,6 +1020,7 @@ class IndexDB:
         status: str = "ready",
         synced_at: float | None = None,
         reset: bool = False,
+        preserve_newer_than: float | None = None,
     ) -> dict[str, Any]:
         """Atomically apply one ``rclone backend changes`` batch and update its cursor.
 
@@ -824,6 +1042,7 @@ class IndexDB:
                     scope,
                     norm_scope_path,
                     case_sensitive=case_sensitive,
+                    preserve_newer_than=preserve_newer_than,
                 )
 
             effective_root_id = root_id
@@ -894,13 +1113,26 @@ class IndexDB:
                     now,
                 ),
             )
+            changed = bool(reset or upserts > 0 or deletes > 0 or touched_parents)
+            if changed:
+                new_rev = self._bump_revision()
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('data_revision', ?)",
+                    (str(new_rev),),
+                )
+                if reset and (scope == "root" or not norm_scope_path):
+                    self._bump_parent_revisions_in_tx(conn, global_reset=True)
+                elif touched_parents:
+                    self._bump_parent_revisions_in_tx(conn, touched_parents)
+                elif norm_scope_path:
+                    self._bump_parent_revisions_in_tx(conn, [norm_scope_path])
             return {
                 "upserts": upserts,
                 "deletes": deletes,
                 "touched_parents": touched_parents,
             }
 
-        return self._run_write(_write)
+        return self._run_write(_write, bump_revision=False)
 
     def _apply_dropbox_entries_in_tx(
         self,
@@ -1507,6 +1739,7 @@ class IndexDB:
                 """,
                 (backend_id, backend_fingerprint, norm_parent, now, now),
             )
+            self._bump_parent_revisions_in_tx(conn, [norm_parent])
 
         self._run_write(_write)
 
@@ -1645,6 +1878,7 @@ class IndexDB:
                     now,
                 ),
             )
+            self._bump_parent_revisions_in_tx(conn, [parent])
 
         self._run_write(_write)
 
@@ -1660,6 +1894,7 @@ class IndexDB:
         norm_rel = _safe_clean_rel_path(rel_path)
 
         def _write(conn: sqlite3.Connection) -> int:
+            deleted_count = 0
             if remote_id:
                 cur = conn.execute(
                     """
@@ -1669,10 +1904,10 @@ class IndexDB:
                     """,
                     (backend_id, backend_fingerprint, f"id:{remote_id}", remote_id),
                 )
-                return cur.rowcount or 0
-            if not norm_rel:
+                deleted_count = cur.rowcount or 0
+            elif not norm_rel:
                 return 0
-            if case_sensitive:
+            elif case_sensitive:
                 prefix = _escape_like(norm_rel + "/") + "%"
                 cur = conn.execute(
                     """
@@ -1682,18 +1917,28 @@ class IndexDB:
                     """,
                     (backend_id, backend_fingerprint, norm_rel, prefix),
                 )
-                return cur.rowcount or 0
-            rel_key = path_compare_key(norm_rel)
-            prefix = _escape_like(rel_key + "/") + "%"
-            cur = conn.execute(
-                """
-                DELETE FROM entries
-                WHERE backend_id = ? AND backend_fingerprint = ?
-                  AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\')
-                """,
-                (backend_id, backend_fingerprint, rel_key, prefix),
-            )
-            return cur.rowcount or 0
+                deleted_count = cur.rowcount or 0
+            else:
+                rel_key = path_compare_key(norm_rel)
+                prefix = _escape_like(rel_key + "/") + "%"
+                cur = conn.execute(
+                    """
+                    DELETE FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\')
+                    """,
+                    (backend_id, backend_fingerprint, rel_key, prefix),
+                )
+                deleted_count = cur.rowcount or 0
+            if deleted_count:
+                if norm_rel:
+                    if deleted_count > 1:
+                        self._bump_parent_revisions_in_tx(conn, global_reset=True)
+                    else:
+                        self._bump_parent_revisions_in_tx(conn, [parent_canonical_path(norm_rel)])
+                else:
+                    self._bump_parent_revisions_in_tx(conn, global_reset=True)
+            return deleted_count
 
         return self._run_write(_write)
 
@@ -1992,7 +2237,7 @@ class IndexDB:
                 ),
             )
 
-        self._run_write(_write)
+        self._run_write(_write, bump_revision=False)
 
     def get_folder_aggregate(
         self,
@@ -2069,7 +2314,7 @@ class IndexDB:
                 (backend_id, backend_fingerprint, norm_rel),
             )
 
-        self._run_write(_write)
+        self._run_write(_write, bump_revision=False)
 
     def invalidate_folder_aggregates_tree(
         self,
@@ -2096,4 +2341,872 @@ class IndexDB:
                     (backend_id, backend_fingerprint, norm_rel, prefix),
                 )
 
-        self._run_write(_write)
+        self._run_write(_write, bump_revision=False)
+
+    # ------------------------------------------------------------------
+    # Materialized windowed browse views (Step 3 — huge folders > 5,000 rows)
+    # ------------------------------------------------------------------
+
+    MAX_MATERIALIZED_WINDOW_VIEWS = 6
+
+    def list_window_views_for_path(self, rel_path: str) -> list[dict[str, Any]]:
+        """Return all currently materialized window views for one folder."""
+        norm_rel = _safe_clean_rel_path(rel_path)
+
+        def _query(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT view_key, rel_path, active_backend_id, active_only,
+                       source_sig, window_revision, total_count, folder_count, file_count,
+                       remote_folder_count, type_options_json, snapshot_meta_json,
+                       created_at, last_accessed_at
+                FROM browse_window_views
+                WHERE rel_path = ?
+                """,
+                (norm_rel,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                try:
+                    snapshot_meta = json.loads(row["snapshot_meta_json"] or "{}")
+                except ValueError:
+                    snapshot_meta = {}
+                out.append({
+                    "view_key": str(row["view_key"]),
+                    "rel_path": str(row["rel_path"]),
+                    "active_backend_id": str(row["active_backend_id"]),
+                    "active_only": bool(row["active_only"]),
+                    "source_sig": str(row["source_sig"]),
+                    "window_revision": str(row["window_revision"]),
+                    "total_count": int(row["total_count"]),
+                    "folder_count": int(row["folder_count"]),
+                    "file_count": int(row["file_count"]),
+                    "remote_folder_count": int(row["remote_folder_count"]),
+                    "snapshot_meta": snapshot_meta if isinstance(snapshot_meta, dict) else {},
+                })
+            return out
+
+        return self._run_read(_query, default=[])
+
+    @staticmethod
+    def _resync_window_fts_in_tx(conn: sqlite3.Connection) -> None:
+        conn.execute("DELETE FROM browse_window_fts")
+        conn.execute(
+            """
+            INSERT INTO browse_window_fts(rowid, name_key)
+            SELECT rowid, name_key FROM browse_window_rows
+            """
+        )
+
+    @staticmethod
+    def _delete_window_view_in_tx(conn: sqlite3.Connection, view_key: str, *, has_fts5: bool) -> None:
+        if has_fts5:
+            try:
+                other_exists = conn.execute(
+                    "SELECT 1 FROM browse_window_rows WHERE view_key != ? LIMIT 1",
+                    (view_key,),
+                ).fetchone()
+                if other_exists is None:
+                    conn.execute("DELETE FROM browse_window_fts")
+                else:
+                    conn.execute(
+                        "DELETE FROM browse_window_fts WHERE rowid IN (SELECT rowid FROM browse_window_rows WHERE view_key = ?)",
+                        (view_key,),
+                    )
+            except sqlite3.OperationalError:
+                pass
+        conn.execute("DELETE FROM browse_window_rows WHERE view_key = ?", (view_key,))
+        conn.execute("DELETE FROM browse_window_views WHERE view_key = ?", (view_key,))
+
+    @staticmethod
+    def _extract_window_row_tuple(
+        view_key: str,
+        rel_path: str,
+        entry: dict[str, Any],
+        *,
+        cached_folder: dict[str, Any] | None = None,
+    ) -> tuple[Any, ...]:
+        name = str(entry.get("name") or "")
+        is_dir = 1 if bool(entry.get("is_dir")) else 0
+        child_rel = child_canonical_path(rel_path, name) if name else rel_path
+        row_key = f"{'folder' if is_dir else 'file'}:{child_rel}"
+        name_key = filename_compare_key(name)
+        type_label = file_type(name, bool(is_dir))
+        status_label = str(
+            entry.get("status_label")
+            or ("Both" if entry.get("remote") and entry.get("local") else "Dropbox Only" if entry.get("remote") else "Local Only")
+        )
+        is_multi = "replicas" in entry
+        if is_multi:
+            raw_size = entry.get("display_size")
+            if raw_size is None and is_dir:
+                raw_size = entry.get("cached_size")
+            raw_date = entry.get("display_mtime")
+            if raw_date is None and is_dir:
+                raw_date = entry.get("cached_mtime")
+            size_sort = int(raw_size or 0)
+            date_sort = float(raw_date or 0)
+        elif is_dir:
+            size_sort = int(entry.get("cached_size") or 0)
+            cached_mtime = entry.get("cached_mtime")
+            if cached_mtime is not None:
+                date_sort = float(cached_mtime or 0)
+            else:
+                date_sort = float(max(entry.get("remote_mtime") or 0, entry.get("local_mtime") or 0) or 0)
+        else:
+            size_sort = int(entry.get("remote_size") if entry.get("remote_size") is not None else (entry.get("local_size") or 0))
+            date_sort = float(max(entry.get("remote_mtime") or 0, entry.get("local_mtime") or 0) or 0)
+
+        if cached_folder is not None:
+            stored_entry = dict(entry)
+            stored_entry["_cached_folder"] = cached_folder
+        else:
+            stored_entry = entry
+        row_json = json.dumps(stored_entry, separators=(",", ":"))
+        return (
+            view_key,
+            row_key,
+            is_dir,
+            name,
+            name_key,
+            child_rel,
+            type_label,
+            status_label,
+            size_sort,
+            date_sort,
+            row_json,
+        )
+
+    def get_window_view(self, view_key: str) -> dict[str, Any] | None:
+        """Return metadata for a materialized browse window view, or None if absent."""
+        def _query(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """
+                SELECT view_key, rel_path, active_backend_id, active_only,
+                       source_sig, window_revision, total_count, folder_count, file_count,
+                       remote_folder_count, type_options_json, snapshot_meta_json,
+                       created_at, last_accessed_at
+                FROM browse_window_views
+                WHERE view_key = ?
+                """,
+                (view_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                type_options = json.loads(row["type_options_json"] or "[]")
+            except ValueError:
+                type_options = []
+            try:
+                snapshot_meta = json.loads(row["snapshot_meta_json"] or "{}")
+            except ValueError:
+                snapshot_meta = {}
+            return {
+                "view_key": str(row["view_key"]),
+                "rel_path": str(row["rel_path"]),
+                "active_backend_id": str(row["active_backend_id"]),
+                "active_only": bool(row["active_only"]),
+                "source_sig": str(row["source_sig"]),
+                "window_revision": str(row["window_revision"]),
+                "total_count": int(row["total_count"]),
+                "folder_count": int(row["folder_count"]),
+                "file_count": int(row["file_count"]),
+                "remote_folder_count": int(row["remote_folder_count"]),
+                "type_options": type_options if isinstance(type_options, list) else [],
+                "snapshot_meta": snapshot_meta if isinstance(snapshot_meta, dict) else {},
+                "created_at": float(row["created_at"]),
+                "last_accessed_at": float(row["last_accessed_at"]),
+            }
+
+        return self._run_read(_query)
+
+    def materialize_window_view(
+        self,
+        view_key: str,
+        *,
+        rel_path: str,
+        active_backend_id: str,
+        active_only: bool,
+        source_sig: str,
+        entries: Iterable[dict[str, Any]],
+        folder_cache_map: dict[str, Any] | None = None,
+        remote_folder_count: int = 0,
+        snapshot_meta: dict[str, Any] | None = None,
+        max_views: int | None = None,
+    ) -> dict[str, Any]:
+        """Materialize one huge folder view into SQLite for O(log N) windowed queries.
+
+        Evicts oldest views beyond ``max_views`` so disk usage remains bounded.
+        Does NOT bump ``data_revision`` (materialization is a derived read cache).
+        """
+        norm_rel = _safe_clean_rel_path(rel_path)
+        fc_map = folder_cache_map or {}
+        now = time.time()
+        window_revision = self._next_window_revision(view_key, source_sig)
+        cap = max(1, int(max_views if max_views is not None else self.MAX_MATERIALIZED_WINDOW_VIEWS))
+
+        tuples: list[tuple[Any, ...]] = []
+        type_set: set[str] = set()
+        folder_count = 0
+        file_count = 0
+        for entry in entries:
+            is_dir = bool(entry.get("is_dir"))
+            name = str(entry.get("name") or "")
+            cached_folder = fc_map.get(name) if is_dir and name in fc_map else None
+            tup = self._extract_window_row_tuple(
+                view_key,
+                norm_rel,
+                entry,
+                cached_folder=cached_folder if isinstance(cached_folder, dict) else None,
+            )
+            tuples.append(tup)
+            if tup[2]:
+                folder_count += 1
+            else:
+                file_count += 1
+            if tup[6]:
+                type_set.add(str(tup[6]))
+
+        total_count = folder_count + file_count
+        type_options = sorted(type_set)
+        type_options_json = json.dumps(type_options, separators=(",", ":"))
+        snapshot_meta_dict = dict(snapshot_meta) if isinstance(snapshot_meta, dict) else {}
+        snapshot_meta_json = json.dumps(snapshot_meta_dict, separators=(",", ":"))
+
+        def _write(conn: sqlite3.Connection) -> None:
+            self._delete_window_view_in_tx(conn, view_key, has_fts5=self._has_fts5)
+            if tuples:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO browse_window_rows (
+                        view_key, row_key, is_dir, name, name_key, rel_path,
+                        type_label, status_label, size_sort, date_sort, row_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    tuples,
+                )
+                if self._has_fts5:
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO browse_window_fts(rowid, name_key)
+                            SELECT rowid, name_key FROM browse_window_rows WHERE view_key = ?
+                            """,
+                            (view_key,),
+                        )
+                    except sqlite3.IntegrityError:
+                        self._resync_window_fts_in_tx(conn)
+                    except sqlite3.OperationalError:
+                        pass
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO browse_window_views (
+                    view_key, rel_path, active_backend_id, active_only,
+                    source_sig, window_revision, total_count, folder_count, file_count,
+                    remote_folder_count, type_options_json, snapshot_meta_json,
+                    created_at, last_accessed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    view_key,
+                    norm_rel,
+                    active_backend_id,
+                    1 if active_only else 0,
+                    source_sig,
+                    window_revision,
+                    total_count,
+                    folder_count,
+                    file_count,
+                    int(remote_folder_count),
+                    type_options_json,
+                    snapshot_meta_json,
+                    now,
+                    now,
+                ),
+            )
+            with self._revision_lock:
+                cur_wseq = self._window_seq
+                self._view_access_times[view_key] = now
+                access_snapshot = dict(self._view_access_times)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('window_seq', ?)",
+                (str(cur_wseq),),
+            )
+            # True LRU eviction combining DB timestamps with in-memory read access times.
+            other_rows = conn.execute(
+                "SELECT view_key, last_accessed_at, created_at FROM browse_window_views WHERE view_key != ?",
+                (view_key,),
+            ).fetchall()
+            if len(other_rows) > max(0, cap - 1):
+                ranked = sorted(
+                    other_rows,
+                    key=lambda r: (
+                        max(float(r["last_accessed_at"] or 0.0), float(access_snapshot.get(str(r["view_key"]), 0.0))),
+                        float(r["created_at"] or 0.0),
+                    ),
+                    reverse=True,
+                )
+                stale_keys = [str(r["view_key"]) for r in ranked[max(0, cap - 1):]]
+                for stale_key in stale_keys:
+                    self._delete_window_view_in_tx(conn, stale_key, has_fts5=self._has_fts5)
+                    with self._revision_lock:
+                        self._view_access_times.pop(stale_key, None)
+                    self._clear_window_landmarks(stale_key)
+
+        self._run_write(_write, bump_revision=False)
+        self._clear_window_landmarks(view_key)
+        return {
+            "view_key": view_key,
+            "rel_path": norm_rel,
+            "active_backend_id": active_backend_id,
+            "active_only": bool(active_only),
+            "source_sig": source_sig,
+            "window_revision": window_revision,
+            "total_count": total_count,
+            "folder_count": folder_count,
+            "file_count": file_count,
+            "remote_folder_count": int(remote_folder_count),
+            "type_options": type_options,
+            "snapshot_meta": snapshot_meta_dict,
+            "created_at": now,
+            "last_accessed_at": now,
+        }
+
+    def patch_window_row(
+        self,
+        view_key: str,
+        entry: dict[str, Any],
+        *,
+        new_source_sig: str,
+        cached_folder: dict[str, Any] | None = None,
+        replace_row_keys: Iterable[str] = (),
+    ) -> dict[str, Any] | None:
+        """Incrementally upsert one row in a materialized window view without rebuilding all N rows."""
+        existing = self.get_window_view(view_key)
+        if existing is None:
+            return None
+        norm_rel = existing["rel_path"]
+        tup = self._extract_window_row_tuple(
+            view_key,
+            norm_rel,
+            entry,
+            cached_folder=cached_folder if isinstance(cached_folder, dict) else None,
+        )
+        extra_remove = [rk for rk in replace_row_keys if rk and rk != tup[1]]
+        now = time.time()
+        window_revision = self._next_window_revision(view_key, new_source_sig)
+
+        def _write(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            view_row = conn.execute(
+                "SELECT folder_count, file_count, type_options_json FROM browse_window_views WHERE view_key = ?",
+                (view_key,),
+            ).fetchone()
+            if view_row is None:
+                return None
+            folder_count = int(view_row["folder_count"])
+            file_count = int(view_row["file_count"])
+            for old_rk in extra_remove:
+                old_prev = conn.execute(
+                    "SELECT rowid, is_dir FROM browse_window_rows WHERE view_key = ? AND row_key = ?",
+                    (view_key, old_rk),
+                ).fetchone()
+                if old_prev is not None:
+                    if self._has_fts5:
+                        try:
+                            conn.execute("DELETE FROM browse_window_fts WHERE rowid = ?", (int(old_prev["rowid"]),))
+                        except sqlite3.OperationalError:
+                            pass
+                    conn.execute(
+                        "DELETE FROM browse_window_rows WHERE view_key = ? AND row_key = ?",
+                        (view_key, old_rk),
+                    )
+                    if int(old_prev["is_dir"]):
+                        folder_count = max(0, folder_count - 1)
+                    else:
+                        file_count = max(0, file_count - 1)
+            prev = conn.execute(
+                "SELECT rowid, is_dir, type_label FROM browse_window_rows WHERE view_key = ? AND row_key = ?",
+                (view_key, tup[1]),
+            ).fetchone()
+            if prev is None:
+                if tup[2]:
+                    folder_count += 1
+                else:
+                    file_count += 1
+            else:
+                if self._has_fts5:
+                    try:
+                        conn.execute("DELETE FROM browse_window_fts WHERE rowid = ?", (int(prev["rowid"]),))
+                    except sqlite3.OperationalError:
+                        pass
+                if int(prev["is_dir"]) != tup[2]:
+                    if tup[2]:
+                        folder_count += 1
+                        file_count = max(0, file_count - 1)
+                    else:
+                        file_count += 1
+                        folder_count = max(0, folder_count - 1)
+            cur = conn.execute(
+                """
+                INSERT OR REPLACE INTO browse_window_rows (
+                    view_key, row_key, is_dir, name, name_key, rel_path,
+                    type_label, status_label, size_sort, date_sort, row_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                tup,
+            )
+            if self._has_fts5 and cur.lastrowid is not None:
+                try:
+                    conn.execute(
+                        "INSERT INTO browse_window_fts(rowid, name_key) VALUES (?, ?)",
+                        (int(cur.lastrowid), tup[4]),
+                    )
+                except sqlite3.IntegrityError:
+                    self._resync_window_fts_in_tx(conn)
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                type_opts = set(json.loads(view_row["type_options_json"] or "[]"))
+            except ValueError:
+                type_opts = set()
+            if tup[6]:
+                type_opts.add(str(tup[6]))
+            sorted_types = sorted(type_opts)
+            total_count = folder_count + file_count
+            conn.execute(
+                """
+                UPDATE browse_window_views
+                SET source_sig = ?, window_revision = ?,
+                    total_count = ?, folder_count = ?, file_count = ?,
+                    type_options_json = ?, last_accessed_at = ?
+                WHERE view_key = ?
+                """,
+                (
+                    new_source_sig,
+                    window_revision,
+                    total_count,
+                    folder_count,
+                    file_count,
+                    json.dumps(sorted_types, separators=(",", ":")),
+                    now,
+                    view_key,
+                ),
+            )
+            with self._revision_lock:
+                cur_wseq = self._window_seq
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('window_seq', ?)",
+                (str(cur_wseq),),
+            )
+            return {
+                "view_key": view_key,
+                "window_revision": window_revision,
+                "total_count": total_count,
+                "folder_count": folder_count,
+                "file_count": file_count,
+                "type_options": sorted_types,
+            }
+
+        patched = self._run_write(_write, bump_revision=False)
+        self._clear_window_landmarks(view_key)
+        return patched
+
+    def delete_window_row(
+        self,
+        view_key: str,
+        row_key: str,
+        *,
+        new_source_sig: str,
+    ) -> dict[str, Any] | None:
+        """Incrementally delete one row from a materialized window view without rebuilding all N rows."""
+        now = time.time()
+        window_revision = self._next_window_revision(view_key, new_source_sig)
+
+        def _write(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            view_row = conn.execute(
+                "SELECT folder_count, file_count FROM browse_window_views WHERE view_key = ?",
+                (view_key,),
+            ).fetchone()
+            if view_row is None:
+                return None
+            prev = conn.execute(
+                "SELECT rowid, is_dir FROM browse_window_rows WHERE view_key = ? AND row_key = ?",
+                (view_key, row_key),
+            ).fetchone()
+            folder_count = int(view_row["folder_count"])
+            file_count = int(view_row["file_count"])
+            if prev is not None:
+                if self._has_fts5:
+                    try:
+                        conn.execute("DELETE FROM browse_window_fts WHERE rowid = ?", (int(prev["rowid"]),))
+                    except sqlite3.OperationalError:
+                        pass
+                conn.execute(
+                    "DELETE FROM browse_window_rows WHERE view_key = ? AND row_key = ?",
+                    (view_key, row_key),
+                )
+                if int(prev["is_dir"]):
+                    folder_count = max(0, folder_count - 1)
+                else:
+                    file_count = max(0, file_count - 1)
+            total_count = folder_count + file_count
+            conn.execute(
+                """
+                UPDATE browse_window_views
+                SET source_sig = ?, window_revision = ?,
+                    total_count = ?, folder_count = ?, file_count = ?,
+                    last_accessed_at = ?
+                WHERE view_key = ?
+                """,
+                (new_source_sig, window_revision, total_count, folder_count, file_count, now, view_key),
+            )
+            with self._revision_lock:
+                cur_wseq = self._window_seq
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('window_seq', ?)",
+                (str(cur_wseq),),
+            )
+            return {
+                "view_key": view_key,
+                "window_revision": window_revision,
+                "total_count": total_count,
+                "folder_count": folder_count,
+                "file_count": file_count,
+            }
+
+        res = self._run_write(_write, bump_revision=False)
+        self._clear_window_landmarks(view_key)
+        return res
+
+    def invalidate_window_views(self, rel_path: str | None = None, *, recursive: bool = False) -> int:
+        """Delete cached materialized window views for one folder (or all folders when rel_path is None)."""
+        def _write(conn: sqlite3.Connection) -> int:
+            if rel_path is None:
+                keys = [str(r[0]) for r in conn.execute("SELECT view_key FROM browse_window_views").fetchall()]
+            else:
+                norm_rel = _safe_clean_rel_path(rel_path)
+                if recursive and norm_rel:
+                    prefix = _escape_like(norm_rel + "/") + "%"
+                    keys = [
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT view_key FROM browse_window_views WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'",
+                            (norm_rel, prefix),
+                        ).fetchall()
+                    ]
+                elif recursive and not norm_rel:
+                    keys = [str(r[0]) for r in conn.execute("SELECT view_key FROM browse_window_views").fetchall()]
+                else:
+                    keys = [
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT view_key FROM browse_window_views WHERE rel_path = ?",
+                            (norm_rel,),
+                        ).fetchall()
+                    ]
+            if not keys:
+                return 0
+            total_views = int(conn.execute("SELECT COUNT(*) FROM browse_window_views").fetchone()[0])
+            if len(keys) >= total_views:
+                if self._has_fts5:
+                    try:
+                        conn.execute("DELETE FROM browse_window_fts")
+                    except sqlite3.OperationalError:
+                        pass
+                conn.execute("DELETE FROM browse_window_rows")
+                conn.execute("DELETE FROM browse_window_views")
+                with self._revision_lock:
+                    self._view_access_times.clear()
+                self._clear_window_landmarks(None)
+                return len(keys)
+            for key in keys:
+                self._delete_window_view_in_tx(conn, key, has_fts5=self._has_fts5)
+                with self._revision_lock:
+                    self._view_access_times.pop(key, None)
+                self._clear_window_landmarks(key)
+            return len(keys)
+
+        return int(self._run_write(_write, bump_revision=False) or 0)
+
+    def query_window(
+        self,
+        view_key: str,
+        *,
+        offset: int = 0,
+        limit: int = 200,
+        sort_key: str = "name",
+        direction: str = "asc",
+        query: str = "",
+        kind: str = "all",
+        status: str = "all",
+        file_type_filter: str = "all",
+        reveal_path: str = "",
+        align_offset_to_reveal: bool = False,
+    ) -> dict[str, Any] | None:
+        """Execute an indexed SQLite window query over a materialized view.
+
+        Uses covering indexes ``(view_key, is_dir, <sort_col>, name_key, row_key)``
+        so folders always precede files while BOTH ``ASC`` and ``DESC`` execute
+        pure index scans without temp B-tree sorts.
+        """
+        canonical_sort = sort_key if sort_key in {"name", "type", "status", "size", "date"} else "name"
+        canonical_dir = "desc" if direction == "desc" else "asc"
+        sql_dir = "DESC" if canonical_dir == "desc" else "ASC"
+        norm_kind = kind if kind in {"all", "folder", "file"} else "all"
+        norm_status = str(status or "all")
+        norm_type = str(file_type_filter or "all")
+        q_key = filename_compare_key(str(query or "").strip())
+        norm_reveal = _safe_clean_rel_path(reveal_path) if reveal_path else ""
+        safe_limit = max(1, min(1000, int(limit or 200)))
+        safe_offset = max(0, int(offset or 0))
+
+        sort_col_map = {
+            "name": None,
+            "type": "type_label",
+            "status": "status_label",
+            "size": "size_sort",
+            "date": "date_sort",
+        }
+        primary_col = sort_col_map[canonical_sort]
+        if primary_col is None:
+            order_clause = f"r.name_key {sql_dir}, r.row_key {sql_dir}"
+            landmark_select_cols = "r.name_key, r.row_key"
+            keyset_tuple_sql = "(r.name_key, r.row_key)"
+        else:
+            order_clause = f"r.{primary_col} {sql_dir}, r.name_key {sql_dir}, r.row_key {sql_dir}"
+            landmark_select_cols = f"r.{primary_col}, r.name_key, r.row_key"
+            keyset_tuple_sql = f"(r.{primary_col}, r.name_key, r.row_key)"
+
+        use_fts5_trigram = bool(self._has_fts5 and q_key and len(q_key) >= 3)
+        fts_match_expr = ('"' + q_key.replace('"', '""') + '"') if use_fts5_trigram else ""
+
+        def _build_from_and_where(is_dir_val: int) -> tuple[str, str, list[Any]]:
+            if use_fts5_trigram:
+                from_sql = "browse_window_fts f CROSS JOIN browse_window_rows r ON r.rowid = f.rowid"
+                clauses = ["f.name_key MATCH ?", "r.view_key = ?", "r.is_dir = ?"]
+                args: list[Any] = [fts_match_expr, view_key, is_dir_val]
+            else:
+                from_sql = "browse_window_rows r"
+                clauses = ["r.view_key = ?", "r.is_dir = ?"]
+                args = [view_key, is_dir_val]
+                if q_key:
+                    clauses.append("r.name_key LIKE ? ESCAPE '\\'")
+                    args.append(f"%{_escape_like(q_key)}%")
+            if norm_status != "all":
+                clauses.append("r.status_label = ?")
+                args.append(norm_status)
+            if norm_type != "all":
+                clauses.append("r.type_label = ?")
+                args.append(norm_type)
+            return from_sql, " AND ".join(clauses), args
+
+        has_extra_filters = bool(q_key or norm_status != "all" or norm_type != "all")
+
+        def _record_landmark(is_dir_val: int, row_offset: int, key_vals: tuple[Any, ...]) -> None:
+            lm_key = (view_key, is_dir_val, canonical_sort, canonical_dir)
+            with self._revision_lock:
+                bucket = self._window_landmarks.setdefault(lm_key, {})
+                if len(bucket) > 512:
+                    bucket.pop(next(iter(bucket)), None)
+                bucket[row_offset] = key_vals
+
+        def _best_landmark_before(is_dir_val: int, target_offset: int) -> tuple[int, tuple[Any, ...]] | None:
+            lm_key = (view_key, is_dir_val, canonical_sort, canonical_dir)
+            with self._revision_lock:
+                bucket = self._window_landmarks.get(lm_key)
+                if not bucket:
+                    return None
+                best_off = -1
+                best_vals: tuple[Any, ...] | None = None
+                for off, vals in bucket.items():
+                    if best_off < off <= target_offset:
+                        best_off = off
+                        best_vals = vals
+                return (best_off, best_vals) if best_vals is not None else None
+
+        def _fetch_group_slice(
+            conn: sqlite3.Connection,
+            is_dir_val: int,
+            take: int,
+            group_offset: int,
+        ) -> list[str]:
+            if take <= 0:
+                return []
+            rows: list[Any]
+            if not has_extra_filters:
+                best_lm = _best_landmark_before(is_dir_val, group_offset) if group_offset > 0 else None
+                if best_lm is not None and (group_offset - best_lm[0]) < group_offset:
+                    lm_off, lm_vals = best_lm
+                    rem_off = group_offset - lm_off
+                    seek_op = "<=" if canonical_dir == "desc" else ">="
+                    placeholders = ", ".join("?" for _ in lm_vals)
+                    rows = conn.execute(
+                        f"SELECT r.row_json, {landmark_select_cols} FROM browse_window_rows r "
+                        f"WHERE r.view_key = ? AND r.is_dir = ? "
+                        f"AND {keyset_tuple_sql} {seek_op} ({placeholders}) "
+                        f"ORDER BY {order_clause} LIMIT ? OFFSET ?",
+                        [view_key, is_dir_val, *lm_vals, take, rem_off],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT r.row_json, {landmark_select_cols} FROM browse_window_rows r "
+                        f"WHERE r.view_key = ? AND r.is_dir = ? "
+                        f"ORDER BY {order_clause} LIMIT ? OFFSET ?",
+                        [view_key, is_dir_val, take, group_offset],
+                    ).fetchall()
+                if rows:
+                    _record_landmark(is_dir_val, group_offset, tuple(rows[0][1:]))
+                    if len(rows) > 1:
+                        _record_landmark(is_dir_val, group_offset + len(rows) - 1, tuple(rows[-1][1:]))
+                return [str(r[0]) for r in rows]
+            from_sql, where_sql, args_list = _build_from_and_where(is_dir_val)
+            rows = conn.execute(
+                f"SELECT r.row_json FROM {from_sql} WHERE {where_sql} ORDER BY {order_clause} LIMIT ? OFFSET ?",
+                args_list + [take, group_offset],
+            ).fetchall()
+            return [str(r[0]) for r in rows]
+
+        def _query(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            view_row = conn.execute(
+                """
+                SELECT view_key, rel_path, active_backend_id, active_only,
+                       source_sig, window_revision, total_count, folder_count, file_count,
+                       remote_folder_count, type_options_json, snapshot_meta_json
+                FROM browse_window_views
+                WHERE view_key = ?
+                """,
+                (view_key,),
+            ).fetchone()
+            if view_row is None:
+                return None
+
+            with self._revision_lock:
+                self._view_access_times[view_key] = time.time()
+
+            unfiltered_total = int(view_row["total_count"])
+            total_folders = int(view_row["folder_count"])
+            total_files = int(view_row["file_count"])
+
+            if not has_extra_filters:
+                matching_folders = total_folders if norm_kind in {"all", "folder"} else 0
+                matching_files = total_files if norm_kind in {"all", "file"} else 0
+            else:
+                if norm_kind in {"all", "folder"} and total_folders > 0:
+                    from_f, where_f, args_f = _build_from_and_where(1)
+                    matching_folders = int(
+                        conn.execute(f"SELECT COUNT(*) FROM {from_f} WHERE {where_f}", args_f).fetchone()[0]
+                    )
+                else:
+                    matching_folders = 0
+                if norm_kind in {"all", "file"} and total_files > 0:
+                    from_fl, where_fl, args_fl = _build_from_and_where(0)
+                    matching_files = int(
+                        conn.execute(f"SELECT COUNT(*) FROM {from_fl} WHERE {where_fl}", args_fl).fetchone()[0]
+                    )
+                else:
+                    matching_files = 0
+
+            filtered_total = matching_folders + matching_files
+
+            reveal_index: int | None = None
+            if norm_reveal and filtered_total > 0:
+                target_row = conn.execute(
+                    """
+                    SELECT is_dir, name_key, row_key, type_label, status_label, size_sort, date_sort
+                    FROM browse_window_rows
+                    WHERE view_key = ? AND rel_path = ?
+                    LIMIT 1
+                    """,
+                    (view_key, norm_reveal),
+                ).fetchone()
+                if target_row is not None:
+                    t_is_dir = int(target_row["is_dir"])
+                    matches_kind = (
+                        norm_kind == "all"
+                        or (norm_kind == "folder" and t_is_dir == 1)
+                        or (norm_kind == "file" and t_is_dir == 0)
+                    )
+                    matches_status = norm_status == "all" or str(target_row["status_label"]) == norm_status
+                    matches_type = norm_type == "all" or str(target_row["type_label"]) == norm_type
+                    matches_q = (not q_key) or (q_key in str(target_row["name_key"]))
+                    if matches_kind and matches_status and matches_type and matches_q:
+                        from_r, where_r, args_r = _build_from_and_where(t_is_dir)
+                        cmp_op = ">" if canonical_dir == "desc" else "<"
+                        if primary_col is None:
+                            rank_sql = f"SELECT COUNT(*) FROM {from_r} WHERE {where_r} AND (r.name_key, r.row_key) {cmp_op} (?, ?)"
+                            rank_args = args_r + [target_row["name_key"], target_row["row_key"]]
+                        else:
+                            rank_sql = (
+                                f"SELECT COUNT(*) FROM {from_r} "
+                                f"WHERE {where_r} AND (r.{primary_col}, r.name_key, r.row_key) {cmp_op} (?, ?, ?)"
+                            )
+                            rank_args = args_r + [
+                                target_row[primary_col],
+                                target_row["name_key"],
+                                target_row["row_key"],
+                            ]
+                        rank_within_group = int(conn.execute(rank_sql, rank_args).fetchone()[0])
+                        reveal_index = rank_within_group + (matching_folders if t_is_dir == 0 else 0)
+
+            effective_offset = safe_offset
+            if align_offset_to_reveal and reveal_index is not None:
+                effective_offset = (reveal_index // safe_limit) * safe_limit
+            if filtered_total == 0:
+                effective_offset = 0
+            elif effective_offset > filtered_total:
+                effective_offset = filtered_total
+
+            raw_jsons: list[str] = []
+            remaining = safe_limit
+            if remaining > 0 and matching_folders > 0 and effective_offset < matching_folders:
+                folder_take = min(remaining, matching_folders - effective_offset)
+                f_jsons = _fetch_group_slice(conn, 1, folder_take, effective_offset)
+                raw_jsons.extend(f_jsons)
+                remaining -= len(f_jsons)
+
+            if remaining > 0 and matching_files > 0:
+                file_offset = max(0, effective_offset - matching_folders)
+                if file_offset < matching_files:
+                    fl_jsons = _fetch_group_slice(conn, 0, remaining, file_offset)
+                    raw_jsons.extend(fl_jsons)
+
+            entries_out: list[dict[str, Any]] = []
+            folder_cache_map: dict[str, Any] = {}
+            for raw in raw_jsons:
+                parsed = json.loads(raw)
+                cached_folder = parsed.pop("_cached_folder", None)
+                if cached_folder is not None and parsed.get("name"):
+                    folder_cache_map[str(parsed["name"])] = cached_folder
+                entries_out.append(parsed)
+
+            try:
+                type_options = json.loads(view_row["type_options_json"] or "[]")
+            except ValueError:
+                type_options = []
+            try:
+                snapshot_meta = json.loads(view_row["snapshot_meta_json"] or "{}")
+            except ValueError:
+                snapshot_meta = {}
+
+            return {
+                "view_key": str(view_row["view_key"]),
+                "rel_path": str(view_row["rel_path"]),
+                "active_backend_id": str(view_row["active_backend_id"]),
+                "active_only": bool(view_row["active_only"]),
+                "source_sig": str(view_row["source_sig"]),
+                "window_revision": str(view_row["window_revision"]),
+                "offset": effective_offset,
+                "limit": safe_limit,
+                "total_count": filtered_total,
+                "unfiltered_total_count": unfiltered_total,
+                "folder_count": matching_folders,
+                "file_count": matching_files,
+                "remote_folder_count": int(view_row["remote_folder_count"]),
+                "type_options": type_options if isinstance(type_options, list) else [],
+                "reveal_index": reveal_index,
+                "entries": entries_out,
+                "folder_cache_map": folder_cache_map,
+                "snapshot_meta": snapshot_meta if isinstance(snapshot_meta, dict) else {},
+            }
+
+        return self._run_read(_query)

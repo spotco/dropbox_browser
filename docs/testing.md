@@ -447,3 +447,78 @@ Local + Dropbox + Google Drive simultaneously configured is the normal integrati
 - `tests/test_phase6_artifact_caches.py` — strong typed content identity, unlike-hash isolation, copy provenance, invalidation, `X-Content-Identity`, and cross-backend thumbnail/video/Photo Map/waveform caches.
 - `tests/test_phase7_engineering_readiness.py` — fourth fictional backend (`s3archive`) extensibility, access control, traversal rejection, and no upload/server-delete enforcement.
 - See [Phase 7 Human Testing Guide](phase7-human-testing.md) for live real-provider human test steps.
+
+## Live Read-Only Chaos Monkey Suite (`tools/live_chaos_monkey.mjs`)
+
+For real-world verification against live `dropbox:` and `gdrive:` `/Camera Uploads`
+(27k+ / 11k+ files), use the reusable read-only chaos monkey runner in
+[`tools/live_chaos_monkey.mjs`](../tools/live_chaos_monkey.mjs). A canonical
+backup of the runner and its usage notes is stored on Dropbox under
+`dropbox:dropbox_browser/live_chaos_monkey/`.
+
+### Setup & Prerequisites (With Dropbox Access)
+
+If asked to run or resume the live chaos monkey process on a machine with
+Dropbox (`rclone`) access:
+
+1. **Verify dependencies and `rclone` access:**
+   - Ensure the local tool pack is installed (`run\win\setup_exe.bat`) and
+     Node/Playwright packages are installed (`npm install`; add
+     `npx playwright install chromium` if running standalone headless without
+     `--cdp`).
+   - Confirm `config_local.json` points at the configured `dropbox:` (and
+     optional `gdrive:`) remotes and verify `rclone` can reach Dropbox:
+     ```powershell
+     # Use Temp\rclone_spotcobuild.exe if testing custom backend changes/thumbnail RPCs,
+     # or the default rclone from .tools\windows-x64\rclone\rclone.exe:
+     .\Temp\rclone_spotcobuild.exe lsjson -- dropbox:dropbox_browser/live_chaos_monkey
+     ```
+2. **Pull or sync the chaos runner from Dropbox (if missing or on a fresh checkout):**
+   ```powershell
+   .\Temp\rclone_spotcobuild.exe copyto -- dropbox:dropbox_browser/live_chaos_monkey/live_chaos_monkey.mjs tools/live_chaos_monkey.mjs
+   ```
+   *(If you expand `tools/live_chaos_monkey.mjs` with new scenarios, update the
+   backup copy in `dropbox:dropbox_browser/live_chaos_monkey/` only — never write
+   to any other Dropbox folder.)*
+3. **Start the live local server against real remotes:**
+   ```powershell
+   # With custom rclone_spotcobuild (recommended for cursor-delta & cloud thumbnails):
+   run\win\run_server.bat --rclone Temp\rclone_spotcobuild.exe --port 8000
+   # Or standard launcher:
+   run\win\run.bat
+   ```
+   Confirm `http://127.0.0.1:8000/` responds HTTP 200 before starting the run.
+4. **Execute the read-only chaos monkey suite:**
+   ```powershell
+   # Standalone headless Chromium against the running live server:
+   node tools/live_chaos_monkey.mjs --url http://127.0.0.1:8000 --path "Camera Uploads" --soak-ms 6000 --json-out Temp/live_chaos_report.json
+
+   # Or attach directly to an already-open Brave/Chromium CDP session:
+   node tools/live_chaos_monkey.mjs --cdp http://127.0.0.1:9222 --path "Camera Uploads" --soak-ms 6000 --json-out Temp/live_chaos_report.json
+   ```
+5. **Triage & lock down any live failure:**
+   - Inspect `Temp/live_chaos_report.json` and the server logs (`Temp/runs/<run-id>/`)
+     for any non-zero failures, HTTP `5xx`, soak loops, or hung thumbnails.
+   - Reproduce and fix the root cause, add a focused automated Python/JS/Playwright
+     regression test, restart the live server, and re-run until all 9/9 scenarios
+     pass cleanly.
+
+### Hard Read-Only Safeguard
+
+The runner installs a Playwright network interceptor that aborts and fails the
+run immediately if any request attempts to hit `/sync`, `/sync-batch`,
+`/sync-batch-plan`, `/upload`, or `/local-only-delete-bat`. It exercises
+client-side navigation, thumbnails, sorting, filtering, refreshes, and read-only
+panes only; it never modifies remote or local user files.
+
+### Scenarios Covered
+
+1. **Initial load & budgets** — windowed compact-v2 wire payload (`<40 KB` compressed / `<90 KB` decoded), bounded DOM pool, initial visible thumbnails (`naturalWidth > 0`), and initial idle soak.
+2. **Human-jitter scrubbing & bottom reachability** — erratic scrollbar jumps/reversals across 0–100%, LRU window cache cap (`<= 12`), exact last row (`rowCount - 1`) mounted at `maxScroll`, and deep thumbnail settlement.
+3. **Real UI sort bursts & filter jitter** — clicks real column sort headers in rapid bursts, opens `#browse-filter-toggle`, types with jitter into `#browse-filter-query`, filters by type, clicks `#browse-filter-reset`, and hides filters.
+4. **Real UI `↻ refresh` button (`POST /refresh-cache` → `refresh=1`) + quiet-settle soak** — clicks the actual `#refresh-cache` button (never bypassing UI chrome via internal JS APIs), dwells idle (`--soak-ms`, default 6 s) asserting `browseInPlaceRefreshCount` stays constant, `/folder-info` stays quiet, and visible thumbnails load without `ERR_ABORTED` churn, then verifies deep-scroll (50%) in-place refresh preserves scroll offset and loads page 0 cleanly on jump-to-top.
+5. **Multi-backend peer switching + soak** — switches `#browse-backend-select` across `dropbox`, `gdrive`, and `local`, toggles `Active only`, verifies live GDrive cloud thumbnails, opens/closes deep status popovers, rapidly bounces backends, and soaks idle.
+6. **Concurrent multi-subsystem stress** — opens Photo Map (`#bottom-pane-mode = photo-map`) and leaves it actively scanning while clicking `#refresh-cache`, scrolling deep, and running a 6 s concurrent soak.
+7. **Keyboard navigation & deep `reveal=`** — `ArrowDown`, `PageDown`, `End` (exact last row keeps focus, never drops to `BODY`), `Home` (returns to row `0`), and direct `reveal=` URL navigation.
+8. **History navigation chaos & mobile viewport** — real parent (`#browse-up-level`)/sibling folder navigation, rapid browser `Back` bounces, and narrow (`390×844`) viewport scrubbing.
+9. **Global audit** — zero JS/page errors, zero HTTP `5xx`, and zero read-only safeguard violations.

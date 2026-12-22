@@ -240,15 +240,26 @@ def sort_entries(entries: list[dict[str, Any]], sort_key: str, direction: str) -
 
     def key(row: dict[str, Any]) -> tuple[Any, str]:
         name = row["name"].lower()
+        is_multi = "replicas" in row
         if sort_key == "type":
             primary = file_type(row["name"], row["is_dir"])
         elif sort_key == "date":
-            if row["is_dir"] and row.get("cached_mtime") is not None:
+            if is_multi:
+                val = row.get("display_mtime")
+                if val is None and row["is_dir"]:
+                    val = row.get("cached_mtime")
+                primary = val or 0
+            elif row["is_dir"] and row.get("cached_mtime") is not None:
                 primary = row.get("cached_mtime") or 0
             else:
                 primary = max(row.get("remote_mtime") or 0, row.get("local_mtime") or 0)
         elif sort_key == "size":
-            if row["is_dir"]:
+            if is_multi:
+                val = row.get("display_size")
+                if val is None and row["is_dir"]:
+                    val = row.get("cached_size")
+                primary = val or 0
+            elif row["is_dir"]:
                 primary = row.get("cached_size") or 0
             else:
                 primary = row.get("remote_size") or row.get("local_size") or 0
@@ -811,16 +822,16 @@ def build_browse_snapshot(
 
     current_cache_started = time.perf_counter()
     current_folder_cache: dict[str, Any] | None = None
-    if cache and app.local_root:
-        current_folder_cache = cache.get(current_remote)
-        live_file_statuses = file_statuses_for_entries(entries, has_local_root=bool(app.local_root))
-        if current_folder_cache is None:
+    if app.local_root:
+        live_file_statuses = file_statuses_for_entries(entries, has_local_root=True)
+        cached_current = cache.get(current_remote) if cache else None
+        if cached_current is None:
             current_folder_cache = {"file_statuses": live_file_statuses}
         else:
-            current_folder_cache = dict(current_folder_cache)
+            current_folder_cache = dict(cached_current)
             current_folder_cache["file_statuses"] = live_file_statuses
-        if queue_current_folder_metadata and not stale_nav and (
-            current_folder_cache is None or not current_folder_cache.get("complete")
+        if cache and queue_current_folder_metadata and not stale_nav and (
+            cached_current is None or not cached_current.get("complete")
         ):
             consumer_fn = getattr(cache, "browse_consumer", None)
             consumer_id = consumer_fn(rel_path, client_id) if callable(consumer_fn) else f"browse:{rel_path}"
@@ -1914,6 +1925,12 @@ def build_multi_backend_browse_snapshot(
         if force_refresh and not stale_nav:
             inv_backend_fn = getattr(app, "invalidate_backend_cache", None)
             if callable(inv_backend_fn):
+                inv_params: dict[str, Any] = {}
+                try:
+                    if "invalidate_window_views" in inspect.signature(inv_backend_fn).parameters:
+                        inv_params["invalidate_window_views"] = False
+                except (TypeError, ValueError):
+                    pass
                 for adapter in registry.backends:
                     if adapter.capabilities.readable:
                         inv_backend_fn(
@@ -1921,6 +1938,7 @@ def build_multi_backend_browse_snapshot(
                             rel_path,
                             recursive=False,
                             include_ancestors=True,
+                            **inv_params,
                         )
             else:
                 inv_for_backend = getattr(cache, "invalidate_for_backend", None)

@@ -77,6 +77,72 @@ def main() -> int:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(seed_payload, indent=2), encoding="utf-8")
 
+    sqlite_seeds = fixture.get("seed_sqlite_index")
+    if isinstance(sqlite_seeds, list) and sqlite_seeds:
+        from dropbox_browser.backends import build_legacy_backend_registry
+        from dropbox_browser.index_db import IndexDB
+
+        seed_db = IndexDB()
+        try:
+            for spec in sqlite_seeds:
+                if not isinstance(spec, dict):
+                    continue
+                remote_root = str(spec.get("remote_root") or "dropbox:")
+                backend_id = str(spec.get("backend_id") or "dropbox")
+                backend_kind = str(spec.get("kind") or "dropbox")
+                rel_dir = str(spec.get("rel_dir") or "")
+                num_files = int(spec.get("num_files") or 0)
+                num_folders = int(spec.get("num_folders") or 0)
+                reg = build_legacy_backend_registry(remote=remote_root, local_root=local_root)
+                adapter = reg.get(backend_id)
+                exts = ("jpg", "png", "mp4", "heic")
+                seed_entries = []
+                for idx in range(num_folders):
+                    fname = f"Album_{idx:03d}"
+                    seed_entries.append({
+                        "path": fname,
+                        "name": fname,
+                        "is_dir": True,
+                        "deleted": False,
+                        "size": 0,
+                        "mod_time": "2024-01-01T00:00:00Z",
+                        "id": f"id:e2e-dir-{idx:05d}",
+                    })
+                for idx in range(num_files):
+                    ext = exts[idx % len(exts)]
+                    fname = f"IMG_{idx:06d}.{ext}"
+                    size_val = ((idx * 7919) % 5_000_000) + 1024
+                    year_offset = idx % 3
+                    month = (idx % 12) + 1
+                    day = (idx % 28) + 1
+                    hour = idx % 24
+                    minute = idx % 60
+                    second = idx % 60
+                    iso = f"{2022 + year_offset:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}Z"
+                    seed_entries.append({
+                        "path": fname,
+                        "name": fname,
+                        "is_dir": False,
+                        "deleted": False,
+                        "size": size_val,
+                        "mod_time": iso,
+                        "id": f"id:e2e-file-{idx:06d}",
+                        "rev": f"rev-{idx:06d}",
+                    })
+                seed_db.apply_changes_batch(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    backend_kind=backend_kind,
+                    scope="folder",
+                    scope_path=rel_dir,
+                    entries=seed_entries,
+                    cursor="e2e-seeded-cursor-1",
+                    status="ready",
+                    has_more=False,
+                )
+        finally:
+            seed_db.close()
+
     os.environ["DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE"] = str(fixture_path)
     os.environ["DROPBOX_BROWSER_FAKE_RCLONE_CALL_LOG"] = str(temp_root / "fake-rclone-calls.jsonl")
     os.environ["DROPBOX_BROWSER_FAKE_RCLONE_STATE"] = str(temp_root / "fake-rclone-state.json")

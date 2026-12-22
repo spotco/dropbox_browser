@@ -6,7 +6,8 @@ import unittest
 
 
 GROUPS: dict[str, list[str]] = {
-    "web": ["tests.test_web_ui", "tests.test_canonical_path_runtime", "tests.test_m0a3_services_search", "tests.test_phase3_ui_and_priority"],
+    "web": ["tests.test_web_ui", "tests.test_canonical_path_runtime", "tests.test_m0a3_services_search", "tests.test_phase3_ui_and_priority", "tests.test_windowed_browse"],
+    "windowed": ["tests.test_windowed_browse"],
     "ui": ["tests.test_web_ui", "tests.test_phase3_ui_and_priority"],
     "javascript": ["tests.test_web_ui"],
     "music": ["tests.test_music_endpoints", "tests.test_media_library", "tests.test_phase5a_media_search_parity", "tests.test_phase5b_playlists"],

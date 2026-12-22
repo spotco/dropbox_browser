@@ -1,6 +1,10 @@
 export var DEFAULT_VIRTUAL_ROW_HEIGHT = 33;
 export var DEFAULT_VIRTUAL_OVERSCAN = 6;
 export var DEFAULT_VIRTUAL_THRESHOLD = 10;
+// Chromium/WebKit clamp single <td> spacer heights around ~1,000,000px.
+// Compress virtual scroll height above 500,000px so 50k-500k row folders
+// stay 100% scrollable from first row to last row on desktop and mobile Safari.
+export var MAX_VIRTUAL_SPACER_HEIGHT = 500000;
 
 export function insertBeforeChild(parent, node, reference) {
   if (!parent || !node) return node;
@@ -17,12 +21,57 @@ export function shouldVirtualizeRows(rowCount, options) {
   return rowCount >= threshold && typeof window !== 'undefined' && typeof document !== 'undefined';
 }
 
+export function compressedScrollMapping(options) {
+  var rowCount = Math.max(0, Number(options && options.rowCount) || 0);
+  var rowHeight = Math.max(1, Number(options && options.rowHeight) || DEFAULT_VIRTUAL_ROW_HEIGHT);
+  var scrollTop = Math.max(0, Number(options && options.scrollTop) || 0);
+  var viewportHeight = Math.max(rowHeight, Number(options && options.viewportHeight) || rowHeight);
+  var rawTotalHeight = rowCount * rowHeight;
+  if (rowCount === 0) {
+    return {
+      compressed: false,
+      progress: 0,
+      clampedScrollTop: 0,
+      logicalScrollTop: 0,
+      firstVisible: -1,
+    };
+  }
+  if (rawTotalHeight <= MAX_VIRTUAL_SPACER_HEIGHT) {
+    var maxNativeScroll = Math.max(0, rawTotalHeight - viewportHeight);
+    var clampedNative = maxNativeScroll > 0 ? Math.min(maxNativeScroll, scrollTop) : 0;
+    var nativeProgress = maxNativeScroll > 0 ? (clampedNative / maxNativeScroll) : 0;
+    return {
+      compressed: false,
+      progress: nativeProgress,
+      clampedScrollTop: clampedNative,
+      logicalScrollTop: clampedNative,
+      firstVisible: Math.min(rowCount - 1, Math.max(0, Math.floor(clampedNative / rowHeight))),
+    };
+  }
+  var maxDomScroll = Math.max(1, MAX_VIRTUAL_SPACER_HEIGHT - viewportHeight);
+  var maxLogicalScroll = Math.max(1, rawTotalHeight - viewportHeight);
+  var clampedDom = Math.min(maxDomScroll, scrollTop);
+  var progress = clampedDom / maxDomScroll;
+  var logicalScrollTop = progress * maxLogicalScroll;
+  var firstVisible = progress >= 0.999999
+    ? (rowCount - 1)
+    : Math.min(rowCount - 1, Math.max(0, Math.floor(logicalScrollTop / rowHeight)));
+  return {
+    compressed: true,
+    progress: progress,
+    clampedScrollTop: clampedDom,
+    logicalScrollTop: logicalScrollTop,
+    firstVisible: firstVisible,
+  };
+}
+
 export function computeVirtualWindow(options) {
   var rowCount = Math.max(0, Number(options && options.rowCount) || 0);
   var rowHeight = Math.max(1, Number(options && options.rowHeight) || DEFAULT_VIRTUAL_ROW_HEIGHT);
   var scrollTop = Math.max(0, Number(options && options.scrollTop) || 0);
   var viewportHeight = Math.max(rowHeight, Number(options && options.viewportHeight) || rowHeight);
   var overscan = Math.max(0, Number(options && options.overscan) || DEFAULT_VIRTUAL_OVERSCAN);
+  var atBottom = Boolean(options && options.atBottom);
   if (rowCount === 0) {
     return {
       startIndex: 0,
@@ -33,17 +82,54 @@ export function computeVirtualWindow(options) {
     };
   }
 
-  var startIndex = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+  var rawTotalHeight = rowCount * rowHeight;
   var visibleRowCount = Math.max(1, Math.ceil(viewportHeight / rowHeight));
-  var endIndex = Math.min(rowCount, startIndex + visibleRowCount + overscan * 2);
-  var topSpacerHeight = startIndex * rowHeight;
-  var bottomSpacerHeight = Math.max(0, (rowCount - endIndex) * rowHeight);
+  if (rawTotalHeight <= MAX_VIRTUAL_SPACER_HEIGHT) {
+    var startIndex = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+    var endIndex = Math.min(rowCount, startIndex + visibleRowCount + overscan * 2);
+    if (atBottom) {
+      endIndex = rowCount;
+      startIndex = Math.max(0, rowCount - (visibleRowCount + overscan * 2));
+    }
+    var topSpacerHeight = startIndex * rowHeight;
+    var bottomSpacerHeight = Math.max(0, (rowCount - endIndex) * rowHeight);
+    return {
+      startIndex: startIndex,
+      endIndex: endIndex,
+      topSpacerHeight: topSpacerHeight,
+      bottomSpacerHeight: bottomSpacerHeight,
+      totalHeight: rawTotalHeight,
+    };
+  }
+
+  var effectiveScrollTop = atBottom ? MAX_VIRTUAL_SPACER_HEIGHT : scrollTop;
+  var mapped = compressedScrollMapping({
+    rowCount: rowCount,
+    rowHeight: rowHeight,
+    scrollTop: effectiveScrollTop,
+    viewportHeight: viewportHeight,
+  });
+  var firstVisible = atBottom ? (rowCount - 1) : mapped.firstVisible;
+  var cStartIndex = Math.max(0, firstVisible - overscan);
+  var cEndIndex = Math.min(rowCount, cStartIndex + visibleRowCount + overscan * 2);
+  if (atBottom || cEndIndex === rowCount) {
+    cEndIndex = rowCount;
+    cStartIndex = Math.max(0, rowCount - (visibleRowCount + overscan * 2));
+  }
+  var renderedHeight = (cEndIndex - cStartIndex) * rowHeight;
+  var maxTopSpacer = Math.max(0, MAX_VIRTUAL_SPACER_HEIGHT - renderedHeight);
+  var overscanAbovePx = (firstVisible - cStartIndex) * rowHeight;
+  var subRowOffsetPx = mapped.logicalScrollTop - firstVisible * rowHeight;
+  var cTopSpacerHeight = (atBottom || (cEndIndex === rowCount && mapped.progress >= 0.999999))
+    ? maxTopSpacer
+    : Math.max(0, Math.min(maxTopSpacer, Math.round(mapped.clampedScrollTop - overscanAbovePx - subRowOffsetPx)));
+  var cBottomSpacerHeight = Math.max(0, MAX_VIRTUAL_SPACER_HEIGHT - cTopSpacerHeight - renderedHeight);
   return {
-    startIndex: startIndex,
-    endIndex: endIndex,
-    topSpacerHeight: topSpacerHeight,
-    bottomSpacerHeight: bottomSpacerHeight,
-    totalHeight: rowCount * rowHeight,
+    startIndex: cStartIndex,
+    endIndex: cEndIndex,
+    topSpacerHeight: cTopSpacerHeight,
+    bottomSpacerHeight: cBottomSpacerHeight,
+    totalHeight: MAX_VIRTUAL_SPACER_HEIGHT,
   };
 }
 
@@ -53,11 +139,35 @@ export function rowIndexForScrollPosition(options) {
   var rowHeight = Math.max(1, Number(options && options.rowHeight) || DEFAULT_VIRTUAL_ROW_HEIGHT);
   var scrollTop = Math.max(0, Number(options && options.scrollTop) || 0);
   var viewportHeight = Math.max(rowHeight, Number(options && options.viewportHeight) || rowHeight);
-  var totalHeight = rowCount * rowHeight;
-  var scrollableHeight = Math.max(0, totalHeight - viewportHeight);
+  var rawTotalHeight = rowCount * rowHeight;
+  if (rawTotalHeight > MAX_VIRTUAL_SPACER_HEIGHT) {
+    return compressedScrollMapping({
+      rowCount: rowCount,
+      rowHeight: rowHeight,
+      scrollTop: scrollTop,
+      viewportHeight: viewportHeight,
+    }).firstVisible;
+  }
+  var scrollableHeight = Math.max(0, rawTotalHeight - viewportHeight);
   if (scrollableHeight <= 0) return 0;
   var progress = Math.min(1, scrollTop / scrollableHeight);
   return Math.min(rowCount - 1, Math.max(0, Math.round(progress * (rowCount - 1))));
+}
+
+export function scrollOffsetForVirtualRow(options) {
+  var rowCount = Math.max(0, Number(options && options.rowCount) || 0);
+  var rowIndex = Math.max(0, Math.floor(Number(options && options.rowIndex) || 0));
+  var rowHeight = Math.max(1, Number(options && options.rowHeight) || DEFAULT_VIRTUAL_ROW_HEIGHT);
+  var viewportHeight = Math.max(rowHeight, Number(options && options.viewportHeight) || rowHeight);
+  var rawTotalHeight = rowCount * rowHeight;
+  if (rowCount <= 1) return 0;
+  if (rawTotalHeight <= MAX_VIRTUAL_SPACER_HEIGHT) {
+    return Math.max(0, rowIndex * rowHeight - Math.max(0, (viewportHeight - rowHeight) / 2));
+  }
+  var maxDomScroll = Math.max(0, MAX_VIRTUAL_SPACER_HEIGHT - viewportHeight);
+  var maxLogicalScroll = Math.max(1, rawTotalHeight - viewportHeight);
+  var desiredLogical = Math.max(0, Math.min(maxLogicalScroll, rowIndex * rowHeight - Math.max(0, (viewportHeight - rowHeight) / 2)));
+  return Math.round((desiredLogical / maxLogicalScroll) * maxDomScroll);
 }
 
 export function readTableViewport(tbody, rowHeight, viewportHeight) {
@@ -65,6 +175,7 @@ export function readTableViewport(tbody, rowHeight, viewportHeight) {
     return {
       scrollTop: 0,
       viewportHeight: viewportHeight || rowHeight || DEFAULT_VIRTUAL_ROW_HEIGHT,
+      atBottom: false,
     };
   }
   var rect = tbody.getBoundingClientRect();
@@ -72,16 +183,25 @@ export function readTableViewport(tbody, rowHeight, viewportHeight) {
   var scrollOffset = window.scrollY;
   var tableTop = rect.top + window.scrollY;
   var resolvedViewportHeight = viewportHeight || window.innerHeight || rowHeight || DEFAULT_VIRTUAL_ROW_HEIGHT;
+  var atBottom = false;
   if (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight) {
     var parentRect = scrollParent.getBoundingClientRect();
     scrollOffset = scrollParent.scrollTop;
     tableTop = rect.top - parentRect.top + scrollParent.scrollTop;
     resolvedViewportHeight = viewportHeight || scrollParent.clientHeight || rowHeight || DEFAULT_VIRTUAL_ROW_HEIGHT;
+    atBottom = scrollParent.scrollTop > 0 && scrollParent.scrollTop >= (scrollParent.scrollHeight - scrollParent.clientHeight - 2);
+  } else if (typeof document !== 'undefined' && document.documentElement) {
+    var docScrollHeight = document.documentElement.scrollHeight || 0;
+    var winHeight = window.innerHeight || 0;
+    if (docScrollHeight > winHeight) {
+      atBottom = window.scrollY > 0 && window.scrollY >= (docScrollHeight - winHeight - 2);
+    }
   }
   var scrollTop = Math.max(0, scrollOffset - tableTop);
   return {
     scrollTop: scrollTop,
     viewportHeight: resolvedViewportHeight,
+    atBottom: atBottom,
   };
 }
 
@@ -126,7 +246,8 @@ export function createVirtualRowRecycler(options) {
     }
     return {
       scrollTop: Math.max(0, Number(value.scrollTop) || 0),
-      viewportHeight: Math.max(rowHeight, Number(value.viewportHeight) || rowHeight)
+      viewportHeight: Math.max(rowHeight, Number(value.viewportHeight) || rowHeight),
+      atBottom: Boolean(value.atBottom)
     };
   }
 
@@ -137,7 +258,8 @@ export function createVirtualRowRecycler(options) {
       rowHeight: rowHeight,
       scrollTop: visible.scrollTop,
       viewportHeight: visible.viewportHeight,
-      overscan: overscan
+      overscan: overscan,
+      atBottom: visible.atBottom
     });
   }
 

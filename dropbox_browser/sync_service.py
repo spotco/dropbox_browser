@@ -34,6 +34,7 @@ from .paths import (
 )
 from .rclone import RcloneCancelToken, is_directory_not_found_message
 from .sync_generalized import GeneralizedSyncEngine
+from .windowed_browse import try_patch_window_views_for_entries
 from .windows_names import (
     decode_rclone_literal_escapes,
     match_sibling_names,
@@ -1748,6 +1749,20 @@ class SyncService:
                             except TypeError:
                                 pass
                     unpatched_remote_leaves.append((adapter, normalized))
+                if leaf_updates:
+                    try:
+                        try_patch_window_views_for_entries(self.app, normalized, leaf_updates)
+                    except Exception:
+                        if index_db is not None:
+                            try:
+                                index_db.invalidate_window_views(normalized)
+                            except Exception:
+                                pass
+                elif patched_items is None and index_db is not None:
+                    try:
+                        index_db.invalidate_window_views(normalized)
+                    except Exception:
+                        pass
 
             if local_adapter is not None and adapter.backend_id == local_adapter.backend_id:
                 local_touched_parents.add(normalized)

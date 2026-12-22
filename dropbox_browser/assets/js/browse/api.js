@@ -201,6 +201,15 @@ export function buildBrowseListingEndpoint(state, options) {
     defaultBackend: defaultBackend,
     includeDefaultBackend: false,
   });
+  if (options && options.includeFilters) {
+    appendFilterParams(params, options.filters || normalized.filters);
+  }
+  if (options && typeof options.offset === 'number' && isFinite(options.offset)) {
+    params.set('offset', String(Math.max(0, Math.floor(options.offset))));
+  }
+  if (options && typeof options.limit === 'number' && isFinite(options.limit)) {
+    params.set('limit', String(Math.max(1, Math.floor(options.limit))));
+  }
   if (options && options.clientId) params.set('client_id', String(options.clientId));
   if (options && typeof options.navSeq === 'number' && isFinite(options.navSeq)) {
     params.set('nav_seq', String(Math.max(0, Math.floor(options.navSeq))));

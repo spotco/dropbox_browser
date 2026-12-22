@@ -2015,3 +2015,28 @@ body.has-log-panel .browse-horizontal-scrollbar {
     padding: 0 7px 0 6px;
   }
 }
+
+tr.browse-row-placeholder td {
+  color: #8593a1;
+  height: 33px;
+}
+.browse-placeholder-bar {
+  display: inline-block;
+  border-radius: 4px;
+  background: #e9eef3;
+  color: #8593a1;
+  font-size: 12px;
+  line-height: 16px;
+  min-height: 14px;
+  vertical-align: middle;
+}
+.browse-placeholder-name {
+  min-width: 120px;
+  padding: 0 6px;
+}
+.browse-placeholder-short {
+  width: 48px;
+}
+.browse-placeholder-med {
+  width: 96px;
+}
