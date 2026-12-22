@@ -842,3 +842,69 @@ test("browse thumbnails caps each POST /thumbnails/prefetch batch at 25 items in
 
   controller.cleanup();
 });
+
+test("browse thumbnails applies inline prefetch thumbnails without follow-up GETs and falls back for missing items", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+  win.Blob = Blob;
+  win.URL = {
+    createObjectURL: () => `blob:inline-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    fetchCalls.push({ url, opts: opts || {}, resolve, reject });
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const a = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=Camera%20Uploads%2Fa.jpg&path_schema=2");
+  const b = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=Camera%20Uploads%2Fb.png&path_schema=2");
+  const c = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=Camera%20Uploads%2Fc.jpg&path_schema=2");
+  const root = new FakeRoot([a, b, c]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root, settleDelayMs: 0 });
+
+  controller.refresh();
+  win.ioInstances[0].callback([
+    { target: a, isIntersecting: true, intersectionRatio: 1 },
+    { target: b, isIntersecting: true, intersectionRatio: 1 },
+    { target: c, isIntersecting: true, intersectionRatio: 1 },
+  ]);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, "/thumbnails/prefetch");
+  const reqBody = JSON.parse(fetchCalls[0].opts.body);
+  assert.equal(reqBody.include_data, true, "prefetch request should ask for inline thumbnail data");
+
+  // Respond with inline base64 data for a and b, leaving c absent so c falls back to GET /thumbnail.
+  const b64 = Buffer.from("fake-thumb").toString("base64");
+  fetchCalls[0].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      prefetched: ["Camera Uploads/a.jpg", "Camera Uploads/b.png"],
+      cache_hits: 0,
+      generated: 2,
+      supported: true,
+      thumbnails: {
+        "Camera Uploads/a.jpg": { content_type: "image/jpeg", data: b64 },
+        "Camera Uploads/b.png": { content_type: "image/png", data: b64 },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // a and b must already be loaded with zero follow-up GET /thumbnail requests; only c triggers GET!
+  assert.equal(a.getAttribute("data-thumbnail-state"), "loaded");
+  assert.equal(b.getAttribute("data-thumbnail-state"), "loaded");
+  assert.ok(a.getAttribute("src").startsWith("blob:inline-"));
+  assert.ok(b.getAttribute("src").startsWith("blob:inline-"));
+  const getCalls = fetchCalls.filter((call) => call.url !== "/thumbnails/prefetch");
+  assert.deepEqual(
+    getCalls.map((call) => call.url),
+    ["/thumbnail?backend=dropbox&path=Camera%20Uploads%2Fc.jpg&path_schema=2"],
+  );
+
+  controller.cleanup();
+});

@@ -647,13 +647,27 @@ async function runChaosSuite(opts) {
         }
         await waitBrowseReady(page, { expectedBackend: "dropbox", timeoutMs: 25000 });
 
-        // Open & close real status popover on a scrolled row.
+        // Open & close real status popover on a scrolled row inside the visible viewport.
         await page.evaluate(() => {
           const m = document.querySelector("main");
           m.scrollTop = Math.round((m.scrollHeight - m.clientHeight) * 0.35);
         });
         await sleep(700);
-        const statusTrigger = page.locator("tbody tr:not([hidden]) .browse-status-trigger").first();
+        const visibleTriggerRowId = await page.evaluate(() => {
+          const m = document.querySelector("main");
+          const mr = m.getBoundingClientRect();
+          const triggers = Array.from(document.querySelectorAll("tbody tr:not([hidden]) .browse-status-trigger"));
+          for (const el of triggers) {
+            const r = el.getBoundingClientRect();
+            if (r.top >= mr.top + 60 && r.bottom <= mr.bottom - 20) {
+              return el.getAttribute("data-row-id") || "";
+            }
+          }
+          return "";
+        });
+        const statusTrigger = visibleTriggerRowId
+          ? page.locator(`tbody tr:not([hidden]) .browse-status-trigger[data-row-id="${visibleTriggerRowId}"]`).first()
+          : page.locator("tbody tr:not([hidden]) .browse-status-trigger").first();
         if (await statusTrigger.count()) {
           await statusTrigger.click();
           await sleep(250);

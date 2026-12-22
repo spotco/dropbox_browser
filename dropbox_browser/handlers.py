@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from contextlib import nullcontext
 import gzip
 import hashlib
@@ -1583,12 +1584,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             default_backend = payload.get("backend")
             default_source = payload.get("source")
             default_path_schema = payload.get("path_schema")
+            include_data = bool(payload.get("include_data"))
             if default_backend is not None and not isinstance(default_backend, str):
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Backend ID must be a string.")
             if default_source is not None and not isinstance(default_source, str):
                 raise BrowserError(HTTPStatus.BAD_REQUEST, "Source must be a string.")
 
             prefetched_paths: list[str] = []
+            prefetched_descriptors: dict[str, Any] = {}
             seen_cache_keys: set[str] = set()
             cache_hits = 0
             generated = 0
@@ -1682,6 +1685,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if descriptor.cache_path.exists():
                     cache_hits += 1
                     prefetched_paths.append(descriptor.rel_path)
+                    prefetched_descriptors[descriptor.rel_path] = descriptor
                     continue
                 if not is_dropbox_remote:
                     continue
@@ -1705,7 +1709,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 thumb_extra_args = rclone_flags_for_adapter(adapter)
                 batch_stats: dict[str, Any] = {}
                 with self._thumbnail_pause_ctx(descriptors[0], adapter.backend_id):
-                    service.prefetch_cloud_batch(
+                    batch_results = service.prefetch_cloud_batch(
                         descriptors,
                         rclone_client=rclone_client,
                         extra_args=thumb_extra_args,
@@ -1719,6 +1723,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 generated += int(batch_stats.get("generated") or 0)
                 for p in batch_stats.get("prefetched_paths") or ():
                     prefetched_paths.append(str(p))
+                if include_data and isinstance(batch_results, dict):
+                    for thumb_res in batch_results.values():
+                        if thumb_res.ok and thumb_res.descriptor is not None:
+                            prefetched_descriptors[thumb_res.descriptor.rel_path] = thumb_res.descriptor
                 if batch_stats.get("supported") is False:
                     any_batch_unsupported = True
                 else:
@@ -1736,15 +1744,36 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif not saw_dropbox and saw_non_dropbox_cloud:
                 supported = False
 
-            self._send_json_response(
-                HTTPStatus.OK,
-                {
-                    "prefetched": prefetched_paths,
-                    "cache_hits": cache_hits,
-                    "generated": generated,
-                    "supported": supported,
-                },
-            )
+            response_payload: dict[str, Any] = {
+                "prefetched": prefetched_paths,
+                "cache_hits": cache_hits,
+                "generated": generated,
+                "supported": supported,
+            }
+            if include_data:
+                inline_thumbnails: dict[str, dict[str, str]] = {}
+                max_inline_item_bytes = 32 * 1024
+                max_inline_total_bytes = 1536 * 1024
+                total_inline_bytes = 0
+                for rel_p, desc in prefetched_descriptors.items():
+                    if total_inline_bytes >= max_inline_total_bytes:
+                        break
+                    try:
+                        raw_bytes = desc.cache_path.read_bytes()
+                    except OSError:
+                        continue
+                    if not raw_bytes or len(raw_bytes) > max_inline_item_bytes:
+                        continue
+                    if total_inline_bytes + len(raw_bytes) > max_inline_total_bytes:
+                        break
+                    total_inline_bytes += len(raw_bytes)
+                    ctype = sniff_image_content_type(raw_bytes[:16], default="image/jpeg")
+                    inline_thumbnails[rel_p] = {
+                        "content_type": ctype,
+                        "data": base64.b64encode(raw_bytes).decode("ascii"),
+                    }
+                response_payload["thumbnails"] = inline_thumbnails
+            self._send_json_response(HTTPStatus.OK, response_payload)
         except CanonicalPathError as exc:
             self._send_json_error(HTTPStatus.BAD_REQUEST, str(exc))
         except BrowserError as exc:

@@ -96,6 +96,7 @@ from .paths import (
     child_canonical_path,
     clean_rel_path,
     canonical_from_remote_path,
+    parent_canonical_path,
     remote_target,
 )
 from .rclone import RcloneCancelled, RcloneCancelToken, is_directory_not_found_message
@@ -361,6 +362,7 @@ class FolderCacheManager:
         self._progress_by_epoch: OrderedDict[float, dict[str, int]] = OrderedDict()
         # In-process revision for recursive media/search/comparison snapshots.
         self._revision = 0
+        self._children_revisions: dict[str, int] = {}
         self._shutdown = False
         self._cleanup_threads: set[threading.Thread] = set()
 
@@ -1306,6 +1308,12 @@ class FolderCacheManager:
         with self._lock:
             return self._revision
 
+    def children_revision(self, rel_path: str) -> int:
+        """Return a per-parent revision bumped only when direct child folder records change."""
+        norm = clean_rel_path(rel_path) if rel_path else ""
+        with self._lock:
+            return self._children_revisions.get(norm, 0)
+
     def record_signature_for_backend(self, backend_id: str, rel_path: str) -> tuple[object, ...]:
         """Fast O(1) per-directory signature using in-memory state when loaded, else disk stat."""
         key, _target, _adapter = self._key_for_backend(backend_id, rel_path)
@@ -1328,14 +1336,19 @@ class FolderCacheManager:
         except OSError:
             return ("none",)
 
-    def _advance_revision_locked(self) -> None:
+    def _advance_revision_locked(self, key: RecordKey | None = None) -> None:
         self._revision += 1
+        if key is not None:
+            child_rel = key[2]
+            if child_rel:
+                parent_rel = parent_canonical_path(child_rel)
+                self._children_revisions[parent_rel] = self._children_revisions.get(parent_rel, 0) + 1
 
     def _invalidate_key(self, key: RecordKey, remote_path: str) -> None:
         invalidated_at = time.time()
         cancel_token: RcloneCancelToken | None = None
         with self._lock:
-            self._advance_revision_locked()
+            self._advance_revision_locked(key)
             record = self._get_or_create_record_locked(key, remote_path)
             if record.active_job is not None and not record.active_job.cancel_token.cancelled:
                 cancel_token = record.active_job.cancel_token
@@ -1519,7 +1532,7 @@ class FolderCacheManager:
         """Flush one cache record to disk immediately under lock (synchronous test/compat seam)."""
         key, target, _ = self._resolve_legacy_remote_path(remote_path)
         with self._lock:
-            self._advance_revision_locked()
+            self._advance_revision_locked(key)
             record = self._get_or_create_record_locked(key, target)
             record.write_epoch = self._alloc_write_epoch_locked(record.write_epoch)
             record.dirty_write_epoch = None
@@ -1532,7 +1545,7 @@ class FolderCacheManager:
         """Mark one cache record for disk flush after the lock is released."""
         if isinstance(key, str):
             key, _, _ = self._resolve_legacy_remote_path(key)
-        self._advance_revision_locked()
+        self._advance_revision_locked(key)
         record = self._get_or_create_record_locked(key)
         record.write_epoch = self._alloc_write_epoch_locked(record.write_epoch)
         record.dirty_write_epoch = record.write_epoch
@@ -3501,7 +3514,7 @@ class FolderCacheManager:
             ):
                 self._mark_cache_dirty_locked(parent_key, complete=False)
             else:
-                self._advance_revision_locked()
+                self._advance_revision_locked(parent_key)
                 parent.cached_at = self._next_cached_at_locked(parent_key)
         self._propagate_upward_locked(parent_key)
 

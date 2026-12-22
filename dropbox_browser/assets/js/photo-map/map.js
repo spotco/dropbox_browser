@@ -1348,6 +1348,7 @@ function renderGroupCell(cell, member) {
       debug.log('map-destroyed', {markerCount: markerEntries.size});
       invalidateLayerSync();
       markerEntries.clear();
+      if (typeof map.stop === 'function') map.stop();
       map.remove();
     },
   };

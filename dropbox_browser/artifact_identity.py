@@ -161,11 +161,15 @@ class ArtifactIdentityStore:
         *,
         persist_path: Path | None = None,
         max_entries: int = DEFAULT_ARTIFACT_IDENTITY_MAX_ENTRIES,
+        flush_delay_seconds: float = 1.0,
     ) -> None:
         self._lock = threading.RLock()
         self._persist_lock = threading.Lock()
         self._max_entries = max(16, int(max_entries))
         self._persist_path = persist_path
+        self._flush_delay_seconds = max(0.0, float(flush_delay_seconds))
+        self._flush_timer: threading.Timer | None = None
+        self._closed = False
         self._dirty = False
         # alias_key -> {"content_id": str, "backend_id": str, "rel_path": str, "hashes": dict[str, str]}
         self._aliases: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -252,7 +256,7 @@ class ArtifactIdentityStore:
                     should_persist = persist
                     result_cid = resolved_cid
         if should_persist:
-            self.flush()
+            self._schedule_flush()
         return result_cid
 
     def record_verified_copy(
@@ -381,10 +385,48 @@ class ArtifactIdentityStore:
             self.flush()
         return len(to_delete)
 
+    def _schedule_flush(self) -> None:
+        """Coalesce high-frequency read-path alias updates into one debounced background disk write."""
+        if self._persist_path is None:
+            return
+        if self._flush_delay_seconds <= 0.0:
+            self.flush()
+            return
+        with self._lock:
+            if self._closed or not self._dirty or self._flush_timer is not None:
+                return
+            timer = threading.Timer(self._flush_delay_seconds, self._run_scheduled_flush)
+            timer.daemon = True
+            self._flush_timer = timer
+            timer.start()
+
+    def _run_scheduled_flush(self) -> None:
+        with self._lock:
+            self._flush_timer = None
+        try:
+            self.flush()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Cancel any pending debounce timer and flush remaining dirty state."""
+        with self._lock:
+            self._closed = True
+            timer = self._flush_timer
+            self._flush_timer = None
+        if timer is not None:
+            timer.cancel()
+        self.flush()
+
     def flush(self) -> None:
         """Persist dirty alias state atomically outside ``self._lock``."""
         if self._persist_path is None:
             return
+        with self._lock:
+            timer = self._flush_timer
+            self._flush_timer = None
+        if timer is not None:
+            timer.cancel()
         with self._persist_lock:
             with self._lock:
                 if not self._dirty:

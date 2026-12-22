@@ -84,8 +84,20 @@ test("browse viewport prefetches Dropbox images in batch RPCs (mixed JPEG+PNG) w
     expect(prefetchResponses[0].status).toBe(200);
     expect(prefetchResponses[0].body.supported).toBe(true);
     expect(prefetchResponses[0].body.generated).toBe(12);
-    expect(thumbnailGets.length).toBe(12);
-    expect(thumbnailGets.every((g) => g.status === 200)).toBe(true);
+    // Inline thumbnail data in POST /thumbnails/prefetch eliminates redundant follow-up GET /thumbnail round-trips.
+    const inlineThumbs = prefetchResponses[0].body.thumbnails || {};
+    expect(Object.keys(inlineThumbs).length).toBe(12);
+    expect(
+      Object.values(inlineThumbs).every(
+        (entry) => entry && typeof entry.data === "string" && entry.data.length > 0 && typeof entry.content_type === "string",
+      ),
+    ).toBe(true);
+    expect(thumbnailGets.length).toBe(0);
+    const loadedSrcs = await page.locator('img.file-icon-thumbnail[data-thumbnail-state="loaded"]').evaluateAll(
+      (els) => els.map((el) => el.getAttribute("src") || ""),
+    );
+    expect(loadedSrcs.length).toBe(12);
+    expect(loadedSrcs.every((src) => src.startsWith("blob:"))).toBe(true);
 
     const calls = readRcloneCalls(tempRoot);
     const batchCalls = calls.filter((args) => args[0] === "backend" && args[1] === "thumbnails-batch");

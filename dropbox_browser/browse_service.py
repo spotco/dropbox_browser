@@ -1691,6 +1691,7 @@ def list_backend_directory(
                                 resolved_rel,
                                 case_sensitive=case_sensitive,
                                 backend_kind=backend_kind,
+                                ordered=False,
                             )
                             source = "sqlite_index_delta"
                 elif not force_refresh:
@@ -1700,6 +1701,7 @@ def list_backend_directory(
                         resolved_rel,
                         case_sensitive=case_sensitive,
                         backend_kind=backend_kind,
+                        ordered=False,
                     )
                     source = "sqlite_index"
                     if not cache_only and index_sync is not None and index_sync.is_supported(adapter):

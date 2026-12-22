@@ -1,6 +1,6 @@
 export const DEFAULT_THUMBNAIL_ROOT_MARGIN = "88px 0px";
-export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 4;
-export const DEFAULT_MAX_CONCURRENT_VIDEO_THUMBNAILS = 1;
+export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 6;
+export const DEFAULT_MAX_CONCURRENT_VIDEO_THUMBNAILS = 3;
 export const DEFAULT_THUMBNAIL_SETTLE_DELAY_MS = 120;
 export const DEFAULT_THUMBNAIL_PREFETCH_ENDPOINT = "/thumbnails/prefetch";
 export const DEFAULT_THUMBNAIL_PREFETCH_MIN_BATCH = 2;
@@ -371,9 +371,18 @@ export function initBrowseThumbnails(options) {
 
     const controller = new win.AbortController();
     const hrefSet = new Set();
+    const hrefsByPath = new Map();
     const payloadItems = [];
     for (let j = 0; j < chosenBatch.length; j += 1) {
       hrefSet.add(chosenBatch[j].href);
+      if (chosenBatch[j].item && chosenBatch[j].item.path) {
+        let list = hrefsByPath.get(chosenBatch[j].item.path);
+        if (!list) {
+          list = [];
+          hrefsByPath.set(chosenBatch[j].item.path, list);
+        }
+        list.push(chosenBatch[j].href);
+      }
       payloadItems.push(chosenBatch[j].item);
     }
     const prefetchGen = generation;
@@ -385,10 +394,29 @@ export function initBrowseThumbnails(options) {
       generation: prefetchGen,
     };
 
+    function createInlineThumbnailUrl(entry) {
+      if (!entry || typeof entry.data !== "string" || !entry.data) return "";
+      const mime = typeof entry.content_type === "string" && entry.content_type ? entry.content_type : "image/jpeg";
+      try {
+        if (typeof win.atob === "function" && typeof win.Blob === "function" && win.URL && typeof win.URL.createObjectURL === "function") {
+          const bin = win.atob(entry.data);
+          const bytes = new Uint8Array(bin.length);
+          for (let bi = 0; bi < bin.length; bi += 1) {
+            bytes[bi] = bin.charCodeAt(bi);
+          }
+          const blob = new win.Blob([bytes], { type: mime });
+          return win.URL.createObjectURL(blob);
+        }
+      } catch (_err) {
+        return "";
+      }
+      return "";
+    }
+
     win.fetch(prefetchEndpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ items: payloadItems }),
+      body: JSON.stringify({ items: payloadItems, include_data: true }),
       signal: controller.signal,
     })
       .then(function (response) {
@@ -412,6 +440,29 @@ export function initBrowseThumbnails(options) {
           activePrefetch = null;
         }
         if (prefetchGen === generation && !controller.signal.aborted) {
+          const inlineMap = payload && payload.thumbnails && typeof payload.thumbnails === "object"
+            ? payload.thumbnails
+            : null;
+          if (inlineMap) {
+            hrefsByPath.forEach(function (hrefs, relPath) {
+              const inlineEntry = inlineMap[relPath];
+              if (!inlineEntry) return;
+              const blobUrl = createInlineThumbnailUrl(inlineEntry);
+              if (!blobUrl) return;
+              for (let hi = 0; hi < hrefs.length; hi += 1) {
+                const href = hrefs[hi];
+                rememberObjectUrl(href, blobUrl);
+                loadedUrls.add(href);
+                if (queuedUrls.has(href)) {
+                  queuedUrls.delete(href);
+                  pending = pending.filter(function (item) {
+                    return item && item.href !== href;
+                  });
+                }
+                applyLoadedToMountedTargets(href);
+              }
+            });
+          }
           hrefSet.forEach(function (href) {
             rememberPrefetchedUrl(href);
           });

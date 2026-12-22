@@ -2080,6 +2080,7 @@ function initBrowse() {
             window.UIPopover.close();
           }
         }
+        notifyBrowseFolderChanged(previousPath, payload && payload.page && typeof payload.page.path === 'string' ? payload.page.path : state.path);
         stopFolderPolling = renderSnapshot(mount, state, payload, virtualState, function () {
           if (!virtualState.enabled) {
             thumbnailLoader.refresh();
@@ -2112,7 +2113,6 @@ function initBrowse() {
           },
         });
         body.dataset.browseClient = 'ready';
-        notifyBrowseFolderChanged(previousPath, state.path);
         if (inPlace) {
           if (resetScrollToTop) {
             scrollPageToTop();

@@ -16,7 +16,7 @@ import uuid
 from typing import Any, Callable, Iterator
 
 from .backends import _infer_provider_kind
-from .cacheio import copy_file_atomic
+from .cacheio import copy_file_atomic, replace_file_atomic
 from .config import TEMP_DIR, THUMBNAIL_CACHE_DIR, ThumbnailConfig
 from .errors import BrowserError
 from .formatting import parse_rclone_time
@@ -385,7 +385,14 @@ def thumbnail_descriptor_for_row(
     )
 
 
-def _write_file_atomic(path: Path, source_path: Path) -> None:
+def _write_file_atomic(path: Path, source_path: Path, *, move: bool = False) -> None:
+    if move:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            replace_file_atomic(source_path, path)
+            return
+        except OSError:
+            pass
     copy_file_atomic(path, source_path, prefix="thumbnail-cache-")
 
 
@@ -805,7 +812,7 @@ class ThumbnailService:
             )
             if cloud_resp.ok and temp_cloud_path.exists() and temp_cloud_path.stat().st_size > 0:
                 output_size_bytes = temp_cloud_path.stat().st_size
-                _write_file_atomic(descriptor.cache_path, temp_cloud_path)
+                _write_file_atomic(descriptor.cache_path, temp_cloud_path, move=True)
                 self._trace_event(
                     "thumbnail_generation_success",
                     descriptor,
@@ -1066,7 +1073,7 @@ class ThumbnailService:
                                 continue
                             out_file = Path(item.out_path)
                             if out_file.exists() and out_file.stat().st_size > 0:
-                                _write_file_atomic(desc.cache_path, out_file)
+                                _write_file_atomic(desc.cache_path, out_file, move=True)
                                 thumb_res = ThumbnailResult(
                                     status="generated",
                                     descriptor=desc,
@@ -1268,7 +1275,7 @@ class ThumbnailService:
                         error_message="Local source became unavailable during thumbnail generation.",
                     )
             output_size_bytes = temp_output_path.stat().st_size
-            _write_file_atomic(descriptor.cache_path, temp_output_path)
+            _write_file_atomic(descriptor.cache_path, temp_output_path, move=True)
             self._trace_event(
                 "thumbnail_generation_success",
                 descriptor,

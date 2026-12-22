@@ -184,7 +184,8 @@ def parse_direct_listing_entries(
         else:
             any_dir = bool(primary.get("IsDir"))
             type_conflict = False
-            item_time = parse_rclone_time(primary.get("ModTime"))
+            pre_ts = primary.get("_mod_time_ts")
+            item_time = float(pre_ts) if pre_ts is not None else parse_rclone_time(primary.get("ModTime"))
         append_entry(
             _build_normalized_entry(
                 name,
@@ -227,7 +228,8 @@ def parse_direct_listing(
         name = item.get("Name") or item.get("Path") or ""
         if not name or "/" in name or "\\" in name or is_ignored_name(name):
             continue
-        item_time = parse_rclone_time(item.get("ModTime"))
+        pre_ts = item.get("_mod_time_ts")
+        item_time = float(pre_ts) if pre_ts is not None else parse_rclone_time(item.get("ModTime"))
         bucket = raw_by_name.get(name)
         if bucket is None:
             raw_by_name[name] = [(item, item_time)]

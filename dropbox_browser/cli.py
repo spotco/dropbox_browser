@@ -376,6 +376,11 @@ def main() -> int:
     )
     listing_cache = ListingCacheManager(ttl_seconds=float(app_config["ListingCacheTTLSeconds"]))
     index_db = IndexDB()
+    threading.Thread(
+        target=index_db._ensure_ready,
+        name="index-db-warmup",
+        daemon=True,
+    ).start()
     folder_cache = FolderCacheManager(
         rclone,
         workers=int(app_config["FolderCacheWorkers"]),

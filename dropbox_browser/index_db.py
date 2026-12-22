@@ -122,6 +122,9 @@ def _row_to_lsjson_item(row: sqlite3.Row, *, backend_kind: str = "") -> dict[str
     mod_time = str(row["mod_time"] or "")
     if mod_time:
         item["ModTime"] = mod_time
+    mod_time_ts = row["mod_time_ts"]
+    if mod_time_ts is not None:
+        item["_mod_time_ts"] = float(mod_time_ts)
     remote_id = str(row["remote_id"] or "")
     if remote_id:
         item["ID"] = remote_id
@@ -309,6 +312,10 @@ class IndexDB:
             else:
                 for k in [k for k in self._window_landmarks if k[0] == view_key]:
                     self._window_landmarks.pop(k, None)
+
+    def allocate_window_revision(self, view_key: str, source_sig: str) -> str:
+        """Allocate a monotonic window revision token before async/sync materialization."""
+        return self._next_window_revision(view_key, source_sig)
 
     def _next_window_revision(self, view_key: str, source_sig: str) -> str:
         with self._revision_lock:
@@ -558,10 +565,9 @@ class IndexDB:
         for attempt in range(2):
             try:
                 conn = self._open_connection(read_only=False)
-                # Verify integrity and schema version on existing files.
-                check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
-                if check_row is None or str(check_row[0]).lower() != "ok":
-                    raise sqlite3.DatabaseError(f"PRAGMA quick_check failed: {check_row}")
+                # Fast structural & schema check on startup (avoids scanning hundreds of MB via
+                # full-DB PRAGMA quick_check on every cold open; genuine corrupt headers/pages
+                # still raise DatabaseError here or on read and trigger automatic recovery).
                 tables = {
                     str(r[0])
                     for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1954,29 +1960,29 @@ class IndexDB:
         *,
         case_sensitive: bool = False,
         backend_kind: str = "",
+        ordered: bool = True,
     ) -> list[dict[str, Any]]:
         """Return direct child items in ``lsjson`` shape from SQLite."""
         norm_parent = _safe_clean_rel_path(parent_path)
         parent_key = path_compare_key(norm_parent)
+        order_sql = " ORDER BY is_dir DESC, name_key ASC, name ASC" if ordered else ""
 
         def _query(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             if case_sensitive:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM entries
                     WHERE backend_id = ? AND backend_fingerprint = ?
-                      AND parent_path = ? AND rel_path != ''
-                    ORDER BY is_dir DESC, name_key ASC, name ASC
+                      AND parent_path = ? AND rel_path != ''{order_sql}
                     """,
                     (backend_id, backend_fingerprint, norm_parent),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM entries
                     WHERE backend_id = ? AND backend_fingerprint = ?
-                      AND parent_path_key = ? AND rel_path != ''
-                    ORDER BY is_dir DESC, name_key ASC, name ASC
+                      AND parent_path_key = ? AND rel_path != ''{order_sql}
                     """,
                     (backend_id, backend_fingerprint, parent_key),
                 ).fetchall()
@@ -2418,19 +2424,232 @@ class IndexDB:
         conn.execute("DELETE FROM browse_window_rows WHERE view_key = ?", (view_key,))
         conn.execute("DELETE FROM browse_window_views WHERE view_key = ?", (view_key,))
 
-    @staticmethod
+    _REPLICA_DEFAULTS: dict[str, Any] = {
+        "is_dir": None,
+        "exact_name": None,
+        "size": None,
+        "mtime": None,
+        "provider_id": None,
+        "hashes": {},
+        "equality_group": None,
+        "complete": False,
+        "partial": False,
+        "error": None,
+        "reason": None,
+        "cached_at": None,
+        "file_count": None,
+        "recursive_size": None,
+    }
+    _TOP_MULTI_DEFAULTS: dict[str, Any] = {
+        "remote_name": None,
+        "local_name": None,
+        "local_path": None,
+        "is_dir": False,
+        "remote": False,
+        "local": False,
+        "ambiguous": False,
+        "type_conflict": False,
+        "remote_size": None,
+        "local_size": None,
+        "remote_mtime": None,
+        "local_mtime": None,
+        "cached_size": None,
+        "cached_mtime": None,
+        "display_size": None,
+        "display_mtime": None,
+    }
+
+    @classmethod
+    def _compact_window_entry(
+        cls,
+        entry: dict[str, Any],
+        replica_labels: dict[str, list[str]] | None = None,
+        replica_cached_at: dict[str, float | None] | None = None,
+    ) -> dict[str, Any]:
+        """Strip repeated default/derivable multi-backend boilerplate before JSON storage."""
+        replicas = entry.get("replicas")
+        if not isinstance(replicas, dict):
+            return entry
+        name = entry.get("name")
+        is_dir = bool(entry.get("is_dir"))
+        disp_size = entry.get("display_size")
+        disp_mtime = entry.get("display_mtime")
+        compact: dict[str, Any] = {"_c": 2}
+        defaults_top = cls._TOP_MULTI_DEFAULTS
+        defaults_rep = cls._REPLICA_DEFAULTS
+        for k, v in entry.items():
+            if k == "replicas":
+                compact_reps: dict[str, Any] = {}
+                for bid, rep in replicas.items():
+                    if not isinstance(rep, dict):
+                        compact_reps[bid] = rep
+                        continue
+                    if replica_labels is not None and bid not in replica_labels:
+                        replica_labels[bid] = [str(rep.get("label") or ""), str(rep.get("short_label") or "")]
+                    if replica_cached_at is not None and bid not in replica_cached_at:
+                        replica_cached_at[bid] = rep.get("cached_at")
+                    crep: dict[str, Any] = {}
+                    state = rep.get("state")
+                    is_present_like = state in {"present", "stale"}
+                    for rk, rv in rep.items():
+                        if rk == "backend_id" and rv == bid:
+                            continue
+                        if replica_labels is not None and rk == "label" and rv == replica_labels[bid][0]:
+                            continue
+                        if replica_labels is not None and rk == "short_label" and rv == replica_labels[bid][1]:
+                            continue
+                        if replica_cached_at is not None and rk == "cached_at" and rv == replica_cached_at[bid]:
+                            continue
+                        if is_present_like:
+                            if rk == "exact_name" and rv == name:
+                                continue
+                            if rk == "is_dir" and rv is is_dir:
+                                continue
+                            if rk == "size" and rv == disp_size:
+                                continue
+                            if rk == "mtime" and rv == disp_mtime:
+                                continue
+                        if rk in defaults_rep and rv == defaults_rep[rk]:
+                            continue
+                        crep[rk] = rv
+                    if crep == {"state": "missing", "complete": True}:
+                        compact_reps[bid] = 0
+                    else:
+                        compact_reps[bid] = crep
+                compact["replicas"] = compact_reps
+            elif k == "comparison" and isinstance(v, dict):
+                ccomp: dict[str, Any] = {}
+                present_ids = [
+                    bid for bid, rep in replicas.items()
+                    if isinstance(rep, dict) and rep.get("state") in {"present", "stale"}
+                ]
+                missing_ids = [
+                    bid for bid, rep in replicas.items()
+                    if isinstance(rep, dict) and rep.get("state") == "missing"
+                ]
+                for ck, cv in v.items():
+                    if ck == "policy" and cv == "name_type_size":
+                        continue
+                    if ck == "content_identity" and cv is False:
+                        continue
+                    if ck == "pending_backends" and cv == []:
+                        continue
+                    if ck == "present_backends" and cv == present_ids:
+                        continue
+                    if ck == "missing_backends" and cv == missing_ids:
+                        continue
+                    ccomp[ck] = cv
+                compact["comparison"] = ccomp
+            elif k == "remote_name" and entry.get("remote") and v == name:
+                continue
+            elif k == "remote_size" and entry.get("remote") and not is_dir and v == disp_size:
+                continue
+            elif k == "remote_mtime" and entry.get("remote") and v == disp_mtime:
+                continue
+            elif k in defaults_top and v == defaults_top[k]:
+                continue
+            else:
+                compact[k] = v
+        return compact
+
+    @classmethod
+    def _hydrate_window_entry(
+        cls,
+        parsed: dict[str, Any],
+        replica_labels: dict[str, Any] | None = None,
+        replica_cached_at: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Losslessly restore a compacted window row dict back to full BrowseSnapshot shape."""
+        ver = parsed.get("_c")
+        if ver not in (1, 2):
+            return parsed
+        out: dict[str, Any] = dict(cls._TOP_MULTI_DEFAULTS)
+        labels_map = replica_labels if isinstance(replica_labels, dict) else {}
+        cached_at_map = replica_cached_at if isinstance(replica_cached_at, dict) else {}
+        for k, v in parsed.items():
+            if k in ("_c", "replicas", "comparison"):
+                continue
+            out[k] = v
+        name = out.get("name")
+        is_dir = bool(out.get("is_dir"))
+        disp_size = out.get("display_size")
+        disp_mtime = out.get("display_mtime")
+        if ver == 2 and out.get("remote"):
+            if "remote_name" not in parsed:
+                out["remote_name"] = name
+            if not is_dir and "remote_size" not in parsed:
+                out["remote_size"] = disp_size
+            if "remote_mtime" not in parsed:
+                out["remote_mtime"] = disp_mtime
+
+        raw_reps = parsed.get("replicas")
+        if isinstance(raw_reps, dict):
+            full_reps: dict[str, dict[str, Any]] = {}
+            for bid, crep in raw_reps.items():
+                lbl_pair = labels_map.get(bid)
+                rep: dict[str, Any] = {
+                    "backend_id": bid,
+                    "label": str(lbl_pair[0]) if isinstance(lbl_pair, list) and len(lbl_pair) >= 2 else bid,
+                    "short_label": str(lbl_pair[1]) if isinstance(lbl_pair, list) and len(lbl_pair) >= 2 else bid[:1].upper(),
+                    "state": "unknown",
+                }
+                rep.update(cls._REPLICA_DEFAULTS)
+                rep["hashes"] = {}
+                if ver == 2 and bid in cached_at_map:
+                    rep["cached_at"] = cached_at_map[bid]
+                if crep == 0:
+                    rep["state"] = "missing"
+                    rep["complete"] = True
+                elif isinstance(crep, dict):
+                    state = crep.get("state")
+                    if ver == 2 and state in {"present", "stale"}:
+                        rep["exact_name"] = name
+                        rep["is_dir"] = is_dir
+                        rep["size"] = disp_size
+                        rep["mtime"] = disp_mtime
+                    rep.update(crep)
+                full_reps[bid] = rep
+            out["replicas"] = full_reps
+
+        raw_comp = parsed.get("comparison")
+        if isinstance(raw_comp, dict):
+            comp: dict[str, Any] = {
+                "policy": "name_type_size",
+                "content_identity": False,
+                "pending_backends": [],
+            }
+            if ver == 2 and isinstance(out.get("replicas"), dict):
+                comp["present_backends"] = [
+                    bid for bid, r in out["replicas"].items()
+                    if isinstance(r, dict) and r.get("state") in {"present", "stale"}
+                ]
+                comp["missing_backends"] = [
+                    bid for bid, r in out["replicas"].items()
+                    if isinstance(r, dict) and r.get("state") == "missing"
+                ]
+            comp.update(raw_comp)
+            out["comparison"] = comp
+        return out
+
+    @classmethod
     def _extract_window_row_tuple(
+        cls,
         view_key: str,
         rel_path: str,
         entry: dict[str, Any],
         *,
         cached_folder: dict[str, Any] | None = None,
+        replica_labels: dict[str, list[str]] | None = None,
+        replica_cached_at: dict[str, float | None] | None = None,
     ) -> tuple[Any, ...]:
         name = str(entry.get("name") or "")
         is_dir = 1 if bool(entry.get("is_dir")) else 0
-        child_rel = child_canonical_path(rel_path, name) if name else rel_path
+        if name and "/" not in name and "\\" not in name and "%" not in name:
+            child_rel = f"{rel_path}/{name}" if rel_path else name
+        else:
+            child_rel = child_canonical_path(rel_path, name) if name else rel_path
         row_key = f"{'folder' if is_dir else 'file'}:{child_rel}"
-        name_key = filename_compare_key(name)
+        name_key = name.lower() if name.isascii() else filename_compare_key(name)
         type_label = file_type(name, bool(is_dir))
         status_label = str(
             entry.get("status_label")
@@ -2457,11 +2676,18 @@ class IndexDB:
             size_sort = int(entry.get("remote_size") if entry.get("remote_size") is not None else (entry.get("local_size") or 0))
             date_sort = float(max(entry.get("remote_mtime") or 0, entry.get("local_mtime") or 0) or 0)
 
+        stored_entry = (
+            cls._compact_window_entry(
+                entry,
+                replica_labels=replica_labels,
+                replica_cached_at=replica_cached_at,
+            )
+            if is_multi
+            else entry
+        )
         if cached_folder is not None:
-            stored_entry = dict(entry)
+            stored_entry = dict(stored_entry)
             stored_entry["_cached_folder"] = cached_folder
-        else:
-            stored_entry = entry
         row_json = json.dumps(stored_entry, separators=(",", ":"))
         return (
             view_key,
@@ -2533,6 +2759,7 @@ class IndexDB:
         remote_folder_count: int = 0,
         snapshot_meta: dict[str, Any] | None = None,
         max_views: int | None = None,
+        window_revision: str | None = None,
     ) -> dict[str, Any]:
         """Materialize one huge folder view into SQLite for O(log N) windowed queries.
 
@@ -2542,11 +2769,13 @@ class IndexDB:
         norm_rel = _safe_clean_rel_path(rel_path)
         fc_map = folder_cache_map or {}
         now = time.time()
-        window_revision = self._next_window_revision(view_key, source_sig)
+        effective_revision = window_revision if window_revision else self._next_window_revision(view_key, source_sig)
         cap = max(1, int(max_views if max_views is not None else self.MAX_MATERIALIZED_WINDOW_VIEWS))
 
         tuples: list[tuple[Any, ...]] = []
         type_set: set[str] = set()
+        replica_labels: dict[str, list[str]] = {}
+        replica_cached_at: dict[str, float | None] = {}
         folder_count = 0
         file_count = 0
         for entry in entries:
@@ -2558,6 +2787,8 @@ class IndexDB:
                 norm_rel,
                 entry,
                 cached_folder=cached_folder if isinstance(cached_folder, dict) else None,
+                replica_labels=replica_labels,
+                replica_cached_at=replica_cached_at,
             )
             tuples.append(tup)
             if tup[2]:
@@ -2571,6 +2802,10 @@ class IndexDB:
         type_options = sorted(type_set)
         type_options_json = json.dumps(type_options, separators=(",", ":"))
         snapshot_meta_dict = dict(snapshot_meta) if isinstance(snapshot_meta, dict) else {}
+        if replica_labels:
+            snapshot_meta_dict["_replica_labels"] = replica_labels
+        if replica_cached_at:
+            snapshot_meta_dict["_replica_cached_at"] = replica_cached_at
         snapshot_meta_json = json.dumps(snapshot_meta_dict, separators=(",", ":"))
 
         def _write(conn: sqlite3.Connection) -> None:
@@ -2613,7 +2848,7 @@ class IndexDB:
                     active_backend_id,
                     1 if active_only else 0,
                     source_sig,
-                    window_revision,
+                    effective_revision,
                     total_count,
                     folder_count,
                     file_count,
@@ -2661,7 +2896,7 @@ class IndexDB:
             "active_backend_id": active_backend_id,
             "active_only": bool(active_only),
             "source_sig": source_sig,
-            "window_revision": window_revision,
+            "window_revision": effective_revision,
             "total_count": total_count,
             "folder_count": folder_count,
             "file_count": file_count,
@@ -3170,15 +3405,6 @@ class IndexDB:
                     fl_jsons = _fetch_group_slice(conn, 0, remaining, file_offset)
                     raw_jsons.extend(fl_jsons)
 
-            entries_out: list[dict[str, Any]] = []
-            folder_cache_map: dict[str, Any] = {}
-            for raw in raw_jsons:
-                parsed = json.loads(raw)
-                cached_folder = parsed.pop("_cached_folder", None)
-                if cached_folder is not None and parsed.get("name"):
-                    folder_cache_map[str(parsed["name"])] = cached_folder
-                entries_out.append(parsed)
-
             try:
                 type_options = json.loads(view_row["type_options_json"] or "[]")
             except ValueError:
@@ -3187,6 +3413,21 @@ class IndexDB:
                 snapshot_meta = json.loads(view_row["snapshot_meta_json"] or "{}")
             except ValueError:
                 snapshot_meta = {}
+            replica_labels = snapshot_meta.get("_replica_labels") if isinstance(snapshot_meta, dict) else None
+            replica_cached_at = snapshot_meta.get("_replica_cached_at") if isinstance(snapshot_meta, dict) else None
+
+            entries_out: list[dict[str, Any]] = []
+            folder_cache_map: dict[str, Any] = {}
+            for raw in raw_jsons:
+                parsed = self._hydrate_window_entry(
+                    json.loads(raw),
+                    replica_labels=replica_labels,
+                    replica_cached_at=replica_cached_at,
+                )
+                cached_folder = parsed.pop("_cached_folder", None)
+                if cached_folder is not None and parsed.get("name"):
+                    folder_cache_map[str(parsed["name"])] = cached_folder
+                entries_out.append(parsed)
 
             return {
                 "view_key": str(view_row["view_key"]),

@@ -32,6 +32,142 @@ DEFAULT_WINDOW_LIMIT = 200
 MAX_WINDOW_LIMIT = 1000
 _LOCAL_SIG_MEMO_MIN_ENTRIES = 2000
 _LOCAL_SIG_MEMO_TTL_SECONDS = 2.0
+_MAX_PENDING_WINDOW_VIEWS = 2
+
+
+def _pending_window_store(app: Any) -> tuple[threading.Lock, dict[str, dict[str, Any]]]:
+    lock = getattr(app, "_pending_window_views_lock", None)
+    views = getattr(app, "_pending_window_views", None)
+    if lock is None or views is None:
+        lock = threading.Lock()
+        views = {}
+        try:
+            setattr(app, "_pending_window_views_lock", lock)
+            setattr(app, "_pending_window_views", views)
+        except Exception:
+            pass
+    return lock, views
+
+
+def invalidate_pending_window_views(app: Any, rel_path: str | None = None, *, recursive: bool = False) -> int:
+    lock = getattr(app, "_pending_window_views_lock", None)
+    views = getattr(app, "_pending_window_views", None)
+    if lock is None or views is None:
+        return 0
+    norm_rel = str(rel_path or "").strip("/")
+    prefix = f"{norm_rel}/" if norm_rel else ""
+    removed = 0
+    with lock:
+        for vk in list(views.keys()):
+            entry = views.get(vk)
+            if entry is None:
+                continue
+            entry_rel = str(entry.get("rel_path") or "").strip("/")
+            match = (
+                rel_path is None
+                or entry_rel == norm_rel
+                or (recursive and (not norm_rel or entry_rel.startswith(prefix)))
+            )
+            if match:
+                entry["invalidated"] = True
+                views.pop(vk, None)
+                removed += 1
+    return removed
+
+
+def wait_for_pending_window_materializations(app: Any, *, timeout: float = 15.0) -> None:
+    lock = getattr(app, "_pending_window_views_lock", None)
+    threads_set = getattr(app, "_pending_window_threads", None)
+    if lock is None or threads_set is None:
+        return
+    with lock:
+        threads = list(threads_set)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if thread.is_alive():
+            thread.join(timeout=remaining)
+
+
+def _query_pending_window_view(
+    pending: dict[str, Any],
+    *,
+    sort_key: str,
+    direction: str,
+    window_query: BrowseWindowQuery,
+    align_to_reveal: bool,
+) -> dict[str, Any]:
+    snapshot: BrowseSnapshot = pending["snapshot"]
+    sorted_cache: dict[tuple[str, str], list[dict[str, Any]]] = pending["sorted_cache"]
+    sort_pair = (sort_key, direction)
+    all_entries = sorted_cache.get(sort_pair)
+    if all_entries is None:
+        if snapshot.sort_key == sort_key and snapshot.direction == direction:
+            all_entries = snapshot.entries
+        else:
+            all_entries = sort_entries(snapshot.entries, sort_key, direction)
+        if len(sorted_cache) >= 4:
+            sorted_cache.pop(next(iter(sorted_cache)), None)
+        sorted_cache[sort_pair] = all_entries
+
+    q_key = filename_compare_key(window_query.query.strip())
+    has_filters = bool(
+        q_key
+        or window_query.kind != "all"
+        or window_query.status != "all"
+        or window_query.file_type != "all"
+    )
+    if not has_filters:
+        filtered = all_entries
+    else:
+        filtered = [
+            e
+            for e in all_entries
+            if (window_query.kind == "all" or (window_query.kind == "folder") == bool(e.get("is_dir")))
+            and (window_query.status == "all" or str(e.get("status_label") or "") == window_query.status)
+            and (window_query.file_type == "all" or file_type(str(e.get("name") or ""), bool(e.get("is_dir"))) == window_query.file_type)
+            and (not q_key or q_key in filename_compare_key(str(e.get("name") or "")))
+        ]
+
+    safe_limit = max(1, min(MAX_WINDOW_LIMIT, int(window_query.limit or DEFAULT_WINDOW_LIMIT)))
+    reveal_idx: int | None = None
+    if window_query.reveal:
+        for idx_e, e in enumerate(filtered):
+            if child_canonical_path(snapshot.rel_path, str(e.get("name") or "")) == window_query.reveal:
+                reveal_idx = idx_e
+                break
+    if align_to_reveal and reveal_idx is not None:
+        eff_off = (reveal_idx // safe_limit) * safe_limit
+    else:
+        eff_off = max(0, min(len(filtered), int(window_query.offset or 0)))
+    sliced = filtered[eff_off : eff_off + safe_limit]
+    fc_map_slice: dict[str, Any] = {}
+    if snapshot.folder_cache_map:
+        for e in sliced:
+            if e.get("is_dir") and e.get("name") in snapshot.folder_cache_map:
+                fc_map_slice[str(e["name"])] = snapshot.folder_cache_map[e["name"]]
+    return {
+        "view_key": pending["view_key"],
+        "rel_path": snapshot.rel_path,
+        "active_backend_id": pending["active_backend_id"],
+        "active_only": pending["active_only"],
+        "source_sig": pending["source_sig"],
+        "window_revision": pending["window_revision"],
+        "offset": eff_off,
+        "limit": safe_limit,
+        "total_count": len(filtered),
+        "unfiltered_total_count": len(all_entries),
+        "folder_count": pending["folder_count"],
+        "file_count": pending["file_count"],
+        "remote_folder_count": snapshot.remote_folder_count,
+        "type_options": pending["type_options"],
+        "reveal_index": reveal_idx,
+        "entries": sliced,
+        "folder_cache_map": fc_map_slice,
+        "snapshot_meta": pending["snapshot_meta"],
+    }
 
 
 @dataclass
@@ -228,7 +364,11 @@ def compute_window_source_signature(
     child_fc_rev: int | None = None
     if any_subfolders and folder_cache is not None:
         try:
-            child_fc_rev = int(folder_cache.revision)
+            children_rev_fn = getattr(folder_cache, "children_revision", None)
+            if callable(children_rev_fn):
+                child_fc_rev = int(children_rev_fn(rel_path))
+            else:
+                child_fc_rev = int(folder_cache.revision)
         except Exception:
             child_fc_rev = None
 
@@ -313,6 +453,9 @@ def try_patch_window_views_for_entries(
     index_db = getattr(app, "index_db", None)
     if index_db is None or not items:
         return 0
+    # Wait briefly if a background materialization for this folder is about to finish persisting.
+    wait_for_pending_window_materializations(app, timeout=15.0)
+    invalidate_pending_window_views(app, parent_rel)
     views = index_db.list_window_views_for_path(parent_rel)
     if not views:
         return 0
@@ -598,58 +741,101 @@ def resolve_browse_window(
         if force_refresh and not allow_force_refresh:
             return None
         existing = index_db.get_window_view(view_key)
-        if existing is None or int(existing["total_count"]) <= threshold:
-            return None
-        if _has_resolved_pending_comparison_backends(app, rel_path, existing.get("snapshot_meta")):
-            return None
-        has_subfolders = int(existing["folder_count"]) > 0 or int(existing["remote_folder_count"]) > 0
-        current_sig = compute_window_source_signature(
-            app,
-            rel_path,
-            active_adapter,
-            active_only=active_only,
-            has_subfolders_hint=has_subfolders,
-            force_local_scan=allow_force_refresh,
-        )
-        if existing["source_sig"] != current_sig:
-            return None
-        q_started = time.perf_counter()
-        qres = index_db.query_window(
-            view_key,
-            offset=window_query.offset,
-            limit=window_query.limit,
-            sort_key=canonical_sort,
-            direction=canonical_dir,
-            query=window_query.query,
-            kind=window_query.kind,
-            status=window_query.status,
-            file_type_filter=window_query.file_type,
-            reveal_path=window_query.reveal,
-            align_offset_to_reveal=align_to_reveal,
-        )
-        if qres is None:
-            return None
-        query_ms = (time.perf_counter() - q_started) * 1000.0
-        if callable(notify_page_load_fn):
-            notify_page_load_fn()
-        if not allow_force_refresh:
-            _trigger_background_delta_if_indexed(app, active_adapter, rel_path)
-        snap = _snapshot_from_window_query(
-            app,
-            qres,
-            sort_key=canonical_sort,
-            direction=canonical_dir,
-            force_refresh=allow_force_refresh,
-            page_time=effective_page_time,
-            query_ms=query_ms,
-        )
-        snap.listing_source = "sqlite_index_delta" if allow_force_refresh else "sqlite_window"
-        return BrowseWindowResult(
-            windowed=True,
-            snapshot=snap,
-            window_meta=_window_meta_from_query(qres, window_query),
-            view_cache_hit=True,
-        )
+        if existing is not None and int(existing["total_count"]) > threshold:
+            if not _has_resolved_pending_comparison_backends(app, rel_path, existing.get("snapshot_meta")):
+                has_subfolders = int(existing["folder_count"]) > 0 or int(existing["remote_folder_count"]) > 0
+                current_sig = compute_window_source_signature(
+                    app,
+                    rel_path,
+                    active_adapter,
+                    active_only=active_only,
+                    has_subfolders_hint=has_subfolders,
+                    force_local_scan=allow_force_refresh,
+                )
+                if existing["source_sig"] == current_sig:
+                    q_started = time.perf_counter()
+                    qres = index_db.query_window(
+                        view_key,
+                        offset=window_query.offset,
+                        limit=window_query.limit,
+                        sort_key=canonical_sort,
+                        direction=canonical_dir,
+                        query=window_query.query,
+                        kind=window_query.kind,
+                        status=window_query.status,
+                        file_type_filter=window_query.file_type,
+                        reveal_path=window_query.reveal,
+                        align_offset_to_reveal=align_to_reveal,
+                    )
+                    if qres is not None:
+                        query_ms = (time.perf_counter() - q_started) * 1000.0
+                        if callable(notify_page_load_fn):
+                            notify_page_load_fn()
+                        if not allow_force_refresh:
+                            _trigger_background_delta_if_indexed(app, active_adapter, rel_path)
+                        snap = _snapshot_from_window_query(
+                            app,
+                            qres,
+                            sort_key=canonical_sort,
+                            direction=canonical_dir,
+                            force_refresh=allow_force_refresh,
+                            page_time=effective_page_time,
+                            query_ms=query_ms,
+                        )
+                        snap.listing_source = "sqlite_index_delta" if allow_force_refresh else "sqlite_window"
+                        return BrowseWindowResult(
+                            windowed=True,
+                            snapshot=snap,
+                            window_meta=_window_meta_from_query(qres, window_query),
+                            view_cache_hit=True,
+                        )
+
+        # Check in-memory pending view while async SQLite materialization is in flight.
+        p_lock, p_views = _pending_window_store(app)
+        with p_lock:
+            pending_entry = p_views.get(view_key)
+        if pending_entry is not None and not pending_entry.get("invalidated"):
+            if not _has_resolved_pending_comparison_backends(app, rel_path, pending_entry.get("snapshot_meta")):
+                has_subfolders = bool(pending_entry.get("has_subfolders"))
+                current_sig = compute_window_source_signature(
+                    app,
+                    rel_path,
+                    active_adapter,
+                    active_only=active_only,
+                    has_subfolders_hint=has_subfolders,
+                    force_local_scan=allow_force_refresh,
+                )
+                if pending_entry["source_sig"] == current_sig:
+                    q_started = time.perf_counter()
+                    qres = _query_pending_window_view(
+                        pending_entry,
+                        sort_key=canonical_sort,
+                        direction=canonical_dir,
+                        window_query=window_query,
+                        align_to_reveal=align_to_reveal,
+                    )
+                    query_ms = (time.perf_counter() - q_started) * 1000.0
+                    if callable(notify_page_load_fn):
+                        notify_page_load_fn()
+                    if not allow_force_refresh:
+                        _trigger_background_delta_if_indexed(app, active_adapter, rel_path)
+                    snap = _snapshot_from_window_query(
+                        app,
+                        qres,
+                        sort_key=canonical_sort,
+                        direction=canonical_dir,
+                        force_refresh=allow_force_refresh,
+                        page_time=effective_page_time,
+                        query_ms=query_ms,
+                    )
+                    snap.listing_source = "sqlite_index_delta" if allow_force_refresh else "sqlite_window"
+                    return BrowseWindowResult(
+                        windowed=True,
+                        snapshot=snap,
+                        window_meta=_window_meta_from_query(qres, window_query),
+                        view_cache_hit=True,
+                    )
+        return None
 
     warm = _try_warm_hit()
     if warm is not None:
@@ -704,7 +890,7 @@ def resolve_browse_window(
                 # without repeating network delta polls or triggering redundant invalidations.
                 effective_force_refresh = False
 
-    def _build_or_materialize() -> tuple[BrowseSnapshot | None, bool, dict[str, float] | None]:
+    def _build_or_materialize() -> tuple[BrowseSnapshot | None, bool, dict[str, float] | None, dict[str, Any] | None]:
         # Re-check warm hit inside singleflight in case a peer request just materialized it.
         if not effective_force_refresh:
             existing = index_db.get_window_view(view_key)
@@ -723,7 +909,25 @@ def resolve_browse_window(
                     force_local_scan=False,
                 )
                 if existing["source_sig"] == current_sig:
-                    return None, True, None
+                    return None, True, None, None
+            p_lock, p_views = _pending_window_store(app)
+            with p_lock:
+                existing_pending = p_views.get(view_key)
+            if (
+                existing_pending is not None
+                and not existing_pending.get("invalidated")
+                and not _has_resolved_pending_comparison_backends(app, rel_path, existing_pending.get("snapshot_meta"))
+            ):
+                current_sig = compute_window_source_signature(
+                    app,
+                    rel_path,
+                    active_adapter,
+                    active_only=active_only,
+                    has_subfolders_hint=bool(existing_pending.get("has_subfolders")),
+                    force_local_scan=False,
+                )
+                if existing_pending["source_sig"] == current_sig:
+                    return None, True, None, existing_pending
 
         snapshot = None
         has_subfolders = False
@@ -775,12 +979,13 @@ def resolve_browse_window(
             )
             if len(snapshot.entries) <= threshold:
                 try:
+                    invalidate_pending_window_views(app, rel_path)
                     existing = index_db.get_window_view(view_key)
                     if existing is not None:
                         index_db.invalidate_window_views(rel_path)
                 except Exception:
                     pass
-                return snapshot, False, None
+                return snapshot, False, None, None
 
             has_subfolders = snapshot.remote_folder_count > 0 or any(bool(e.get("is_dir")) for e in snapshot.entries)
             expected_pre_sig = pre_sig_with_sub if has_subfolders else pre_sig_no_sub
@@ -802,12 +1007,7 @@ def resolve_browse_window(
                 chosen_sig = post_sig
                 break
             if attempt + 1 < max_attempts:
-                # A concurrent delta poll or sync mutated the indexed folder while listing
-                # was in flight; discard the pre-change snapshot and re-list once so we never
-                # stamp a newer signature onto older rows.
                 continue
-            # Still racing after retry: store under the pre-listing signature so the next read
-            # naturally detects the newer state instead of serving stale rows.
             chosen_sig = expected_pre_sig
 
         assert snapshot is not None
@@ -821,9 +1021,8 @@ def resolve_browse_window(
             and not effective_force_refresh
             and not _has_resolved_pending_comparison_backends(app, snapshot.rel_path, existing_after.get("snapshot_meta"))
         ):
-            return None, True, None
+            return None, True, None, None
 
-        mat_started = time.perf_counter()
         snapshot_meta: dict[str, Any] = {
             "remote_path": snapshot.remote_path,
             "listing_source": snapshot.listing_source,
@@ -838,35 +1037,107 @@ def resolve_browse_window(
             "multi_backend": bool(snapshot.multi_backend),
             "current_folder_cache": None,
         }
-        index_db.materialize_window_view(
-            view_key,
-            rel_path=snapshot.rel_path,
-            active_backend_id=snapshot.active_backend_id or active_id,
-            active_only=bool(snapshot.active_only),
-            source_sig=chosen_sig,
-            entries=snapshot.entries,
-            folder_cache_map=snapshot.folder_cache_map,
-            remote_folder_count=snapshot.remote_folder_count,
-            snapshot_meta=snapshot_meta,
+        alloc_rev_fn = getattr(index_db, "allocate_window_revision", None)
+        window_revision = (
+            alloc_rev_fn(view_key, chosen_sig)
+            if callable(alloc_rev_fn)
+            else f"w-bg-{int(time.time() * 1000)}"
         )
-        mat_ms = round((time.perf_counter() - mat_started) * 1000.0, 3)
+        folder_count = sum(1 for e in snapshot.entries if bool(e.get("is_dir")))
+        file_count = len(snapshot.entries) - folder_count
+        type_options = sorted({file_type(str(e.get("name") or ""), bool(e.get("is_dir"))) for e in snapshot.entries})
+        pending_entry: dict[str, Any] = {
+            "view_key": view_key,
+            "rel_path": snapshot.rel_path,
+            "active_backend_id": snapshot.active_backend_id or active_id,
+            "active_only": bool(snapshot.active_only),
+            "source_sig": chosen_sig,
+            "window_revision": window_revision,
+            "snapshot": snapshot,
+            "sorted_cache": {(snapshot.sort_key, snapshot.direction): snapshot.entries},
+            "type_options": type_options,
+            "has_subfolders": has_subfolders,
+            "folder_count": folder_count,
+            "file_count": file_count,
+            "snapshot_meta": snapshot_meta,
+            "invalidated": False,
+        }
+
+        p_lock, p_views = _pending_window_store(app)
+        threads_set = getattr(app, "_pending_window_threads", None)
+        if threads_set is None:
+            threads_set = set()
+            try:
+                setattr(app, "_pending_window_threads", threads_set)
+            except Exception:
+                pass
+        with p_lock:
+            prev_pending = p_views.get(view_key)
+            if prev_pending is not None:
+                prev_pending["invalidated"] = True
+            p_views[view_key] = pending_entry
+            while len(p_views) > _MAX_PENDING_WINDOW_VIEWS:
+                oldest_vk = next(iter(p_views))
+                if oldest_vk == view_key:
+                    break
+                evicted = p_views.pop(oldest_vk, None)
+                if evicted is not None:
+                    evicted["invalidated"] = True
+
+        def _bg_materialize() -> None:
+            mat_started = time.perf_counter()
+            try:
+                if pending_entry.get("invalidated"):
+                    return
+                index_db.materialize_window_view(
+                    view_key,
+                    rel_path=snapshot.rel_path,
+                    active_backend_id=snapshot.active_backend_id or active_id,
+                    active_only=bool(snapshot.active_only),
+                    source_sig=chosen_sig,
+                    entries=snapshot.entries,
+                    folder_cache_map=snapshot.folder_cache_map,
+                    remote_folder_count=snapshot.remote_folder_count,
+                    snapshot_meta=snapshot_meta,
+                    window_revision=window_revision,
+                )
+                mat_ms = round((time.perf_counter() - mat_started) * 1000.0, 3)
+                workertrace.append(
+                    "browse_window_materialized",
+                    rel_path=snapshot.rel_path,
+                    active_backend_id=snapshot.active_backend_id or active_id,
+                    active_only=bool(snapshot.active_only),
+                    total_count=len(snapshot.entries),
+                    materialize_elapsed_ms=mat_ms,
+                    background=True,
+                )
+            except Exception:
+                # Disposable read-cache persistence failure or test teardown close must not crash thread.
+                pass
+            finally:
+                with p_lock:
+                    if p_views.get(view_key) is pending_entry:
+                        p_views.pop(view_key, None)
+                    threads_set.discard(threading.current_thread())
+
+        bg_thread = threading.Thread(
+            target=_bg_materialize,
+            name="browse-window-materialize",
+            daemon=True,
+        )
+        with p_lock:
+            threads_set.add(bg_thread)
+        bg_thread.start()
+
         build_timings = dict(snapshot.timings_ms)
-        build_timings["window_materialize"] = mat_ms
-        workertrace.append(
-            "browse_window_materialized",
-            rel_path=snapshot.rel_path,
-            active_backend_id=snapshot.active_backend_id or active_id,
-            active_only=bool(snapshot.active_only),
-            total_count=len(snapshot.entries),
-            materialize_elapsed_ms=mat_ms,
-        )
-        return None, True, build_timings
+        build_timings["window_materialize"] = 0.0
+        return None, True, build_timings, pending_entry
 
     if effective_force_refresh:
-        full_snap, is_windowed, build_timings = _build_or_materialize()
+        full_snap, is_windowed, build_timings, pending_entry = _build_or_materialize()
     else:
         response_cache = get_listing_response_cache(app)
-        (full_snap, is_windowed, build_timings), _coalesced = response_cache.run_singleflight(
+        (full_snap, is_windowed, build_timings, pending_entry), _coalesced = response_cache.run_singleflight(
             ("window_materialize", view_key),
             _build_or_materialize,
         )
@@ -883,23 +1154,15 @@ def resolve_browse_window(
         return BrowseWindowResult(windowed=False, snapshot=full_snap)
 
     q_started = time.perf_counter()
-    qres = index_db.query_window(
-        view_key,
-        offset=window_query.offset,
-        limit=window_query.limit,
-        sort_key=canonical_sort,
-        direction=canonical_dir,
-        query=window_query.query,
-        kind=window_query.kind,
-        status=window_query.status,
-        file_type_filter=window_query.file_type,
-        reveal_path=window_query.reveal,
-        align_offset_to_reveal=align_to_reveal,
-    )
-    if qres is None:
-        # View was evicted concurrently under LRU cap; rematerialize once instead of sending 50k rows!
-        _build_or_materialize()
-        q_started = time.perf_counter()
+    if pending_entry is not None and not pending_entry.get("invalidated"):
+        qres = _query_pending_window_view(
+            pending_entry,
+            sort_key=canonical_sort,
+            direction=canonical_dir,
+            window_query=window_query,
+            align_to_reveal=align_to_reveal,
+        )
+    else:
         qres = index_db.query_window(
             view_key,
             offset=window_query.offset,
@@ -913,6 +1176,32 @@ def resolve_browse_window(
             reveal_path=window_query.reveal,
             align_offset_to_reveal=align_to_reveal,
         )
+    if qres is None:
+        # View was evicted concurrently under LRU cap; rematerialize once instead of sending 50k rows!
+        _, _, _, retry_pending = _build_or_materialize()
+        q_started = time.perf_counter()
+        if retry_pending is not None and not retry_pending.get("invalidated"):
+            qres = _query_pending_window_view(
+                retry_pending,
+                sort_key=canonical_sort,
+                direction=canonical_dir,
+                window_query=window_query,
+                align_to_reveal=align_to_reveal,
+            )
+        else:
+            qres = index_db.query_window(
+                view_key,
+                offset=window_query.offset,
+                limit=window_query.limit,
+                sort_key=canonical_sort,
+                direction=canonical_dir,
+                query=window_query.query,
+                kind=window_query.kind,
+                status=window_query.status,
+                file_type_filter=window_query.file_type,
+                reveal_path=window_query.reveal,
+                align_offset_to_reveal=align_to_reveal,
+            )
     query_ms = (time.perf_counter() - q_started) * 1000.0
     if qres is None:
         # Last-resort bounded in-memory window slice: NEVER emit an unwindowed 50k payload above threshold.

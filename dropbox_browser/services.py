@@ -225,6 +225,9 @@ class DropboxBrowser:
         return self._video_thumbnail_service
 
     def shutdown(self) -> None:
+        from .windowed_browse import wait_for_pending_window_materializations
+
+        wait_for_pending_window_materializations(self, timeout=15.0)
         for manager in (
             self.index_sync,
             self.rclone,
@@ -232,9 +235,10 @@ class DropboxBrowser:
             self.sync_jobs,
             self._video_session_manager,
             self._search_session_manager,
+            self.artifact_identity,
             self.index_db,
         ):
-            shutdown = getattr(manager, "shutdown", None)
+            shutdown = getattr(manager, "shutdown", None) or getattr(manager, "close", None)
             if shutdown is not None:
                 shutdown()
 
@@ -580,6 +584,9 @@ class DropboxBrowser:
         invalidate_local_dir_sig_cache(self, None if recursive else rel_path)
         if invalidate_window_views and (invalidate_listing or recursive) and getattr(self, "index_db", None) is not None:
             try:
+                from .windowed_browse import invalidate_pending_window_views
+
+                invalidate_pending_window_views(self, rel_path, recursive=recursive)
                 self.index_db.invalidate_window_views(rel_path, recursive=recursive)
             except Exception:
                 pass
