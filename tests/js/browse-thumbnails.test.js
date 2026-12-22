@@ -630,3 +630,215 @@ test("browse thumbnails prioritizes images ahead of videos and caps concurrent v
 
   controller.cleanup();
 });
+
+test("browse thumbnails batches >=2 settled Dropbox images into one POST /thumbnails/prefetch before GETs", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.setTimeout = setTimeout;
+  win.clearTimeout = clearTimeout;
+  win.URL = {
+    createObjectURL: () => `blob:batch-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    const entry = { url, opts: opts || {}, signal: opts && opts.signal, resolve, reject, aborted: false };
+    if (opts && opts.signal) {
+      opts.signal.addEventListener("abort", () => {
+        entry.aborted = true;
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    }
+    fetchCalls.push(entry);
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const d1 = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=Camera%20Uploads%2F1.jpg&path_schema=2");
+  const d2 = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=Camera%20Uploads%2F2.png&path_schema=2");
+  const d3 = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=Camera%20Uploads%2F3.jpg&path_schema=2");
+  const localIcon = new FakeIcon(iconHref, "/thumbnail?path=local.jpg&source=local&path_schema=2");
+  const gdriveIcon = new FakeIcon(iconHref, "/thumbnail?backend=gdrive&path=gd.jpg&path_schema=2");
+  const videoIcon = new FakeIcon(iconHref, "/video/endpoints/thumbnail?backend=dropbox&path=v.mp4&path_schema=2");
+  const root = new FakeRoot([d1, d2, d3, localIcon, gdriveIcon, videoIcon]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root, settleDelayMs: 30 });
+
+  controller.refresh();
+  win.dispatchEvent({ type: "scroll" });
+  win.ioInstances[0].callback([
+    { target: d1, isIntersecting: true, intersectionRatio: 1 },
+    { target: d2, isIntersecting: true, intersectionRatio: 1 },
+    { target: d3, isIntersecting: true, intersectionRatio: 1 },
+    { target: localIcon, isIntersecting: true, intersectionRatio: 1 },
+    { target: gdriveIcon, isIntersecting: true, intersectionRatio: 1 },
+    { target: videoIcon, isIntersecting: true, intersectionRatio: 1 },
+  ]);
+  assert.equal(fetchCalls.length, 0, "must wait for scroll settle");
+
+  await new Promise((r) => setTimeout(r, 50));
+  // First fetch is one POST /thumbnails/prefetch containing ONLY the 3 Dropbox images;
+  // local, gdrive, and video proceed immediately via GET without waiting for the Dropbox batch.
+  const prefetchCall = fetchCalls.find((c) => c.url === "/thumbnails/prefetch");
+  assert.ok(prefetchCall, "expected POST /thumbnails/prefetch");
+  assert.equal(prefetchCall.opts.method, "POST");
+  const body = JSON.parse(prefetchCall.opts.body);
+  assert.deepEqual(
+    body.items.map((item) => item.path),
+    ["Camera Uploads/1.jpg", "Camera Uploads/2.png", "Camera Uploads/3.jpg"],
+  );
+  const immediateGets = fetchCalls.filter((c) => c.url !== "/thumbnails/prefetch").map((c) => c.url);
+  assert.deepEqual(immediateGets, [
+    "/thumbnail?path=local.jpg&source=local&path_schema=2",
+    "/thumbnail?backend=gdrive&path=gd.jpg&path_schema=2",
+    "/video/endpoints/thumbnail?backend=dropbox&path=v.mp4&path_schema=2",
+  ]);
+
+  // Resolve immediate non-batch GETs and prefetch POST -> now all 3 Dropbox GETs fire immediately (hitting disk cache).
+  fetchCalls.filter((c) => c.url !== "/thumbnails/prefetch").forEach((c) => {
+    c.resolve({ ok: true, status: 200, blob: async () => ({ size: 10 }) });
+  });
+  prefetchCall.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ prefetched: body.items.map((i) => i.path), cache_hits: 0, generated: 3, supported: true }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const dropboxGets = fetchCalls.filter((c) => c.url.indexOf("Camera%20Uploads") !== -1);
+  assert.equal(dropboxGets.length, 3);
+
+  controller.cleanup();
+});
+
+test("browse thumbnails aborts active batch prefetch on scroll-away and remembers supported=false fallback", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  let blobSeq = 0;
+  win.AbortController = AbortController;
+  win.URL = {
+    createObjectURL: () => `blob:abort-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    const entry = { url, opts: opts || {}, signal: opts && opts.signal, resolve, reject, aborted: false };
+    if (opts && opts.signal) {
+      opts.signal.addEventListener("abort", () => {
+        entry.aborted = true;
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    }
+    fetchCalls.push(entry);
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const a = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=a.jpg&path_schema=2");
+  const b = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=b.jpg&path_schema=2");
+  const root = new FakeRoot([a, b]);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root, settleDelayMs: 0 });
+
+  controller.refresh();
+  win.ioInstances[0].callback([
+    { target: a, isIntersecting: true, intersectionRatio: 1 },
+    { target: b, isIntersecting: true, intersectionRatio: 1 },
+  ]);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, "/thumbnails/prefetch");
+
+  // Scroll both rows out of viewport -> active prefetch aborts immediately.
+  win.ioInstances[0].callback([
+    { target: a, isIntersecting: false, intersectionRatio: 0 },
+    { target: b, isIntersecting: false, intersectionRatio: 0 },
+  ]);
+  assert.equal(fetchCalls[0].aborted, true);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Scrolling back triggers prefetch again (aborted batch was not marked prefetched).
+  win.ioInstances[0].callback([
+    { target: a, isIntersecting: true, intersectionRatio: 1 },
+    { target: b, isIntersecting: true, intersectionRatio: 1 },
+  ]);
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].url, "/thumbnails/prefetch");
+
+  // Server responds with supported=false -> falls back immediately to GETs and never POSTs again.
+  fetchCalls[1].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ prefetched: [], cache_hits: 0, generated: 0, supported: false }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fetchCalls.length, 4);
+  assert.equal(fetchCalls[2].url, "/thumbnail?backend=dropbox&path=a.jpg&path_schema=2");
+  assert.equal(fetchCalls[3].url, "/thumbnail?backend=dropbox&path=b.jpg&path_schema=2");
+
+  // Even after folder change, dropbox stays remembered as unsupported for this session.
+  win.dispatchEvent({ type: "browse-folder-changed" });
+  const c = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=c.jpg&path_schema=2");
+  const d = new FakeIcon(iconHref, "/thumbnail?backend=dropbox&path=d.jpg&path_schema=2");
+  root.elements = [c, d];
+  controller.refresh();
+  win.ioInstances[0].callback([
+    { target: c, isIntersecting: true, intersectionRatio: 1 },
+    { target: d, isIntersecting: true, intersectionRatio: 1 },
+  ]);
+  assert.equal(fetchCalls.length, 6);
+  assert.equal(fetchCalls[4].url, "/thumbnail?backend=dropbox&path=c.jpg&path_schema=2");
+  assert.equal(fetchCalls[5].url, "/thumbnail?backend=dropbox&path=d.jpg&path_schema=2");
+
+  controller.cleanup();
+});
+
+test("browse thumbnails caps each POST /thumbnails/prefetch batch at 25 items in viewport order", async () => {
+  const mod = await importModuleFromWorkspace("dropbox_browser/assets/js/browse/thumbnails.js");
+  const win = new FakeWindow();
+  const fetchCalls = [];
+  win.AbortController = AbortController;
+  win.URL = {
+    createObjectURL: () => "blob:cap",
+    revokeObjectURL: () => {},
+  };
+  win.fetch = (url, opts) => new Promise((resolve, reject) => {
+    fetchCalls.push({ url, opts: opts || {}, resolve, reject });
+  });
+
+  const iconHref = "/assets/icons/material-icon-theme/image.svg";
+  const icons = [];
+  for (let i = 1; i <= 30; i += 1) {
+    icons.push(new FakeIcon(iconHref, `/thumbnail?backend=dropbox&path=img_${i}.jpg&path_schema=2`));
+  }
+  const root = new FakeRoot(icons);
+  const controller = mod.initBrowseThumbnails({ document: {}, window: win, root, settleDelayMs: 0 });
+
+  controller.refresh();
+  win.ioInstances[0].callback(icons.map((el) => ({ target: el, isIntersecting: true, intersectionRatio: 1 })));
+  const prefetchCall = fetchCalls.find((c) => c.url === "/thumbnails/prefetch");
+  assert.ok(prefetchCall);
+  const body = JSON.parse(prefetchCall.opts.body);
+  assert.equal(body.items.length, 25);
+  assert.equal(body.items[0].path, "img_1.jpg");
+  assert.equal(body.items[24].path, "img_25.jpg");
+  // Overflow items 26..30 must NOT spawn individual GET /thumbnail calls while batch 1 is in flight!
+  assert.equal(fetchCalls.length, 1, "overflow Dropbox items must wait for batch 2 instead of firing individual GETs");
+
+  // Once batch 1 resolves, items 26..30 immediately batch into a 2nd POST /thumbnails/prefetch of 5 items.
+  prefetchCall.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ prefetched: body.items.map((i) => i.path), cache_hits: 0, generated: 25, supported: true }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const secondPrefetch = fetchCalls.filter((c) => c.url === "/thumbnails/prefetch")[1];
+  assert.ok(secondPrefetch, "expected 2nd POST /thumbnails/prefetch for overflow items 26..30");
+  const body2 = JSON.parse(secondPrefetch.opts.body);
+  assert.deepEqual(
+    body2.items.map((i) => i.path),
+    ["img_26.jpg", "img_27.jpg", "img_28.jpg", "img_29.jpg", "img_30.jpg"],
+  );
+
+  controller.cleanup();
+});

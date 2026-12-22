@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -560,20 +561,36 @@ class ThumbnailService:
                 error_message="Input exceeds thumbnail size limit.",
             )
         waiter_check_token = object()
-        with self._inflight_guard:
-            inflight = self._inflight.get(descriptor.cache_key)
-            if inflight is None:
-                inflight = {
-                    "event": threading.Event(),
-                    "result": None,
-                    "cancel_checks": {waiter_check_token: is_cancelled},
-                }
-                self._inflight[descriptor.cache_key] = inflight
-                owner = True
-            else:
-                inflight["cancel_checks"][waiter_check_token] = is_cancelled
-                owner = False
-        if not owner:
+        inflight: dict[str, Any] | None = None
+        while True:
+            if descriptor.cache_path.exists():
+                self._trace_event("thumbnail_cache_hit", descriptor)
+                return ThumbnailResult(status="ready", descriptor=descriptor, path=descriptor.cache_path, cache_hit=True)
+            if callable(is_cancelled) and is_cancelled():
+                return ThumbnailResult(
+                    status="cancelled",
+                    descriptor=descriptor,
+                    path=None,
+                    cache_hit=False,
+                    error_message="Client disconnected before thumbnail generation started.",
+                )
+            with self._inflight_guard:
+                existing = self._inflight.get(descriptor.cache_key)
+                if existing is None:
+                    inflight = {
+                        "event": threading.Event(),
+                        "result": None,
+                        "cancel_checks": {waiter_check_token: is_cancelled},
+                        "is_batch": False,
+                    }
+                    self._inflight[descriptor.cache_key] = inflight
+                    owner = True
+                else:
+                    inflight = existing
+                    inflight["cancel_checks"][waiter_check_token] = is_cancelled
+                    owner = False
+            if owner:
+                break
             wait_timeout = max(5.0, float(self.thumbnail_config.timeout_seconds) * 3.0 + 10.0)
             deadline = time.monotonic() + wait_timeout
             try:
@@ -596,25 +613,31 @@ class ThumbnailService:
                         )
                 result = inflight.get("result")
                 if isinstance(result, ThumbnailResult):
-                    return result
-                if callable(is_cancelled) and is_cancelled():
+                    if result.ok or not inflight.get("is_batch"):
+                        return result
+                elif not inflight.get("is_batch"):
+                    if callable(is_cancelled) and is_cancelled():
+                        return ThumbnailResult(
+                            status="cancelled",
+                            descriptor=descriptor,
+                            path=None,
+                            cache_hit=False,
+                            error_message="Client disconnected while waiting for thumbnail generation.",
+                        )
                     return ThumbnailResult(
-                        status="cancelled",
+                        status="failed",
                         descriptor=descriptor,
                         path=None,
                         cache_hit=False,
-                        error_message="Client disconnected while waiting for thumbnail generation.",
+                        error_message="Thumbnail generation failed.",
                     )
-                return ThumbnailResult(
-                    status="failed",
-                    descriptor=descriptor,
-                    path=None,
-                    cache_hit=False,
-                    error_message="Thumbnail generation failed.",
-                )
+                # Batch inflight finished without populating this cache key (e.g. unsupported item,
+                # stock rclone fallback, or batch caller cancelled while this waiter stayed active):
+                # loop back and fall through to normal single-item generation.
             finally:
                 with self._inflight_guard:
                     inflight["cancel_checks"].pop(waiter_check_token, None)
+        assert inflight is not None
 
         def _all_callers_cancelled() -> bool:
             with self._inflight_guard:
@@ -674,10 +697,11 @@ class ThumbnailService:
         finally:
             if acquired:
                 self._gen_semaphore.release()
-            inflight["event"].set()
             with self._inflight_guard:
                 inflight["cancel_checks"].pop(waiter_check_token, None)
-                self._inflight.pop(descriptor.cache_key, None)
+                if self._inflight.get(descriptor.cache_key) is inflight:
+                    self._inflight.pop(descriptor.cache_key, None)
+            inflight["event"].set()
 
     def _local_descriptor(self, rel_path: str) -> ThumbnailDescriptor | None:
         if self.local_root is None:
@@ -812,6 +836,25 @@ class ThumbnailService:
             except OSError:
                 pass
 
+    def supports_cloud_batch(
+        self,
+        remote_root: str | None = None,
+        *,
+        rclone_client: RcloneClient | None = None,
+    ) -> bool | None:
+        if not self.thumbnail_config.configured_enabled:
+            return False
+        client = rclone_client or self.rclone
+        if not callable(getattr(client, "backend_thumbnails_batch", None)):
+            return False
+        effective_remote = str(remote_root or self.remote or "")
+        if not effective_remote or ":" not in effective_remote:
+            return False
+        supports_fn = getattr(client, "supports_backend_command", None)
+        if callable(supports_fn):
+            return supports_fn(effective_remote, "thumbnails-batch")
+        return None
+
     def prefetch_cloud_batch(
         self,
         descriptors: list[ThumbnailDescriptor] | tuple[ThumbnailDescriptor, ...],
@@ -819,20 +862,50 @@ class ThumbnailService:
         rclone_client: RcloneClient | None = None,
         extra_args: tuple[str, ...] = (),
         cancel_token: RcloneCancelToken | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+        stats: dict[str, Any] | None = None,
     ) -> dict[str, ThumbnailResult]:
         """Prefetch a batch of Dropbox image thumbnails via ``rclone backend thumbnails-batch``."""
         results: dict[str, ThumbnailResult] = {}
+        if stats is not None:
+            stats.setdefault("cache_hits", 0)
+            stats.setdefault("generated", 0)
+            stats.setdefault("supported", True)
+            stats.setdefault("cancelled", False)
+            stats.setdefault("prefetched_paths", [])
         if not self.thumbnail_config.configured_enabled:
+            if stats is not None:
+                stats["supported"] = False
             return results
         client = rclone_client or self.rclone
         batch_fn = getattr(client, "backend_thumbnails_batch", None)
         if not callable(batch_fn):
+            if stats is not None:
+                stats["supported"] = False
             return results
+        supports_fn = getattr(client, "supports_backend_command", None)
+
+        def _safe_is_cancelled() -> bool:
+            if not callable(is_cancelled):
+                return False
+            try:
+                return bool(is_cancelled())
+            except Exception:
+                return False
+
+        def _check_cancelled(active_token: RcloneCancelToken | None) -> bool:
+            return (active_token is not None and active_token.cancelled) or _safe_is_cancelled()
 
         grouped: dict[tuple[str, int, str], list[tuple[ThumbnailDescriptor, str]]] = {}
+        seen_keys: set[str] = set()
+        any_unsupported = False
+        any_supported = False
         for descriptor in descriptors:
             if descriptor is None or descriptor.source != "remote":
                 continue
+            if descriptor.cache_key in seen_keys:
+                continue
+            seen_keys.add(descriptor.cache_key)
             if descriptor.cache_path.exists():
                 results[descriptor.cache_key] = ThumbnailResult(
                     status="ready",
@@ -840,6 +913,9 @@ class ThumbnailService:
                     path=descriptor.cache_path,
                     cache_hit=True,
                 )
+                if stats is not None:
+                    stats["cache_hits"] += 1
+                    stats["prefetched_paths"].append(descriptor.rel_path)
                 continue
             provider_kind = infer_cloud_thumbnail_provider_kind(
                 provider_kind=descriptor.provider_kind,
@@ -864,6 +940,9 @@ class ThumbnailService:
             if target_info is None:
                 continue
             remote_root, decoded_rel = target_info
+            if callable(supports_fn) and supports_fn(remote_root, "thumbnails-batch") is False:
+                any_unsupported = True
+                continue
             ext = thumbnailable_image_extension(descriptor.rel_path)
             req_format = "png" if ext in _ALPHA_IMAGE_EXTENSIONS else "jpeg"
             grouped.setdefault((remote_root, int(descriptor.thumbnail_size), req_format), []).append(
@@ -871,41 +950,203 @@ class ThumbnailService:
             )
 
         max_batch = int(getattr(client, "BACKEND_THUMBNAIL_BATCH_MAX", 25))
-        for (remote_root, size_px, req_format), group_items in grouped.items():
+        was_cancelled = False
+        batch_state_guard = threading.Lock()
+        token_ctx = (
+            cancel_token_for_callback(is_cancelled)
+            if cancel_token is None and callable(is_cancelled)
+            else None
+        )
+
+        def _run_one_group(
+            group_key: tuple[str, int, str],
+            group_items: list[tuple[ThumbnailDescriptor, str]],
+            active_token: RcloneCancelToken | None,
+        ) -> None:
+            nonlocal any_unsupported, any_supported, was_cancelled
+            remote_root, size_px, req_format = group_key
+            if _check_cancelled(active_token):
+                with batch_state_guard:
+                    was_cancelled = True
+                return
+            if callable(supports_fn) and supports_fn(remote_root, "thumbnails-batch") is False:
+                with batch_state_guard:
+                    any_unsupported = True
+                return
             for offset in range(0, len(group_items), max_batch):
+                if _check_cancelled(active_token):
+                    with batch_state_guard:
+                        was_cancelled = True
+                    return
                 chunk = group_items[offset:offset + max_batch]
-                TEMP_DIR.mkdir(parents=True, exist_ok=True)
-                temp_dir = Path(tempfile.mkdtemp(prefix="thumbnail-batch-", dir=TEMP_DIR))
-                try:
-                    batch_resp = batch_fn(
-                        remote_root,
-                        [rel for _, rel in chunk],
-                        out_dir=temp_dir,
-                        size=size_px,
-                        format=req_format,
-                        cancel_token=cancel_token,
-                        timeout_seconds=max(float(self.thumbnail_config.timeout_seconds), 30.0),
-                        extra_args=extra_args,
-                    )
-                    if not batch_resp.ok:
-                        break
-                    for idx, item in enumerate(batch_resp.items):
-                        if idx >= len(chunk):
-                            break
-                        desc, _ = chunk[idx]
-                        if not item.ok or not item.out_path:
+                batch_token = object()
+                claimed_chunk: list[tuple[ThumbnailDescriptor, str, dict[str, Any]]] = []
+                with self._inflight_guard:
+                    for desc, decoded_rel in chunk:
+                        if desc.cache_path.exists():
+                            with batch_state_guard:
+                                results[desc.cache_key] = ThumbnailResult(
+                                    status="ready",
+                                    descriptor=desc,
+                                    path=desc.cache_path,
+                                    cache_hit=True,
+                                )
+                                if stats is not None:
+                                    stats["cache_hits"] += 1
+                                    stats["prefetched_paths"].append(desc.rel_path)
                             continue
-                        out_file = Path(item.out_path)
-                        if out_file.exists() and out_file.stat().st_size > 0:
-                            _write_file_atomic(desc.cache_path, out_file)
-                            results[desc.cache_key] = ThumbnailResult(
-                                status="generated",
-                                descriptor=desc,
-                                path=desc.cache_path,
-                                cache_hit=False,
+                        if desc.cache_key in self._inflight:
+                            continue
+                        entry: dict[str, Any] = {
+                            "event": threading.Event(),
+                            "result": None,
+                            "cancel_checks": {batch_token: is_cancelled},
+                            "is_batch": True,
+                        }
+                        self._inflight[desc.cache_key] = entry
+                        claimed_chunk.append((desc, decoded_rel, entry))
+                if not claimed_chunk:
+                    continue
+                acquired = False
+                started = time.perf_counter()
+                try:
+                    while not acquired:
+                        if _check_cancelled(active_token):
+                            with batch_state_guard:
+                                was_cancelled = True
+                            return
+                        acquired = self._gen_semaphore.acquire(timeout=0.05)
+                    if _check_cancelled(active_token):
+                        with batch_state_guard:
+                            was_cancelled = True
+                        return
+                    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+                    temp_dir = Path(tempfile.mkdtemp(prefix="thumbnail-batch-", dir=TEMP_DIR))
+                    try:
+                        batch_resp = batch_fn(
+                            remote_root,
+                            [rel for _, rel, _ in claimed_chunk],
+                            out_dir=temp_dir,
+                            size=size_px,
+                            format=req_format,
+                            cancel_token=active_token,
+                            timeout_seconds=max(float(self.thumbnail_config.timeout_seconds), 30.0),
+                            extra_args=extra_args,
+                        )
+                        if not batch_resp.ok:
+                            if batch_resp.reason == "command_unsupported":
+                                with batch_state_guard:
+                                    any_unsupported = True
+                            workertrace.append(
+                                "thumbnail_batch_prefetch_failed",
+                                remote_root=remote_root,
+                                format=req_format,
+                                requested=len(claimed_chunk),
+                                reason=batch_resp.reason or "error",
+                                detail=batch_resp.detail or None,
+                                elapsed_ms=self._elapsed_ms_since(started),
                             )
+                            break
+                        with batch_state_guard:
+                            any_supported = True
+                        by_target = {rel: (desc, entry) for desc, rel, entry in claimed_chunk}
+                        chunk_generated = 0
+                        for idx, item in enumerate(batch_resp.items):
+                            desc_entry: tuple[ThumbnailDescriptor, dict[str, Any]] | None = None
+                            if idx < len(claimed_chunk) and (
+                                not item.target or item.target == claimed_chunk[idx][1]
+                            ):
+                                desc_entry = (claimed_chunk[idx][0], claimed_chunk[idx][2])
+                            elif item.target and item.target in by_target:
+                                desc_entry = by_target[item.target]
+                            if desc_entry is None:
+                                continue
+                            desc, entry = desc_entry
+                            if not item.ok or not item.out_path:
+                                continue
+                            out_file = Path(item.out_path)
+                            if out_file.exists() and out_file.stat().st_size > 0:
+                                _write_file_atomic(desc.cache_path, out_file)
+                                thumb_res = ThumbnailResult(
+                                    status="generated",
+                                    descriptor=desc,
+                                    path=desc.cache_path,
+                                    cache_hit=False,
+                                )
+                                entry["result"] = thumb_res
+                                chunk_generated += 1
+                                with batch_state_guard:
+                                    results[desc.cache_key] = thumb_res
+                                    if stats is not None:
+                                        stats["generated"] += 1
+                                        stats["prefetched_paths"].append(desc.rel_path)
+                        workertrace.append(
+                            "thumbnail_batch_prefetch_success",
+                            remote_root=remote_root,
+                            format=req_format,
+                            requested=len(claimed_chunk),
+                            generated=chunk_generated,
+                            elapsed_ms=self._elapsed_ms_since(started),
+                        )
+                    except RcloneCancelled:
+                        with batch_state_guard:
+                            was_cancelled = True
+                        workertrace.append(
+                            "thumbnail_batch_prefetch_cancelled",
+                            remote_root=remote_root,
+                            format=req_format,
+                            requested=len(claimed_chunk),
+                            elapsed_ms=self._elapsed_ms_since(started),
+                        )
+                        return
+                    except (subprocess.TimeoutExpired, RcloneTimeoutError):
+                        workertrace.append(
+                            "thumbnail_batch_prefetch_timeout",
+                            remote_root=remote_root,
+                            format=req_format,
+                            requested=len(claimed_chunk),
+                            elapsed_ms=self._elapsed_ms_since(started),
+                        )
+                        break
+                    finally:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
                 finally:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    if acquired:
+                        self._gen_semaphore.release()
+                    with self._inflight_guard:
+                        for desc, _, entry in claimed_chunk:
+                            entry["cancel_checks"].pop(batch_token, None)
+                            if self._inflight.get(desc.cache_key) is entry:
+                                self._inflight.pop(desc.cache_key, None)
+                    for _, _, entry in claimed_chunk:
+                        entry["event"].set()
+
+        def _run_groups(active_token: RcloneCancelToken | None) -> None:
+            if not grouped:
+                return
+            items_list = list(grouped.items())
+            if len(items_list) == 1:
+                _run_one_group(items_list[0][0], items_list[0][1], active_token)
+                return
+            max_workers = min(2, len(items_list))
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="thumb-batch") as pool:
+                futures = [
+                    pool.submit(_run_one_group, gkey, gitems, active_token)
+                    for gkey, gitems in items_list
+                ]
+                for fut in futures:
+                    fut.result()
+
+        if token_ctx is not None:
+            with token_ctx as bridged_token:
+                _run_groups(bridged_token)
+        else:
+            _run_groups(cancel_token)
+
+        if stats is not None:
+            stats["cancelled"] = was_cancelled
+            if any_unsupported and not any_supported:
+                stats["supported"] = False
         return results
 
     def _generate_thumbnail(

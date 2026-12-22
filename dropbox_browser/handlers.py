@@ -720,6 +720,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "/open-local-folder",
                 "/browse/endpoints/hash-diff",
                 "/browse/endpoints/hash-diff-scan",
+                "/thumbnails/prefetch",
             }:
                 pass
             elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX) or parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
@@ -749,6 +750,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.handle_hash_diff()
             elif parsed.path == "/browse/endpoints/hash-diff-scan":
                 self.handle_hash_diff_scan()
+            elif parsed.path == "/thumbnails/prefetch":
+                self.handle_thumbnails_prefetch()
             elif parsed.path.startswith(PHOTO_MAP_ENDPOINT_PREFIX):
                 self.handle_photo_map_endpoint(parsed.path)
             elif parsed.path.startswith(VIDEO_ENDPOINT_PREFIX):
@@ -1547,6 +1550,207 @@ class RequestHandler(BaseHTTPRequestHandler):
                 except TypeError:
                     result = service.ensure_thumbnail(descriptor, rclone_client=rclone_client)
         self._send_thumbnail_bytes(result, content_type="image/png", label="Thumbnail", head_only=head_only)
+
+    def handle_thumbnails_prefetch(self) -> None:
+        max_items = 25
+        max_body_bytes = 64 * 1024
+        try:
+            payload = self._read_json_body(max_bytes=max_body_bytes, label="Thumbnail prefetch")
+            if not isinstance(payload, dict):
+                raise BrowserError(HTTPStatus.BAD_REQUEST, "Thumbnail prefetch body must be a JSON object.")
+            raw_items = payload.get("items")
+            if not isinstance(raw_items, list):
+                raise BrowserError(HTTPStatus.BAD_REQUEST, "Thumbnail prefetch 'items' must be a list.")
+            if len(raw_items) > max_items:
+                raise BrowserError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"At most {max_items} items may be prefetched per request.",
+                )
+
+            service = self.app.thumbnail_service
+            if service is None or not service.thumbnail_config.configured_enabled:
+                self._send_json_response(
+                    HTTPStatus.OK,
+                    {
+                        "prefetched": [],
+                        "cache_hits": 0,
+                        "generated": 0,
+                        "supported": False,
+                    },
+                )
+                return
+
+            default_backend = payload.get("backend")
+            default_source = payload.get("source")
+            default_path_schema = payload.get("path_schema")
+            if default_backend is not None and not isinstance(default_backend, str):
+                raise BrowserError(HTTPStatus.BAD_REQUEST, "Backend ID must be a string.")
+            if default_source is not None and not isinstance(default_source, str):
+                raise BrowserError(HTTPStatus.BAD_REQUEST, "Source must be a string.")
+
+            prefetched_paths: list[str] = []
+            seen_cache_keys: set[str] = set()
+            cache_hits = 0
+            generated = 0
+            saw_dropbox = False
+            saw_non_dropbox_cloud = False
+            dropbox_adapters: list[RcloneBackendAdapter] = []
+            grouped_by_adapter: dict[tuple[str, str], tuple[RcloneBackendAdapter, list[Any]]] = {}
+
+            for raw_item in raw_items:
+                if self._is_client_disconnected():
+                    self.close_connection = True
+                    return
+                if not isinstance(raw_item, dict):
+                    raise BrowserError(HTTPStatus.BAD_REQUEST, "Each thumbnail prefetch item must be an object.")
+                raw_path = raw_item.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    raise BrowserError(HTTPStatus.BAD_REQUEST, "Each thumbnail prefetch item requires a non-empty 'path'.")
+                params: dict[str, list[str]] = {"path": [raw_path]}
+                item_schema = raw_item.get("path_schema", default_path_schema)
+                if item_schema is not None:
+                    params["path_schema"] = [str(item_schema)]
+                item_backend = raw_item.get("backend", default_backend)
+                if item_backend is not None:
+                    if not isinstance(item_backend, str):
+                        raise BrowserError(HTTPStatus.BAD_REQUEST, "Backend ID must be a string.")
+                    if item_backend.strip():
+                        params["backend"] = [item_backend]
+                item_source = raw_item.get("source", default_source)
+                if item_source is not None:
+                    if not isinstance(item_source, str):
+                        raise BrowserError(HTTPStatus.BAD_REQUEST, "Source must be a string.")
+                    if item_source.strip():
+                        params["source"] = [item_source]
+                for opt_key in ("pinned_backend", "pinned_version"):
+                    opt_val = raw_item.get(opt_key)
+                    if opt_val is not None:
+                        if not isinstance(opt_val, str):
+                            raise BrowserError(HTTPStatus.BAD_REQUEST, f"{opt_key} must be a string.")
+                        if opt_val.strip():
+                            params[opt_key] = [opt_val]
+                opt_strict = raw_item.get("strict")
+                if opt_strict is not None:
+                    if isinstance(opt_strict, bool):
+                        if opt_strict:
+                            params["strict"] = ["1"]
+                    elif str(opt_strict).strip():
+                        params["strict"] = [str(opt_strict).strip()]
+
+                _backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/thumbnail")
+                path_remote = None if active_adapter.is_local else active_adapter.root
+                rel_path = http_path_param(params, remote=path_remote)
+                if not is_thumbnailable_image(rel_path, False):
+                    continue
+                try:
+                    resolved, resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
+                        params,
+                        rel_path=rel_path,
+                        operation="/thumbnail",
+                    )
+                except BrowserError as exc:
+                    if exc.status in {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_IMPLEMENTED}:
+                        raise
+                    continue
+
+                descriptor_kwargs: dict[str, Any] = {"preserve_legacy_key": preserve_legacy_key}
+                if isinstance(resolved_adapter, RcloneBackendAdapter):
+                    descriptor_kwargs["remote_root"] = resolved_adapter.root
+                    descriptor_kwargs["provider_kind"] = resolved_adapter.provider_kind
+                try:
+                    descriptor = service.descriptor_for_resolved_source(resolved, **descriptor_kwargs)
+                except TypeError:
+                    descriptor = service.descriptor_for_resolved_source(
+                        resolved,
+                        preserve_legacy_key=preserve_legacy_key,
+                    )
+                if descriptor is None or descriptor.cache_key in seen_cache_keys:
+                    continue
+                seen_cache_keys.add(descriptor.cache_key)
+
+                is_dropbox_remote = (
+                    not resolved.is_local
+                    and isinstance(resolved_adapter, RcloneBackendAdapter)
+                    and descriptor.provider_kind == "dropbox"
+                )
+                if is_dropbox_remote:
+                    saw_dropbox = True
+                    dropbox_adapters.append(resolved_adapter)
+                elif not resolved.is_local and isinstance(resolved_adapter, RcloneBackendAdapter):
+                    saw_non_dropbox_cloud = True
+
+                if descriptor.cache_path.exists():
+                    cache_hits += 1
+                    prefetched_paths.append(descriptor.rel_path)
+                    continue
+                if not is_dropbox_remote:
+                    continue
+
+                assert isinstance(resolved_adapter, RcloneBackendAdapter)
+                adapter_key = (resolved_adapter.backend_id, resolved_adapter.fingerprint)
+                bucket = grouped_by_adapter.get(adapter_key)
+                if bucket is None:
+                    grouped_by_adapter[adapter_key] = (resolved_adapter, [descriptor])
+                else:
+                    bucket[1].append(descriptor)
+
+            supported = True
+            any_batch_supported = False
+            any_batch_unsupported = False
+            for adapter, descriptors in grouped_by_adapter.values():
+                if self._is_client_disconnected():
+                    self.close_connection = True
+                    return
+                rclone_client = adapter.rclone or self.app.rclone
+                thumb_extra_args = rclone_flags_for_adapter(adapter)
+                batch_stats: dict[str, Any] = {}
+                with self._thumbnail_pause_ctx(descriptors[0], adapter.backend_id):
+                    service.prefetch_cloud_batch(
+                        descriptors,
+                        rclone_client=rclone_client,
+                        extra_args=thumb_extra_args,
+                        is_cancelled=self._is_client_disconnected,
+                        stats=batch_stats,
+                    )
+                if batch_stats.get("cancelled"):
+                    self.close_connection = True
+                    return
+                cache_hits += int(batch_stats.get("cache_hits") or 0)
+                generated += int(batch_stats.get("generated") or 0)
+                for p in batch_stats.get("prefetched_paths") or ():
+                    prefetched_paths.append(str(p))
+                if batch_stats.get("supported") is False:
+                    any_batch_unsupported = True
+                else:
+                    any_batch_supported = True
+
+            if any_batch_unsupported and not any_batch_supported:
+                supported = False
+            elif saw_dropbox and not grouped_by_adapter:
+                supports_fn = getattr(service, "supports_cloud_batch", None)
+                if callable(supports_fn):
+                    first_adapter = dropbox_adapters[0]
+                    rclone_client = first_adapter.rclone or self.app.rclone
+                    if supports_fn(first_adapter.root, rclone_client=rclone_client) is False:
+                        supported = False
+            elif not saw_dropbox and saw_non_dropbox_cloud:
+                supported = False
+
+            self._send_json_response(
+                HTTPStatus.OK,
+                {
+                    "prefetched": prefetched_paths,
+                    "cache_hits": cache_hits,
+                    "generated": generated,
+                    "supported": supported,
+                },
+            )
+        except CanonicalPathError as exc:
+            self._send_json_error(HTTPStatus.BAD_REQUEST, str(exc))
+        except BrowserError as exc:
+            self._send_json_error(exc.status, exc.message, exc.details)
+        except Exception as exc:
+            self._send_json_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
     def serve_video_thumbnail(self, query: str, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
@@ -3692,20 +3896,25 @@ class RequestHandler(BaseHTTPRequestHandler):
             ensure_ascii=False,
         )
 
-    def _read_json_body(self) -> object:
+    def _read_json_body(
+        self,
+        *,
+        max_bytes: int = PHOTO_MAP_MAX_JSON_BODY_BYTES,
+        label: str = "Photo Map",
+    ) -> object:
         raw_length = self.headers.get("Content-Length") or "0"
         try:
             length = int(raw_length)
         except ValueError as exc:
             raise BrowserError(HTTPStatus.BAD_REQUEST, "Invalid JSON request length.") from exc
-        if length < 0 or length > PHOTO_MAP_MAX_JSON_BODY_BYTES:
-            raise BrowserError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Photo Map JSON request is too large.")
+        if length < 0 or length > max_bytes:
+            raise BrowserError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"{label} JSON request is too large.")
         raw = self.rfile.read(length)
         self._request_body_consumed = True
         try:
             return _json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, _json.JSONDecodeError) as exc:
-            raise BrowserError(HTTPStatus.BAD_REQUEST, "Photo Map request body must be valid JSON.") from exc
+            raise BrowserError(HTTPStatus.BAD_REQUEST, f"{label} request body must be valid JSON.") from exc
 
     def serve_asset(self, request_path: str, head_only: bool = False) -> None:
         rel = unquote(request_path.removeprefix(ASSET_ROUTE_PREFIX))

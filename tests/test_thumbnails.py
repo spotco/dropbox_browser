@@ -1278,5 +1278,450 @@ class CloudThumbnailHttpContentTypeTests(AppTestCase):
                 self.assertEqual(body_head, b"")
 
 
+class CloudThumbnailBatchPrefetchTests(AppTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.thumbnail_cache_dir = self.root / "ThumbnailCache"
+        self.config_patcher = patch.object(thumbnails_module, "THUMBNAIL_CACHE_DIR", self.thumbnail_cache_dir)
+        self.config_patcher.start()
+        self.addCleanup(self.config_patcher.stop)
+        self.temp_patcher = patch.object(thumbnails_module, "TEMP_DIR", self.temp_dir)
+        self.temp_patcher.start()
+        self.addCleanup(self.temp_patcher.stop)
+
+    def _fake_rclone_env(self, fixture: dict, prefix: str = "batch") -> tuple[object, dict[str, str], Path]:
+        import json
+        import sys
+        from dropbox_browser.rclone import RcloneClient
+
+        fake_rclone_cmd = Path(__file__).resolve().parent / ("fake_rclone.cmd" if sys.platform == "win32" else "fake_rclone.py")
+        fixture_path = self.root / f"{prefix}-fixture-{id(fixture)}.json"
+        state_path = self.root / f"{prefix}-state-{id(fixture)}.json"
+        call_log_path = self.root / f"{prefix}-calls-{id(fixture)}.jsonl"
+        fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+        env = {
+            "DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE": str(fixture_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_STATE": str(state_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_CALL_LOG": str(call_log_path),
+        }
+        client = RcloneClient(str(fake_rclone_cmd), None, log_commands=False)
+        return client, env, call_log_path
+
+    def _read_calls(self, call_log_path: Path) -> list[list[str]]:
+        import json
+
+        if not call_log_path.exists():
+            return []
+        return [json.loads(line)["args"] for line in call_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _post_json(self, url: str, payload: dict) -> tuple[int, dict]:
+        import json
+        from urllib.request import Request
+
+        data = json.dumps(payload).encode("utf-8")
+        req = Request(url, data=data, method="POST", headers={"Content-Type": "application/json"})
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            code = int(exc.code)
+            exc.close()
+            return code, json.loads(body)
+
+    def test_prefetch_batch_singleflight_dedupes_concurrent_ensure_thumbnail(self) -> None:
+        import os
+        import time
+
+        client, env, call_log = self._fake_rclone_env({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/a.jpg", "type": "file", "content": "img-a", "id": "id:a"},
+                        {"path": "Photos/b.jpg", "type": "file", "content": "img-b", "id": "id:b"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "delay_ms": 250,
+                    },
+                }
+            }
+        }, prefix="sf-hit")
+        cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        service = ThumbnailService(client, "dropbox:", None, cfg)
+        with patch.dict(os.environ, env, clear=False):
+            da = service.descriptor_for_path("Photos/a.jpg", "remote")
+            db = service.descriptor_for_path("Photos/b.jpg", "remote")
+            assert da is not None and db is not None
+            batch_holder: dict[str, object] = {}
+            get_holder: dict[str, object] = {}
+
+            def run_batch() -> None:
+                stats: dict[str, object] = {}
+                batch_holder["res"] = service.prefetch_cloud_batch([da, db], stats=stats)
+                batch_holder["stats"] = stats
+
+            def run_get() -> None:
+                get_holder["res"] = service.ensure_thumbnail(da)
+
+            tb = threading.Thread(target=run_batch)
+            tb.start()
+            # Wait until batch has claimed the cache key in _inflight.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with service._inflight_guard:
+                    if da.cache_key in service._inflight:
+                        break
+                time.sleep(0.01)
+            tg = threading.Thread(target=run_get)
+            tg.start()
+            tb.join(timeout=5.0)
+            tg.join(timeout=5.0)
+
+        get_res = get_holder["res"]
+        assert isinstance(get_res, thumbnails_module.ThumbnailResult)
+        self.assertTrue(get_res.ok)
+        self.assertEqual(get_res.path, da.cache_path)
+        calls = self._read_calls(call_log)
+        batch_calls = [c for c in calls if c[:2] == ["backend", "thumbnails-batch"]]
+        single_calls = [c for c in calls if c[:2] == ["backend", "thumbnail"]]
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(len(single_calls), 0, "concurrent ensure_thumbnail must wait on active batch, not spawn single RPC")
+
+    def test_prefetch_batch_item_miss_lets_concurrent_waiter_fall_back_cleanly(self) -> None:
+        import os
+        import time
+
+        client, env, _call_log = self._fake_rclone_env({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/vector.svg", "type": "file", "content": "<svg/>"},
+                        {"path": "Photos/ok.jpg", "type": "file", "content": "ok"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "delay_ms": 150,
+                        "paths": {
+                            "Photos/vector.svg": {"ok": False, "reason": "unsupported", "detail": "unsupported_ext"},
+                        },
+                    },
+                }
+            }
+        }, prefix="sf-fallback")
+        magick_exe = self.root / "ImageMagick" / "magick.exe"
+        magick_exe.parent.mkdir(parents=True, exist_ok=True)
+        magick_exe.write_bytes(b"")
+        cfg = ThumbnailConfig(
+            enabled=True,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=magick_exe,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        service = ThumbnailService(client, "dropbox:", None, cfg)
+
+        def fake_magick(input_path, output_path, thumbnail_size):
+            output_path.write_bytes(b"\x89PNG\r\n\x1a\nsvg-fallback")
+            return subprocess.CompletedProcess(["magick", str(input_path), str(output_path)], 0, b"", b"")
+
+        with patch.dict(os.environ, env, clear=False):
+            d_svg = service.descriptor_for_path("Photos/vector.svg", "remote")
+            d_ok = service.descriptor_for_path("Photos/ok.jpg", "remote")
+            assert d_svg is not None and d_ok is not None
+            get_holder: dict[str, object] = {}
+
+            with patch.object(service, "_run_magick", side_effect=fake_magick):
+                tb = threading.Thread(target=lambda: service.prefetch_cloud_batch([d_svg, d_ok]))
+                tb.start()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with service._inflight_guard:
+                        if d_svg.cache_key in service._inflight:
+                            break
+                    time.sleep(0.01)
+                tg = threading.Thread(target=lambda: get_holder.__setitem__("res", service.ensure_thumbnail(d_svg)))
+                tg.start()
+                tb.join(timeout=5.0)
+                tg.join(timeout=5.0)
+
+        get_res = get_holder["res"]
+        assert isinstance(get_res, thumbnails_module.ThumbnailResult)
+        self.assertTrue(get_res.ok)
+        assert get_res.path is not None
+        self.assertEqual(get_res.path.read_bytes(), b"\x89PNG\r\n\x1a\nsvg-fallback")
+
+    def test_prefetch_batch_cancellation_aborts_subprocess_and_cleans_temp_dir(self) -> None:
+        import os
+        import time
+
+        client, env, _call_log = self._fake_rclone_env({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/slow1.jpg", "type": "file", "content": "a"},
+                        {"path": "Photos/slow2.jpg", "type": "file", "content": "b"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "delay_ms": 5000,
+                    },
+                }
+            }
+        }, prefix="sf-cancel")
+        cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        service = ThumbnailService(client, "dropbox:", None, cfg)
+        cancelled = threading.Event()
+        stats: dict[str, object] = {}
+
+        with patch.dict(os.environ, env, clear=False):
+            d1 = service.descriptor_for_path("Photos/slow1.jpg", "remote")
+            d2 = service.descriptor_for_path("Photos/slow2.jpg", "remote")
+            assert d1 is not None and d2 is not None
+            t = threading.Thread(
+                target=lambda: service.prefetch_cloud_batch([d1, d2], is_cancelled=cancelled.is_set, stats=stats)
+            )
+            t.start()
+            time.sleep(0.15)
+            cancelled.set()
+            t.join(timeout=4.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertTrue(stats.get("cancelled"))
+        self.assertEqual(stats.get("generated"), 0)
+        self.assertFalse(d1.cache_path.exists())
+        self.assertFalse(d2.cache_path.exists())
+        self.assertFalse(any(self.temp_dir.glob("thumbnail-batch-*")))
+
+    def test_http_thumbnails_prefetch_mixed_formats_cache_hits_and_sqlite_zero_lsjson(self) -> None:
+        import os
+
+        entries = [
+            {"path": f"Camera Uploads/IMG_{i:02d}.jpg", "type": "file", "content": f"jpg-{i}", "id": f"id:j{i}"}
+            for i in range(1, 5)
+        ] + [
+            {"path": f"Camera Uploads/SHOT_{i:02d}.png", "type": "file", "content": f"png-{i}", "id": f"id:p{i}"}
+            for i in range(1, 3)
+        ]
+        client, env, call_log = self._fake_rclone_env({
+            "remotes": {
+                "dropbox:": {
+                    "entries": entries,
+                    "backend_thumbnails": {"enabled": True},
+                }
+            }
+        }, prefix="http-mixed")
+        thumb_cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        with patch.dict(os.environ, env, clear=False):
+            app = self._build_app(client, local_root=None, workers=1, thumbnail_config=thumb_cfg)
+            # Pre-seed SQLite index so prefetch resolves descriptors with zero rclone lsjson calls.
+            adapter = app.backend_registry.get("dropbox")
+            assert app.index_db is not None
+            seed_entries = [
+                {
+                    "path": f"IMG_{i:02d}.jpg",
+                    "name": f"IMG_{i:02d}.jpg",
+                    "is_dir": False,
+                    "deleted": False,
+                    "size": len(f"jpg-{i}"),
+                    "mod_time": "2024-05-01T12:00:00Z",
+                    "id": f"id:j{i}",
+                }
+                for i in range(1, 5)
+            ] + [
+                {
+                    "path": f"SHOT_{i:02d}.png",
+                    "name": f"SHOT_{i:02d}.png",
+                    "is_dir": False,
+                    "deleted": False,
+                    "size": len(f"png-{i}"),
+                    "mod_time": "2024-05-01T12:00:00Z",
+                    "id": f"id:p{i}",
+                }
+                for i in range(1, 3)
+            ]
+            app.index_db.apply_changes_batch(
+                adapter.backend_id,
+                adapter.fingerprint,
+                backend_kind="dropbox",
+                scope="folder",
+                scope_path="Camera Uploads",
+                entries=seed_entries,
+                cursor="c-1",
+                status="ready",
+                has_more=False,
+            )
+            items = [
+                {"path": e["path"], "path_schema": "2", "backend": "dropbox"}
+                for e in entries
+            ]
+            with TestServer(app) as server:
+                status, body = self._post_json(server.base_url + "/thumbnails/prefetch", {"items": items})
+                self.assertEqual(status, HTTPStatus.OK)
+                self.assertTrue(body["supported"])
+                self.assertEqual(body["cache_hits"], 0)
+                self.assertEqual(body["generated"], 6)
+                self.assertEqual(len(body["prefetched"]), 6)
+
+                calls_after_first = self._read_calls(call_log)
+                lsjson_calls = [c for c in calls_after_first if c[0] == "lsjson"]
+                batch_calls = [c for c in calls_after_first if c[:2] == ["backend", "thumbnails-batch"]]
+                single_calls = [c for c in calls_after_first if c[:2] == ["backend", "thumbnail"]]
+                self.assertEqual(len(lsjson_calls), 0, "indexed folder prefetch must not run rclone lsjson")
+                self.assertEqual(len(batch_calls), 2, "4 JPEGs + 2 PNGs must group into 2 batch RPCs")
+                self.assertEqual(len(single_calls), 0)
+
+                # Subsequent GET /thumbnail hits disk cache with zero additional rclone calls.
+                with urlopen(
+                    server.base_url + "/thumbnail?backend=dropbox&path=Camera%20Uploads%2FIMG_01.jpg&path_schema=2",
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, HTTPStatus.OK)
+                    self.assertEqual(resp.headers["Content-Type"], "image/jpeg")
+                    self.assertTrue(resp.read().startswith(b"\xff\xd8\xff"))
+                with urlopen(
+                    server.base_url + "/thumbnail?backend=dropbox&path=Camera%20Uploads%2FSHOT_01.png&path_schema=2",
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, HTTPStatus.OK)
+                    self.assertEqual(resp.headers["Content-Type"], "image/png")
+                    self.assertTrue(resp.read().startswith(b"\x89PNG\r\n\x1a\n"))
+
+                # Second POST /thumbnails/prefetch reports all 6 as cache_hits with zero new rclone calls.
+                status2, body2 = self._post_json(server.base_url + "/thumbnails/prefetch", {"items": items})
+                self.assertEqual(status2, HTTPStatus.OK)
+                self.assertTrue(body2["supported"])
+                self.assertEqual(body2["cache_hits"], 6)
+                self.assertEqual(body2["generated"], 0)
+                self.assertEqual(len(self._read_calls(call_log)), len(calls_after_first))
+
+    def test_http_thumbnails_prefetch_stock_rclone_validation_and_disconnect_cancel(self) -> None:
+        import json
+        import os
+        import socket
+        import time
+
+        client, env, call_log = self._fake_rclone_env({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/p1.jpg", "type": "file", "content": "a"},
+                        {"path": "Photos/p2.jpg", "type": "file", "content": "b"},
+                    ],
+                    "backend_thumbnails": {"mode": "stock"},
+                }
+            }
+        }, prefix="http-stock")
+        thumb_cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        with patch.dict(os.environ, env, clear=False):
+            app = self._build_app(client, local_root=None, workers=1, thumbnail_config=thumb_cfg)
+            with TestServer(app) as server:
+                # Reject > 25 items.
+                status_over, _ = self._post_json(
+                    server.base_url + "/thumbnails/prefetch",
+                    {"items": [{"path": f"Photos/p{i}.jpg", "path_schema": "2"} for i in range(26)]},
+                )
+                self.assertEqual(status_over, HTTPStatus.BAD_REQUEST)
+
+                # Reject path traversal.
+                status_trav, _ = self._post_json(
+                    server.base_url + "/thumbnails/prefetch",
+                    {"items": [{"path": "../secret.jpg", "path_schema": "2"}]},
+                )
+                self.assertEqual(status_trav, HTTPStatus.BAD_REQUEST)
+
+                # Stock rclone returns supported=False and caches unsupported state.
+                req_items = [
+                    {"path": "Photos/p1.jpg", "path_schema": "2", "source": "remote"},
+                    {"path": "Photos/p2.jpg", "path_schema": "2", "source": "remote"},
+                ]
+                status1, body1 = self._post_json(server.base_url + "/thumbnails/prefetch", {"items": req_items})
+                self.assertEqual(status1, HTTPStatus.OK)
+                self.assertFalse(body1["supported"])
+                self.assertEqual(body1["generated"], 0)
+                batch_after_1 = [c for c in self._read_calls(call_log) if c[:2] == ["backend", "thumbnails-batch"]]
+                self.assertEqual(len(batch_after_1), 1)
+
+                status2, body2 = self._post_json(server.base_url + "/thumbnails/prefetch", {"items": req_items})
+                self.assertEqual(status2, HTTPStatus.OK)
+                self.assertFalse(body2["supported"])
+                batch_after_2 = [c for c in self._read_calls(call_log) if c[:2] == ["backend", "thumbnails-batch"]]
+                self.assertEqual(len(batch_after_2), 1, "cached unsupported state must skip second probe")
+
+        # HTTP client disconnect mid-POST cancels in-flight slow thumbnails-batch cleanly.
+        slow_client, slow_env, _ = self._fake_rclone_env({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/s1.jpg", "type": "file", "content": "a"},
+                        {"path": "Photos/s2.jpg", "type": "file", "content": "b"},
+                    ],
+                    "backend_thumbnails": {"enabled": True, "delay_ms": 5000},
+                }
+            }
+        }, prefix="http-cancel")
+        with patch.dict(os.environ, slow_env, clear=False):
+            slow_app = self._build_app(slow_client, local_root=None, workers=1, thumbnail_config=thumb_cfg)
+            with TestServer(slow_app) as server:
+                host, port = server.server.server_address
+                raw_body = json.dumps({
+                    "items": [
+                        {"path": "Photos/s1.jpg", "path_schema": "2", "source": "remote"},
+                        {"path": "Photos/s2.jpg", "path_schema": "2", "source": "remote"},
+                    ]
+                }).encode("utf-8")
+                sock = socket.create_connection((host, port), timeout=5)
+                try:
+                    req = (
+                        f"POST /thumbnails/prefetch HTTP/1.1\r\n"
+                        f"Host: {host}:{port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(raw_body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii") + raw_body
+                    sock.sendall(req)
+                    time.sleep(0.25)
+                finally:
+                    sock.close()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and any(self.temp_dir.glob("thumbnail-batch-*")):
+                    time.sleep(0.05)
+                self.assertFalse(any(self.temp_dir.glob("thumbnail-batch-*")))
+
+
 if __name__ == "__main__":
     unittest.main()

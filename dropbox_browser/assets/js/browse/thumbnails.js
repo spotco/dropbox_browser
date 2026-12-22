@@ -2,10 +2,56 @@ export const DEFAULT_THUMBNAIL_ROOT_MARGIN = "88px 0px";
 export const DEFAULT_MAX_CONCURRENT_THUMBNAILS = 4;
 export const DEFAULT_MAX_CONCURRENT_VIDEO_THUMBNAILS = 1;
 export const DEFAULT_THUMBNAIL_SETTLE_DELAY_MS = 120;
+export const DEFAULT_THUMBNAIL_PREFETCH_ENDPOINT = "/thumbnails/prefetch";
+export const DEFAULT_THUMBNAIL_PREFETCH_MIN_BATCH = 2;
+export const DEFAULT_THUMBNAIL_PREFETCH_MAX_BATCH = 25;
 const MAX_OBJECT_URL_CACHE = 250;
+const MAX_PREFETCHED_URL_CACHE = 1000;
 
 function isVideoThumbnailHref(href) {
   return typeof href === "string" && href.indexOf("/video/endpoints/thumbnail") !== -1;
+}
+
+function parsePrefetchTarget(href, element) {
+  if (typeof href !== "string" || !href || isVideoThumbnailHref(href)) return null;
+  const queryStart = href.indexOf("?");
+  if (queryStart === -1) return null;
+  const pathPart = href.slice(0, queryStart);
+  if (pathPart !== "/thumbnail" && !pathPart.endsWith("/thumbnail")) return null;
+  if (element && typeof element.getAttribute === "function") {
+    const attrSource = element.getAttribute("data-thumbnail-source");
+    if (attrSource === "local") return null;
+  }
+  if (typeof URLSearchParams !== "function") return null;
+  let params;
+  try {
+    params = new URLSearchParams(href.slice(queryStart + 1));
+  } catch (_err) {
+    return null;
+  }
+  const relPath = params.get("path") || "";
+  if (!relPath) return null;
+  const source = params.get("source") || "";
+  if (source === "local") return null;
+  const backend = params.get("backend") || "";
+  if (backend === "local" || backend === "gdrive") return null;
+  const pinnedBackend = params.get("pinned_backend") || "";
+  if (pinnedBackend === "local") return null;
+
+  const item = { path: relPath };
+  const pathSchema = params.get("path_schema");
+  if (pathSchema) item.path_schema = pathSchema;
+  if (backend) item.backend = backend;
+  if (source) item.source = source;
+  if (pinnedBackend) item.pinned_backend = pinnedBackend;
+  const pinnedVersion = params.get("pinned_version");
+  if (pinnedVersion) item.pinned_version = pinnedVersion;
+  const strict = params.get("strict");
+  if (strict) item.strict = strict;
+  return {
+    backendKey: backend || "__default__",
+    item: item,
+  };
 }
 
 function readThumbnailHref(element) {
@@ -34,6 +80,23 @@ export function initBrowseThumbnails(options) {
     ? Number(options.settleDelayMs)
     : DEFAULT_THUMBNAIL_SETTLE_DELAY_MS;
   const settleDelayMs = Number.isFinite(rawSettleDelay) && rawSettleDelay > 0 ? rawSettleDelay : 0;
+  const batchPrefetchEnabled = options && options.batchPrefetchEnabled !== undefined
+    ? !!options.batchPrefetchEnabled
+    : true;
+  const prefetchEndpoint = options && options.prefetchEndpoint
+    ? String(options.prefetchEndpoint)
+    : DEFAULT_THUMBNAIL_PREFETCH_ENDPOINT;
+  const minPrefetchBatch = Math.max(
+    2,
+    Number(options && options.minPrefetchBatch) || DEFAULT_THUMBNAIL_PREFETCH_MIN_BATCH
+  );
+  const maxPrefetchBatch = Math.max(
+    minPrefetchBatch,
+    Math.min(
+      DEFAULT_THUMBNAIL_PREFETCH_MAX_BATCH,
+      Number(options && options.maxPrefetchBatch) || DEFAULT_THUMBNAIL_PREFETCH_MAX_BATCH
+    )
+  );
   if (!doc || !win || !rootNode) {
     return {
       refresh() {},
@@ -60,6 +123,9 @@ export function initBrowseThumbnails(options) {
   let failedUrls = new Set();
   let loadedUrls = new Set();
   let inflightUrls = new Set();
+  let prefetchedUrls = new Set();
+  let activePrefetch = null;
+  const unsupportedPrefetchBackends = new Set();
   const inflightControllers = new Map();
   const objectUrlByHref = new Map();
   const queuedUrls = new Set();
@@ -111,7 +177,36 @@ export function initBrowseThumbnails(options) {
     } catch (_err) {}
   }
 
+  function rememberPrefetchedUrl(href) {
+    if (!href) return;
+    if (prefetchedUrls.has(href)) prefetchedUrls.delete(href);
+    prefetchedUrls.add(href);
+    while (prefetchedUrls.size > MAX_PREFETCHED_URL_CACHE) {
+      const oldest = prefetchedUrls.values().next().value;
+      prefetchedUrls.delete(oldest);
+    }
+  }
+
+  function abortActivePrefetch() {
+    if (!activePrefetch) return;
+    const current = activePrefetch;
+    activePrefetch = null;
+    try {
+      current.controller.abort();
+    } catch (_err) {}
+  }
+
+  function abortActivePrefetchIfOrphaned() {
+    if (!activePrefetch) return;
+    let hasRemaining = false;
+    activePrefetch.hrefs.forEach(function (href) {
+      if (queuedUrls.has(href)) hasRemaining = true;
+    });
+    if (!hasRemaining) abortActivePrefetch();
+  }
+
   function abortAllInflight() {
+    abortActivePrefetch();
     inflightControllers.forEach(function (controller) {
       try {
         controller.abort();
@@ -151,6 +246,7 @@ export function initBrowseThumbnails(options) {
         if (!mountedHrefs.has(href)) abortInflightHref(href);
       });
     }
+    abortActivePrefetchIfOrphaned();
   }
 
   function removePendingHref(href) {
@@ -159,6 +255,7 @@ export function initBrowseThumbnails(options) {
     pending = pending.filter(function (item) {
       return item && item.href !== href;
     });
+    abortActivePrefetchIfOrphaned();
   }
 
   function clearPending() {
@@ -231,6 +328,119 @@ export function initBrowseThumbnails(options) {
     processQueue();
   }
 
+  function maybeStartBatchPrefetch() {
+    if (!batchPrefetchEnabled || !useFetchObjectUrls || paused || scrollSettling || activePrefetch) {
+      return false;
+    }
+    if (pending.length < minPrefetchBatch) return false;
+    const groups = new Map();
+    for (let i = 0; i < pending.length; i += 1) {
+      const candidate = pending[i];
+      if (!candidate || candidate.isVideo) continue;
+      if (candidate.generation !== generation) continue;
+      if (!candidate.element || !candidate.element.isConnected) continue;
+      if (readThumbnailHref(candidate.element) !== candidate.href) continue;
+      if (
+        loadedUrls.has(candidate.href) ||
+        failedUrls.has(candidate.href) ||
+        inflightUrls.has(candidate.href) ||
+        prefetchedUrls.has(candidate.href)
+      ) {
+        continue;
+      }
+      const parsed = parsePrefetchTarget(candidate.href, candidate.element);
+      if (!parsed || unsupportedPrefetchBackends.has(parsed.backendKey)) continue;
+      let group = groups.get(parsed.backendKey);
+      if (!group) {
+        group = [];
+        groups.set(parsed.backendKey, group);
+      }
+      if (group.length < maxPrefetchBatch) {
+        group.push({ href: candidate.href, item: parsed.item });
+      }
+    }
+    let chosenBackendKey = null;
+    let chosenBatch = null;
+    groups.forEach(function (group, key) {
+      if (chosenBatch === null && group.length >= minPrefetchBatch) {
+        chosenBackendKey = key;
+        chosenBatch = group;
+      }
+    });
+    if (!chosenBatch || chosenBatch.length < minPrefetchBatch) return false;
+
+    const controller = new win.AbortController();
+    const hrefSet = new Set();
+    const payloadItems = [];
+    for (let j = 0; j < chosenBatch.length; j += 1) {
+      hrefSet.add(chosenBatch[j].href);
+      payloadItems.push(chosenBatch[j].item);
+    }
+    const prefetchGen = generation;
+    const backendKey = chosenBackendKey;
+    activePrefetch = {
+      controller: controller,
+      hrefs: hrefSet,
+      backendKey: backendKey,
+      generation: prefetchGen,
+    };
+
+    win.fetch(prefetchEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: payloadItems }),
+      signal: controller.signal,
+    })
+      .then(function (response) {
+        if (!response || !response.ok) {
+          const status = response && typeof response.status === "number" ? response.status : 0;
+          if (status === 404 || status === 405 || status === 501) {
+            unsupportedPrefetchBackends.add(backendKey);
+          }
+          return null;
+        }
+        if (typeof response.json !== "function") return null;
+        return response.json().catch(function () {
+          return null;
+        });
+      })
+      .then(function (payload) {
+        if (payload && payload.supported === false) {
+          unsupportedPrefetchBackends.add(backendKey);
+        }
+        if (activePrefetch && activePrefetch.controller === controller) {
+          activePrefetch = null;
+        }
+        if (prefetchGen === generation && !controller.signal.aborted) {
+          hrefSet.forEach(function (href) {
+            rememberPrefetchedUrl(href);
+          });
+        }
+        processQueue();
+      })
+      .catch(function (err) {
+        if (activePrefetch && activePrefetch.controller === controller) {
+          activePrefetch = null;
+        }
+        const isAbort = !!(controller.signal.aborted || (err && err.name === "AbortError"));
+        if (!isAbort && prefetchGen === generation) {
+          hrefSet.forEach(function (href) {
+            rememberPrefetchedUrl(href);
+          });
+        }
+        processQueue();
+      });
+    return true;
+  }
+
+  function isDeferredForActivePrefetch(candidate) {
+    if (!activePrefetch || !candidate || candidate.isVideo) return false;
+    if (activePrefetch.hrefs.has(candidate.href)) return true;
+    if (prefetchedUrls.has(candidate.href)) return false;
+    const parsed = parsePrefetchTarget(candidate.href, candidate.element);
+    return !!(parsed && parsed.backendKey === activePrefetch.backendKey);
+  }
+
   function dequeueNextEligibleItem() {
     // Prefer image thumbnails ahead of slower video thumbnails, and cap concurrent videos.
     let videoCandidateIndex = -1;
@@ -239,6 +449,9 @@ export function initBrowseThumbnails(options) {
       if (!candidate) {
         pending.splice(i, 1);
         i -= 1;
+        continue;
+      }
+      if (isDeferredForActivePrefetch(candidate)) {
         continue;
       }
       if (!candidate.isVideo) {
@@ -257,6 +470,7 @@ export function initBrowseThumbnails(options) {
 
   function processQueue() {
     if (paused || scrollSettling) return;
+    maybeStartBatchPrefetch();
     while (activeLoads < maxConcurrent && pending.length > 0) {
       const nextItem = dequeueNextEligibleItem();
       if (!nextItem) break;
@@ -318,7 +532,7 @@ export function initBrowseThumbnails(options) {
     }
   }
 
-  function queueVisibleTarget(element) {
+  function queueVisibleTarget(element, deferProcess) {
     const href = readThumbnailHref(element);
     if (!href || failedUrls.has(href)) return;
     if (loadedUrls.has(href)) {
@@ -333,22 +547,25 @@ export function initBrowseThumbnails(options) {
       isVideo: isVideoThumbnailHref(href),
     });
     queuedUrls.add(href);
-    processQueue();
+    if (!deferProcess) processQueue();
   }
 
   function ensureObserver() {
     if (observer || typeof win.IntersectionObserver !== "function") return observer;
     observer = new win.IntersectionObserver(function (entries) {
+      let queuedAny = false;
       entries.forEach(function (entry) {
         if (!entry || !entry.target) return;
         if (entry.isIntersecting || entry.intersectionRatio > 0) {
-          queueVisibleTarget(entry.target);
+          queueVisibleTarget(entry.target, true);
+          queuedAny = true;
         } else {
           const href = readThumbnailHref(entry.target);
           removePendingHref(href);
           if (useFetchObjectUrls) abortInflightHref(href);
         }
       });
+      if (queuedAny) processQueue();
     }, {
       root: null,
       rootMargin: rootMargin,
@@ -365,6 +582,7 @@ export function initBrowseThumbnails(options) {
     failedUrls = new Set();
     loadedUrls = new Set();
     inflightUrls = new Set();
+    prefetchedUrls = new Set();
   }
 
   function refresh(changedRoots) {
@@ -379,6 +597,7 @@ export function initBrowseThumbnails(options) {
       }
       if (targets.length === 0) return;
       const activeObserver = ensureObserver();
+      let queuedAny = false;
       for (let k = 0; k < targets.length; k += 1) {
         const element = targets[k];
         const href = readThumbnailHref(element);
@@ -388,19 +607,23 @@ export function initBrowseThumbnails(options) {
         }
         if (failedUrls.has(href)) continue;
         if (!activeObserver) {
-          queueVisibleTarget(element);
+          queueVisibleTarget(element, true);
+          queuedAny = true;
         } else {
           activeObserver.observe(element);
         }
       }
+      if (queuedAny) processQueue();
       return;
     }
     clearPending();
+    abortActivePrefetch();
     if (useFetchObjectUrls) pruneStalePendingAndInflight();
     disconnectObserver();
     const targets = collectThumbnailTargets(rootNode);
     if (targets.length === 0) return;
     const activeObserver = ensureObserver();
+    let queuedAny = false;
     targets.forEach(function (element) {
       const href = readThumbnailHref(element);
       if (loadedUrls.has(href)) {
@@ -409,11 +632,13 @@ export function initBrowseThumbnails(options) {
       }
       if (failedUrls.has(href)) return;
       if (!activeObserver) {
-        queueVisibleTarget(element);
+        queueVisibleTarget(element, true);
+        queuedAny = true;
       } else {
         activeObserver.observe(element);
       }
     });
+    if (queuedAny) processQueue();
   }
 
   function setPaused(nextPaused) {

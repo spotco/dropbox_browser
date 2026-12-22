@@ -34,7 +34,8 @@ and local/rclone boundaries are defined in
 | `GET`/`HEAD` | `/preview?path=&source=remote` | Durable media preview page for a supported remote image or video. The URL contains no HLS session id. |
 | `GET`/`HEAD` | `/file?path=&source=` | Inline stream. `source=remote` uses rclone; `source=local` uses the safe local root. Supports ranges and `HEAD`. |
 | `GET`/`HEAD` | `/download?path=&source=` | Same stream behavior with attachment disposition. |
-| `GET`/`HEAD` | `/thumbnail?path=&source=` | Image PNG poster, generated/cached by ImageMagick. |
+| `GET`/`HEAD` | `/thumbnail?path=&source=` | Image PNG/JPEG poster, served via cloud thumbnails when available or ImageMagick fallback. |
+| `POST` | `/thumbnails/prefetch` | Bounded JSON batch (`items`, max 25) that prefetches uncached Dropbox image thumbnails via `rclone backend thumbnails-batch`, coalescing with concurrent `GET /thumbnail` requests and respecting client disconnect cancellation. |
 | `GET`/`HEAD` | `/video/endpoints/thumbnail?path=&source=` | Video JPEG poster, generated/cached by FFmpeg. |
 | `GET` | `/logs?since=&since_upd=` | Incremental in-memory server log entries and in-place updates. |
 | `GET` | `/sync-status?id=` | Current in-memory sync or batch-plan operation state. |
