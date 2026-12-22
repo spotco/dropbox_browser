@@ -29,7 +29,7 @@ EXTRACT_ROOT = PROJECT_ROOT / ".tools"
 MANIFEST_PATH = TOOLS_DIR / "runtime_manifest.json"
 STAMP_NAME = ".pack-sha256"
 PACK_FORMAT = "dropbox-browser-tool-packs-v1"
-DEFAULT_RELEASE_TAG = "tools-v1"
+DEFAULT_RELEASE_TAG = "tools-v2"
 DEFAULT_REPOSITORY = "spotco/dropbox_browser"
 POSIX_TOOL_NAMES = {"rclone", "ffmpeg", "ffprobe", "magick"}
 
@@ -248,7 +248,7 @@ def bootstrap(
         available = ", ".join(sorted(platforms)) or "(none)"
         raise RuntimeError(
             f"no tool pack for {platform_id}. Available in manifest: {available}. "
-            "Check the tools-v1 release and runtime manifest."
+            "Check the tools-v2 release and runtime manifest."
         )
 
     expected_sha = str(entry.get("sha256") or "").strip().lower()

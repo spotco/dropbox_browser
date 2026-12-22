@@ -40,8 +40,8 @@ changed branch or overlay.
   newer is supported). The Windows tool pack currently embeds CPython 3.14.0;
   on an older local interpreter the server warns at startup and still attempts
   to run.
-- Native tools: rclone, FFmpeg/FFprobe, and ImageMagick (`magick`). Install the
-  pack for **this platform only** from the GitHub `tools-v1` release:
+- Native tools: `rclone_spotcobuild`, FFmpeg/FFprobe, and ImageMagick (`magick`). Install the
+  pack for **this platform only** from the GitHub `tools-v2` release:
 
   ```powershell
   run\win\setup_exe.bat

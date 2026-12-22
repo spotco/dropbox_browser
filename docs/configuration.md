@@ -64,7 +64,7 @@ On Windows, use `run\win\setup_exe.bat`. It downloads and extracts the pack
 with only built-in Windows PowerShell 5.1/.NET APIs—no Python, PowerShell
 modules, package manager, or other preinstalled dependency. On other
 platforms, `python tools/bootstrap_tools.py` downloads one zip from the
-project’s GitHub `tools-v1` release (see [`tools/README.md`](../tools/README.md),
+project’s GitHub `tools-v2` release (see [`tools/README.md`](../tools/README.md),
 [`run/README.md`](../run/README.md), and
 [`tools/runtime_manifest.json`](../tools/runtime_manifest.json)). Linux uses
 the published `linux-x64` pack from the same release. The bootstrap script

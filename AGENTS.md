@@ -13,9 +13,9 @@ run\win\setup_exe.bat
 run\win\run.bat
 ```
 
-Platform scripts live under `run/win` and `run/osx_intel` (see
+Platform scripts live under `run/win` and `run/linux-deb` (see
 [`run/README.md`](run/README.md)). `setup_exe` downloads only this machine's
-tool pack from the GitHub `tools-v1` release into `.tools/`. Default URL:
+tool pack from the GitHub `tools-v2` release into `.tools/`. Default URL:
 `http://127.0.0.1:8000/`.
 
 ### Windows runtime bootstrap invariant
@@ -234,7 +234,7 @@ Python, JavaScript, CSS, templates, fixtures, or generated runtime state.
 - For an explicit commit/push request, inspect the current branch and status,
   stage only intended files, use a focused commit, and push the current branch
   to `origin`. Do not use GitHub CLI or create a PR unless explicitly asked.
-- Platform tool packs ship on the GitHub `tools-v1` release; rebuild/upload with
+- Platform tool packs ship on the GitHub `tools-v2` release; rebuild/upload with
   `python tools/build_tool_packs.py --publish` (needs `gh` auth). Do not rewrite
   history or remove in-repo binaries unless asked.
 - Do not probe or remove `.git/index.lock` unless a Git command actually fails

@@ -76,7 +76,7 @@ if ([string]::IsNullOrWhiteSpace($url)) {
     $baseUrl = ([string]$manifest.base_url).TrimEnd('/')
     if ([string]::IsNullOrWhiteSpace($baseUrl)) {
         $repository = if ([string]::IsNullOrWhiteSpace([string]$manifest.repository)) { 'spotco/dropbox_browser' } else { [string]$manifest.repository }
-        $releaseTag = if ([string]::IsNullOrWhiteSpace([string]$manifest.release_tag)) { 'tools-v1' } else { [string]$manifest.release_tag }
+        $releaseTag = if ([string]::IsNullOrWhiteSpace([string]$manifest.release_tag)) { 'tools-v2' } else { [string]$manifest.release_tag }
         $baseUrl = "https://github.com/$repository/releases/download/$releaseTag"
     }
     $url = "$baseUrl/$($entry.asset)"

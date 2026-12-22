@@ -36,7 +36,7 @@ MANIFEST_PATH = TOOLS_DIR / "runtime_manifest.json"
 STAMP_NAME = ".pack-sha256"
 
 PACK_FORMAT = "dropbox-browser-tool-packs-v1"
-DEFAULT_RELEASE_TAG = "tools-v1"
+DEFAULT_RELEASE_TAG = "tools-v2"
 DEFAULT_REPOSITORY = "spotco/dropbox_browser"
 
 # Windows ImageMagick: single multi-call entrypoint + config/resources only.

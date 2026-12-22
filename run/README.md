@@ -50,7 +50,7 @@ Shared bootstrap implementation: [`tools/bootstrap_tools.py`](../tools/bootstrap
 ## Debian/Ubuntu Linux x86_64 (run/linux-deb)
 
 The Linux launcher uses the host python3, matching Intel macOS. It downloads
-the `linux-x64` tool pack from the GitHub `tools-v1` release and stages it
+the `linux-x64` tool pack from the GitHub `tools-v2` release and stages it
 under `.tools/linux-x64/`.
 
 | Script | Role |

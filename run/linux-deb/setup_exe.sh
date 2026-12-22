@@ -22,7 +22,7 @@ for command_name in python3; do
 done
 
 PYTHON_EXE="$(command -v python3)"
-echo "Downloading and installing the linux-x64 tool pack from GitHub tools-v1 ..."
+echo "Downloading and installing the linux-x64 tool pack from GitHub tools-v2 ..."
 "$PYTHON_EXE" "$REPO_ROOT/tools/bootstrap_tools.py" --platform linux-x64
 
 PACK_ROOT="$REPO_ROOT/.tools/linux-x64"

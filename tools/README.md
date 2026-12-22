@@ -30,7 +30,7 @@ python3 tools/bootstrap_tools.py
 ```
 
 `bootstrap_tools.py` reads [`runtime_manifest.json`](runtime_manifest.json),
-downloads one zip from the `tools-v1` release URL for the current platform,
+downloads one zip from the `tools-v2` release URL for the current platform,
 verifies SHA-256, and extracts into `.tools/<platform-id>/` (gitignored).
 
 Offline (non-Windows): place the zip under `tools-packs/` and run:
@@ -43,9 +43,8 @@ python3 tools/bootstrap_tools.py --offline
 
 | Id | Status |
 | --- | --- |
-| `windows-x64` | rclone, ffmpeg/ffprobe, ImageMagick, **portable `python/`** |
-| `darwin-x64` | Published from the `osx-intel` branch `tools/osx-intel` tree (slimmed) |
-| `linux-x64` | Published as `dropbox-browser-tools-linux-x64-v1.zip` |
+| `windows-x64` | `rclone_spotcobuild`, ffmpeg/ffprobe, ImageMagick, **portable `python/`** |
+| `linux-x64` | Published as `dropbox-browser-tools-linux-x64-v2.zip` (`rclone_spotcobuild`, ffmpeg/ffprobe, ImageMagick) |
 
 Runtime binaries are **not** tracked in git. Use `setup_exe` / bootstrap, or
 point `FFMpegPath` / `PATH` at system installs.
@@ -67,4 +66,4 @@ python tools\build_tool_packs.py --platform windows-x64
 
 This writes zips under `tools-packs/` (gitignored), updates
 `runtime_manifest.json` hashes/URLs, and with `--publish` creates/updates the
-`tools-v1` GitHub release assets.
+`tools-v2` GitHub release assets.

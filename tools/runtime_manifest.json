@@ -1,26 +1,20 @@
 {
   "format": "dropbox-browser-tool-packs-v1",
-  "release_tag": "tools-v1",
+  "release_tag": "tools-v2",
   "repository": "spotco/dropbox_browser",
-  "base_url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v1",
+  "base_url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v2",
   "platforms": {
     "windows-x64": {
-      "asset": "dropbox-browser-tools-windows-x64-v1.zip",
-      "sha256": "14b6b7d7b81b3c80f126f7b9b5c0ad3591ba4c12f4426ee3e16d1e7e433c52bb",
-      "size_bytes": 201341043,
-      "url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v1/dropbox-browser-tools-windows-x64-v1.zip"
-    },
-    "darwin-x64": {
-      "asset": "dropbox-browser-tools-darwin-x64-v1.zip",
-      "sha256": "d88049d9ea9d7657c1f9aaf445f8858e1cf7b6b9455d4be10be2d8f46f5d6690",
-      "size_bytes": 216746139,
-      "url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v1/dropbox-browser-tools-darwin-x64-v1.zip"
+      "asset": "dropbox-browser-tools-windows-x64-v2.zip",
+      "sha256": "8442084493ebe462bc83711435bc0acc18bc8639a91e41005f0317d94a4a2e34",
+      "size_bytes": 199713637,
+      "url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v2/dropbox-browser-tools-windows-x64-v2.zip"
     },
     "linux-x64": {
-      "asset": "dropbox-browser-tools-linux-x64-v1.zip",
-      "sha256": "8afdb9471cc0607661230030988810a6606d903571576c7400d42e01eaaae61d",
-      "size_bytes": 209850438,
-      "url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v1/dropbox-browser-tools-linux-x64-v1.zip"
+      "asset": "dropbox-browser-tools-linux-x64-v2.zip",
+      "sha256": "9111d54bf6613ca502e7864264b6ee177cc057a15d6612795d27d7226e0e1587",
+      "size_bytes": 210065711,
+      "url": "https://github.com/spotco/dropbox_browser/releases/download/tools-v2/dropbox-browser-tools-linux-x64-v2.zip"
     }
   }
 }
