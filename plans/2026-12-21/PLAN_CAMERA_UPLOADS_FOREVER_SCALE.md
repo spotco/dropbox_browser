@@ -25,7 +25,7 @@ Scale Dropbox Browser (`Camera Uploads` and other massive flat folders from 27k 
 - [x] **Step 0 (Pillar 3)** — Request hygiene, SWR thumbnail lookup, concurrency throttling, disconnect cancellation, and adaptive `lsjson` timeouts (landed on `master` through `a571801`).
 - [x] **Step 1 (Pillar 1 — Fork & Contracts)** — Fork `rclone/rclone` at `v1.76.1` into `spotco/rclone_spotcobuild`, implement & verify `backend changes`, `backend thumbnail`, and Dropbox `thumbnails-batch` with unit tests, Windows/Linux builds, live read-only Dropbox + GDrive probes, and independent review (`APPROVE`).
 - [x] **Step 2B** — Integrate `rclone backend thumbnail` (+ optional Dropbox `thumbnails-batch`) into `dropbox_browser` with automatic fallback to ImageMagick/FFmpeg and stock `rclone`.
-- [ ] **Step 2C** — Implement stdlib SQLite (`sqlite3` WAL) directory/cursor/aggregate index and wire `rclone backend changes` (drive-wide root cursors for Dropbox + GDrive, O(1) single-file resolution, single-row sync patching, retirement of 21 MB `FolderInfo` / dual `ListingCache` JSON bloat).
+- [x] **Step 2C** — Implement stdlib SQLite (`sqlite3` WAL) directory/cursor/aggregate index and wire `rclone backend changes` (drive-wide root cursors for Dropbox + GDrive, O(1) single-file resolution, single-row sync patching, retirement of 21 MB `FolderInfo` / dual `ListingCache` JSON bloat).
 - [ ] **Step 3 (Pillar 4)** — Server-side windowed browsing (`> 5,000` rows) backed by SQLite with virtual-list windowed fetching and pre-materialized multi-backend comparison status.
 - [ ] **Step 4 (Final Release & Acceptance Gate)** — Full regression + live owner verification → publish `spotco/rclone_spotcobuild` Windows/Linux release assets, update `tools/build_tool_packs.py` (drop `darwin-x64`) & publish tool packs, merge `feature/camera-uploads-forever-scale` to `master`.
 
@@ -77,27 +77,27 @@ Scale Dropbox Browser (`Camera Uploads` and other massive flat folders from 27k 
 
 ### Step 2C — Stdlib SQLite Index & `rclone backend changes` Integration (Dev Branch)
 
-- [ ] **Stdlib SQLite index store (`dropbox_browser/index_db.py` or equivalent, zero external dependencies):**
-  - [ ] Create WAL-mode `sqlite3` schema under `Cache/` (`entries`, `cursors`, `folder_aggregates`) indexed by `(backend_id, parent_path, name_key)`, `(backend_id, parent_path, mod_time)`, `(backend_id, parent_path, size)`, `(backend_id, remote_id)`, and `(backend_id, rel_path)`.
-  - [ ] Store `(backend_id, remote_id, parent_id, parent_path, rel_path, name, name_key, is_dir, size, mod_time, hash, mime_type, rev, updated_at)` so Dropbox deltas apply by `rel_path` (with descendant prefix cascade on deletes) and Google Drive deltas apply by `remote_id` (resolving `parent_id → parent_path` in O(1) directly in SQLite, cascading folder moves/deletes).
-  - [ ] Handle schema versioning, corruption recovery (clean recreate + full re-sync), and thread-safe connection/write serialization without global read-lock stalls.
-- [ ] **`RcloneClient.backend_changes(...)` (`dropbox_browser/rclone.py`):**
-  - [ ] Add `backend_changes(remote, *, cursor="", cursor_only=False, recursive=None, limit=None, max_pages=None, list_page_token="", cancel_token=None, timeout_seconds=None)` parsing the `schema: 1` JSON envelope.
-  - [ ] Serialize cursor polls per `(backend_id, scope)` to avoid Dropbox `list_folder/continue` concurrent rate limits.
-  - [ ] Handle `reset: true` cleanly by clearing the affected scope's index rows + cursor and triggering a checkpointed full re-seed.
-  - [ ] Keep transparent `lsjson` fallback for non-Dropbox/GDrive backends or stock `rclone`.
-- [ ] **Cursor sync lifecycle & cache cutover (`listingcache.py`, `foldercache*.py`, `browse_service.py`, `read_resolver.py`, `sync_service.py`, `search_service.py`):**
-  - [ ] Implement drive-wide `scope: "root"` cursor sync for Dropbox (`~270 ms` poll) and Google Drive (`~331 ms` poll) with checkpointed initial bootstrap (`max_pages` / `list_page_token`), persisting cursors across server restarts.
-  - [ ] Optionally allow Dropbox folder-scoped bootstrap (`scope: "folder"`) for fast targeted cold loads of huge folders before drive-wide indexing completes.
-  - [ ] Route single-file lookup (`/thumbnail`, `/video/endpoints/thumbnail`, `/file`, `/download`) to `<1 ms` SQLite indexed lookup (returning `remote_id` so `backend thumbnail -o id=...` skips path resolution!), with O(1) `rclone lsjson --stat` fallback on cold miss.
-  - [ ] Patch single rows in SQLite after single-file sync/mkdir instead of invalidating all 27,473+ folder entries.
-  - [ ] Remove 3× file-array duplication (`direct_items`, `direct_files`, `normalized_entries`) from `FolderInfo` JSON and eliminate `FolderCacheManager._lock` `to_acc_dict()` copy stalls; store lightweight `folder_aggregates` only.
-  - [ ] Wire `File Search` (and `Photo Map` directory enumeration where applicable) to query indexed SQLite rows instead of scanning monolithic multi-MB JSON files.
-- [ ] **Fake rclone, tests & independent review (Step 2B + 2C checkpoint):**
-  - [ ] Extend `tests/fake_rclone.py` with stateful `backend changes` (initial bootstrap, pagination, upsert/delete/move/trash, `reset: true`, cold `dirCache` Drive `parent_id`, duplicate Drive names, native docs/Paper `size=-1`, stock-rclone fallback).
-  - [ ] Add comprehensive unit & integration tests for SQLite index CRUD, parent-path cascade on Drive folder moves/deletes, Dropbox prefix-delete cascade, cursor reset recovery, single-file sync patching, O(1) read resolution, and `lsjson` fallback.
-  - [ ] Run full Python unit suite (`unittest discover -s tests`), `npm run test:js`, and Playwright E2E suite (single-cloud Dropbox, dual-cloud Dropbox+GDrive, thumbnails, search, sync).
-  - [ ] Run independent read-only review per standing policy and resolve all material findings.
+- [x] **Stdlib SQLite index store (`dropbox_browser/index_db.py` or equivalent, zero external dependencies):**
+  - [x] Create WAL-mode `sqlite3` schema under `Cache/` (`entries`, `cursors`, `folder_aggregates`) indexed by `(backend_id, parent_path, name_key)`, `(backend_id, parent_path, mod_time)`, `(backend_id, parent_path, size)`, `(backend_id, remote_id)`, and `(backend_id, rel_path)`.
+  - [x] Store `(backend_id, remote_id, parent_id, parent_path, rel_path, name, name_key, is_dir, size, mod_time, hash, mime_type, rev, updated_at)` so Dropbox deltas apply by `rel_path` (with descendant prefix cascade on deletes) and Google Drive deltas apply by `remote_id` (resolving `parent_id → parent_path` in O(1) directly in SQLite, cascading folder moves/deletes).
+  - [x] Handle schema versioning, corruption recovery (clean recreate + full re-sync), and thread-safe connection/write serialization without global read-lock stalls.
+- [x] **`RcloneClient.backend_changes(...)` (`dropbox_browser/rclone.py`):**
+  - [x] Add `backend_changes(remote, *, cursor="", cursor_only=False, recursive=None, limit=None, max_pages=None, list_page_token="", cancel_token=None, timeout_seconds=None)` parsing the `schema: 1` JSON envelope.
+  - [x] Serialize cursor polls per `(backend_id, scope)` to avoid Dropbox `list_folder/continue` concurrent rate limits.
+  - [x] Handle `reset: true` cleanly by clearing the affected scope's index rows + cursor and triggering a checkpointed full re-seed.
+  - [x] Keep transparent `lsjson` fallback for non-Dropbox/GDrive backends or stock `rclone`.
+- [x] **Cursor sync lifecycle & cache cutover (`listingcache.py`, `foldercache*.py`, `browse_service.py`, `read_resolver.py`, `sync_service.py`, `search_service.py`):**
+  - [x] Implement drive-wide `scope: "root"` cursor sync for Dropbox (`~270 ms` poll) and Google Drive (`~331 ms` poll) with checkpointed initial bootstrap (`max_pages` / `list_page_token`), persisting cursors across server restarts.
+  - [x] Optionally allow Dropbox folder-scoped bootstrap (`scope: "folder"`) for fast targeted cold loads of huge folders before drive-wide indexing completes.
+  - [x] Route single-file lookup (`/thumbnail`, `/video/endpoints/thumbnail`, `/file`, `/download`) to `<1 ms` SQLite indexed lookup (returning `remote_id` so `backend thumbnail -o id=...` skips path resolution!), with O(1) `rclone lsjson --stat` fallback on cold miss.
+  - [x] Patch single rows in SQLite after single-file sync/mkdir instead of invalidating all 27,473+ folder entries.
+  - [x] Remove 3× file-array duplication (`direct_items`, `direct_files`, `normalized_entries`) from `FolderInfo` JSON and eliminate `FolderCacheManager._lock` `to_acc_dict()` copy stalls; store lightweight `folder_aggregates` only.
+  - [x] Wire `File Search` (and `Photo Map` directory enumeration where applicable) to query indexed SQLite rows instead of scanning monolithic multi-MB JSON files.
+- [x] **Fake rclone, tests & independent review (Step 2B + 2C checkpoint):**
+  - [x] Extend `tests/fake_rclone.py` with stateful `backend changes` (initial bootstrap, pagination, upsert/delete/move/trash, `reset: true`, cold `dirCache` Drive `parent_id`, duplicate Drive names, native docs/Paper `size=-1`, stock-rclone fallback).
+  - [x] Add comprehensive unit & integration tests for SQLite index CRUD, parent-path cascade on Drive folder moves/deletes, Dropbox prefix-delete cascade, cursor reset recovery, single-file sync patching, O(1) read resolution, and `lsjson` fallback.
+  - [x] Run full Python unit suite (`unittest discover -s tests`), `npm run test:js`, and Playwright E2E suite (single-cloud Dropbox, dual-cloud Dropbox+GDrive, thumbnails, search, sync).
+  - [x] Run independent read-only review per standing policy and resolve all material findings.
 
 ---
 

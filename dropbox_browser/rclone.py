@@ -284,6 +284,59 @@ class BackendThumbnailBatchResult:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class BackendChangeEntry:
+    op: str
+    id: str = ""
+    parent_id: str = ""
+    parents: tuple[str, ...] = ()
+    path: str = ""
+    name: str = ""
+    is_dir: bool = False
+    size: int | None = None
+    mod_time: str = ""
+    hash: str = ""
+    mime_type: str = ""
+    rev: str = ""
+    trashed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op": self.op,
+            "id": self.id,
+            "parent_id": self.parent_id,
+            "parents": list(self.parents),
+            "path": self.path,
+            "name": self.name,
+            "is_dir": self.is_dir,
+            "size": self.size,
+            "mod_time": self.mod_time,
+            "hash": self.hash,
+            "mime_type": self.mime_type,
+            "rev": self.rev,
+            "trashed": self.trashed,
+        }
+
+
+@dataclass(frozen=True)
+class BackendChangesResult:
+    ok: bool
+    schema: int = 1
+    backend: str = ""
+    scope: str = "root"
+    recursive: bool = True
+    root_path: str = ""
+    root_id: str = ""
+    drive_id: str = ""
+    cursor: str = ""
+    list_page_token: str = ""
+    has_more: bool = False
+    reset: bool = False
+    entries: tuple[BackendChangeEntry, ...] = ()
+    reason: str = ""
+    detail: str = ""
+
+
 def is_backend_command_unsupported_message(message: str) -> bool:
     """True when rclone reports that a backend command is unavailable (e.g. stock rclone)."""
     normalized = (message or "").strip().casefold()
@@ -380,6 +433,8 @@ class RcloneClient:
         self._backend_command_guard = threading.Lock()
         self._backend_command_support: dict[tuple[Any, str, str], bool] = {}
         self._backend_command_probe_locks: dict[tuple[Any, str, str], threading.Lock] = {}
+        self._changes_poll_guard = threading.Lock()
+        self._changes_poll_locks: dict[str, threading.Lock] = {}
 
     def _executable_identity(self) -> Any:
         exe = str(self.executable or "")
@@ -538,6 +593,32 @@ class RcloneClient:
     STREAM_IDLE_TIMEOUT_SECONDS = 30.0
     BACKEND_THUMBNAIL_TIMEOUT_SECONDS = 15.0
     BACKEND_THUMBNAIL_BATCH_MAX = 25
+    BACKEND_CHANGES_TIMEOUT_SECONDS = 120.0
+    supports_stat_fast_path = True
+
+    @contextmanager
+    def _serialize_changes_poll(
+        self,
+        remote: str,
+        *,
+        cancel_token: RcloneCancelToken | None = None,
+    ) -> Iterator[None]:
+        """Serialize cursor polls per remote backend so root and folder scopes never overlap."""
+        lock_key = _remote_capability_scope(remote)
+        with self._changes_poll_guard:
+            lock = self._changes_poll_locks.get(lock_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._changes_poll_locks[lock_key] = lock
+        acquired = False
+        while not acquired:
+            if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
+                raise RcloneCancelled()
+            acquired = lock.acquire(timeout=0.05)
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _run_popen_once(
         self,
@@ -1166,6 +1247,177 @@ class RcloneClient:
             backend=str(payload.get("backend") or ""),
             count=count,
             items=tuple(parsed_items),
+        )
+
+    def backend_changes(
+        self,
+        remote: str,
+        *,
+        cursor: str = "",
+        cursor_only: bool = False,
+        recursive: bool | None = None,
+        limit: int | None = None,
+        max_pages: int | None = None,
+        list_page_token: str = "",
+        cancel_token: RcloneCancelToken | None = None,
+        timeout_seconds: float | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> BackendChangesResult:
+        """Fetch an initial listing or incremental delta via ``rclone backend changes``."""
+        target = str(remote or "").strip()
+        if not target:
+            raise ValueError("remote is required for backend_changes.")
+        clean_cursor = str(cursor or "").strip()
+        clean_page_token = str(list_page_token or "").strip()
+        if clean_cursor and cursor_only:
+            raise ValueError("Cannot specify both cursor and cursor_only=True.")
+        if clean_cursor and clean_page_token:
+            raise ValueError("Cannot specify both cursor and list_page_token.")
+        if clean_page_token and cursor_only:
+            raise ValueError("Cannot specify both list_page_token and cursor_only=True.")
+        if limit is not None and int(limit) < 0:
+            raise ValueError("limit must be >= 0.")
+        if max_pages is not None and int(max_pages) < 0:
+            raise ValueError("max_pages must be >= 0.")
+
+        effective_timeout = (
+            self.BACKEND_CHANGES_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else max(5.0, float(timeout_seconds))
+        )
+        args: list[str] = ["backend", "changes"]
+        if extra_args:
+            args.extend(extra_args)
+        if self.LSJSON_IO_TIMEOUT_SECONDS > 0 and "--timeout" not in args:
+            io_timeout = min(max(self.LSJSON_IO_TIMEOUT_SECONDS, 60.0), effective_timeout)
+            args.extend(["--timeout", f"{max(1.0, io_timeout):g}s"])
+        if self.LSJSON_CONNECT_TIMEOUT_SECONDS > 0 and "--contimeout" not in args:
+            args.extend(["--contimeout", f"{self.LSJSON_CONNECT_TIMEOUT_SECONDS:g}s"])
+        if clean_cursor:
+            args.extend(["-o", f"cursor={clean_cursor}"])
+        if cursor_only:
+            args.extend(["-o", "cursor_only=true"])
+        if recursive is not None:
+            args.extend(["-o", f"recursive={'true' if recursive else 'false'}"])
+        if limit is not None and int(limit) > 0:
+            args.extend(["-o", f"limit={int(limit)}"])
+        if max_pages is not None and int(max_pages) > 0:
+            args.extend(["-o", f"max_pages={int(max_pages)}"])
+        if clean_page_token:
+            args.extend(["-o", f"list_page_token={clean_page_token}"])
+        args.extend(["--", target])
+
+        with self._serialize_changes_poll(target, cancel_token=cancel_token):
+            with self._backend_command_probe_gate(target, "changes", cancel_token=cancel_token) as cached_support:
+                if cached_support is False:
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="command_unsupported",
+                        detail="cached_unsupported",
+                    )
+                proc = self.run(*args, cancel_token=cancel_token, timeout=effective_timeout)
+                if proc.returncode != 0:
+                    stderr_text = proc.stderr.decode("utf-8", "replace").strip()
+                    if is_backend_command_unsupported_message(stderr_text):
+                        self._set_backend_command_support(target, "changes", False)
+                        return BackendChangesResult(
+                            ok=False,
+                            reason="command_unsupported",
+                            detail=stderr_text,
+                        )
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="error",
+                        detail=stderr_text or f"exit_code_{proc.returncode}",
+                    )
+                raw_stdout = proc.stdout.decode("utf-8", "replace").strip()
+                if not raw_stdout:
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="error",
+                        detail="empty_response",
+                    )
+                try:
+                    payload = json.loads(raw_stdout)
+                except ValueError:
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="error",
+                        detail="invalid_json",
+                    )
+                if not isinstance(payload, dict) or "schema" not in payload or not isinstance(payload.get("entries"), list):
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="error",
+                        detail="invalid_payload",
+                    )
+                try:
+                    schema_ver = int(payload.get("schema") or 0)
+                except (TypeError, ValueError):
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="error",
+                        detail="invalid_schema",
+                    )
+                if schema_ver != 1:
+                    return BackendChangesResult(
+                        ok=False,
+                        reason="unsupported_schema",
+                        detail=f"schema={schema_ver}",
+                    )
+                self._set_backend_command_support(target, "changes", True)
+
+        parsed_entries: list[BackendChangeEntry] = []
+        for raw_entry in payload.get("entries", []):
+            if not isinstance(raw_entry, dict):
+                continue
+            raw_size = raw_entry.get("size")
+            size_val: int | None
+            if raw_size is None:
+                size_val = None
+            else:
+                try:
+                    size_val = int(raw_size)
+                except (TypeError, ValueError):
+                    size_val = None
+            raw_parents = raw_entry.get("parents")
+            parents_tuple = (
+                tuple(str(p) for p in raw_parents if str(p))
+                if isinstance(raw_parents, list)
+                else ()
+            )
+            parsed_entries.append(
+                BackendChangeEntry(
+                    op=str(raw_entry.get("op") or "upsert"),
+                    id=str(raw_entry.get("id") or ""),
+                    parent_id=str(raw_entry.get("parent_id") or ""),
+                    parents=parents_tuple,
+                    path=str(raw_entry.get("path") or ""),
+                    name=str(raw_entry.get("name") or ""),
+                    is_dir=bool(raw_entry.get("is_dir")),
+                    size=size_val,
+                    mod_time=str(raw_entry.get("mod_time") or ""),
+                    hash=str(raw_entry.get("hash") or ""),
+                    mime_type=str(raw_entry.get("mime_type") or ""),
+                    rev=str(raw_entry.get("rev") or ""),
+                    trashed=bool(raw_entry.get("trashed")),
+                )
+            )
+
+        return BackendChangesResult(
+            ok=True,
+            schema=schema_ver,
+            backend=str(payload.get("backend") or ""),
+            scope=str(payload.get("scope") or "root"),
+            recursive=bool(payload.get("recursive", True)),
+            root_path=str(payload.get("root_path") or ""),
+            root_id=str(payload.get("root_id") or ""),
+            drive_id=str(payload.get("drive_id") or ""),
+            cursor=str(payload.get("cursor") or ""),
+            list_page_token=str(payload.get("list_page_token") or ""),
+            has_more=bool(payload.get("has_more")),
+            reset=bool(payload.get("reset")),
+            entries=tuple(parsed_entries),
         )
 
     def copy_file_overwrite(

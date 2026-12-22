@@ -1,0 +1,2099 @@
+"""Stdlib SQLite (WAL) directory, cursor, and folder-aggregate index store.
+
+Zero external dependencies: relies exclusively on Python's bundled ``sqlite3``.
+Provides:
+- WAL-mode concurrent thread-local reads without global Python read locks.
+- Serialized ``BEGIN IMMEDIATE`` write transactions via a single write lock.
+- Schema versioning and automatic corruption recovery (clean recreate + re-seed).
+- Dropbox path-keyed upserts with case-insensitive descendant prefix delete cascade.
+- Google Drive ``remote_id``-keyed upserts preserving duplicate same-parent names,
+  native docs/shortcuts (``size = -1``), iterative BFS ``parent_id -> parent_path``
+  resolution (handling out-of-order parent arrivals), and folder move/rename/delete
+  descendant cascades.
+- Lightweight ``folder_aggregates`` storage (zero 3x file-array duplication).
+"""
+from __future__ import annotations
+
+from collections import deque
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any, Iterable
+import weakref
+
+from . import config
+from .formatting import parse_rclone_time
+from .ignored import is_ignored_name
+from .namekeys import filename_compare_key
+from .paths import (
+    CanonicalPathError,
+    canonical_basename,
+    canonical_path,
+    child_canonical_path,
+    clean_rel_path,
+    logical_segments,
+    parent_canonical_path,
+)
+
+# Patchable in IsolatedPathsTestCase (tests/support.py) for isolated test runs.
+CACHE_DIR = config.PROJECT_ROOT / "Cache"
+
+INDEX_SCHEMA_VERSION = 1
+DEFAULT_DB_FILENAME = "index_v1.sqlite3"
+_BUSY_TIMEOUT_MS = 5000
+
+_ACTIVE_INSTANCES_LOCK = threading.Lock()
+_ACTIVE_INSTANCES: weakref.WeakSet["IndexDB"] = weakref.WeakSet()
+
+
+def close_all_index_dbs() -> None:
+    """Close all open IndexDB instances (used by test teardown on Windows)."""
+    with _ACTIVE_INSTANCES_LOCK:
+        instances = list(_ACTIVE_INSTANCES)
+    for instance in instances:
+        try:
+            instance.close()
+        except Exception:
+            pass
+
+
+def path_compare_key(rel_path: str) -> str:
+    """Return a normalized case-insensitive key for a canonical relative path."""
+    if not rel_path:
+        return ""
+    try:
+        segs = logical_segments(rel_path)
+    except CanonicalPathError:
+        segs = [s for s in str(rel_path).strip("/").split("/") if s]
+    return "/".join(filename_compare_key(seg) for seg in segs)
+
+
+def _escape_like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _encode_hash_value(raw_hash: Any, raw_hashes: Any = None) -> str:
+    if isinstance(raw_hashes, dict) and raw_hashes:
+        cleaned = {str(k).strip().lower(): str(v).strip() for k, v in raw_hashes.items() if str(k).strip() and str(v).strip()}
+        if cleaned:
+            return json.dumps(cleaned, sort_keys=True, separators=(",", ":"))
+    if isinstance(raw_hash, str):
+        return raw_hash.strip()
+    return ""
+
+
+def _decode_hashes_dict(stored_hash: str, *, backend_kind: str = "") -> dict[str, str] | None:
+    text = (stored_hash or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                out = {str(k): str(v) for k, v in parsed.items() if k and v}
+                return out or None
+        except ValueError:
+            return None
+    kind = (backend_kind or "").strip().lower()
+    if kind == "dropbox":
+        return {"dropbox": text}
+    if kind == "drive":
+        return {"md5": text}
+    return {"hash": text}
+
+
+def _row_to_lsjson_item(row: sqlite3.Row, *, backend_kind: str = "") -> dict[str, Any]:
+    is_dir = bool(row["is_dir"])
+    name = str(row["name"] or "")
+    rel_path = str(row["rel_path"] or "")
+    item: dict[str, Any] = {
+        "Name": name,
+        "Path": name,
+        "IsDir": is_dir,
+    }
+    size_val = row["size"]
+    if size_val is not None:
+        item["Size"] = int(size_val)
+    elif is_dir:
+        item["Size"] = 0
+    mod_time = str(row["mod_time"] or "")
+    if mod_time:
+        item["ModTime"] = mod_time
+    remote_id = str(row["remote_id"] or "")
+    if remote_id:
+        item["ID"] = remote_id
+    mime_type = str(row["mime_type"] or "")
+    if mime_type:
+        item["MimeType"] = mime_type
+    hashes = _decode_hashes_dict(str(row["hash"] or ""), backend_kind=backend_kind)
+    if hashes:
+        item["Hashes"] = hashes
+    if rel_path:
+        item["_rel_path"] = rel_path
+    return item
+
+
+_CORRUPTION_ERROR_MARKERS = (
+    "file is not a database",
+    "database disk image is malformed",
+    "malformed",
+    "corrupt",
+    "not a database",
+    "unsupported file format",
+    "schema version mismatch",
+    "missing meta table",
+    "quick_check failed",
+)
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    """True only for genuine SQLite corruption or schema mismatch (never lock/busy/IO/DataError)."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).casefold()
+    return any(marker in msg for marker in _CORRUPTION_ERROR_MARKERS)
+
+
+def _is_transient_lock_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).casefold()
+    return "locked" in msg or "busy" in msg
+
+
+def _safe_clean_rel_path(raw: str) -> str:
+    text = (raw or "").strip().lstrip("/")
+    if not text:
+        return ""
+    try:
+        return clean_rel_path(text)
+    except CanonicalPathError:
+        return ""
+
+
+def _canonicalize_rclone_path(raw: str) -> str:
+    """Convert an rclone standard/display path (e.g. ``Camera Uploads/100%.jpg``) to canonical form."""
+    text = str(raw or "").strip().strip("/")
+    if not text:
+        return ""
+    parts = [part for part in text.split("/") if part]
+    if not parts:
+        return ""
+    try:
+        return canonical_path(parts)
+    except CanonicalPathError:
+        return ""
+
+
+def _entry_key_for_item(
+    *,
+    rel_path: str,
+    rel_path_key: str,
+    remote_id: str,
+    backend_kind: str,
+    case_sensitive: bool,
+) -> str:
+    if backend_kind == "drive" and remote_id:
+        return f"id:{remote_id}"
+    if case_sensitive:
+        if remote_id:
+            return f"id:{remote_id}"
+        return f"exact:{rel_path}"
+    return f"path:{rel_path_key}"
+
+
+class IndexDB:
+    """Thread-safe WAL-mode SQLite index for directory entries, cursors, and folder aggregates."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._explicit_path = Path(db_path) if db_path is not None else None
+        self._write_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._connections: set[sqlite3.Connection] = set()
+        self._writer_conn: sqlite3.Connection | None = None
+        self._local = threading.local()
+        self._initialized = False
+        self._closed = False
+        self._revision = 0
+        self._revision_lock = threading.Lock()
+        with _ACTIVE_INSTANCES_LOCK:
+            _ACTIVE_INSTANCES.add(self)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def db_path(self) -> Path:
+        if self._explicit_path is not None:
+            return self._explicit_path
+        return CACHE_DIR / DEFAULT_DB_FILENAME
+
+    @property
+    def revision(self) -> int:
+        with self._revision_lock:
+            return self._revision
+
+    def _bump_revision(self) -> int:
+        with self._revision_lock:
+            self._revision += 1
+            return self._revision
+
+    def _open_connection(self, *, read_only: bool = False) -> sqlite3.Connection:
+        path = self.db_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(path),
+            timeout=_BUSY_TIMEOUT_MS / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            if not read_only:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            else:
+                conn.execute("PRAGMA query_only=ON")
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        with self._conn_lock:
+            self._connections.add(conn)
+        return conn
+
+    def _close_all_connections(self) -> None:
+        with self._conn_lock:
+            conns = list(self._connections)
+            self._connections.clear()
+            self._writer_conn = None
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        # Reset thread-local handle on calling thread; other threads detect closed/replaced conn.
+        if hasattr(self._local, "conn"):
+            self._local.conn = None
+            self._local.db_epoch = -1
+
+    def close(self) -> None:
+        with self._write_lock:
+            self._closed = True
+            self._initialized = False
+            self._close_all_connections()
+
+    shutdown = close
+
+    def _unlink_db_files(self) -> None:
+        base = self.db_path
+        for candidate in (
+            base,
+            Path(str(base) + "-wal"),
+            Path(str(base) + "-shm"),
+            Path(str(base) + "-journal"),
+        ):
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _create_schema(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS entries (
+                backend_id TEXT NOT NULL,
+                backend_fingerprint TEXT NOT NULL,
+                entry_key TEXT NOT NULL,
+                remote_id TEXT NOT NULL DEFAULT '',
+                parent_id TEXT NOT NULL DEFAULT '',
+                parent_path TEXT NOT NULL DEFAULT '',
+                parent_path_key TEXT NOT NULL DEFAULT '',
+                rel_path TEXT NOT NULL DEFAULT '',
+                rel_path_key TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                name_key TEXT NOT NULL DEFAULT '',
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                size INTEGER,
+                mod_time TEXT NOT NULL DEFAULT '',
+                mod_time_ts REAL,
+                hash TEXT NOT NULL DEFAULT '',
+                mime_type TEXT NOT NULL DEFAULT '',
+                rev TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (backend_id, backend_fingerprint, entry_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_entries_parent_name
+                ON entries (backend_id, backend_fingerprint, parent_path, name_key);
+            CREATE INDEX IF NOT EXISTS idx_entries_parent_mtime
+                ON entries (backend_id, backend_fingerprint, parent_path, mod_time_ts);
+            CREATE INDEX IF NOT EXISTS idx_entries_parent_size
+                ON entries (backend_id, backend_fingerprint, parent_path, size);
+            CREATE INDEX IF NOT EXISTS idx_entries_parent_key_name
+                ON entries (backend_id, backend_fingerprint, parent_path_key, name_key);
+            CREATE INDEX IF NOT EXISTS idx_entries_remote_id
+                ON entries (backend_id, backend_fingerprint, remote_id);
+            CREATE INDEX IF NOT EXISTS idx_entries_rel_path
+                ON entries (backend_id, backend_fingerprint, rel_path);
+            CREATE INDEX IF NOT EXISTS idx_entries_rel_path_key
+                ON entries (backend_id, backend_fingerprint, rel_path_key);
+            CREATE INDEX IF NOT EXISTS idx_entries_parent_id
+                ON entries (backend_id, backend_fingerprint, parent_id);
+
+            CREATE TABLE IF NOT EXISTS cursors (
+                backend_id TEXT NOT NULL,
+                backend_fingerprint TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                scope_path TEXT NOT NULL DEFAULT '',
+                cursor TEXT NOT NULL DEFAULT '',
+                list_page_token TEXT NOT NULL DEFAULT '',
+                root_id TEXT NOT NULL DEFAULT '',
+                drive_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'idle',
+                has_more INTEGER NOT NULL DEFAULT 0,
+                synced_at REAL NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (backend_id, backend_fingerprint, scope, scope_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS folder_aggregates (
+                backend_id TEXT NOT NULL,
+                backend_fingerprint TEXT NOT NULL,
+                rel_path TEXT NOT NULL DEFAULT '',
+                local_root TEXT NOT NULL DEFAULT '',
+                schema_version INTEGER NOT NULL DEFAULT 0,
+                presence TEXT NOT NULL DEFAULT 'present',
+                last_error TEXT,
+                size INTEGER NOT NULL DEFAULT 0,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                newest_mtime REAL,
+                subtree_digest TEXT,
+                has_internal_ambiguity INTEGER NOT NULL DEFAULT 0,
+                has_compat_names INTEGER NOT NULL DEFAULT 0,
+                diff_status TEXT NOT NULL DEFAULT 'unavailable',
+                diff_complete INTEGER NOT NULL DEFAULT 0,
+                first_diff_path TEXT,
+                file_statuses_json TEXT NOT NULL DEFAULT '{}',
+                direct_folders_json TEXT NOT NULL DEFAULT '[]',
+                complete INTEGER NOT NULL DEFAULT 0,
+                cached_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (backend_id, backend_fingerprint, rel_path, local_root)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+            (str(INDEX_SCHEMA_VERSION),),
+        )
+
+    def _init_writer_locked(self) -> sqlite3.Connection:
+        if self._closed:
+            self._closed = False
+        if self._initialized and self._writer_conn is not None:
+            return self._writer_conn
+        for attempt in range(2):
+            try:
+                conn = self._open_connection(read_only=False)
+                # Verify integrity and schema version on existing files.
+                check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+                if check_row is None or str(check_row[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError(f"PRAGMA quick_check failed: {check_row}")
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "meta" in tables:
+                    ver_row = conn.execute(
+                        "SELECT value FROM meta WHERE key='schema_version'"
+                    ).fetchone()
+                    if ver_row is None or str(ver_row[0]) != str(INDEX_SCHEMA_VERSION):
+                        raise sqlite3.DatabaseError("IndexDB schema version mismatch")
+                elif tables:
+                    # Unexpected tables without meta -> recreate cleanly.
+                    raise sqlite3.DatabaseError("IndexDB missing meta table")
+                self._create_schema(conn)
+                self._writer_conn = conn
+                self._initialized = True
+                return conn
+            except sqlite3.DatabaseError as exc:
+                self._close_all_connections()
+                if not _is_corruption_error(exc):
+                    raise
+                self._unlink_db_files()
+                if attempt == 1:
+                    raise
+        raise sqlite3.DatabaseError("Unable to initialize IndexDB")
+
+    def _recover_corrupt_db(self) -> None:
+        with self._write_lock:
+            self._initialized = False
+            self._close_all_connections()
+            self._unlink_db_files()
+            self._init_writer_locked()
+            self._bump_revision()
+
+    def _ensure_ready(self) -> None:
+        if self._initialized and self._writer_conn is not None:
+            return
+        with self._write_lock:
+            self._init_writer_locked()
+
+    def _reader_conn(self) -> sqlite3.Connection:
+        self._ensure_ready()
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            with self._conn_lock:
+                alive = conn in self._connections
+            if alive:
+                return conn
+        conn = self._open_connection(read_only=True)
+        self._local.conn = conn
+        return conn
+
+    def _run_read(self, fn, *, default: Any = None):
+        if not self._initialized and not self.db_path.exists():
+            return default
+        for attempt in range(3):
+            try:
+                conn = self._reader_conn()
+                return fn(conn)
+            except sqlite3.DatabaseError as exc:
+                if _is_corruption_error(exc) and attempt == 0:
+                    self._recover_corrupt_db()
+                    continue
+                if _is_transient_lock_error(exc) and attempt < 2:
+                    time.sleep(0.02 * (attempt + 1))
+                    continue
+                raise
+        return default
+
+    def _run_write(self, fn):
+        for attempt in range(3):
+            with self._write_lock:
+                conn = self._init_writer_locked()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    result = fn(conn)
+                    conn.execute("COMMIT")
+                    self._bump_revision()
+                    return result
+                except sqlite3.DatabaseError as exc:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    if _is_corruption_error(exc) and attempt == 0:
+                        self._initialized = False
+                        self._close_all_connections()
+                        self._unlink_db_files()
+                        continue
+                    if _is_transient_lock_error(exc) and attempt < 2:
+                        time.sleep(0.02 * (attempt + 1))
+                        continue
+                    raise
+                except BaseException:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+        raise sqlite3.DatabaseError("IndexDB write failed")
+
+    # ------------------------------------------------------------------
+    # Cursor state & scope availability
+    # ------------------------------------------------------------------
+
+    def get_cursor(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        scope: str,
+        scope_path: str = "",
+    ) -> dict[str, Any] | None:
+        norm_scope_path = _safe_clean_rel_path(scope_path)
+
+        def _query(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """
+                SELECT backend_id, backend_fingerprint, scope, scope_path,
+                       cursor, list_page_token, root_id, drive_id,
+                       status, has_more, synced_at, updated_at
+                FROM cursors
+                WHERE backend_id = ? AND backend_fingerprint = ? AND scope = ? AND scope_path = ?
+                """,
+                (backend_id, backend_fingerprint, scope, norm_scope_path),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._run_read(_query)
+
+    def set_cursor(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        scope: str,
+        scope_path: str = "",
+        *,
+        cursor: str = "",
+        list_page_token: str = "",
+        root_id: str = "",
+        drive_id: str = "",
+        status: str = "ready",
+        has_more: bool = False,
+        synced_at: float | None = None,
+    ) -> None:
+        now = time.time()
+        norm_scope_path = _safe_clean_rel_path(scope_path)
+        effective_synced_at = float(synced_at) if synced_at is not None else (now if status == "ready" else 0.0)
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO cursors (
+                    backend_id, backend_fingerprint, scope, scope_path,
+                    cursor, list_page_token, root_id, drive_id,
+                    status, has_more, synced_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (backend_id, backend_fingerprint, scope, scope_path)
+                DO UPDATE SET
+                    cursor = excluded.cursor,
+                    list_page_token = excluded.list_page_token,
+                    root_id = CASE WHEN excluded.root_id != '' THEN excluded.root_id ELSE cursors.root_id END,
+                    drive_id = CASE WHEN excluded.drive_id != '' THEN excluded.drive_id ELSE cursors.drive_id END,
+                    status = excluded.status,
+                    has_more = excluded.has_more,
+                    synced_at = CASE WHEN excluded.synced_at > 0 THEN excluded.synced_at ELSE cursors.synced_at END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    backend_id,
+                    backend_fingerprint,
+                    scope,
+                    norm_scope_path,
+                    cursor,
+                    list_page_token,
+                    root_id,
+                    drive_id,
+                    status,
+                    1 if has_more else 0,
+                    effective_synced_at,
+                    now,
+                ),
+            )
+
+        self._run_write(_write)
+
+    def clear_scope(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        scope: str,
+        scope_path: str = "",
+        *,
+        case_sensitive: bool = False,
+    ) -> None:
+        norm_scope_path = _safe_clean_rel_path(scope_path)
+
+        def _write(conn: sqlite3.Connection) -> None:
+            self._clear_scope_in_tx(
+                conn,
+                backend_id,
+                backend_fingerprint,
+                scope,
+                norm_scope_path,
+                case_sensitive=case_sensitive,
+            )
+
+        self._run_write(_write)
+
+    def _clear_scope_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        backend_id: str,
+        backend_fingerprint: str,
+        scope: str,
+        norm_scope_path: str,
+        *,
+        case_sensitive: bool = False,
+    ) -> None:
+        if scope == "root" or not norm_scope_path:
+            conn.execute(
+                "DELETE FROM entries WHERE backend_id = ? AND backend_fingerprint = ?",
+                (backend_id, backend_fingerprint),
+            )
+            conn.execute(
+                "DELETE FROM cursors WHERE backend_id = ? AND backend_fingerprint = ?",
+                (backend_id, backend_fingerprint),
+            )
+            conn.execute(
+                "DELETE FROM folder_aggregates WHERE backend_id = ? AND backend_fingerprint = ?",
+                (backend_id, backend_fingerprint),
+            )
+            return
+
+        # Non-recursive folder scope owns only direct children of norm_scope_path;
+        # never delete nested descendants that an in-progress root bootstrap may have written.
+        if case_sensitive:
+            conn.execute(
+                """
+                DELETE FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND parent_path = ? AND rel_path != ''
+                """,
+                (backend_id, backend_fingerprint, norm_scope_path),
+            )
+        else:
+            scope_key = path_compare_key(norm_scope_path)
+            conn.execute(
+                """
+                DELETE FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND parent_path_key = ? AND rel_path != ''
+                """,
+                (backend_id, backend_fingerprint, scope_key),
+            )
+        conn.execute(
+            """
+            DELETE FROM cursors
+            WHERE backend_id = ? AND backend_fingerprint = ? AND scope = ? AND scope_path = ?
+            """,
+            (backend_id, backend_fingerprint, scope, norm_scope_path),
+        )
+
+    def has_indexed_scope(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_dir: str = "",
+        *,
+        case_sensitive: bool = False,
+        max_lsjson_age_seconds: float | None = None,
+    ) -> tuple[bool, str, float | None]:
+        """Return ``(indexed, scope_kind, synced_at)`` for one backend directory.
+
+        Precedence:
+        1. ``scope='root'`` with ``status='ready'`` (authoritative drive-wide cursor).
+        2. ``scope='folder'`` with ``status='ready'`` matching ``rel_dir``.
+        3. Optional ``scope='lsjson'`` within ``max_lsjson_age_seconds``.
+        """
+        norm_dir = _safe_clean_rel_path(rel_dir)
+        now = time.time()
+
+        def _query(conn: sqlite3.Connection) -> tuple[bool, str, float | None]:
+            root_row = conn.execute(
+                """
+                SELECT status, synced_at FROM cursors
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND scope = 'root' AND scope_path = '' AND status = 'ready'
+                """,
+                (backend_id, backend_fingerprint),
+            ).fetchone()
+            if root_row is not None:
+                return True, "root", float(root_row["synced_at"] or 0.0)
+
+            folder_rows = conn.execute(
+                """
+                SELECT scope_path, synced_at FROM cursors
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND scope = 'folder' AND status = 'ready'
+                """,
+                (backend_id, backend_fingerprint),
+            ).fetchall()
+            target_key = norm_dir if case_sensitive else path_compare_key(norm_dir)
+            for row in folder_rows:
+                sp = str(row["scope_path"] or "")
+                sp_key = sp if case_sensitive else path_compare_key(sp)
+                if sp_key == target_key:
+                    return True, "folder", float(row["synced_at"] or 0.0)
+
+            if max_lsjson_age_seconds is not None:
+                ls_row = conn.execute(
+                    """
+                    SELECT synced_at FROM cursors
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND scope = 'lsjson' AND scope_path = ? AND status = 'ready'
+                    """,
+                    (backend_id, backend_fingerprint, norm_dir),
+                ).fetchone()
+                if ls_row is not None:
+                    synced_at = float(ls_row["synced_at"] or 0.0)
+                    if max_lsjson_age_seconds < 0 or (now - synced_at) <= max_lsjson_age_seconds:
+                        return True, "lsjson", synced_at
+            return False, "", None
+
+        return self._run_read(_query, default=(False, "", None))
+
+    def verify_directory_exists(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_dir: str = "",
+        *,
+        case_sensitive: bool = False,
+    ) -> str:
+        """Verify whether ``rel_dir`` exists as a directory in SQLite (``'present'``, ``'missing'``, ``'ambiguous'``)."""
+        norm_dir = _safe_clean_rel_path(rel_dir)
+        if not norm_dir:
+            return "present"
+        try:
+            segs = logical_segments(norm_dir)
+        except CanonicalPathError:
+            return "missing"
+
+        def _query(conn: sqlite3.Connection) -> str:
+            cur_parent = ""
+            for seg in segs:
+                candidate = child_canonical_path(cur_parent, seg)
+                rows = conn.execute(
+                    """
+                    SELECT rel_path, is_dir FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ?
+                    LIMIT 2
+                    """,
+                    (backend_id, backend_fingerprint, candidate),
+                ).fetchall()
+                if not rows and not case_sensitive:
+                    rows = conn.execute(
+                        """
+                        SELECT rel_path, is_dir FROM entries
+                        WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path_key = ?
+                        LIMIT 2
+                        """,
+                        (backend_id, backend_fingerprint, path_compare_key(candidate)),
+                    ).fetchall()
+                if len(rows) > 1:
+                    return "ambiguous"
+                if not rows or not bool(rows[0]["is_dir"]):
+                    return "missing"
+                cur_parent = str(rows[0]["rel_path"])
+            return "present"
+
+        return self._run_read(_query, default="missing")
+    # ------------------------------------------------------------------
+
+    def apply_changes_batch(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        *,
+        backend_kind: str,
+        scope: str,
+        scope_path: str = "",
+        entries: Iterable[dict[str, Any]],
+        cursor: str = "",
+        list_page_token: str = "",
+        root_id: str = "",
+        drive_id: str = "",
+        has_more: bool = False,
+        status: str = "ready",
+        synced_at: float | None = None,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically apply one ``rclone backend changes`` batch and update its cursor.
+
+        Returns ``{"upserts": int, "deletes": int, "touched_parents": set[str]}``.
+        """
+        kind = (backend_kind or "").strip().lower()
+        norm_scope_path = _safe_clean_rel_path(scope_path)
+        entry_list = list(entries)
+        now = time.time()
+        effective_synced_at = float(synced_at) if synced_at is not None else (now if status == "ready" else 0.0)
+        case_sensitive = kind == "drive"
+
+        def _write(conn: sqlite3.Connection) -> dict[str, Any]:
+            if reset:
+                self._clear_scope_in_tx(
+                    conn,
+                    backend_id,
+                    backend_fingerprint,
+                    scope,
+                    norm_scope_path,
+                    case_sensitive=case_sensitive,
+                )
+
+            effective_root_id = root_id
+            if not effective_root_id and kind == "drive":
+                existing_cur = conn.execute(
+                    """
+                    SELECT root_id FROM cursors
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND scope = ? AND scope_path = ?
+                    """,
+                    (backend_id, backend_fingerprint, scope, norm_scope_path),
+                ).fetchone()
+                if existing_cur is not None:
+                    effective_root_id = str(existing_cur["root_id"] or "")
+
+            touched_parents: set[str] = set()
+            upserts = 0
+            deletes = 0
+
+            if kind == "drive":
+                upserts, deletes, touched_parents = self._apply_drive_entries_in_tx(
+                    conn,
+                    backend_id,
+                    backend_fingerprint,
+                    entry_list,
+                    root_id=effective_root_id,
+                    now=now,
+                )
+            else:
+                upserts, deletes, touched_parents = self._apply_dropbox_entries_in_tx(
+                    conn,
+                    backend_id,
+                    backend_fingerprint,
+                    entry_list,
+                    scope_path=norm_scope_path,
+                    now=now,
+                )
+
+            conn.execute(
+                """
+                INSERT INTO cursors (
+                    backend_id, backend_fingerprint, scope, scope_path,
+                    cursor, list_page_token, root_id, drive_id,
+                    status, has_more, synced_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (backend_id, backend_fingerprint, scope, scope_path)
+                DO UPDATE SET
+                    cursor = excluded.cursor,
+                    list_page_token = excluded.list_page_token,
+                    root_id = CASE WHEN excluded.root_id != '' THEN excluded.root_id ELSE cursors.root_id END,
+                    drive_id = CASE WHEN excluded.drive_id != '' THEN excluded.drive_id ELSE cursors.drive_id END,
+                    status = excluded.status,
+                    has_more = excluded.has_more,
+                    synced_at = CASE WHEN excluded.synced_at > 0 THEN excluded.synced_at ELSE cursors.synced_at END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    backend_id,
+                    backend_fingerprint,
+                    scope,
+                    norm_scope_path,
+                    cursor,
+                    list_page_token,
+                    effective_root_id,
+                    drive_id,
+                    status,
+                    1 if has_more else 0,
+                    effective_synced_at,
+                    now,
+                ),
+            )
+            return {
+                "upserts": upserts,
+                "deletes": deletes,
+                "touched_parents": touched_parents,
+            }
+
+        return self._run_write(_write)
+
+    def _apply_dropbox_entries_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        backend_id: str,
+        backend_fingerprint: str,
+        entries: list[dict[str, Any]],
+        *,
+        scope_path: str,
+        now: float,
+    ) -> tuple[int, int, set[str]]:
+        upserts = 0
+        deletes = 0
+        touched_parents: set[str] = set()
+        scope_segs = logical_segments(scope_path) if scope_path else []
+        for raw in entries:
+            op = str(raw.get("op") or "upsert").strip().lower()
+            raw_path_text = str(raw.get("path") or "").strip().strip("/")
+            raw_segs = [part for part in raw_path_text.split("/") if part] if raw_path_text else []
+            if not raw_segs:
+                raw_name = str(raw.get("name") or "").strip()
+                if raw_name and "/" not in raw_name:
+                    raw_segs = [raw_name]
+                else:
+                    continue
+            try:
+                full_rel = canonical_path([*scope_segs, *raw_segs])
+            except CanonicalPathError:
+                continue
+            rel_key = path_compare_key(full_rel)
+            parent = parent_canonical_path(full_rel)
+            parent_key = path_compare_key(parent)
+            touched_parents.add(parent)
+
+            if op == "delete" or bool(raw.get("trashed")):
+                # Dropbox DeletedMetadata omits id/is_dir; cascade delete exact path and all descendants.
+                prefix = _escape_like(rel_key + "/") + "%"
+                cur = conn.execute(
+                    """
+                    DELETE FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\')
+                    """,
+                    (backend_id, backend_fingerprint, rel_key, prefix),
+                )
+                deletes += max(1, cur.rowcount or 0)
+                continue
+
+            name = str(raw.get("name") or "") or raw_segs[-1]
+            name_key = filename_compare_key(name)
+            is_dir = 1 if bool(raw.get("is_dir")) else 0
+            raw_size = raw.get("size")
+            size_val: int | None
+            if is_dir:
+                size_val = 0
+            elif raw_size is None:
+                size_val = None
+            else:
+                size_val = int(raw_size)
+            mod_time = str(raw.get("mod_time") or "")
+            mod_time_ts = parse_rclone_time(mod_time) if mod_time else None
+            stored_hash = _encode_hash_value(raw.get("hash"), raw.get("hashes"))
+            remote_id = str(raw.get("id") or "")
+            mime_type = str(raw.get("mime_type") or "")
+            rev = str(raw.get("rev") or "")
+            entry_key = f"path:{rel_key}"
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO entries (
+                    backend_id, backend_fingerprint, entry_key,
+                    remote_id, parent_id, parent_path, parent_path_key,
+                    rel_path, rel_path_key, name, name_key,
+                    is_dir, size, mod_time, mod_time_ts,
+                    hash, mime_type, rev, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    backend_id,
+                    backend_fingerprint,
+                    entry_key,
+                    remote_id,
+                    str(raw.get("parent_id") or ""),
+                    parent,
+                    parent_key,
+                    full_rel,
+                    rel_key,
+                    name,
+                    name_key,
+                    is_dir,
+                    size_val,
+                    mod_time,
+                    mod_time_ts,
+                    stored_hash,
+                    mime_type,
+                    rev,
+                    now,
+                ),
+            )
+            upserts += 1
+        return upserts, deletes, touched_parents
+
+    def _apply_drive_entries_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        backend_id: str,
+        backend_fingerprint: str,
+        entries: list[dict[str, Any]],
+        *,
+        root_id: str,
+        now: float,
+    ) -> tuple[int, int, set[str]]:
+        upserts = 0
+        deletes = 0
+        touched_parents: set[str] = set()
+        # Folder remote_ids whose path changed or was newly resolved (need child BFS cascade).
+        folders_to_cascade: list[str] = []
+        # Newly upserted entry_keys whose rel_path was empty and needs parent lookup after batch insert.
+        unresolved_keys: list[str] = []
+
+        for raw in entries:
+            op = str(raw.get("op") or "upsert").strip().lower()
+            remote_id = str(raw.get("id") or "").strip()
+            raw_path = _canonicalize_rclone_path(str(raw.get("path") or ""))
+
+            if op == "delete" or bool(raw.get("trashed")):
+                if remote_id:
+                    existing = conn.execute(
+                        """
+                        SELECT entry_key, parent_path, rel_path, is_dir FROM entries
+                        WHERE backend_id = ? AND backend_fingerprint = ? AND remote_id = ?
+                        """,
+                        (backend_id, backend_fingerprint, remote_id),
+                    ).fetchone()
+                    if existing is not None and existing["parent_path"] is not None:
+                        touched_parents.add(str(existing["parent_path"]))
+                    # Cascade delete any descendants via BFS over parent_id (with cycle guard).
+                    to_delete_ids: list[str] = [remote_id]
+                    visited_del: set[str] = {remote_id}
+                    queue_del: deque[str] = deque([remote_id])
+                    while queue_del:
+                        cur_id = queue_del.popleft()
+                        children = conn.execute(
+                            """
+                            SELECT remote_id, parent_path, is_dir FROM entries
+                            WHERE backend_id = ? AND backend_fingerprint = ? AND parent_id = ?
+                            """,
+                            (backend_id, backend_fingerprint, cur_id),
+                        ).fetchall()
+                        for ch in children:
+                            ch_id = str(ch["remote_id"] or "")
+                            if ch["parent_path"] is not None:
+                                touched_parents.add(str(ch["parent_path"]))
+                            if ch_id and ch_id not in visited_del:
+                                visited_del.add(ch_id)
+                                to_delete_ids.append(ch_id)
+                                if bool(ch["is_dir"]):
+                                    queue_del.append(ch_id)
+                    for del_id in to_delete_ids:
+                        cur = conn.execute(
+                            """
+                            DELETE FROM entries
+                            WHERE backend_id = ? AND backend_fingerprint = ?
+                              AND (entry_key = ? OR remote_id = ?)
+                            """,
+                            (backend_id, backend_fingerprint, f"id:{del_id}", del_id),
+                        )
+                        deletes += cur.rowcount or 0
+                elif raw_path:
+                    touched_parents.add(parent_canonical_path(raw_path))
+                    prefix = _escape_like(raw_path + "/") + "%"
+                    cur = conn.execute(
+                        """
+                        DELETE FROM entries
+                        WHERE backend_id = ? AND backend_fingerprint = ?
+                          AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')
+                        """,
+                        (backend_id, backend_fingerprint, raw_path, prefix),
+                    )
+                    deletes += cur.rowcount or 0
+                continue
+
+            name = str(raw.get("name") or "") or (canonical_basename(raw_path) if raw_path else "")
+            if not name and not remote_id:
+                continue
+            parent_id = str(raw.get("parent_id") or "").strip()
+            is_dir = 1 if bool(raw.get("is_dir")) else 0
+            raw_size = raw.get("size")
+            if is_dir:
+                size_val: int | None = 0
+            elif raw_size is None:
+                size_val = None
+            else:
+                size_val = int(raw_size)  # Preserves -1 for Google Docs / shortcuts
+            mod_time = str(raw.get("mod_time") or "")
+            mod_time_ts = parse_rclone_time(mod_time) if mod_time else None
+            stored_hash = _encode_hash_value(raw.get("hash"), raw.get("hashes"))
+            mime_type = str(raw.get("mime_type") or "")
+            rev = str(raw.get("rev") or "")
+            name_key = filename_compare_key(name)
+            entry_key = f"id:{remote_id}" if remote_id else f"exact:{raw_path}"
+
+            old_row = conn.execute(
+                """
+                SELECT parent_id, parent_path, rel_path, name, is_dir FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ? AND entry_key = ?
+                """,
+                (backend_id, backend_fingerprint, entry_key),
+            ).fetchone()
+            if old_row is not None and old_row["rel_path"]:
+                touched_parents.add(str(old_row["parent_path"] or ""))
+
+            # Compute rel_path immediately if supplied or if parent_id == root_id.
+            rel_path = raw_path
+            parent_path = ""
+            if rel_path:
+                parent_path = parent_canonical_path(rel_path)
+            elif parent_id and root_id and parent_id == root_id and name:
+                parent_path = ""
+                rel_path = child_canonical_path("", name)
+            elif parent_id:
+                parent_row = conn.execute(
+                    """
+                    SELECT rel_path FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND remote_id = ? AND rel_path != ''
+                    LIMIT 1
+                    """,
+                    (backend_id, backend_fingerprint, parent_id),
+                ).fetchone()
+                if parent_row is not None and name:
+                    parent_path = str(parent_row["rel_path"])
+                    rel_path = child_canonical_path(parent_path, name)
+
+            rel_key = path_compare_key(rel_path) if rel_path else ""
+            parent_key = path_compare_key(parent_path) if parent_path else ""
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO entries (
+                    backend_id, backend_fingerprint, entry_key,
+                    remote_id, parent_id, parent_path, parent_path_key,
+                    rel_path, rel_path_key, name, name_key,
+                    is_dir, size, mod_time, mod_time_ts,
+                    hash, mime_type, rev, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    backend_id,
+                    backend_fingerprint,
+                    entry_key,
+                    remote_id,
+                    parent_id,
+                    parent_path,
+                    parent_key,
+                    rel_path,
+                    rel_key,
+                    name,
+                    name_key,
+                    is_dir,
+                    size_val,
+                    mod_time,
+                    mod_time_ts,
+                    stored_hash,
+                    mime_type,
+                    rev,
+                    now,
+                ),
+            )
+            upserts += 1
+            if rel_path:
+                touched_parents.add(parent_path)
+            else:
+                unresolved_keys.append(entry_key)
+
+            if is_dir and remote_id:
+                old_rel = str(old_row["rel_path"] or "") if old_row is not None else ""
+                old_pid = str(old_row["parent_id"] or "") if old_row is not None else ""
+                old_name = str(old_row["name"] or "") if old_row is not None else ""
+                if rel_path != old_rel or parent_id != old_pid or name != old_name:
+                    folders_to_cascade.append(remote_id)
+
+        # Resolve any items whose parent folder arrived later in the same batch (or earlier).
+        if unresolved_keys or folders_to_cascade:
+            self._resolve_drive_paths_in_tx(
+                conn,
+                backend_id,
+                backend_fingerprint,
+                root_id=root_id,
+                seed_folder_ids=folders_to_cascade,
+                unresolved_keys=unresolved_keys,
+                touched_parents=touched_parents,
+            )
+
+        return upserts, deletes, touched_parents
+
+    def _resolve_drive_paths_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        backend_id: str,
+        backend_fingerprint: str,
+        *,
+        root_id: str,
+        seed_folder_ids: list[str],
+        unresolved_keys: list[str],
+        touched_parents: set[str],
+    ) -> None:
+        """Iteratively resolve Drive ``parent_id -> parent_path`` and cascade folder moves/renames."""
+        # 1. Try resolving newly inserted entries with empty rel_path via parent chains.
+        cascade_queue: deque[str] = deque()
+        queued_folders: set[str] = set()
+        for fid in seed_folder_ids:
+            if fid and fid not in queued_folders:
+                queued_folders.add(fid)
+                cascade_queue.append(fid)
+
+        # Build fast lookup helper for unresolved parents (handles multi-level out-of-order batches).
+        if unresolved_keys:
+            pending = set(unresolved_keys)
+            # Bounded passes over still-unresolved keys in case depth > 1 within one batch.
+            for _ in range(64):
+                if not pending:
+                    break
+                progressed = False
+                for key in list(pending):
+                    row = conn.execute(
+                        """
+                        SELECT entry_key, remote_id, parent_id, name, is_dir, rel_path FROM entries
+                        WHERE backend_id = ? AND backend_fingerprint = ? AND entry_key = ?
+                        """,
+                        (backend_id, backend_fingerprint, key),
+                    ).fetchone()
+                    if row is None or row["rel_path"]:
+                        pending.discard(key)
+                        continue
+                    pid = str(row["parent_id"] or "")
+                    name = str(row["name"] or "")
+                    if not pid or not name:
+                        pending.discard(key)
+                        continue
+                    new_parent: str | None = None
+                    if root_id and pid == root_id:
+                        new_parent = ""
+                    else:
+                        prow = conn.execute(
+                            """
+                            SELECT rel_path FROM entries
+                            WHERE backend_id = ? AND backend_fingerprint = ? AND remote_id = ? AND rel_path != ''
+                            LIMIT 1
+                            """,
+                            (backend_id, backend_fingerprint, pid),
+                        ).fetchone()
+                        if prow is not None:
+                            new_parent = str(prow["rel_path"])
+                    if new_parent is not None:
+                        new_rel = child_canonical_path(new_parent, name) if new_parent else child_canonical_path("", name)
+                        conn.execute(
+                            """
+                            UPDATE entries
+                            SET parent_path = ?, parent_path_key = ?, rel_path = ?, rel_path_key = ?
+                            WHERE backend_id = ? AND backend_fingerprint = ? AND entry_key = ?
+                            """,
+                            (
+                                new_parent,
+                                path_compare_key(new_parent),
+                                new_rel,
+                                path_compare_key(new_rel),
+                                backend_id,
+                                backend_fingerprint,
+                                key,
+                            ),
+                        )
+                        touched_parents.add(new_parent)
+                        pending.discard(key)
+                        progressed = True
+                        if bool(row["is_dir"]) and row["remote_id"]:
+                            fid = str(row["remote_id"])
+                            if fid not in queued_folders:
+                                queued_folders.add(fid)
+                                cascade_queue.append(fid)
+                if not progressed:
+                    break
+
+        # 2. BFS downward from every folder whose path changed or was newly resolved.
+        visited: set[str] = set()
+        while cascade_queue:
+            folder_id = cascade_queue.popleft()
+            if not folder_id or folder_id in visited:
+                continue
+            visited.add(folder_id)
+            frow = conn.execute(
+                """
+                SELECT rel_path FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ? AND remote_id = ?
+                LIMIT 1
+                """,
+                (backend_id, backend_fingerprint, folder_id),
+            ).fetchone()
+            folder_rel = str(frow["rel_path"] or "") if frow is not None else ""
+            children = conn.execute(
+                """
+                SELECT entry_key, remote_id, name, is_dir, parent_path, rel_path FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ? AND parent_id = ?
+                """,
+                (backend_id, backend_fingerprint, folder_id),
+            ).fetchall()
+            for ch in children:
+                ch_key = str(ch["entry_key"])
+                ch_name = str(ch["name"] or "")
+                old_ch_parent = str(ch["parent_path"] or "")
+                old_ch_rel = str(ch["rel_path"] or "")
+                if folder_rel and ch_name:
+                    new_parent = folder_rel
+                    new_rel = child_canonical_path(folder_rel, ch_name)
+                else:
+                    # Parent folder became detached/orphaned -> clear descendant paths too.
+                    new_parent = ""
+                    new_rel = ""
+                if new_rel != old_ch_rel or new_parent != old_ch_parent:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET parent_path = ?, parent_path_key = ?, rel_path = ?, rel_path_key = ?
+                        WHERE backend_id = ? AND backend_fingerprint = ? AND entry_key = ?
+                        """,
+                        (
+                            new_parent,
+                            path_compare_key(new_parent),
+                            new_rel,
+                            path_compare_key(new_rel),
+                            backend_id,
+                            backend_fingerprint,
+                            ch_key,
+                        ),
+                    )
+                    if old_ch_rel:
+                        touched_parents.add(old_ch_parent)
+                    if new_rel:
+                        touched_parents.add(new_parent)
+                    if bool(ch["is_dir"]) and ch["remote_id"]:
+                        ch_id = str(ch["remote_id"])
+                        if ch_id not in visited:
+                            cascade_queue.append(ch_id)
+
+    def replace_directory_entries(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        parent_path: str,
+        items: list[dict[str, Any]],
+        *,
+        case_sensitive: bool = False,
+        backend_kind: str = "",
+        synced_at: float | None = None,
+    ) -> None:
+        """Mirror a direct ``lsjson`` listing into SQLite for one parent directory."""
+        norm_parent = _safe_clean_rel_path(parent_path)
+        parent_key = path_compare_key(norm_parent)
+        kind = (backend_kind or "").strip().lower()
+        now = float(synced_at) if synced_at is not None else time.time()
+
+        def _write(conn: sqlite3.Connection) -> None:
+            # Never clobber rows owned by an authoritative ready cursor (root or matching folder).
+            auth_root = conn.execute(
+                """
+                SELECT 1 FROM cursors
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND scope = 'root' AND scope_path = '' AND status = 'ready'
+                LIMIT 1
+                """,
+                (backend_id, backend_fingerprint),
+            ).fetchone()
+            if auth_root is not None:
+                return
+            auth_folder = conn.execute(
+                """
+                SELECT 1 FROM cursors
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND scope = 'folder' AND scope_path = ? AND status = 'ready'
+                LIMIT 1
+                """,
+                (backend_id, backend_fingerprint, norm_parent),
+            ).fetchone()
+            if auth_folder is not None:
+                return
+            if case_sensitive:
+                conn.execute(
+                    """
+                    DELETE FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint, norm_parent),
+                )
+            else:
+                conn.execute(
+                    """
+                    DELETE FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path_key = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint, parent_key),
+                )
+
+            # Resolve parent_id if Drive parent folder is already indexed.
+            parent_remote_id = ""
+            if kind == "drive" and norm_parent:
+                prow = conn.execute(
+                    """
+                    SELECT remote_id FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ? AND is_dir = 1
+                    LIMIT 1
+                    """,
+                    (backend_id, backend_fingerprint, norm_parent),
+                ).fetchone()
+                if prow is not None:
+                    parent_remote_id = str(prow["remote_id"] or "")
+
+            rows_to_insert: list[tuple[Any, ...]] = []
+            seen_keys: set[str] = set()
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("Name") or item.get("Path") or "")
+                if not name or "/" in name or "\\" in name:
+                    continue
+                rel_path = child_canonical_path(norm_parent, name)
+                rel_key = path_compare_key(rel_path)
+                name_key = filename_compare_key(name)
+                is_dir = 1 if bool(item.get("IsDir")) else 0
+                raw_size = item.get("Size")
+                if is_dir:
+                    size_val: int | None = 0
+                elif raw_size is None:
+                    size_val = None
+                else:
+                    try:
+                        size_val = int(raw_size)
+                    except (TypeError, ValueError):
+                        size_val = None
+                mod_time = str(item.get("ModTime") or "")
+                mod_time_ts = parse_rclone_time(mod_time) if mod_time else None
+                remote_id = str(item.get("ID") or "")
+                mime_type = str(item.get("MimeType") or "")
+                stored_hash = _encode_hash_value(item.get("Hash"), item.get("Hashes"))
+                entry_key = _entry_key_for_item(
+                    rel_path=rel_path,
+                    rel_path_key=rel_key,
+                    remote_id=remote_id,
+                    backend_kind=kind,
+                    case_sensitive=case_sensitive,
+                )
+                if entry_key in seen_keys:
+                    # Preserve synthetic duplicate entries even when remote_id is absent in test fixtures.
+                    entry_key = f"{entry_key}#{idx}"
+                seen_keys.add(entry_key)
+                rows_to_insert.append((
+                    backend_id,
+                    backend_fingerprint,
+                    entry_key,
+                    remote_id,
+                    parent_remote_id,
+                    norm_parent,
+                    parent_key,
+                    rel_path,
+                    rel_key,
+                    name,
+                    name_key,
+                    is_dir,
+                    size_val,
+                    mod_time,
+                    mod_time_ts,
+                    stored_hash,
+                    mime_type,
+                    "",
+                    now,
+                ))
+
+            if rows_to_insert:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO entries (
+                        backend_id, backend_fingerprint, entry_key,
+                        remote_id, parent_id, parent_path, parent_path_key,
+                        rel_path, rel_path_key, name, name_key,
+                        is_dir, size, mod_time, mod_time_ts,
+                        hash, mime_type, rev, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+
+            conn.execute(
+                """
+                INSERT INTO cursors (
+                    backend_id, backend_fingerprint, scope, scope_path,
+                    cursor, list_page_token, root_id, drive_id,
+                    status, has_more, synced_at, updated_at
+                ) VALUES (?, ?, 'lsjson', ?, '', '', '', '', 'ready', 0, ?, ?)
+                ON CONFLICT (backend_id, backend_fingerprint, scope, scope_path)
+                DO UPDATE SET
+                    status = 'ready',
+                    synced_at = excluded.synced_at,
+                    updated_at = excluded.updated_at
+                """,
+                (backend_id, backend_fingerprint, norm_parent, now, now),
+            )
+
+        self._run_write(_write)
+
+    def patch_entry(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+        item: dict[str, Any],
+        *,
+        case_sensitive: bool = False,
+        backend_kind: str = "",
+    ) -> None:
+        """Upsert a single file or folder row without invalidating sibling entries."""
+        norm_rel = _safe_clean_rel_path(rel_path)
+        if not norm_rel:
+            return
+        parent = parent_canonical_path(norm_rel)
+        parent_key = path_compare_key(parent)
+        rel_key = path_compare_key(norm_rel)
+        name = str(item.get("Name") or item.get("name") or "") or canonical_basename(norm_rel)
+        name_key = filename_compare_key(name)
+        is_dir = 1 if bool(item.get("IsDir", item.get("is_dir", False))) else 0
+        raw_size = item.get("Size", item.get("size"))
+        if is_dir:
+            size_val: int | None = 0
+        elif raw_size is None:
+            size_val = None
+        else:
+            size_val = int(raw_size)
+        mod_time = str(item.get("ModTime", item.get("mod_time")) or "")
+        mod_time_ts = parse_rclone_time(mod_time) if mod_time else None
+        remote_id = str(item.get("ID", item.get("id")) or "")
+        mime_type = str(item.get("MimeType", item.get("mime_type")) or "")
+        stored_hash = _encode_hash_value(item.get("Hash", item.get("hash")), item.get("Hashes", item.get("hashes")))
+        kind = (backend_kind or "").strip().lower()
+        now = time.time()
+
+        def _write(conn: sqlite3.Connection) -> None:
+            effective_id = remote_id
+            effective_parent_id = str(item.get("parent_id") or "")
+            if kind == "drive" and not effective_id:
+                existing = conn.execute(
+                    """
+                    SELECT entry_key, remote_id, parent_id FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ?
+                    LIMIT 1
+                    """,
+                    (backend_id, backend_fingerprint, norm_rel),
+                ).fetchone()
+                if existing is not None:
+                    effective_id = str(existing["remote_id"] or "")
+                    if not effective_parent_id:
+                        effective_parent_id = str(existing["parent_id"] or "")
+            if kind == "drive" and not effective_parent_id:
+                if not parent:
+                    cur_row = conn.execute(
+                        """
+                        SELECT root_id FROM cursors
+                        WHERE backend_id = ? AND backend_fingerprint = ? AND scope = 'root' AND scope_path = ''
+                        LIMIT 1
+                        """,
+                        (backend_id, backend_fingerprint),
+                    ).fetchone()
+                    if cur_row is not None:
+                        effective_parent_id = str(cur_row["root_id"] or "")
+                else:
+                    prow = conn.execute(
+                        """
+                        SELECT remote_id FROM entries
+                        WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ? AND is_dir = 1
+                        LIMIT 1
+                        """,
+                        (backend_id, backend_fingerprint, parent),
+                    ).fetchone()
+                    if prow is not None:
+                        effective_parent_id = str(prow["remote_id"] or "")
+            entry_key = _entry_key_for_item(
+                rel_path=norm_rel,
+                rel_path_key=rel_key,
+                remote_id=effective_id,
+                backend_kind=kind,
+                case_sensitive=case_sensitive,
+            )
+            conn.execute(
+                """
+                INSERT INTO entries (
+                    backend_id, backend_fingerprint, entry_key,
+                    remote_id, parent_id, parent_path, parent_path_key,
+                    rel_path, rel_path_key, name, name_key,
+                    is_dir, size, mod_time, mod_time_ts,
+                    hash, mime_type, rev, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (backend_id, backend_fingerprint, entry_key)
+                DO UPDATE SET
+                    remote_id = CASE WHEN excluded.remote_id != '' THEN excluded.remote_id ELSE entries.remote_id END,
+                    parent_id = CASE WHEN excluded.parent_id != '' THEN excluded.parent_id ELSE entries.parent_id END,
+                    parent_path = excluded.parent_path,
+                    parent_path_key = excluded.parent_path_key,
+                    rel_path = excluded.rel_path,
+                    rel_path_key = excluded.rel_path_key,
+                    name = excluded.name,
+                    name_key = excluded.name_key,
+                    is_dir = excluded.is_dir,
+                    size = CASE WHEN excluded.size IS NOT NULL THEN excluded.size ELSE entries.size END,
+                    mod_time = CASE WHEN excluded.mod_time != '' THEN excluded.mod_time ELSE entries.mod_time END,
+                    mod_time_ts = CASE WHEN excluded.mod_time_ts IS NOT NULL THEN excluded.mod_time_ts ELSE entries.mod_time_ts END,
+                    hash = CASE
+                        WHEN excluded.hash != '' THEN excluded.hash
+                        WHEN excluded.size IS NOT NULL AND entries.size IS NOT NULL AND excluded.size != entries.size THEN ''
+                        ELSE entries.hash
+                    END,
+                    mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE entries.mime_type END,
+                    rev = CASE WHEN excluded.rev != '' THEN excluded.rev ELSE entries.rev END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    backend_id,
+                    backend_fingerprint,
+                    entry_key,
+                    effective_id,
+                    effective_parent_id,
+                    parent,
+                    parent_key,
+                    norm_rel,
+                    rel_key,
+                    name,
+                    name_key,
+                    is_dir,
+                    size_val,
+                    mod_time,
+                    mod_time_ts,
+                    stored_hash,
+                    mime_type,
+                    str(item.get("rev") or ""),
+                    now,
+                ),
+            )
+
+        self._run_write(_write)
+
+    def delete_entry(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+        *,
+        case_sensitive: bool = False,
+        remote_id: str = "",
+    ) -> int:
+        norm_rel = _safe_clean_rel_path(rel_path)
+
+        def _write(conn: sqlite3.Connection) -> int:
+            if remote_id:
+                cur = conn.execute(
+                    """
+                    DELETE FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND (entry_key = ? OR remote_id = ?)
+                    """,
+                    (backend_id, backend_fingerprint, f"id:{remote_id}", remote_id),
+                )
+                return cur.rowcount or 0
+            if not norm_rel:
+                return 0
+            if case_sensitive:
+                prefix = _escape_like(norm_rel + "/") + "%"
+                cur = conn.execute(
+                    """
+                    DELETE FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')
+                    """,
+                    (backend_id, backend_fingerprint, norm_rel, prefix),
+                )
+                return cur.rowcount or 0
+            rel_key = path_compare_key(norm_rel)
+            prefix = _escape_like(rel_key + "/") + "%"
+            cur = conn.execute(
+                """
+                DELETE FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND (rel_path_key = ? OR rel_path_key LIKE ? ESCAPE '\\')
+                """,
+                (backend_id, backend_fingerprint, rel_key, prefix),
+            )
+            return cur.rowcount or 0
+
+        return self._run_write(_write)
+
+    # ------------------------------------------------------------------
+    # Fast indexed queries (list, O(1) lookup, search)
+    # ------------------------------------------------------------------
+
+    def list_children(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        parent_path: str = "",
+        *,
+        case_sensitive: bool = False,
+        backend_kind: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return direct child items in ``lsjson`` shape from SQLite."""
+        norm_parent = _safe_clean_rel_path(parent_path)
+        parent_key = path_compare_key(norm_parent)
+
+        def _query(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if case_sensitive:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path = ? AND rel_path != ''
+                    ORDER BY is_dir DESC, name_key ASC, name ASC
+                    """,
+                    (backend_id, backend_fingerprint, norm_parent),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path_key = ? AND rel_path != ''
+                    ORDER BY is_dir DESC, name_key ASC, name ASC
+                    """,
+                    (backend_id, backend_fingerprint, parent_key),
+                ).fetchall()
+            return [_row_to_lsjson_item(r, backend_kind=backend_kind) for r in rows]
+
+        return self._run_read(_query, default=[])
+
+    def lookup_entry(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+        *,
+        case_sensitive: bool = False,
+        backend_kind: str = "",
+    ) -> tuple[str, dict[str, Any] | None]:
+        """O(1) single-path lookup returning ``(status, lsjson_item | None)``.
+
+        Status is ``'ok'``, ``'missing'``, or ``'ambiguous'`` (when multiple
+        entries match, e.g. duplicate Google Drive names in the same folder).
+        """
+        norm_rel = _safe_clean_rel_path(rel_path)
+        if not norm_rel:
+            return "missing", None
+
+        def _query(conn: sqlite3.Connection) -> tuple[str, dict[str, Any] | None]:
+            if case_sensitive:
+                exact_rows = conn.execute(
+                    """
+                    SELECT * FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ?
+                    LIMIT 2
+                    """,
+                    (backend_id, backend_fingerprint, norm_rel),
+                ).fetchall()
+                if len(exact_rows) > 1:
+                    return "ambiguous", None
+                if len(exact_rows) == 1:
+                    return "ok", _row_to_lsjson_item(exact_rows[0], backend_kind=backend_kind)
+                return "missing", None
+
+            # Case-insensitive: exact match first, then casefold key match.
+            exact_rows = conn.execute(
+                """
+                SELECT * FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ?
+                LIMIT 2
+                """,
+                (backend_id, backend_fingerprint, norm_rel),
+            ).fetchall()
+            if len(exact_rows) > 1:
+                return "ambiguous", None
+            if len(exact_rows) == 1:
+                return "ok", _row_to_lsjson_item(exact_rows[0], backend_kind=backend_kind)
+
+            rel_key = path_compare_key(norm_rel)
+            key_rows = conn.execute(
+                """
+                SELECT * FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path_key = ?
+                LIMIT 2
+                """,
+                (backend_id, backend_fingerprint, rel_key),
+            ).fetchall()
+            if len(key_rows) > 1:
+                return "ambiguous", None
+            if len(key_rows) == 1:
+                return "ok", _row_to_lsjson_item(key_rows[0], backend_kind=backend_kind)
+            return "missing", None
+
+        return self._run_read(_query, default=("missing", None))
+
+    def lookup_by_remote_id(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        remote_id: str,
+        *,
+        backend_kind: str = "",
+    ) -> dict[str, Any] | None:
+        clean_id = (remote_id or "").strip()
+        if not clean_id:
+            return None
+
+        def _query(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """
+                SELECT * FROM entries
+                WHERE backend_id = ? AND backend_fingerprint = ? AND remote_id = ?
+                LIMIT 1
+                """,
+                (backend_id, backend_fingerprint, clean_id),
+            ).fetchone()
+            return _row_to_lsjson_item(row, backend_kind=backend_kind) if row is not None else None
+
+        return self._run_read(_query)
+
+    def count_entries(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        *,
+        parent_path: str | None = None,
+        case_sensitive: bool = False,
+    ) -> int:
+        def _query(conn: sqlite3.Connection) -> int:
+            if parent_path is None:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint),
+                ).fetchone()
+            elif case_sensitive:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint, _safe_clean_rel_path(parent_path)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path_key = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint, path_compare_key(_safe_clean_rel_path(parent_path))),
+                ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+        return self._run_read(_query, default=0)
+
+    def search_entries(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        root_rel_path: str,
+        query_tokens: list[str],
+        *,
+        recursive: bool = True,
+        case_sensitive: bool = False,
+        backend_kind: str = "",
+        limit: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Search indexed SQLite entries under ``root_rel_path``.
+
+        Returns ``(matched_items, scanned_count)``. Each returned item includes
+        ``_rel_path`` and ``_parent_path`` in addition to standard ``lsjson`` keys.
+        """
+        norm_root = _safe_clean_rel_path(root_rel_path)
+        root_key = path_compare_key(norm_root)
+        tokens = [t for t in query_tokens if t]
+
+        def _query(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], int]:
+            params: list[Any] = [backend_id, backend_fingerprint]
+            where_clauses = ["backend_id = ?", "backend_fingerprint = ?", "rel_path != ''"]
+
+            if not recursive:
+                if case_sensitive:
+                    where_clauses.append("parent_path = ?")
+                    params.append(norm_root)
+                else:
+                    where_clauses.append("parent_path_key = ?")
+                    params.append(root_key)
+            elif norm_root:
+                if case_sensitive:
+                    where_clauses.append("rel_path LIKE ? ESCAPE '\\'")
+                    params.append(_escape_like(norm_root + "/") + "%")
+                else:
+                    where_clauses.append("rel_path_key LIKE ? ESCAPE '\\'")
+                    params.append(_escape_like(root_key + "/") + "%")
+
+            # Push down simple single-substring token filters into SQL LIKE on rel_path_key
+            # (search_service normalizes separators to spaces, so individual alphanumeric tokens
+            # always appear as substrings of rel_path_key).
+            for tok in tokens:
+                where_clauses.append("rel_path_key LIKE ? ESCAPE '\\'")
+                params.append("%" + _escape_like(tok) + "%")
+
+            sql = (
+                "SELECT * FROM entries WHERE "
+                + " AND ".join(where_clauses)
+                + " ORDER BY is_dir DESC, rel_path_key ASC"
+            )
+            if limit is not None and limit > 0:
+                sql += f" LIMIT {int(limit)}"
+
+            rows = conn.execute(sql, params).fetchall()
+            results: list[dict[str, Any]] = []
+            for r in rows:
+                name = str(r["name"] or "")
+                if not name or is_ignored_name(name):
+                    continue
+                item = _row_to_lsjson_item(r, backend_kind=backend_kind)
+                item["_parent_path"] = str(r["parent_path"] or "")
+                item["_rel_path"] = str(r["rel_path"] or "")
+                results.append(item)
+            return results, len(rows)
+
+        return self._run_read(_query, default=([], 0))
+
+    # ------------------------------------------------------------------
+    # Lightweight folder aggregates (replaces 21 MB FolderInfo JSON bloat)
+    # ------------------------------------------------------------------
+
+    def save_folder_aggregate(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+        record: dict[str, Any],
+    ) -> None:
+        norm_rel = _safe_clean_rel_path(rel_path)
+        local_root = str(record.get("local_root") or "")
+        file_statuses = record.get("file_statuses")
+        direct_folders = record.get("direct_folders")
+        file_statuses_json = json.dumps(file_statuses if isinstance(file_statuses, dict) else {}, separators=(",", ":"))
+        direct_folders_json = json.dumps(direct_folders if isinstance(direct_folders, list) else [], separators=(",", ":"))
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO folder_aggregates (
+                    backend_id, backend_fingerprint, rel_path, local_root,
+                    schema_version, presence, last_error,
+                    size, file_count, newest_mtime, subtree_digest,
+                    has_internal_ambiguity, has_compat_names,
+                    diff_status, diff_complete, first_diff_path,
+                    file_statuses_json, direct_folders_json,
+                    complete, cached_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    backend_id,
+                    backend_fingerprint,
+                    norm_rel,
+                    local_root,
+                    int(record.get("schema_version") or 0),
+                    str(record.get("presence") or "present"),
+                    record.get("last_error"),
+                    int(record.get("size") or 0),
+                    int(record.get("file_count") or 0),
+                    record.get("newest_mtime"),
+                    record.get("subtree_digest"),
+                    1 if record.get("has_internal_ambiguity") else 0,
+                    1 if record.get("has_compat_names") else 0,
+                    str(record.get("diff_status") or "unavailable"),
+                    1 if record.get("diff_complete") else 0,
+                    record.get("first_diff_path"),
+                    file_statuses_json,
+                    direct_folders_json,
+                    1 if record.get("complete") else 0,
+                    float(record.get("cached_at") or 0.0),
+                ),
+            )
+
+        self._run_write(_write)
+
+    def get_folder_aggregate(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+        *,
+        local_root: str | None = None,
+        remote_path: str = "",
+    ) -> dict[str, Any] | None:
+        norm_rel = _safe_clean_rel_path(rel_path)
+        local_root_str = str(local_root or "")
+
+        def _query(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """
+                SELECT * FROM folder_aggregates
+                WHERE backend_id = ? AND backend_fingerprint = ?
+                  AND rel_path = ? AND local_root = ?
+                """,
+                (backend_id, backend_fingerprint, norm_rel, local_root_str),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                file_statuses = json.loads(row["file_statuses_json"] or "{}")
+            except ValueError:
+                file_statuses = {}
+            try:
+                direct_folders = json.loads(row["direct_folders_json"] or "[]")
+            except ValueError:
+                direct_folders = []
+            return {
+                "schema_version": int(row["schema_version"]),
+                "lightweight": True,
+                "backend_id": backend_id,
+                "backend_fingerprint": backend_fingerprint,
+                "rel_path": norm_rel,
+                "remote_path": remote_path,
+                "local_root": local_root if local_root is not None else None,
+                "presence": str(row["presence"]),
+                "last_error": row["last_error"],
+                "size": int(row["size"]),
+                "file_count": int(row["file_count"]),
+                "newest_mtime": row["newest_mtime"],
+                "subtree_digest": row["subtree_digest"],
+                "has_internal_ambiguity": bool(row["has_internal_ambiguity"]),
+                "has_compat_names": bool(row["has_compat_names"]),
+                "diff_status": str(row["diff_status"]),
+                "diff_complete": bool(row["diff_complete"]),
+                "first_diff_path": row["first_diff_path"],
+                "file_statuses": file_statuses if isinstance(file_statuses, dict) else {},
+                "direct_folders": direct_folders if isinstance(direct_folders, list) else [],
+                "complete": bool(row["complete"]),
+                "cached_at": float(row["cached_at"]),
+            }
+
+        return self._run_read(_query)
+
+    def invalidate_folder_aggregate(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+    ) -> None:
+        norm_rel = _safe_clean_rel_path(rel_path)
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                DELETE FROM folder_aggregates
+                WHERE backend_id = ? AND backend_fingerprint = ? AND rel_path = ?
+                """,
+                (backend_id, backend_fingerprint, norm_rel),
+            )
+
+        self._run_write(_write)
+
+    def invalidate_folder_aggregates_tree(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str = "",
+    ) -> None:
+        norm_rel = _safe_clean_rel_path(rel_path)
+
+        def _write(conn: sqlite3.Connection) -> None:
+            if not norm_rel:
+                conn.execute(
+                    "DELETE FROM folder_aggregates WHERE backend_id = ? AND backend_fingerprint = ?",
+                    (backend_id, backend_fingerprint),
+                )
+            else:
+                prefix = _escape_like(norm_rel + "/") + "%"
+                conn.execute(
+                    """
+                    DELETE FROM folder_aggregates
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')
+                    """,
+                    (backend_id, backend_fingerprint, norm_rel, prefix),
+                )
+
+        self._run_write(_write)

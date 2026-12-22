@@ -19,6 +19,7 @@ def _create_repo_temp_root(repo_root: Path, prefix: str) -> Path:
 def _patch_isolated_paths(temp_root: Path) -> None:
     from dropbox_browser import config as config_module
     from dropbox_browser import foldercache as foldercache_module
+    from dropbox_browser import index_db as index_db_module
     from dropbox_browser import listingcache as listingcache_module
     from dropbox_browser import photo_map_cache as photo_map_cache_module
     from dropbox_browser import thumbnails as thumbnails_module
@@ -34,6 +35,7 @@ def _patch_isolated_paths(temp_root: Path) -> None:
     thumbnails_module.TEMP_DIR = temp_dir
     thumbnails_module.THUMBNAIL_CACHE_DIR = thumb_cache_dir
     foldercache_module.CACHE_DIR = folder_cache_dir
+    index_db_module.CACHE_DIR = temp_root / "Cache"
     listingcache_module.CACHE_DIR = listing_cache_dir
     photo_map_cache_module.CACHE_DIR = photo_map_cache_dir
     workertrace_module.TEMP_DIR = temp_dir

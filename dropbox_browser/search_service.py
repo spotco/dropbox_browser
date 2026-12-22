@@ -23,6 +23,7 @@ from .browse_service import (
 from .errors import BrowserError
 from .foldercache_compute import parse_direct_listing
 from .ignored import is_ignored_name
+from .index_sync import adapter_changes_kind
 from .namekeys import filename_compare_key
 from .paths import (
     UnsupportedPathError,
@@ -175,6 +176,46 @@ def cached_direct_items_for_search(
             direct_items = cached.get("direct_items")
             if isinstance(direct_items, list) and all(isinstance(item, dict) for item in direct_items):
                 return folder_data, [dict(item) for item in direct_items]
+    index_db = getattr(app, "index_db", None)
+    if index_db is not None:
+        idx_adapter = backend_adapter
+        idx_rel = rel_path
+        if idx_adapter is None:
+            registry = getattr(app, "backend_registry", None)
+            if registry is not None and not registry.default_backend.is_local:
+                idx_adapter = registry.default_backend
+        if idx_adapter is not None and not getattr(idx_adapter, "is_local", True):
+            if idx_rel is None:
+                from .paths import canonical_from_remote_path
+                idx_rel = canonical_from_remote_path(idx_adapter.root, remote_path) or ""
+            case_sensitive = bool(idx_adapter.capabilities.case_sensitive)
+            _, backend_kind = adapter_changes_kind(idx_adapter)
+            indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+                idx_adapter.backend_id,
+                idx_adapter.fingerprint,
+                idx_rel,
+                case_sensitive=case_sensitive,
+                max_lsjson_age_seconds=-1.0 if folder_data is not None else None,
+            )
+            if indexed:
+                dir_ok = (
+                    not idx_rel
+                    or scope_kind != "root"
+                    or index_db.verify_directory_exists(
+                        idx_adapter.backend_id,
+                        idx_adapter.fingerprint,
+                        idx_rel,
+                        case_sensitive=case_sensitive,
+                    ) == "present"
+                )
+                if dir_ok:
+                    return folder_data, index_db.list_children(
+                        idx_adapter.backend_id,
+                        idx_adapter.fingerprint,
+                        idx_rel,
+                        case_sensitive=case_sensitive,
+                        backend_kind=backend_kind,
+                    )
     if app.listing_cache is not None:
         if backend_adapter is not None:
             if backend_adapter.is_local:
@@ -309,6 +350,270 @@ def build_cached_recursive_search(
     root_remote_path = _search_target_for_backend(app, active_adapter, rel_path)
     normalized_query = (query or "").strip()
     query_tokens = tokenize_search_text(normalized_query)
+
+    # Fast SQLite search path when backend scope is authoritatively indexed
+    # (supports both remote-only AND default cloud+local comparison search!).
+    index_db = getattr(app, "index_db", None)
+    if (
+        index_db is not None
+        and active_adapter is not None
+        and not active_is_local
+    ):
+        case_sensitive = bool(active_adapter.capabilities.case_sensitive)
+        _, backend_kind = adapter_changes_kind(active_adapter)
+        indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+            active_adapter.backend_id,
+            active_adapter.fingerprint,
+            rel_path,
+            case_sensitive=case_sensitive,
+        )
+        if indexed and (scope_kind == "root" or (scope_kind == "folder" and not recursive)):
+            from .formatting import parse_rclone_time
+
+            scan_started = time.perf_counter()
+            matched_items, scanned_items = index_db.search_entries(
+                active_adapter.backend_id,
+                active_adapter.fingerprint,
+                rel_path,
+                query_tokens,
+                recursive=recursive,
+                case_sensitive=case_sensitive,
+                backend_kind=backend_kind,
+            )
+            scan_elapsed_ms = (time.perf_counter() - scan_started) * 1000
+            hydrate_started = time.perf_counter()
+            sql_results: list[dict[str, Any]] = []
+            seen_parents: set[str] = set()
+            seen_result_keys: set[tuple[bool, str]] = set()
+            remote_label = active_adapter.label or "Dropbox"
+            local_dir_cache: dict[str, dict[str, Path]] = {}
+
+            def _local_children_for_parent(parent_rel: str) -> dict[str, Path]:
+                if parent_rel not in local_dir_cache:
+                    local_display = getattr(app, "local_display_path", None)
+                    folder_path = (
+                        local_display(parent_rel, backend_id=active_backend_id, cache_only=True)
+                        if callable(local_display)
+                        else local_directory(app, parent_rel)
+                    )
+                    children_map: dict[str, Path] = {}
+                    if folder_path is not None and folder_path.exists() and folder_path.is_dir():
+                        try:
+                            for child in folder_path.iterdir():
+                                if not is_ignored_name(child.name):
+                                    children_map[child.name] = child
+                        except OSError:
+                            children_map = {}
+                    local_dir_cache[parent_rel] = children_map
+                return local_dir_cache[parent_rel]
+
+            # 1. Hydrate remote hits from SQLite (pairing with local siblings when local comparison is on).
+            for item in matched_items:
+                if cancel_check is not None and cancel_check():
+                    break
+                child_rel_path = str(item.get("_rel_path") or "")
+                parent_rel_path = str(item.get("_parent_path") or "")
+                if not child_rel_path:
+                    continue
+                name = str(item.get("Name") or "")
+                rel_display = root_relative_path(rel_path, child_rel_path)
+                if query_tokens:
+                    name_norm = normalize_search_text(name)
+                    path_norm = normalize_search_text(rel_display)
+                    if not all(tok in name_norm or tok in path_norm for tok in query_tokens):
+                        continue
+                seen_parents.add(parent_rel_path)
+                is_dir = bool(item.get("IsDir"))
+                local_child: Path | None = None
+                local_stat = None
+                ambiguous_local = False
+                if include_local_fallback:
+                    local_map = _local_children_for_parent(parent_rel_path)
+                    if local_map:
+                        pairing = match_sibling_names([name], local_map)
+                        matched_name = pairing.matched_names().get(name)
+                        if pairing.ambiguous:
+                            ambiguous_local = True
+                        elif matched_name is not None:
+                            local_child = local_map.get(matched_name)
+                            if local_child is not None:
+                                try:
+                                    local_stat = local_child.stat()
+                                except OSError:
+                                    local_child = None
+                remote_size = None if is_dir else item.get("Size")
+                local_size = None if (local_child is None or local_child.is_dir() or local_stat is None) else local_stat.st_size
+                local_mtime = None if (local_child is None or local_stat is None) else local_stat.st_mtime
+                row: dict[str, Any] = {
+                    "name": name,
+                    "remote_name": name,
+                    "local_name": local_child.name if local_child is not None else None,
+                    "local_path": str(local_child) if local_child is not None else None,
+                    "is_dir": bool(is_dir or (local_child.is_dir() if local_child is not None else False)),
+                    "remote": True,
+                    "local": local_child is not None,
+                    "remote_size": remote_size,
+                    "local_size": local_size,
+                    "remote_mtime": parse_rclone_time(item.get("ModTime")),
+                    "local_mtime": local_mtime,
+                    "path": child_rel_path,
+                    "relative_path": rel_display,
+                }
+                if ambiguous_local:
+                    row["ambiguous"] = True
+                child_fc = None
+                if row["is_dir"] and app.folder_cache is not None:
+                    child_fc = (
+                        app.folder_cache.get_for_backend(active_backend_id, child_rel_path)
+                        if hasattr(app.folder_cache, "get_for_backend") and active_backend_id is not None
+                        else app.folder_cache.get(_search_target_for_backend(app, active_adapter, child_rel_path))
+                    )
+                    row["search_child_folder_cache"] = child_fc
+                    row["cached_size"] = child_fc.get("size") if isinstance(child_fc, dict) else None
+                    row["cached_mtime"] = child_fc.get("newest_mtime") if isinstance(child_fc, dict) else None
+                if include_local_fallback:
+                    row["status_label"] = status_label_for_entry(
+                        row,
+                        has_local_root=True,
+                        folder_cache_map={name: child_fc} if child_fc is not None else {},
+                        current_folder_cache={"file_statuses": file_statuses_for_entries([row], has_local_root=True)},
+                        remote_label=remote_label,
+                    )
+                else:
+                    row["status_label"] = f"{remote_label} Only"
+                if backend_id is not None:
+                    row["active_backend_id"] = active_backend_id
+                    row["read_source"] = active_backend_id
+                    row["readable_in_active_view"] = not bool(row.get("ambiguous"))
+                rkey = (bool(row["is_dir"]), child_rel_path)
+                if rkey not in seen_result_keys:
+                    seen_result_keys.add(rkey)
+                    sql_results.append(row)
+                    if on_result is not None:
+                        on_result(dict(row))
+
+            # 2. When local comparison is enabled, also include matching Local Only entries without reading FolderInfo JSON.
+            if include_local_fallback:
+                local_display = getattr(app, "local_display_path", None)
+                root_local = (
+                    local_display(rel_path, backend_id=active_backend_id, cache_only=True)
+                    if callable(local_display)
+                    else local_directory(app, rel_path)
+                )
+                if root_local is not None and root_local.exists() and root_local.is_dir():
+                    local_frontier: list[tuple[str, Path]] = [(rel_path, root_local)]
+                    while local_frontier:
+                        if cancel_check is not None and cancel_check():
+                            break
+                        cur_rel, cur_local = local_frontier.pop(0)
+                        try:
+                            children = [c for c in cur_local.iterdir() if not is_ignored_name(c.name)]
+                        except OSError:
+                            continue
+                        if not children:
+                            continue
+                        remote_sibs = index_db.list_children(
+                            active_adapter.backend_id,
+                            active_adapter.fingerprint,
+                            cur_rel,
+                            case_sensitive=case_sensitive,
+                            backend_kind=backend_kind,
+                        )
+                        remote_names = [
+                            str(it.get("Name") or "")
+                            for it in remote_sibs
+                            if isinstance(it, dict) and it.get("Name") and not is_ignored_name(str(it.get("Name")))
+                        ]
+                        local_map = {c.name: c for c in children}
+                        pairing = match_sibling_names(remote_names, local_map)
+                        matched_locals = set(pairing.matched_names().values())
+                        ambiguous_locals = {n for item in pairing.ambiguous for n in item.local_names}
+                        for child in children:
+                            disp_name = decode_rclone_literal_escapes(child.name)
+                            child_rel = child_canonical_path(cur_rel, disp_name)
+                            if recursive and child.is_dir() and not child.is_symlink():
+                                local_frontier.append((child_rel, child))
+                            if child.name in matched_locals:
+                                continue
+                            rel_display = root_relative_path(rel_path, child_rel)
+                            if query_tokens:
+                                name_norm = normalize_search_text(disp_name)
+                                path_norm = normalize_search_text(rel_display)
+                                if not all(tok in name_norm or tok in path_norm for tok in query_tokens):
+                                    continue
+                            try:
+                                st = child.stat()
+                            except OSError:
+                                continue
+                            is_dir = child.is_dir()
+                            row = {
+                                "name": disp_name,
+                                "remote_name": None,
+                                "local_name": child.name,
+                                "local_path": str(child),
+                                "is_dir": is_dir,
+                                "remote": False,
+                                "local": True,
+                                "ambiguous": child.name in ambiguous_locals,
+                                "remote_size": None,
+                                "local_size": None if is_dir else st.st_size,
+                                "remote_mtime": None,
+                                "local_mtime": st.st_mtime,
+                                "path": child_rel,
+                                "relative_path": rel_display,
+                                "status_label": "Ambiguous" if child.name in ambiguous_locals else "Local Only",
+                            }
+                            if backend_id is not None:
+                                row["active_backend_id"] = active_backend_id
+                                if local_adapter is not None:
+                                    row["read_source"] = local_adapter.backend_id
+                                row["readable_in_active_view"] = not bool(row["ambiguous"])
+                            rkey = (is_dir, child_rel)
+                            if rkey not in seen_result_keys:
+                                seen_result_keys.add(rkey)
+                                sql_results.append(row)
+                                if on_result is not None:
+                                    on_result(dict(row))
+
+            hydrate_elapsed_ms = (time.perf_counter() - hydrate_started) * 1000
+            scanned_folders = max(1, len(seen_parents))
+            if on_progress is not None:
+                on_progress({
+                    "scanned_folder_count": scanned_folders,
+                    "scanned_direct_item_count": scanned_items,
+                    "hydrated_row_count": len(sql_results),
+                    "folder_cache_record_read_count": 0,
+                    "planning_elapsed_ms": 0.0,
+                    "candidate_scan_elapsed_ms": round(scan_elapsed_ms, 3),
+                    "row_hydration_elapsed_ms": round(hydrate_elapsed_ms, 3),
+                    "pending_folder_count": 0,
+                    "queued_folder_count": 0,
+                    "missing_folder_count": 0,
+                    "missing_listing_count": 0,
+                })
+            return CachedRecursiveSearchSnapshot(
+                rel_path=rel_path,
+                remote_path=root_remote_path,
+                query=normalized_query,
+                entries=sql_results,
+                cache_status="complete",
+                complete=True,
+                pending=False,
+                pending_folder_count=0,
+                queued_folder_count=0,
+                missing_folder_count=0,
+                missing_listing_count=0,
+                scanned_folder_count=scanned_folders,
+                generated_at=time.time(),
+                scanned_direct_item_count=scanned_items,
+                hydrated_row_count=len(sql_results),
+                folder_cache_record_read_count=0,
+                planning_elapsed_ms=0.0,
+                candidate_scan_elapsed_ms=round(scan_elapsed_ms, 3),
+                row_hydration_elapsed_ms=round(hydrate_elapsed_ms, 3),
+                backend_id=active_backend_id,
+            )
+
     snapshot_cache_key: tuple[Any, ...] | None = None
     if not include_local_fallback and app.folder_cache is not None:
         revision_value = _folder_cache_revision(app.folder_cache)

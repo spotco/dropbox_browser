@@ -75,6 +75,13 @@ class FakeRemoteState:
         }
         self.backend_thumbnails: dict[str, Any] = dict(fixture.get("backend_thumbnails") or {})
         self.remote_backend_thumbnails: dict[str, dict[str, Any]] = {}
+        self.backend_changes: dict[str, Any] = dict(fixture.get("backend_changes") or {})
+        self.remote_backend_changes: dict[str, dict[str, Any]] = {}
+        self.change_logs: dict[str, list[dict[str, Any]]] = {
+            self._remote_prefix(str(k)): list(v)
+            for k, v in (fixture.get("change_logs") or {}).items()
+            if isinstance(v, list)
+        }
         self.duplicate_siblings: dict[str, dict[str, list[dict[str, Any]]]] = {}
         raw_remotes = fixture.get("remotes")
         if isinstance(raw_remotes, dict) and raw_remotes:
@@ -87,6 +94,10 @@ class FakeRemoteState:
                     self.remote_delays_ms[remote_key] = max(0, int(spec_dict["delay_ms"]))
                 if isinstance(spec_dict.get("backend_thumbnails"), dict):
                     self.remote_backend_thumbnails[remote_key] = dict(spec_dict["backend_thumbnails"])
+                if isinstance(spec_dict.get("backend_changes"), dict):
+                    self.remote_backend_changes[remote_key] = dict(spec_dict["backend_changes"])
+                if isinstance(spec_dict.get("change_log"), list):
+                    self.change_logs[remote_key] = list(spec_dict["change_log"])
                 self.remotes[remote_key] = {}
                 self.duplicate_siblings[remote_key] = {}
                 self._load_entries_into(remote_key, spec_dict.get("entries", []))
@@ -165,6 +176,9 @@ class FakeRemoteState:
             and not self.copy_delays_ms
             and not self.backend_thumbnails
             and not self.remote_backend_thumbnails
+            and not self.backend_changes
+            and not self.remote_backend_changes
+            and not self.change_logs
         ):
             return {"entries": self._serialize_entries("dropbox:")}
         remotes_payload: dict[str, Any] = {}
@@ -176,6 +190,10 @@ class FakeRemoteState:
                 spec["delay_ms"] = self.remote_delays_ms[remote_key]
             if remote_key in self.remote_backend_thumbnails:
                 spec["backend_thumbnails"] = dict(self.remote_backend_thumbnails[remote_key])
+            if remote_key in self.remote_backend_changes:
+                spec["backend_changes"] = dict(self.remote_backend_changes[remote_key])
+            if remote_key in self.change_logs:
+                spec["change_log"] = list(self.change_logs[remote_key])
             remotes_payload[remote_key] = spec
         result: dict[str, Any] = {"remotes": remotes_payload}
         if self.path_delays_ms:
@@ -188,6 +206,8 @@ class FakeRemoteState:
             result["copy_delays_ms"] = dict(self.copy_delays_ms)
         if self.backend_thumbnails:
             result["backend_thumbnails"] = dict(self.backend_thumbnails)
+        if self.backend_changes:
+            result["backend_changes"] = dict(self.backend_changes)
         return result
 
     def _serialize_entries(self, remote_key: str) -> list[dict[str, Any]]:
@@ -350,13 +370,59 @@ class FakeRemoteState:
             raise FileNotFoundError(remote_path)
         return entry["content"]
 
+    def _record_mutation_change(
+        self,
+        remote_key: str,
+        rel_path: str,
+        rec: dict[str, Any],
+        *,
+        op: str = "upsert",
+    ) -> None:
+        log = self.change_logs.setdefault(remote_key, [])
+        backend_name = self._backend_name_for_remote(remote_key)
+        is_dir = rec.get("type") == "dir"
+        is_gdoc = bool(rec.get("gdoc"))
+        entry_id = self._entry_id_for_record(remote_key, rel_path, rec)
+        parent_rel = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        parent_id = ""
+        if backend_name == "drive":
+            if not parent_rel:
+                parent_id = "gd-root"
+            else:
+                parent_rec = self.remotes.get(remote_key, {}).get(parent_rel, {"type": "dir"})
+                parent_id = self._entry_id_for_record(remote_key, parent_rel, parent_rec)
+        size_val = -1 if is_gdoc else (0 if is_dir else len(rec.get("content", b"")))
+        event: dict[str, Any] = {
+            "op": op,
+            "id": entry_id,
+            "parent_id": parent_id,
+            "path": rel_path,
+            "name": rel_path.rsplit("/", 1)[-1],
+            "is_dir": is_dir,
+            "size": size_val,
+            "mod_time": rec.get("mod_time", DEFAULT_MOD_TIME),
+            "hash": (
+                hashlib.md5(rec["content"]).hexdigest()
+                if (not is_dir and not is_gdoc and "content" in rec)
+                else ""
+            ),
+            "mime_type": (
+                "application/vnd.google-apps.folder"
+                if (is_dir and backend_name == "drive")
+                else ("application/vnd.google-apps.document" if is_gdoc else "")
+            ),
+        }
+        log.append(event)
+
     def mkdir(self, remote_path: str) -> None:
         remote_key, rel_path = self._split_target(remote_path)
         if remote_key in self.remote_errors:
             raise RuntimeError(self.remote_errors[remote_key])
         if rel_path:
             self._ensure_parent_dirs(rel_path, remote_key=remote_key)
-            self.remotes.setdefault(remote_key, {})[rel_path] = {"type": "dir", "mod_time": DEFAULT_MOD_TIME}
+            rec = {"type": "dir", "mod_time": DEFAULT_MOD_TIME}
+            self.remotes.setdefault(remote_key, {})[rel_path] = rec
+            self._record_mutation_change(remote_key, rel_path, rec)
 
     def copyto(self, source: str, destination: str) -> None:
         dest_is_remote = _is_remote_target(destination)
@@ -367,11 +433,13 @@ class FakeRemoteState:
             if remote_key in self.remote_errors:
                 raise RuntimeError(self.remote_errors[remote_key])
             self._ensure_parent_dirs(rel_path, remote_key=remote_key)
-            self.remotes.setdefault(remote_key, {})[rel_path] = {
+            rec = {
                 "type": "file",
                 "content": data,
                 "mod_time": DEFAULT_MOD_TIME,
             }
+            self.remotes.setdefault(remote_key, {})[rel_path] = rec
+            self._record_mutation_change(remote_key, rel_path, rec)
             return
         if source_is_remote and not dest_is_remote:
             target = Path(destination)
@@ -385,11 +453,13 @@ class FakeRemoteState:
             if remote_key in self.remote_errors:
                 raise RuntimeError(self.remote_errors[remote_key])
             self._ensure_parent_dirs(rel_path, remote_key=remote_key)
-            self.remotes.setdefault(remote_key, {})[rel_path] = {
+            rec = {
                 "type": "file",
                 "content": data,
                 "mod_time": DEFAULT_MOD_TIME,
             }
+            self.remotes.setdefault(remote_key, {})[rel_path] = rec
+            self._record_mutation_change(remote_key, rel_path, rec)
             return
         raise SystemExit(f"Unsupported fake copyto direction: {source!r} -> {destination!r}")
 
@@ -400,11 +470,287 @@ class FakeRemoteState:
         if remote_key in self.remote_errors:
             raise RuntimeError(self.remote_errors[remote_key])
         self._ensure_parent_dirs(rel_path, remote_key=remote_key)
-        self.remotes.setdefault(remote_key, {})[rel_path] = {
+        rec = {
             "type": "file",
             "content": data,
             "mod_time": DEFAULT_MOD_TIME,
         }
+        self.remotes.setdefault(remote_key, {})[rel_path] = rec
+        self._record_mutation_change(remote_key, rel_path, rec)
+
+    def _changes_config_for_remote(self, remote_key: str) -> dict[str, Any] | None:
+        if remote_key in self.remote_backend_changes:
+            return self.remote_backend_changes[remote_key]
+        if self.backend_changes:
+            per_remote = self.backend_changes.get(remote_key)
+            if isinstance(per_remote, dict):
+                return per_remote
+            if any(k in self.backend_changes for k in ("enabled", "mode", "page_size", "reset_cursors", "cold_dircache")):
+                return self.backend_changes
+        return None
+
+    def _entry_id_for_record(self, remote_key: str, rel_path: str, rec: dict[str, Any], dup_index: int = 0) -> str:
+        if rec.get("id"):
+            return str(rec["id"])
+        backend_name = self._backend_name_for_remote(remote_key)
+        suffix = f"#{dup_index}" if dup_index > 0 else ""
+        if backend_name == "drive":
+            return "gd-" + hashlib.sha1(f"{remote_key}{rel_path}{suffix}".encode("utf-8")).hexdigest()[:12]
+        return "id:" + hashlib.sha1(f"{remote_key}{rel_path}{suffix}".encode("utf-8")).hexdigest()[:12]
+
+    def _render_backend_changes(
+        self,
+        remote_target_arg: str,
+        *,
+        opts: dict[str, str],
+        skip_gdocs: bool = False,
+    ) -> tuple[int, dict[str, Any] | None, str]:
+        remote_key, root_subpath = self._split_target(remote_target_arg)
+        backend_name = self._backend_name_for_remote(remote_key)
+        cfg = self._changes_config_for_remote(remote_key)
+        if cfg is None or cfg.get("enabled") is False or str(cfg.get("mode") or "") == "stock":
+            if backend_name == "drive":
+                return 1, None, 'Failed to backend: "changes" command not found'
+            return 1, None, f"Failed to backend: {backend_name} root '': doesn't support backend commands"
+
+        if remote_key in self.remote_errors:
+            return 1, None, self.remote_errors[remote_key]
+        if str(cfg.get("mode") or "") == "error":
+            return 1, None, str(cfg.get("stderr") or "fake backend changes error")
+        if backend_name == "drive" and root_subpath:
+            return 1, None, f'google drive changes API is drive-wide; invoke on remote root without subpath "{root_subpath}"'
+
+        cursor = opts.get("cursor", "").strip()
+        list_page_token = opts.get("list_page_token", "").strip()
+        cursor_only = opts.get("cursor_only", "").strip().lower() in {"1", "true", "yes"}
+        if cursor and cursor_only:
+            return 1, None, "cannot specify both cursor and cursor_only=true"
+        if cursor and list_page_token:
+            return 1, None, "cannot specify both cursor and list_page_token"
+        if list_page_token and cursor_only:
+            return 1, None, "cannot specify both list_page_token and cursor_only=true"
+
+        scope = "root" if not root_subpath else "folder"
+        default_rec = scope == "root"
+        if "recursive" in opts:
+            recursive = opts["recursive"].strip().lower() in {"1", "true", "yes", ""}
+        else:
+            recursive = default_rec
+        limit = int(opts["limit"]) if opts.get("limit", "").strip() else int(cfg.get("page_size") or 0)
+        max_pages = int(opts["max_pages"]) if opts.get("max_pages", "").strip() else 0
+        cold_dircache = bool(cfg.get("cold_dircache", False))
+        out_of_order = bool(cfg.get("out_of_order", False))
+        root_id = str(cfg.get("root_id") or ("gd-root" if backend_name == "drive" else ""))
+        drive_id = str(cfg.get("drive_id") or "")
+        change_log = self.change_logs.get(remote_key, [])
+        latest_seq = len(change_log)
+
+        reset_cursors = set(str(c) for c in (cfg.get("reset_cursors") or []))
+        if cursor and (cursor in reset_cursors or cursor == "expired-cursor"):
+            return 0, {
+                "schema": 1,
+                "backend": backend_name,
+                "scope": scope,
+                "recursive": recursive,
+                "root_path": root_subpath,
+                "root_id": root_id,
+                "drive_id": drive_id,
+                "cursor": "",
+                "has_more": False,
+                "reset": True,
+                "entries": [],
+            }, ""
+
+        if cursor_only and not cursor:
+            prefix = "gd-c" if backend_name == "drive" else "dbx-c"
+            return 0, {
+                "schema": 1,
+                "backend": backend_name,
+                "scope": scope,
+                "recursive": recursive,
+                "root_path": root_subpath,
+                "root_id": root_id,
+                "drive_id": drive_id,
+                "cursor": f"{prefix}:{latest_seq}",
+                "has_more": False,
+                "reset": False,
+                "entries": [],
+            }, ""
+
+        # Build full snapshot for bootstrap (initial sync or paginated bootstrap resume).
+        def _build_snapshot_entries() -> list[dict[str, Any]]:
+            bucket = self.remotes.get(remote_key, {})
+            dups = self.duplicate_siblings.get(remote_key, {})
+            prefix = root_subpath + "/" if root_subpath else ""
+            out: list[dict[str, Any]] = []
+            for rel_path in sorted(bucket.keys()):
+                if root_subpath:
+                    if rel_path == root_subpath or not rel_path.startswith(prefix):
+                        continue
+                    sub_rel = rel_path[len(prefix):]
+                    if not recursive and "/" in sub_rel:
+                        continue
+                else:
+                    sub_rel = rel_path
+                    if backend_name == "dropbox" and not recursive and "/" in sub_rel:
+                        continue
+                records = dups.get(rel_path, [bucket[rel_path]])
+                parent_rel = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+                parent_id = ""
+                if backend_name == "drive":
+                    if not parent_rel:
+                        parent_id = root_id
+                    else:
+                        parent_rec = bucket.get(parent_rel, {"type": "dir"})
+                        parent_id = self._entry_id_for_record(remote_key, parent_rel, parent_rec)
+                for dup_idx, rec in enumerate(records):
+                    is_gdoc = bool(rec.get("gdoc"))
+                    if is_gdoc and skip_gdocs:
+                        continue
+                    is_dir = rec.get("type") == "dir"
+                    size_val = -1 if is_gdoc else (0 if is_dir else len(rec.get("content", b"")))
+                    entry_id = self._entry_id_for_record(remote_key, rel_path, rec, dup_index=dup_idx)
+                    entry_path = sub_rel
+                    if backend_name == "drive" and cold_dircache and parent_rel:
+                        # Cold dirCache leaves nested paths empty; caller resolves parent_id in SQLite.
+                        entry_path = ""
+                    out.append({
+                        "op": "upsert",
+                        "id": entry_id,
+                        "parent_id": parent_id,
+                        "path": entry_path,
+                        "name": rel_path.rsplit("/", 1)[-1],
+                        "is_dir": is_dir,
+                        "size": size_val,
+                        "mod_time": rec.get("mod_time", DEFAULT_MOD_TIME),
+                        "hash": (
+                            hashlib.md5(rec["content"]).hexdigest()
+                            if (not is_dir and not is_gdoc and "content" in rec)
+                            else ""
+                        ),
+                        "mime_type": (
+                            "application/vnd.google-apps.folder"
+                            if (is_dir and backend_name == "drive")
+                            else ("application/vnd.google-apps.document" if is_gdoc else "")
+                        ),
+                    })
+            if out_of_order:
+                # Place files/deeper items before parent folders to exercise out-of-order parent_id resolution.
+                out.sort(key=lambda e: (1 if e["is_dir"] else 0, e["name"]))
+            return out
+
+        is_dbx_boot_resume = backend_name == "dropbox" and cursor.startswith("dbx-boot:")
+        if not cursor or is_dbx_boot_resume:
+            all_entries = _build_snapshot_entries()
+            start_offset = 0
+            start_seq = latest_seq
+            if backend_name == "drive" and list_page_token.startswith("pt:"):
+                parts = list_page_token.split(":")
+                start_offset = int(parts[1])
+                start_seq = int(parts[2])
+            elif is_dbx_boot_resume:
+                parts = cursor.split(":")
+                start_offset = int(parts[1])
+                start_seq = int(parts[2])
+
+            effective_page_size = limit if limit > 0 else len(all_entries) or 1
+            if max_pages > 0:
+                chunk_size = effective_page_size * max_pages
+                slice_entries = all_entries[start_offset:start_offset + chunk_size]
+                next_offset = start_offset + len(slice_entries)
+                has_more = next_offset < len(all_entries)
+            else:
+                slice_entries = all_entries[start_offset:]
+                next_offset = len(all_entries)
+                has_more = False
+
+            if backend_name == "drive":
+                return 0, {
+                    "schema": 1,
+                    "backend": "drive",
+                    "scope": "root",
+                    "root_path": "",
+                    "root_id": root_id,
+                    "drive_id": drive_id,
+                    "cursor": f"gd-c:{start_seq}" if not list_page_token else "",
+                    "list_page_token": f"pt:{next_offset}:{start_seq}" if has_more else "",
+                    "has_more": has_more,
+                    "reset": False,
+                    "entries": slice_entries,
+                }, ""
+            return 0, {
+                "schema": 1,
+                "backend": "dropbox",
+                "scope": scope,
+                "recursive": recursive,
+                "root_path": root_subpath,
+                "cursor": f"dbx-boot:{next_offset}:{start_seq}" if has_more else f"dbx-c:{start_seq}",
+                "has_more": has_more,
+                "reset": False,
+                "entries": slice_entries,
+            }, ""
+
+        # Incremental delta poll from saved cursor ("dbx-c:<seq>" or "gd-c:<seq>").
+        try:
+            seq_val = int(cursor.split(":", 1)[1])
+        except (IndexError, ValueError):
+            return 0, {
+                "schema": 1,
+                "backend": backend_name,
+                "scope": scope,
+                "recursive": recursive,
+                "root_path": root_subpath,
+                "root_id": root_id,
+                "drive_id": drive_id,
+                "cursor": "",
+                "has_more": False,
+                "reset": True,
+                "entries": [],
+            }, ""
+
+        delta_events = change_log[seq_val:]
+        prefix = root_subpath + "/" if root_subpath else ""
+        filtered: list[dict[str, Any]] = []
+        for ev in delta_events:
+            ev_copy = dict(ev)
+            ev_path = str(ev_copy.get("path") or "")
+            if backend_name == "dropbox" and root_subpath:
+                if ev_path.casefold() == root_subpath.casefold() and ev_copy.get("op") == "delete":
+                    return 0, {
+                        "schema": 1,
+                        "backend": "dropbox",
+                        "scope": scope,
+                        "recursive": recursive,
+                        "root_path": root_subpath,
+                        "cursor": "",
+                        "has_more": False,
+                        "reset": True,
+                        "entries": [],
+                    }, ""
+                if not ev_path.casefold().startswith(prefix.casefold()):
+                    continue
+                sub_rel = ev_path[len(prefix):]
+                if not recursive and "/" in sub_rel:
+                    continue
+                ev_copy["path"] = sub_rel
+            elif backend_name == "drive" and cold_dircache and ev_copy.get("parent_id") and ev_copy.get("parent_id") != root_id:
+                ev_copy["path"] = ""
+            filtered.append(ev_copy)
+
+        cur_prefix = "gd-c" if backend_name == "drive" else "dbx-c"
+        return 0, {
+            "schema": 1,
+            "backend": backend_name,
+            "scope": scope,
+            "recursive": recursive,
+            "root_path": root_subpath,
+            "root_id": root_id,
+            "drive_id": drive_id,
+            "cursor": f"{cur_prefix}:{latest_seq}",
+            "has_more": False,
+            "reset": False,
+            "entries": filtered,
+        }, ""
 
     def _thumbnail_config_for_remote(self, remote_key: str) -> dict[str, Any] | None:
         if remote_key in self.remote_backend_thumbnails:
@@ -892,6 +1238,22 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         remote_arg = pos[0]
         extra_pos = pos[1:]
+
+        if subcmd == "changes":
+            if extra_pos:
+                sys.stderr.write("changes takes no positional arguments\n")
+                return 1
+            exit_code, payload, stderr_text = state._render_backend_changes(
+                remote_arg,
+                opts=opts,
+                skip_gdocs=("--drive-skip-gdocs" in rest),
+            )
+            if exit_code != 0:
+                sys.stderr.write(stderr_text + "\n")
+                return exit_code
+            assert payload is not None
+            sys.stdout.write(json.dumps(payload))
+            return 0
 
         if subcmd == "thumbnail":
             out_path_str = opts.get("out", "").strip()

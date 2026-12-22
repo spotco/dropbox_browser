@@ -50,6 +50,7 @@ from .foldercache_compute import (
     PRESENCE_MISSING,
     PRESENCE_PRESENT,
     PRESENCE_UNSUPPORTED,
+    compute_subtree_digest,
     enumerate_local_directory,
     parse_direct_listing,
 )
@@ -59,7 +60,13 @@ from .foldercache_pool import (
     PRIORITY_TIER_ACTIVE_RECURSIVE,
     PRIORITY_TIER_COMPARISON,
 )
-from .foldercache_records import DIFF_CACHE_SCHEMA_VERSION, build_cache_record, validate_cache_record
+from .foldercache_records import (
+    DIFF_CACHE_SCHEMA_VERSION,
+    build_cache_record,
+    build_lightweight_cache_record,
+    validate_cache_record,
+)
+from .index_sync import adapter_changes_kind
 from .foldercache_state import (
     DemandTracker,
     DirectoryRecord,
@@ -247,6 +254,7 @@ class ActiveFolderJob:
 
 class FolderCacheManager:
     supports_record_lookup = True
+    LARGE_FOLDER_ARRAY_EVICT_THRESHOLD = 2000
 
     def __init__(
         self,
@@ -258,12 +266,14 @@ class FolderCacheManager:
         remote: str | None = None,
         *,
         backend_registry: BackendRegistry | None = None,
+        index_db: Any = None,
         listing_retry_delays: tuple[float, ...] | list[float] | None = None,
         listing_failure_cooldown_seconds: float | None = None,
         max_listing_failures: int | None = None,
     ):
         self.rclone = rclone
         self.ttl_seconds = ttl_seconds
+        self.index_db = index_db
         self.listing_retry_delays: tuple[float, ...] = tuple(
             max(0.0, float(delay))
             for delay in (DEFAULT_LISTING_RETRY_DELAYS if listing_retry_delays is None else listing_retry_delays)
@@ -1042,6 +1052,8 @@ class FolderCacheManager:
         expected_local_root = self._expected_local_root_for_key(key)
         has_local_diff = self._has_legacy_local_diff(key)
         try:
+            mem_snap: tuple[str, dict[str, Any], bool, float, float] | None = None
+            mem_expired = False
             with self._lock:
                 record = self._records.get(key)
                 invalidated_at = self._invalidated_at_locked(key)
@@ -1050,25 +1062,110 @@ class FolderCacheManager:
                     now = time.time()
                     if (invalidated_at is None or cached_at > invalidated_at) and (now - cached_at <= self.ttl_seconds):
                         complete = record.is_complete(has_local_root=has_local_diff)
-                        snapshot = build_cache_record(
+                        mem_snap = (
                             record.remote_path,
-                            record.to_acc_dict(),
-                            complete=complete,
-                            local_root=expected_local_root,
-                            now=cached_at,
-                            backend_id=key[0],
-                            backend_fingerprint=key[1],
-                            rel_path=key[2],
+                            record.to_lightweight_snapshot(),
+                            complete,
+                            cached_at,
+                            now,
                         )
+                    else:
+                        mem_expired = True
+            # Construct detached response outside self._lock so readers never stall writers/pollers.
+            if mem_snap is not None:
+                rec_remote_path, raw_snap, complete, cached_at, now = mem_snap
+                if raw_snap.get("arrays_evicted"):
+                    acc = {
+                        "presence": raw_snap["presence"],
+                        "last_error": raw_snap["last_error"],
+                        "size": raw_snap["size"],
+                        "count": raw_snap["count"],
+                        "mtime": raw_snap["mtime"],
+                        "subtree_digest": raw_snap["subtree_digest"],
+                        "has_internal_ambiguity": raw_snap["has_internal_ambiguity"],
+                        "has_compat_names": raw_snap["has_compat_names"],
+                        "diff_status": raw_snap["diff_status"],
+                        "diff_complete": raw_snap["diff_complete"],
+                        "first_diff_path": raw_snap["first_diff_path"],
+                        "file_statuses": {k: dict(v) for k, v in (raw_snap["file_statuses_ref"] or {}).items()},
+                        "direct_folders": [dict(item) for item in (raw_snap["direct_folders_ref"] or ())],
+                    }
+                    snapshot = build_lightweight_cache_record(
+                        rec_remote_path,
+                        acc,
+                        complete=complete,
+                        local_root=expected_local_root,
+                        now=cached_at,
+                        backend_id=key[0],
+                        backend_fingerprint=key[1],
+                        rel_path=key[2],
+                    )
+                else:
+                    acc = {
+                        "presence": raw_snap["presence"],
+                        "last_error": raw_snap["last_error"],
+                        "size": raw_snap["size"],
+                        "count": raw_snap["count"],
+                        "mtime": raw_snap["mtime"],
+                        "subtree_digest": raw_snap["subtree_digest"],
+                        "has_internal_ambiguity": raw_snap["has_internal_ambiguity"],
+                        "has_compat_names": raw_snap["has_compat_names"],
+                        "diff_status": raw_snap["diff_status"],
+                        "diff_complete": raw_snap["diff_complete"],
+                        "first_diff_path": raw_snap["first_diff_path"],
+                        "file_statuses": {k: dict(v) for k, v in (raw_snap["file_statuses_ref"] or {}).items()},
+                        "direct_items": [dict(item) for item in (raw_snap["direct_items_ref"] or ())],
+                        "direct_files": [dict(item) for item in (raw_snap["direct_files_ref"] or ())],
+                        "direct_folders": [dict(item) for item in (raw_snap["direct_folders_ref"] or ())],
+                        "normalized_entries": [dict(item) for item in (raw_snap["normalized_entries_ref"] or ())],
+                    }
+                    snapshot = build_cache_record(
+                        rec_remote_path,
+                        acc,
+                        complete=complete,
+                        local_root=expected_local_root,
+                        now=cached_at,
+                        backend_id=key[0],
+                        backend_fingerprint=key[1],
+                        rel_path=key[2],
+                    )
+                validated = validate_cache_record(
+                    snapshot,
+                    expected_local_root=expected_local_root,
+                    ttl_seconds=self.ttl_seconds,
+                    now=now,
+                    expected_backend_id=key[0],
+                    expected_backend_fingerprint=key[1],
+                    expected_rel_path=key[2],
+                    expected_remote_path=rec_remote_path,
+                )
+                if validated is not None:
+                    result = validated
+                    return result
+            if not mem_expired and self.index_db is not None and key[0] != "_raw":
+                try:
+                    db_rec = self.index_db.get_folder_aggregate(
+                        key[0],
+                        key[1],
+                        key[2],
+                        local_root=expected_local_root,
+                        remote_path=remote_path,
+                    )
+                except Exception:
+                    db_rec = None
+                if db_rec is not None:
+                    with self._lock:
+                        inv_at = self._invalidated_at_locked(key)
+                    if inv_at is None or float(db_rec.get("cached_at") or 0.0) > inv_at:
                         validated = validate_cache_record(
-                            snapshot,
+                            db_rec,
                             expected_local_root=expected_local_root,
                             ttl_seconds=self.ttl_seconds,
-                            now=now,
+                            now=time.time(),
                             expected_backend_id=key[0],
                             expected_backend_fingerprint=key[1],
                             expected_rel_path=key[2],
-                            expected_remote_path=record.remote_path,
+                            expected_remote_path=remote_path,
                         )
                         if validated is not None:
                             result = validated
@@ -1116,11 +1213,92 @@ class FolderCacheManager:
         return [dict(item) for item in direct_items]
 
     def get_direct_listing_for_backend(self, backend_id: str, rel_path: str) -> list[dict] | None:
-        return self._extract_direct_items(self.get_for_backend(backend_id, rel_path))
+        rec = self.get_for_backend(backend_id, rel_path)
+        items = self._extract_direct_items(rec)
+        if items is not None:
+            return items
+        if rec is None:
+            return None
+        key, remote_path, adapter = self._key_for_backend(backend_id, rel_path)
+        if self.index_db is not None and isinstance(adapter, RcloneBackendAdapter):
+            case_sensitive = bool(adapter.capabilities.case_sensitive)
+            _, backend_kind = adapter_changes_kind(adapter)
+            indexed, scope_kind, _synced_at = self.index_db.has_indexed_scope(
+                adapter.backend_id,
+                adapter.fingerprint,
+                key[2],
+                case_sensitive=case_sensitive,
+                max_lsjson_age_seconds=-1.0,
+            )
+            if indexed:
+                dir_ok = (
+                    not key[2]
+                    or scope_kind != "root"
+                    or self.index_db.verify_directory_exists(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        key[2],
+                        case_sensitive=case_sensitive,
+                    ) == "present"
+                )
+                if dir_ok:
+                    return self.index_db.list_children(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        key[2],
+                        case_sensitive=case_sensitive,
+                        backend_kind=backend_kind,
+                    )
+        if self.listing_cache is not None and isinstance(adapter, RcloneBackendAdapter):
+            cached = self.listing_cache.get(remote_path, namespace=adapter.cache_namespace)
+            if cached is not None:
+                return [dict(item) for item in cached]
+        return None
 
     def get_direct_listing(self, remote_path: str) -> list[dict] | None:
         """Return cached direct lsjson items for one folder, or None on miss."""
-        return self._extract_direct_items(self.get(remote_path))
+        key, target, adapter = self._resolve_legacy_remote_path(remote_path)
+        rec = self._get_for_key(key, target)
+        items = self._extract_direct_items(rec)
+        if items is not None:
+            return items
+        if rec is None:
+            return None
+        if self.index_db is not None and isinstance(adapter, RcloneBackendAdapter):
+            case_sensitive = bool(adapter.capabilities.case_sensitive)
+            _, backend_kind = adapter_changes_kind(adapter)
+            indexed, scope_kind, _synced_at = self.index_db.has_indexed_scope(
+                adapter.backend_id,
+                adapter.fingerprint,
+                key[2],
+                case_sensitive=case_sensitive,
+                max_lsjson_age_seconds=-1.0,
+            )
+            if indexed:
+                dir_ok = (
+                    not key[2]
+                    or scope_kind != "root"
+                    or self.index_db.verify_directory_exists(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        key[2],
+                        case_sensitive=case_sensitive,
+                    ) == "present"
+                )
+                if dir_ok:
+                    return self.index_db.list_children(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        key[2],
+                        case_sensitive=case_sensitive,
+                        backend_kind=backend_kind,
+                    )
+        if self.listing_cache is not None:
+            ns = adapter.cache_namespace if isinstance(adapter, RcloneBackendAdapter) else None
+            cached = self.listing_cache.get(target, namespace=ns) if ns is not None else self.listing_cache.get(target)
+            if cached is not None:
+                return [dict(item) for item in cached]
+        return None
 
     @property
     def revision(self) -> int:
@@ -1192,6 +1370,11 @@ class FolderCacheManager:
                         self._mark_cache_dirty_locked(old_parent, complete=False)
         if cancel_token is not None:
             cancel_token.cancel()
+        if self.index_db is not None and key[0] != "_raw":
+            try:
+                self.index_db.invalidate_folder_aggregate(key[0], key[1], key[2])
+            except Exception:
+                pass
         cache_file = self._cache_path_for_key(key)
         self._evict_disk_read_cache(cache_file)
         try:
@@ -1229,6 +1412,11 @@ class FolderCacheManager:
                         keys[child_key] = self._provider_target_for_key(child_key)
         for key, target in sorted(keys.items(), key=lambda kv: kv[0][2].count("/"), reverse=True):
             self._invalidate_key(key, target)
+        if self.index_db is not None and root_key[0] != "_raw":
+            try:
+                self.index_db.invalidate_folder_aggregates_tree(root_key[0], root_key[1], root_key[2])
+            except Exception:
+                pass
         self._start_tree_cleanup(root_key, invalidated_at)
         return sorted(keys.values(), key=str.casefold)
 
@@ -1296,14 +1484,14 @@ class FolderCacheManager:
                 self._cleanup_threads.discard(threading.current_thread())
 
     def _cache_record_data_locked(self, key: RecordKey, complete: bool) -> dict[str, Any]:
-        """Build one cache record snapshot from the authoritative in-memory record."""
+        """Build a lightweight aggregate-only cache snapshot under lock (zero 3x file-array copies)."""
         record = self._records.get(key)
-        acc = record.to_acc_dict() if record is not None else {}
+        acc = record.to_disk_acc_dict() if record is not None else {}
         cached_at = self._next_cached_at_locked(key)
         remote_path = record.remote_path if record is not None else self._provider_target_for_key(key)
         if record is not None:
             record.cached_at = cached_at
-        return build_cache_record(
+        return build_lightweight_cache_record(
             remote_path,
             acc,
             complete=complete,
@@ -1434,7 +1622,12 @@ class FolderCacheManager:
                         record = self._records.get(key)
                         current_epoch = record.write_epoch if record is not None else -1
                         current_gen = record.generation if record is not None else -1
-                        if current_epoch != epoch or current_gen != snap_gen:
+                        cached_at_changed = (
+                            record is not None
+                            and data.get("cached_at") is not None
+                            and record.cached_at != data.get("cached_at")
+                        )
+                        if current_epoch != epoch or current_gen != snap_gen or cached_at_changed:
                             self._trace_locked(
                                 "cache_write_skipped_stale",
                                 remote_path,
@@ -1464,6 +1657,11 @@ class FolderCacheManager:
                                 break
                     time.sleep(_FLUSH_REPLACE_BACKOFFS[attempt])
 
+                if replaced and self.index_db is not None and key[0] != "_raw":
+                    try:
+                        self.index_db.save_folder_aggregate(key[0], key[1], key[2], data)
+                    except Exception:
+                        pass
                 if deferred and not replaced:
                     with self._lock:
                         record = self._records.get(key)
@@ -1543,7 +1741,26 @@ class FolderCacheManager:
         current = self._get_for_key(key, remote_path)
         if current is not None and current.get("complete"):
             return
+        adapter = self._adapter_for_key(key)
+        if self.index_db is not None and isinstance(adapter, RcloneBackendAdapter):
+            _, backend_kind = adapter_changes_kind(adapter)
+            try:
+                self.index_db.replace_directory_entries(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    key[2],
+                    items,
+                    case_sensitive=bool(adapter.capabilities.case_sensitive),
+                    backend_kind=backend_kind,
+                )
+            except Exception:
+                pass
         direct_listing = parse_direct_listing(items, remote_path, rel_path=key[2])
+        evict_arrays = (
+            self.index_db is not None
+            and isinstance(adapter, RcloneBackendAdapter)
+            and len(direct_listing.direct_items) > self.LARGE_FOLDER_ARRAY_EVICT_THRESHOLD
+        )
         has_local_diff = self._has_legacy_local_diff(key)
         with self._lock:
             if self._shutdown:
@@ -1563,10 +1780,12 @@ class FolderCacheManager:
             record.diff_complete = not has_local_diff
             record.first_diff_path = None
             record.file_statuses = {}
-            record.direct_items = direct_listing.direct_items
-            record.direct_files = direct_listing.direct_files
+            record.arrays_evicted = evict_arrays
+            record.precomputed_subtree_digest = None
+            record.direct_items = [] if evict_arrays else direct_listing.direct_items
+            record.direct_files = [] if evict_arrays else direct_listing.direct_files
             record.direct_folders = direct_listing.direct_folders
-            record.normalized_entries = direct_listing.normalized_entries
+            record.normalized_entries = [] if (evict_arrays and not direct_listing.subfolders) else direct_listing.normalized_entries
             record.direct_has_internal_ambiguity = direct_listing.has_internal_ambiguity
             record.direct_has_compat_names = direct_listing.has_compat_names
             record.child_paths = tuple(
@@ -2944,7 +3163,36 @@ class FolderCacheManager:
             cache_ns = adapter.cache_namespace if adapter is not None else None
             items = None
             listing_source = "cache"
-            if self.listing_cache:
+            if self.index_db is not None and isinstance(adapter, RcloneBackendAdapter):
+                case_sensitive = bool(adapter.capabilities.case_sensitive)
+                _, backend_kind = adapter_changes_kind(adapter)
+                indexed, scope_kind, _synced_at = self.index_db.has_indexed_scope(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    key[2],
+                    case_sensitive=case_sensitive,
+                )
+                if indexed and scope_kind in {"root", "folder"}:
+                    dir_state = (
+                        "present"
+                        if (not key[2] or scope_kind == "folder")
+                        else self.index_db.verify_directory_exists(
+                            adapter.backend_id,
+                            adapter.fingerprint,
+                            key[2],
+                            case_sensitive=case_sensitive,
+                        )
+                    )
+                    if dir_state == "present":
+                        items = self.index_db.list_children(
+                            adapter.backend_id,
+                            adapter.fingerprint,
+                            key[2],
+                            case_sensitive=case_sensitive,
+                            backend_kind=backend_kind,
+                        )
+                        listing_source = "sqlite_index"
+            if items is None and self.listing_cache:
                 items = self.listing_cache.get(remote_path, namespace=cache_ns)
                 if items is None and (
                     key[0] == "_raw"
@@ -2974,6 +3222,19 @@ class FolderCacheManager:
                 )
                 if items is None:
                     return listing_source
+                if self.index_db is not None and isinstance(adapter, RcloneBackendAdapter) and listing_source != "rclone_not_found":
+                    _, backend_kind = adapter_changes_kind(adapter)
+                    try:
+                        self.index_db.replace_directory_entries(
+                            adapter.backend_id,
+                            adapter.fingerprint,
+                            key[2],
+                            items,
+                            case_sensitive=bool(adapter.capabilities.case_sensitive),
+                            backend_kind=backend_kind,
+                        )
+                    except Exception:
+                        pass
             if listing_source == "rclone_not_found":
                 presence = PRESENCE_MISSING
             self._trace(
@@ -3051,11 +3312,26 @@ class FolderCacheManager:
             record.diff_status = DIFF_UNAVAILABLE if not has_local_diff else DIFF_LOADING
             record.diff_complete = not has_local_diff
             record.first_diff_path = None
+            evict_arrays = (
+                self.index_db is not None
+                and isinstance(adapter, RcloneBackendAdapter)
+                and len(direct_listing.direct_items) > self.LARGE_FOLDER_ARRAY_EVICT_THRESHOLD
+            )
             record.file_statuses = file_statuses
-            record.direct_items = direct_listing.direct_items
-            record.direct_files = direct_listing.direct_files
+            record.arrays_evicted = evict_arrays
+            if evict_arrays and not subfolders:
+                record.precomputed_subtree_digest = compute_subtree_digest(
+                    direct_listing.normalized_entries,
+                    {},
+                    presence=presence,
+                    has_internal_ambiguity=direct_listing.has_internal_ambiguity,
+                )
+            else:
+                record.precomputed_subtree_digest = None
+            record.direct_items = [] if evict_arrays else direct_listing.direct_items
+            record.direct_files = [] if evict_arrays else direct_listing.direct_files
             record.direct_folders = direct_listing.direct_folders
-            record.normalized_entries = direct_listing.normalized_entries
+            record.normalized_entries = [] if (evict_arrays and not subfolders) else direct_listing.normalized_entries
             record.direct_has_internal_ambiguity = direct_listing.has_internal_ambiguity
             record.direct_has_compat_names = direct_listing.has_compat_names
             record.child_paths = tuple(sf_key for sf_key, _ in subfolders)

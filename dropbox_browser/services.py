@@ -39,6 +39,8 @@ from .config import (
 )
 from .artifact_identity import ArtifactIdentityStore
 from .errors import BrowserError
+from .index_db import IndexDB
+from .index_sync import IndexSyncCoordinator, adapter_changes_kind
 from .listing_response_cache import BrowseListingResponseCache
 from .listingcache import ListingCacheManager
 from .paths import (
@@ -122,6 +124,8 @@ class DropboxBrowser:
         photo_map_cache: PhotoMapCache | None = None,
         backend_registry: BackendRegistry | None = None,
         artifact_identity: ArtifactIdentityStore | None = None,
+        index_db: IndexDB | None = None,
+        index_sync: IndexSyncCoordinator | None = None,
     ):
         self.rclone = rclone
         self.remote = remote
@@ -133,6 +137,19 @@ class DropboxBrowser:
         )
         self.folder_cache = folder_cache
         self.listing_cache = listing_cache
+        self.index_db = index_db if index_db is not None else IndexDB()
+        if self.folder_cache is not None and getattr(self.folder_cache, "index_db", None) is None:
+            try:
+                setattr(self.folder_cache, "index_db", self.index_db)
+            except Exception:
+                pass
+        self.index_sync = index_sync if index_sync is not None else IndexSyncCoordinator(
+            self.backend_registry,
+            self.index_db,
+            rclone=self.rclone,
+            listing_cache=self.listing_cache,
+            folder_cache=self.folder_cache,
+        )
         self.client_render = bool(client_render)
         self.thumbnail_config = thumbnail_config
         self.video_tools_config = video_tools_config
@@ -207,11 +224,13 @@ class DropboxBrowser:
 
     def shutdown(self) -> None:
         for manager in (
+            self.index_sync,
             self.rclone,
             self.folder_cache,
             self.sync_jobs,
             self._video_session_manager,
             self._search_session_manager,
+            self.index_db,
         ):
             shutdown = getattr(manager, "shutdown", None)
             if shutdown is not None:
@@ -248,6 +267,28 @@ class DropboxBrowser:
         """
         remote = remote_target(self.remote, rel_path)
         default_ns, allow_legacy = self._default_rclone_namespace()
+        default_adapter = (
+            self.backend_registry.default_backend
+            if getattr(self, "backend_registry", None) is not None and not self.backend_registry.default_backend.is_local
+            else None
+        )
+        if not bypass_cache and self.index_db is not None and isinstance(default_adapter, RcloneBackendAdapter):
+            indexed, scope_kind, _synced_at = self.index_db.has_indexed_scope(
+                default_adapter.backend_id,
+                default_adapter.fingerprint,
+                rel_path,
+                case_sensitive=bool(default_adapter.capabilities.case_sensitive),
+            )
+            if indexed and scope_kind in {"root", "folder"}:
+                _, backend_kind = adapter_changes_kind(default_adapter)
+                self.cached_identity_listings += 1
+                return self.index_db.list_children(
+                    default_adapter.backend_id,
+                    default_adapter.fingerprint,
+                    rel_path,
+                    case_sensitive=bool(default_adapter.capabilities.case_sensitive),
+                    backend_kind=backend_kind,
+                )
         if not bypass_cache and self.listing_cache is not None:
             cached = self.listing_cache.get(remote, namespace=default_ns) if default_ns is not None else None
             if cached is None and (default_ns is None or allow_legacy):
@@ -265,11 +306,6 @@ class DropboxBrowser:
             )
             if default_ns is not None and allow_legacy:
                 legacy_gen = self.listing_cache.generation(remote, namespace=None)
-        default_adapter = (
-            self.backend_registry.default_backend
-            if getattr(self, "backend_registry", None) is not None and not self.backend_registry.default_backend.is_local
-            else None
-        )
         default_fp = default_adapter.fingerprint if default_adapter is not None else None
         lsjson_flags = (
             rclone_lsjson_flags_for_adapter(default_adapter)
@@ -318,6 +354,19 @@ class DropboxBrowser:
                 known_item_count=known_count,
             )
             self.live_identity_listings += 1
+            if publish_cache and self.index_db is not None and isinstance(default_adapter, RcloneBackendAdapter):
+                _, backend_kind = adapter_changes_kind(default_adapter)
+                try:
+                    self.index_db.replace_directory_entries(
+                        default_adapter.backend_id,
+                        default_adapter.fingerprint,
+                        rel_path,
+                        items,
+                        case_sensitive=bool(default_adapter.capabilities.case_sensitive),
+                        backend_kind=backend_kind,
+                    )
+                except Exception:
+                    pass
             if publish_cache and self.listing_cache is not None:
                 stored = _publish_listing_cache(
                     self.listing_cache,

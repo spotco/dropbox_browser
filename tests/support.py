@@ -23,6 +23,7 @@ from dropbox_browser.handlers import RequestHandler
 import dropbox_browser.artifact_identity as artifact_identity_module
 import dropbox_browser.config as config_module
 import dropbox_browser.foldercache as foldercache_module
+import dropbox_browser.index_db as index_db_module
 import dropbox_browser.listingcache as listingcache_module
 import dropbox_browser.photo_map_cache as photo_map_cache_module
 import dropbox_browser.video as video_module
@@ -429,6 +430,7 @@ class IsolatedPathsTestCase(unittest.TestCase):
             patch.object(listingcache_module, "CACHE_DIR", self.listing_cache_dir),
             patch.object(photo_map_cache_module, "CACHE_DIR", self.photo_map_cache_dir),
             patch.object(artifact_identity_module, "CACHE_DIR", self.artifact_identity_cache_dir),
+            patch.object(index_db_module, "CACHE_DIR", self.artifact_identity_cache_dir),
             patch.object(config_module, "TEMP_DIR", self.temp_dir),
             patch.object(video_module, "TEMP_DIR", self.temp_dir),
             patch.object(workertrace_module, "TEMP_DIR", self.temp_dir),
@@ -437,6 +439,7 @@ class IsolatedPathsTestCase(unittest.TestCase):
         for patcher in self._patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.addCleanup(index_db_module.close_all_index_dbs)
 
     def create_local_root(self, files: dict[str, bytes | str | None]) -> Path:
         # Resolve so path strings match DropboxBrowser.local_root (also resolved).

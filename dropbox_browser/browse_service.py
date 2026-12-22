@@ -38,6 +38,7 @@ from .foldercache_compute import (
 )
 from .formatting import display_date, file_type, human_size, parse_rclone_time, status_class
 from .ignored import is_ignored_name
+from .index_sync import adapter_changes_kind
 from .namekeys import filename_compare_key
 from .paths import (
     AmbiguousPathError,
@@ -530,7 +531,99 @@ def list_entries_with_state(
     )
     default_ns = default_adapter.cache_namespace if default_adapter is not None else None
     allow_legacy_fallback = _is_unmodified_legacy_dropbox_adapter(default_adapter)
-    if app.listing_cache and not force_refresh:
+    index_db = getattr(app, "index_db", None)
+    index_sync = getattr(app, "index_sync", None)
+
+    if index_db is not None and isinstance(default_adapter, RcloneBackendAdapter):
+        case_sensitive = bool(default_adapter.capabilities.case_sensitive)
+        _, backend_kind = adapter_changes_kind(default_adapter)
+        indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+            default_adapter.backend_id,
+            default_adapter.fingerprint,
+            rel_path,
+            case_sensitive=case_sensitive,
+        )
+        # On cold browse of a non-root Dropbox folder when backend changes is known-supported
+        # (or the folder is known-large), bootstrap a fast non-recursive folder cursor without
+        # waiting for drive-wide root indexing to finish.
+        if (
+            not indexed
+            and rel_path
+            and backend_kind == "dropbox"
+            and index_sync is not None
+            and index_sync.is_supported(default_adapter)
+        ):
+            rclone_ref = default_adapter.rclone if default_adapter.rclone is not None else app.rclone
+            sup_fn = getattr(rclone_ref, "supports_backend_command", None)
+            changes_known_supported = bool(callable(sup_fn) and sup_fn(default_adapter.root, "changes") is True)
+            known_cnt = _known_listing_item_count(app.listing_cache, remote, namespace=default_ns)
+            if changes_known_supported or (known_cnt is not None and known_cnt >= STALE_WHILE_REVALIDATE_MIN_ITEMS):
+                boot_res = index_sync.bootstrap_dropbox_folder(default_adapter, rel_path)
+                if boot_res.get("ok"):
+                    indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+                        default_adapter.backend_id,
+                        default_adapter.fingerprint,
+                        rel_path,
+                        case_sensitive=case_sensitive,
+                    )
+        if indexed and scope_kind in {"root", "folder"}:
+            dir_state = (
+                "present"
+                if (not rel_path or scope_kind == "folder")
+                else index_db.verify_directory_exists(
+                    default_adapter.backend_id,
+                    default_adapter.fingerprint,
+                    rel_path,
+                    case_sensitive=case_sensitive,
+                )
+            )
+            if dir_state == "ambiguous":
+                raise AmbiguousPathError(f"Remote folder path is ambiguous: {rel_path!r}.")
+            if dir_state == "present":
+                scope_path = "" if scope_kind == "root" else rel_path
+                if force_refresh and index_sync is not None and index_sync.is_supported(default_adapter):
+                    poll_res = index_sync.poll_delta(
+                        default_adapter,
+                        scope=scope_kind,
+                        scope_path=scope_path,
+                    )
+                    if poll_res.get("ok"):
+                        post_state = (
+                            "present"
+                            if (not rel_path or scope_kind == "folder")
+                            else index_db.verify_directory_exists(
+                                default_adapter.backend_id,
+                                default_adapter.fingerprint,
+                                rel_path,
+                                case_sensitive=case_sensitive,
+                            )
+                        )
+                        if post_state == "present":
+                            remote_items = index_db.list_children(
+                                default_adapter.backend_id,
+                                default_adapter.fingerprint,
+                                rel_path,
+                                case_sensitive=case_sensitive,
+                                backend_kind=backend_kind,
+                            )
+                            source = "sqlite_index_delta"
+                elif not force_refresh:
+                    remote_items = index_db.list_children(
+                        default_adapter.backend_id,
+                        default_adapter.fingerprint,
+                        rel_path,
+                        case_sensitive=case_sensitive,
+                        backend_kind=backend_kind,
+                    )
+                    source = "sqlite_index"
+                    if index_sync is not None and index_sync.is_supported(default_adapter):
+                        index_sync.trigger_background_poll(
+                            default_adapter,
+                            scope=scope_kind,
+                            scope_path=scope_path,
+                        )
+
+    if remote_items is None and app.listing_cache and not force_refresh:
         remote_items = _get_namespaced_listing_cache(
             app.listing_cache,
             remote,
@@ -604,6 +697,19 @@ def list_entries_with_state(
                 else:
                     raise
         else:
+            if index_db is not None and isinstance(default_adapter, RcloneBackendAdapter):
+                _, backend_kind = adapter_changes_kind(default_adapter)
+                try:
+                    index_db.replace_directory_entries(
+                        default_adapter.backend_id,
+                        default_adapter.fingerprint,
+                        rel_path,
+                        remote_items,
+                        case_sensitive=bool(default_adapter.capabilities.case_sensitive),
+                        backend_kind=backend_kind,
+                    )
+                except Exception:
+                    pass
             published = publish_listing_cache(
                 app.listing_cache,
                 remote,
@@ -963,6 +1069,18 @@ def _snapshot_from_cached_folder_record(
             cached_at=cached_rec.get("cached_at"),
             listing_source="folder_cache_direct",
         )
+    if cached_rec.get("lightweight"):
+        fc = getattr(app, "folder_cache", None)
+        get_direct = getattr(fc, "get_direct_listing_for_backend", None) if fc is not None else None
+        hydrated_items = get_direct(adapter.backend_id, rel_path) if callable(get_direct) else None
+        if isinstance(hydrated_items, list):
+            return BackendDirectorySnapshot(
+                backend_id=adapter.backend_id,
+                presence=PRESENCE_PRESENT,
+                entries=tuple(parse_direct_listing_entries(hydrated_items, rel_path=rel_path)),
+                cached_at=cached_rec.get("cached_at"),
+                listing_source="folder_cache_direct",
+            )
     return None
 
 
@@ -1194,7 +1312,39 @@ def _validate_rclone_directory_ancestors(
         parent_target = adapter.target(parent)
         items = None
         used_cache = False
-        if app.listing_cache is not None:
+        used_sqlite = False
+        index_db = getattr(app, "index_db", None)
+        if index_db is not None:
+            case_sensitive = bool(adapter.capabilities.case_sensitive)
+            _, backend_kind = adapter_changes_kind(adapter)
+            indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+                adapter.backend_id,
+                adapter.fingerprint,
+                parent,
+                case_sensitive=case_sensitive,
+            )
+            if indexed and scope_kind in {"root", "folder"}:
+                parent_state = (
+                    "present"
+                    if (not parent or scope_kind == "folder")
+                    else index_db.verify_directory_exists(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        parent,
+                        case_sensitive=case_sensitive,
+                    )
+                )
+                if parent_state == "present":
+                    items = index_db.list_children(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        parent,
+                        case_sensitive=case_sensitive,
+                        backend_kind=backend_kind,
+                    )
+                    used_cache = True
+                    used_sqlite = True
+        if items is None and app.listing_cache is not None:
             items = _get_namespaced_listing_cache(
                 app.listing_cache,
                 parent_target,
@@ -1272,10 +1422,10 @@ def _validate_rclone_directory_ancestors(
             return ("missing", None, None, None)
 
         match_status, actual_name, item, match_err = _match_segment(items)
-        # On force_refresh, if a cached ancestor missed the child segment (e.g. stale
-        # ancestor before an external folder creation), retry that ancestor live once
-        # before declaring it missing — avoiding needless ancestor lsjson calls on healthy refreshes.
-        if force_refresh and used_cache and not cache_only and match_status == "missing":
+        # On force_refresh or stale SQLite ancestor miss (e.g. folder created after the last
+        # cursor poll), retry that ancestor live once before declaring it missing — avoiding
+        # needless ancestor lsjson calls on healthy hits.
+        if (force_refresh or used_sqlite) and used_cache and not cache_only and match_status == "missing":
             live_items, err_status, err_msg = _fetch_live_parent()
             if err_status is not None:
                 return (err_status, None, err_msg)
@@ -1453,8 +1603,102 @@ def list_backend_directory(
     target = adapter.target(resolved_rel)
     items: list[dict[str, Any]] | None = None
     source = "rclone"
+    index_db = getattr(app, "index_db", None)
+    index_sync = getattr(app, "index_sync", None)
 
-    if not force_refresh and app.listing_cache is not None:
+    if index_db is not None:
+        case_sensitive = bool(adapter.capabilities.case_sensitive)
+        _, backend_kind = adapter_changes_kind(adapter)
+        indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+            adapter.backend_id,
+            adapter.fingerprint,
+            resolved_rel,
+            case_sensitive=case_sensitive,
+        )
+        if (
+            not indexed
+            and not cache_only
+            and resolved_rel
+            and backend_kind == "dropbox"
+            and index_sync is not None
+            and index_sync.is_supported(adapter)
+        ):
+            sup_fn = getattr(rclone_client, "supports_backend_command", None)
+            changes_known_supported = bool(callable(sup_fn) and sup_fn(adapter.root, "changes") is True)
+            known_cnt = _known_listing_item_count(app.listing_cache, target, namespace=cache_ns)
+            if changes_known_supported or (known_cnt is not None and known_cnt >= STALE_WHILE_REVALIDATE_MIN_ITEMS):
+                boot_res = index_sync.bootstrap_dropbox_folder(adapter, resolved_rel)
+                if boot_res.get("ok"):
+                    indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        resolved_rel,
+                        case_sensitive=case_sensitive,
+                    )
+        if indexed and scope_kind in {"root", "folder"}:
+            dir_state = (
+                "present"
+                if (not resolved_rel or scope_kind == "folder")
+                else index_db.verify_directory_exists(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    resolved_rel,
+                    case_sensitive=case_sensitive,
+                )
+            )
+            if dir_state == "ambiguous":
+                return BackendDirectorySnapshot(
+                    backend_id=adapter.backend_id,
+                    presence=PRESENCE_AMBIGUOUS,
+                    entries=(),
+                    error=f"Remote folder path is ambiguous: {resolved_rel!r}.",
+                    listing_source="sqlite_index_ambiguous",
+                )
+            if dir_state == "present":
+                scope_path = "" if scope_kind == "root" else resolved_rel
+                if force_refresh and not cache_only and index_sync is not None and index_sync.is_supported(adapter):
+                    poll_res = index_sync.poll_delta(
+                        adapter,
+                        scope=scope_kind,
+                        scope_path=scope_path,
+                    )
+                    if poll_res.get("ok"):
+                        post_state = (
+                            "present"
+                            if (not resolved_rel or scope_kind == "folder")
+                            else index_db.verify_directory_exists(
+                                adapter.backend_id,
+                                adapter.fingerprint,
+                                resolved_rel,
+                                case_sensitive=case_sensitive,
+                            )
+                        )
+                        if post_state == "present":
+                            items = index_db.list_children(
+                                adapter.backend_id,
+                                adapter.fingerprint,
+                                resolved_rel,
+                                case_sensitive=case_sensitive,
+                                backend_kind=backend_kind,
+                            )
+                            source = "sqlite_index_delta"
+                elif not force_refresh:
+                    items = index_db.list_children(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        resolved_rel,
+                        case_sensitive=case_sensitive,
+                        backend_kind=backend_kind,
+                    )
+                    source = "sqlite_index"
+                    if not cache_only and index_sync is not None and index_sync.is_supported(adapter):
+                        index_sync.trigger_background_poll(
+                            adapter,
+                            scope=scope_kind,
+                            scope_path=scope_path,
+                        )
+
+    if items is None and not force_refresh and app.listing_cache is not None:
         items = _get_namespaced_listing_cache(
             app.listing_cache,
             target,
@@ -1538,6 +1782,19 @@ def list_backend_directory(
                 )
             return _stale_or_error_snapshot(app, adapter, target, rel_path, exc.message, cache_ns)
         else:
+            if index_db is not None:
+                _, backend_kind = adapter_changes_kind(adapter)
+                try:
+                    index_db.replace_directory_entries(
+                        adapter.backend_id,
+                        adapter.fingerprint,
+                        resolved_rel,
+                        items,
+                        case_sensitive=bool(adapter.capabilities.case_sensitive),
+                        backend_kind=backend_kind,
+                    )
+                except Exception:
+                    pass
             published = publish_listing_cache(
                 app.listing_cache,
                 target,
@@ -1850,6 +2107,16 @@ def build_multi_backend_browse_snapshot(
                 dstate = directory_states[adapter.backend_id]
                 if dstate.presence not in {PRESENCE_PRESENT, PRESENCE_STALE, PRESENCE_UNKNOWN}:
                     continue
+                # If an inactive cloud is UNKNOWN because only a lightweight aggregate exists
+                # without backing direct entries (e.g. cold restart after SQLite wipe), invalidate
+                # the stale aggregate so the worker actually fetches fresh entries instead of
+                # treating the aggregate as complete and stalling at Unknown forever.
+                if dstate.presence == PRESENCE_UNKNOWN and not adapter.is_local:
+                    get_for_backend = getattr(cache, "get_for_backend", None)
+                    inv_for_backend = getattr(cache, "invalidate_for_backend", None)
+                    existing_rec = get_for_backend(adapter.backend_id, rel_path) if callable(get_for_backend) else None
+                    if isinstance(existing_rec, dict) and existing_rec.get("lightweight") and existing_rec.get("complete") and callable(inv_for_backend):
+                        inv_for_backend(adapter.backend_id, rel_path)
                 # Each backend has its own isolated worker pool, so requesting the
                 # current visible folder at tier 0 ensures it runs ahead of child
                 # subfolder crawls (tier 1 / tier 2) on that backend without colliding

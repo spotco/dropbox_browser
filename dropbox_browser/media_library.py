@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlencode
 
+from .foldercache_compute import enumerate_local_directory, parse_direct_listing
+from .index_sync import adapter_changes_kind
 from .paths import (
     CanonicalPathError,
     UnsupportedPathError,
@@ -143,9 +145,66 @@ def _library_relative_path(stream_path: str, root_rel_path: str, name: str) -> s
     return stream_path
 
 
-def _direct_files(folder_data: dict[str, Any]) -> list[dict[str, Any]]:
-    files = folder_data.get("direct_files", [])
-    return files if isinstance(files, list) else []
+def _direct_files(
+    folder_data: dict[str, Any],
+    *,
+    app: Any = None,
+    adapter: Any = None,
+    folder_stream_path: str = "",
+) -> list[dict[str, Any]]:
+    files = folder_data.get("direct_files")
+    if isinstance(files, list) and (files or not folder_data.get("lightweight")):
+        return files
+    if folder_data.get("lightweight") and app is not None:
+        if adapter is not None and getattr(adapter, "is_local", False):
+            root_path = getattr(adapter, "root_path", None)
+            if root_path is not None:
+                enum = enumerate_local_directory(root_path, folder_stream_path, backend_id=adapter.backend_id)
+                if enum.listing is not None:
+                    return list(enum.listing.direct_files)
+        index_db = getattr(app, "index_db", None)
+        if index_db is not None and adapter is not None and not getattr(adapter, "is_local", True):
+            case_sensitive = bool(adapter.capabilities.case_sensitive)
+            _, backend_kind = adapter_changes_kind(adapter)
+            indexed, scope_kind, _synced_at = index_db.has_indexed_scope(
+                adapter.backend_id,
+                adapter.fingerprint,
+                folder_stream_path,
+                case_sensitive=case_sensitive,
+                max_lsjson_age_seconds=-1.0,
+            )
+            dir_ok = indexed and (
+                not folder_stream_path
+                or scope_kind != "root"
+                or index_db.verify_directory_exists(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    folder_stream_path,
+                    case_sensitive=case_sensitive,
+                ) == "present"
+            )
+            items = (
+                index_db.list_children(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    folder_stream_path,
+                    case_sensitive=case_sensitive,
+                    backend_kind=backend_kind,
+                )
+                if dir_ok
+                else []
+            )
+            if items:
+                remote_target_path = _target_for_backend(app, adapter, folder_stream_path)
+                return parse_direct_listing(items, remote_target_path, rel_path=folder_stream_path).direct_files
+        fc = getattr(app, "folder_cache", None)
+        if fc is not None and adapter is not None:
+            get_direct = getattr(fc, "get_direct_listing_for_backend", None)
+            items = get_direct(adapter.backend_id, folder_stream_path) if callable(get_direct) else None
+            if items:
+                remote_target_path = _target_for_backend(app, adapter, folder_stream_path)
+                return parse_direct_listing(items, remote_target_path, rel_path=folder_stream_path).direct_files
+    return []
 
 
 def _direct_folders(folder_data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -473,7 +532,11 @@ def build_recursive_library_payload(
         folder_data: dict[str, Any],
         local_folder_data: dict[str, Any] | None = None,
     ) -> None:
-        primary_files = _direct_files(folder_data) if folder_data else []
+        primary_files = (
+            _direct_files(folder_data, app=app, adapter=active_adapter, folder_stream_path=folder_stream_path)
+            if folder_data
+            else []
+        )
         primary_name_counts: dict[str, int] = {}
         for file_data in primary_files:
             fname = file_data.get("name") or file_data.get("path") or ""
@@ -524,7 +587,12 @@ def build_recursive_library_payload(
             media_items.append(item)
 
         if local_folder_data and local_adapter is not None:
-            local_files = _direct_files(local_folder_data)
+            local_files = _direct_files(
+                local_folder_data,
+                app=app,
+                adapter=local_adapter,
+                folder_stream_path=folder_stream_path,
+            )
             local_name_map = {
                 str(f.get("name") or f.get("path") or ""): f
                 for f in local_files

@@ -46,7 +46,8 @@ GROUPS: dict[str, list[str]] = {
     "diff": ["tests.test_folderdiff", "tests.test_diff_status", "tests.test_canonical_paths", "tests.test_hash_diff"],
     "folderdiff": ["tests.test_folderdiff"],
     "status": ["tests.test_diff_status"],
-    "cache": ["tests.test_cache_invalidation", "tests.test_m0a3_services_search", "tests.test_m0a4_batch_sync"],
+    "cache": ["tests.test_cache_invalidation", "tests.test_m0a3_services_search", "tests.test_m0a4_batch_sync", "tests.test_index_db"],
+    "index": ["tests.test_index_db"],
     "photo-map": [
         "tests.test_photo_map_cache",
         "tests.test_photo_map_web",
@@ -57,7 +58,7 @@ GROUPS: dict[str, list[str]] = {
     "cli": ["tests.test_cli", "tests.test_https_listeners"],
     "names": ["tests.test_listing_merge_names", "tests.test_windows_names", "tests.test_m0_coverage_baseline", "tests.test_canonical_paths", "tests.test_canonical_path_runtime", "tests.test_m0a2_identity"],
     "windows-names": ["tests.test_listing_merge_names", "tests.test_windows_names", "tests.test_m0_coverage_baseline", "tests.test_canonical_paths"],
-    "rclone": ["tests.test_rclone", "tests.test_canonical_path_runtime"],
+    "rclone": ["tests.test_rclone", "tests.test_canonical_path_runtime", "tests.test_index_db"],
     "thumbnails": ["tests.test_thumbnails"],
     "video-thumbnails": ["tests.test_video_thumbnails"],
     "video": ["tests.test_video_endpoints", "tests.test_video_benchmark", "tests.test_video_burnin", "tests.test_video_corrupt_recovery"],

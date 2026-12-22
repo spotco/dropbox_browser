@@ -41,6 +41,7 @@ from .browse_service import (
 )
 from .artifact_identity import normalize_typed_hashes, ref_from_resolved_source
 from .errors import BrowserError
+from .index_sync import adapter_changes_kind
 from .namekeys import filename_compare_key
 from .paths import (
     AmbiguousPathError,
@@ -50,6 +51,7 @@ from .paths import (
     canonical_path,
     child_canonical_path,
     logical_segments,
+    parent_canonical_path,
     safe_join_local,
 )
 from .rclone import is_directory_not_found_message
@@ -212,6 +214,20 @@ def _fresh_backend_directory_listing(
                 known_item_count=known_count,
             )
         app.live_identity_listings = getattr(app, "live_identity_listings", 0) + 1
+        index_db = getattr(app, "index_db", None)
+        if publish_cache and index_db is not None:
+            _, backend_kind = adapter_changes_kind(adapter)
+            try:
+                index_db.replace_directory_entries(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    rel_dir,
+                    items,
+                    case_sensitive=bool(adapter.capabilities.case_sensitive),
+                    backend_kind=backend_kind,
+                )
+            except Exception:
+                pass
         if publish_cache and listing_cache is not None:
             publish_listing_cache(listing_cache, target, items, listing_gen, namespace=cache_ns)
         if fetch_owner and fetch_inflight is not None:
@@ -232,6 +248,182 @@ def _fresh_backend_directory_listing(
                         inflight_map.pop(fetch_key, None)
 
 
+def _resolved_from_rclone_item(
+    adapter: RcloneBackendAdapter,
+    resolved_rel: str,
+    item: dict[str, Any],
+    *,
+    requested_backend_id: str,
+) -> ResolvedReadSource:
+    remote_path = adapter.target(resolved_rel)
+    size_val = item.get("Size")
+    size_int = int(size_val)
+    mod_time = str(item.get("ModTime") or "")
+    item_id = str(item.get("ID") or "")
+    raw_hashes = item.get("Hashes") if isinstance(item.get("Hashes"), dict) else None
+    norm_hashes = normalize_typed_hashes(raw_hashes)
+    stamp = f"{item_id}|{mod_time}"
+    version = _compute_source_version(
+        adapter.backend_id,
+        adapter.fingerprint,
+        remote_path,
+        size_int,
+        stamp,
+    )
+    return ResolvedReadSource(
+        requested_backend_id=requested_backend_id,
+        resolved_backend_id=adapter.backend_id,
+        backend_type="rclone",
+        backend_fingerprint=adapter.fingerprint,
+        canonical_path=resolved_rel,
+        logical_segments=tuple(logical_segments(resolved_rel)),
+        physical_path=remote_path,
+        size=size_int,
+        source_version=version,
+        fallback_used=False,
+        primary_status="ok",
+        modified_time=_parse_mod_time_seconds(mod_time),
+        hashes=norm_hashes,
+        remote_id=(item_id or None),
+    )
+
+
+def _try_resolve_via_index_or_stat(
+    app: Any,
+    adapter: RcloneBackendAdapter,
+    rel_path: str,
+    *,
+    requested_backend_id: str,
+    allow_stale_listing: bool = False,
+) -> tuple[ResolvedReadSource | None, bool]:
+    """Fast O(1) resolution via SQLite IndexDB, with O(1) ``rclone lsjson --stat`` fallback on cold miss.
+
+    Returns ``(resolved_source_or_none, had_indexed_miss)``. When ``had_indexed_miss``
+    is True and no live ``--stat`` resolution occurred (e.g. strict Drive reads), the
+    caller must revalidate against a live remote listing rather than reading the same
+    stale SQLite listing again.
+    """
+    index_db = getattr(app, "index_db", None)
+    parent_rel = parent_canonical_path(rel_path)
+    case_sensitive = bool(adapter.capabilities.case_sensitive)
+    _, backend_kind = adapter_changes_kind(adapter)
+    listing_cache = getattr(app, "listing_cache", None)
+    listing_ttl = float(getattr(listing_cache, "ttl_seconds", 1800.0) or 1800.0) if listing_cache is not None else None
+    had_indexed_miss = False
+
+    if index_db is not None:
+        # Check authoritative cursor scopes ('root', 'folder') first; only consult 'lsjson'
+        # mirrors when ListingCache is not warm and has not been invalidated since synced_at.
+        indexed, scope_kind, synced_at = index_db.has_indexed_scope(
+            adapter.backend_id,
+            adapter.fingerprint,
+            parent_rel,
+            case_sensitive=case_sensitive,
+            max_lsjson_age_seconds=None,
+        )
+        if not indexed and listing_cache is not None:
+            get_sibs = getattr(listing_cache, "get_siblings_map", None)
+            target_parent = adapter.target(parent_rel)
+            warm_in_listing_cache = callable(get_sibs) and get_sibs(target_parent, namespace=adapter.cache_namespace) is not None
+            if not warm_in_listing_cache:
+                max_lsjson_age = -1.0 if allow_stale_listing else listing_ttl
+                ls_indexed, ls_scope, ls_synced_at = index_db.has_indexed_scope(
+                    adapter.backend_id,
+                    adapter.fingerprint,
+                    parent_rel,
+                    case_sensitive=case_sensitive,
+                    max_lsjson_age_seconds=max_lsjson_age,
+                )
+                if ls_indexed and ls_scope == "lsjson":
+                    inv_fn = getattr(listing_cache, "_invalidated_at", None)
+                    inv_at = inv_fn(target_parent, namespace=adapter.cache_namespace) if callable(inv_fn) else None
+                    if inv_at is None or (ls_synced_at is not None and ls_synced_at > inv_at):
+                        indexed, scope_kind, synced_at = True, ls_scope, ls_synced_at
+        if indexed:
+            status, item = index_db.lookup_entry(
+                adapter.backend_id,
+                adapter.fingerprint,
+                rel_path,
+                case_sensitive=case_sensitive,
+                backend_kind=backend_kind,
+            )
+            if status == "ambiguous":
+                raise AmbiguousPathError(f"Remote path is ambiguous: more than one entry matches {rel_path!r}.")
+            if status == "ok" and item is not None:
+                if bool(item.get("IsDir")):
+                    raise MissingPathError("Remote file not found.")
+                if item.get("Size") is not None:
+                    resolved_rel = str(item.get("_rel_path") or rel_path)
+                    app.cached_identity_listings = getattr(app, "cached_identity_listings", 0) + 1
+                    return _resolved_from_rclone_item(
+                        adapter,
+                        resolved_rel,
+                        item,
+                        requested_backend_id=requested_backend_id,
+                    ), False
+            elif status == "missing":
+                had_indexed_miss = True
+            # On indexed miss, do NOT return 404 without live revalidation (e.g. newly uploaded
+            # Camera Uploads or Drive files before the next delta poll): fall through to O(1)
+            # lsjson --stat (Dropbox) or live parent listing (Drive duplicate safety).
+
+    # Cold miss O(1) stat fallback: avoids listing a 27k+ parent directory when neither
+    # SQLite nor ListingCache has the parent folder. Only used on backends that cannot have
+    # duplicate same-parent names (e.g. Dropbox) or during interactive stale-allowed thumbnail
+    # reads, and only when the rclone client supports the stat fast path.
+    rclone = adapter.rclone or app.rclone
+    if not getattr(rclone, "supports_stat_fast_path", False):
+        return None, had_indexed_miss
+    if backend_kind == "drive" and not allow_stale_listing:
+        # Strict Drive reads require sibling ambiguity detection via live parent listing.
+        return None, had_indexed_miss
+    # Skip stat if parent listing is already warm in ListingCache (in-memory O(1) lookup),
+    # unless we already missed in SQLite and need live revalidation.
+    if not had_indexed_miss and listing_cache is not None:
+        get_sibs = getattr(listing_cache, "get_siblings_map", None)
+        target_parent = adapter.target(parent_rel)
+        if callable(get_sibs) and get_sibs(target_parent, namespace=adapter.cache_namespace) is not None:
+            return None, False
+
+    remote_path = adapter.target(rel_path)
+    try:
+        stat_flags = rclone_lsjson_flags_for_adapter(adapter)
+        stat_item = rclone.stat(
+            remote_path,
+            include_hash=bool(adapter.capabilities.hash_algorithms),
+            include_modtime=True,
+            extra_args=stat_flags,
+        )
+    except (BrowserError, TypeError, ValueError):
+        return None, had_indexed_miss
+    if not isinstance(stat_item, dict) or stat_item.get("IsDir") or stat_item.get("Size") is None:
+        return None, had_indexed_miss
+    stat_name = str(stat_item.get("Name") or "")
+    resolved_rel = (
+        child_canonical_path(parent_rel, stat_name)
+        if stat_name and "/" not in stat_name and "\\" not in stat_name
+        else rel_path
+    )
+    if index_db is not None:
+        try:
+            index_db.patch_entry(
+                adapter.backend_id,
+                adapter.fingerprint,
+                resolved_rel,
+                stat_item,
+                case_sensitive=case_sensitive,
+                backend_kind=backend_kind,
+            )
+        except Exception:
+            pass
+    return _resolved_from_rclone_item(
+        adapter,
+        resolved_rel,
+        stat_item,
+        requested_backend_id=requested_backend_id,
+    ), False
+
+
 def _resolve_rclone_file(
     app: Any,
     adapter: RcloneBackendAdapter,
@@ -246,12 +438,24 @@ def _resolve_rclone_file(
         raise MissingPathError("Remote file not found.")
     # Validate canonical path and rclone-addressability up front.
     adapter.target(rel_path)
+    had_indexed_miss = False
+    if not bypass_cache:
+        fast_resolved, had_indexed_miss = _try_resolve_via_index_or_stat(
+            app,
+            adapter,
+            rel_path,
+            requested_backend_id=requested_backend_id,
+            allow_stale_listing=allow_stale_listing,
+        )
+        if fast_resolved is not None:
+            return fast_resolved
+    effective_bypass_cache = bool(bypass_cache or had_indexed_miss)
     segments = logical_segments(rel_path)
     parent = ""
     siblings: dict[str, list[dict[str, Any]]] = {}
     for index, name in enumerate(segments):
         is_leaf = index == len(segments) - 1
-        step_bypass = bool(bypass_cache and is_leaf)
+        step_bypass = bool(effective_bypass_cache and is_leaf)
         step_publish = publish_cache
         cached_siblings: dict[str, list[dict[str, Any]]] | None = None
         used_stale_siblings = False
@@ -298,8 +502,8 @@ def _resolve_rclone_file(
             )
             siblings = refreshed_sibs if refreshed_sibs is not None else remote_siblings(items, include_ignored=True)
         # If an ancestor was read from cache during a live revalidation (or a stale
-        # SWR listing missed a newly added file), retry live once before declaring missing.
-        if ((bypass_cache and not is_leaf) or used_stale_siblings) and name not in siblings:
+        # SWR/SQLite listing missed a newly added file/folder), retry live once before declaring missing.
+        if ((effective_bypass_cache and not is_leaf) or used_stale_siblings) and name not in siblings:
             key_check = filename_compare_key(name)
             if not any(filename_compare_key(s) == key_check for s in siblings):
                 try:
@@ -307,7 +511,7 @@ def _resolve_rclone_file(
                         app,
                         adapter,
                         parent,
-                        bypass_cache=bool(bypass_cache),
+                        bypass_cache=True,
                         publish_cache=publish_cache,
                     )
                     siblings = remote_siblings(items, include_ignored=True)

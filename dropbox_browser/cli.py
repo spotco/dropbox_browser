@@ -29,6 +29,7 @@ from .clientlog import client_log_config
 from .dev_tls import DevTlsUnavailable, default_dev_tls_directory, ensure_dev_tls_material
 from .foldercache import FolderCacheManager
 from .handlers import RequestHandler
+from .index_db import IndexDB
 from . import logoutput, workertrace
 from .listingcache import ListingCacheManager
 from .rclone import RcloneClient, write_retry_policy_from_config
@@ -374,6 +375,7 @@ def main() -> int:
         },
     )
     listing_cache = ListingCacheManager(ttl_seconds=float(app_config["ListingCacheTTLSeconds"]))
+    index_db = IndexDB()
     folder_cache = FolderCacheManager(
         rclone,
         workers=int(app_config["FolderCacheWorkers"]),
@@ -382,6 +384,7 @@ def main() -> int:
         local_root=effective_local_root,
         remote=effective_remote,
         backend_registry=backend_registry,
+        index_db=index_db,
     )
     if folder_cache is not None:
         rclone.progress_fn = folder_cache.current_progress
@@ -395,6 +398,7 @@ def main() -> int:
         thumbnail_config=thumbnail_config,
         video_tools_config=video_tools_config,
         backend_registry=backend_registry,
+        index_db=index_db,
     )
     app.video_debug_logs = bool(app_config.get("LogVideoDebug", False))
     app.client_log_enabled, app.client_log_subsystems = client_log_config(app_config)
@@ -574,6 +578,8 @@ def main() -> int:
     else:
         print("Video compatibility playback unavailable: ffmpeg and/or ffprobe not found; native video only.")
     print(f"Trace log: {trace_run_dir / 'foldercache_threads.jsonl'}")
+    if app.index_sync is not None:
+        app.index_sync.start_background_sync()
     logoutput.start()
     previous_sigint = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, request_shutdown)

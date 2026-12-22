@@ -18,6 +18,7 @@ from . import syncstate
 from .browse_service import entries_from_remote_items, local_directory, remote_siblings
 from .errors import BrowserError
 from .ignored import is_ignored_name
+from .index_sync import adapter_changes_kind
 from .namekeys import filename_compare_key
 from .paths import (
     AmbiguousPathError,
@@ -1481,14 +1482,42 @@ class SyncService:
             segments = logical_segments(rel_path) if rel_path else []
             mkdir_fn = self.app.rclone.mkdir
             mkdir_accepts_cancel = self._accepts_kwarg(mkdir_fn, "cancel_token")
+            index_db = getattr(self.app, "index_db", None)
+            default_adapter = (
+                self.app.backend_registry.default_backend
+                if getattr(self.app, "backend_registry", None) is not None
+                and not self.app.backend_registry.default_backend.is_local
+                else None
+            )
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             for index in range(1, len(segments) + 1):
-                target = remote_target(self.app.remote, canonical_path(segments[:index]))
+                seg_rel = canonical_path(segments[:index])
+                target = remote_target(self.app.remote, seg_rel)
                 if callable(ensure_remote_mkdir):
                     ensure_remote_mkdir("dropbox", target, cancel_token=cancel_token)
                 elif cancel_token is not None and mkdir_accepts_cancel:
                     mkdir_fn(target, cancel_token=cancel_token)
                 else:
                     mkdir_fn(target)
+                if index_db is not None and default_adapter is not None:
+                    _, backend_kind = adapter_changes_kind(default_adapter)
+                    try:
+                        index_db.patch_entry(
+                            default_adapter.backend_id,
+                            default_adapter.fingerprint,
+                            seg_rel,
+                            {
+                                "Name": segments[index - 1],
+                                "Path": segments[index - 1],
+                                "IsDir": True,
+                                "Size": 0,
+                                "ModTime": now_iso,
+                            },
+                            case_sensitive=bool(default_adapter.capabilities.case_sensitive),
+                            backend_kind=backend_kind,
+                        )
+                    except Exception:
+                        pass
         elif kind == "dropbox_to_local":
             local_must_be_absent = item.get("local_exists") is False
 
@@ -1601,6 +1630,7 @@ class SyncService:
 
         listing_cache = getattr(self.app, "listing_cache", None)
         folder_cache = getattr(self.app, "folder_cache", None)
+        index_db = getattr(self.app, "index_db", None)
         local_adapter = registry.local_backend
         local_touched_parents: set[str] = set()
         seen_leaves: set[tuple[str, str]] = set()
@@ -1633,12 +1663,42 @@ class SyncService:
                     invalidate_listing=False,
                     invalidate_artifact_identity=False,
                 )
+                if index_db is not None:
+                    try:
+                        index_db.invalidate_folder_aggregate(
+                            adapter.backend_id,
+                            adapter.fingerprint,
+                            ancestor,
+                        )
+                    except Exception:
+                        pass
 
-            # 2. For remote leaves, patch warm listing_cache in place when possible;
-            #    otherwise invalidate only this leaf's listing_cache.
+            # 2. For remote leaves, patch SQLite single rows and warm listing_cache in place
+            #    when possible; otherwise invalidate only this leaf's listing_cache.
             if isinstance(adapter, RcloneBackendAdapter) and adapter.capabilities.readable:
                 patched_items: list[dict[str, Any]] | None = None
                 leaf_updates = (synced_items or {}).get(leaf_key)
+                if leaf_updates and index_db is not None:
+                    _, backend_kind = adapter_changes_kind(adapter)
+                    case_sensitive = bool(adapter.capabilities.case_sensitive)
+                    for upd in leaf_updates:
+                        if not isinstance(upd, dict):
+                            continue
+                        upd_name = str(upd.get("Name") or upd.get("Path") or "")
+                        if not upd_name:
+                            continue
+                        upd_rel = child_canonical_path(normalized, upd_name)
+                        try:
+                            index_db.patch_entry(
+                                adapter.backend_id,
+                                adapter.fingerprint,
+                                upd_rel,
+                                upd,
+                                case_sensitive=case_sensitive,
+                                backend_kind=backend_kind,
+                            )
+                        except Exception:
+                            pass
                 allow_legacy_ns = False
                 default_ns_fn = getattr(self.app, "_default_rclone_namespace", None)
                 if callable(default_ns_fn):
@@ -1760,6 +1820,22 @@ class SyncService:
                             listing_cache.set(target, items)
                         if (
                             stored
+                            and index_db is not None
+                        ):
+                            _, backend_kind = adapter_changes_kind(adapter)
+                            try:
+                                index_db.replace_directory_entries(
+                                    adapter.backend_id,
+                                    adapter.fingerprint,
+                                    parent_rel,
+                                    items,
+                                    case_sensitive=bool(adapter.capabilities.case_sensitive),
+                                    backend_kind=backend_kind,
+                                )
+                            except Exception:
+                                pass
+                        if (
+                            stored
                             and folder_cache is not None
                             and hasattr(folder_cache, "prime_direct_listing_for_backend")
                         ):
@@ -1804,4 +1880,31 @@ class SyncService:
     def sync_item(self, rel_path: str, direction: str) -> None:
         kind, item = self.single_sync_operation(rel_path, direction)
         self.execute_sync_operation(kind, item)
-        self.invalidate_sync_parents({parent_canonical_path(item["path"])})
+        parent = parent_canonical_path(item["path"])
+        default_adapter = (
+            self.app.backend_registry.default_backend
+            if getattr(self.app, "backend_registry", None) is not None
+            and not self.app.backend_registry.default_backend.is_local
+            else None
+        )
+        if kind == "local_to_dropbox" and default_adapter is not None:
+            local_path = Path(item["local_path"])
+            patched_item: dict[str, Any] | None = None
+            try:
+                st = local_path.stat()
+                patched_item = {
+                    "Name": canonical_basename(item["path"]),
+                    "Path": canonical_basename(item["path"]),
+                    "IsDir": False,
+                    "Size": int(st.st_size),
+                    "ModTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
+                }
+            except OSError:
+                patched_item = None
+            if patched_item is not None:
+                self.invalidate_sync_targets(
+                    {(default_adapter.backend_id, parent)},
+                    synced_items={(default_adapter.backend_id, parent): [patched_item]},
+                )
+                return
+        self.invalidate_sync_parents({parent})

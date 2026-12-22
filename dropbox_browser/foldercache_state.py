@@ -68,6 +68,8 @@ class DirectoryRecord:
     direct_files: list[dict[str, Any]] = field(default_factory=list)
     direct_folders: list[dict[str, Any]] = field(default_factory=list)
     normalized_entries: list[dict[str, Any]] = field(default_factory=list)
+    arrays_evicted: bool = False
+    precomputed_subtree_digest: str | None = None
     child_paths: tuple[Any, ...] = ()
 
     # Recursive comparison digest & flags (purely derived from complete children)
@@ -102,13 +104,59 @@ class DirectoryRecord:
         if not self.direct_done or self.abandoned or self.pending_children:
             self.subtree_digest = None
             return None
+        if self.arrays_evicted and not self.normalized_entries and self.precomputed_subtree_digest is not None:
+            self.subtree_digest = None if self.has_internal_ambiguity else self.precomputed_subtree_digest
+            return self.subtree_digest
         self.subtree_digest = compute_subtree_digest(
             self.normalized_entries,
             self.child_digests,
             presence=self.presence,
             has_internal_ambiguity=self.has_internal_ambiguity,
         )
+        if self.arrays_evicted and self.subtree_digest is not None:
+            self.precomputed_subtree_digest = self.subtree_digest
+            self.normalized_entries = []
         return self.subtree_digest
+
+    def to_lightweight_snapshot(self) -> dict[str, Any]:
+        """O(1) lock-safe shallow snapshot without deep-copying large file arrays under ``_lock``."""
+        return {
+            "presence": self.presence,
+            "last_error": self.last_error,
+            "size": self.size,
+            "count": self.count,
+            "mtime": self.mtime,
+            "subtree_digest": self.subtree_digest,
+            "has_internal_ambiguity": self.has_internal_ambiguity,
+            "has_compat_names": self.has_compat_names,
+            "diff_status": self.diff_status,
+            "diff_complete": self.diff_complete,
+            "first_diff_path": self.first_diff_path,
+            "file_statuses_ref": self.file_statuses,
+            "direct_items_ref": self.direct_items,
+            "direct_files_ref": self.direct_files,
+            "direct_folders_ref": self.direct_folders,
+            "normalized_entries_ref": self.normalized_entries,
+            "arrays_evicted": bool(self.arrays_evicted),
+        }
+
+    def to_disk_acc_dict(self) -> dict[str, Any]:
+        """Lightweight aggregate-only view for SQLite ``folder_aggregates`` and disk JSON."""
+        return {
+            "presence": self.presence,
+            "last_error": self.last_error,
+            "size": self.size,
+            "count": self.count,
+            "mtime": self.mtime,
+            "subtree_digest": self.subtree_digest,
+            "has_internal_ambiguity": self.has_internal_ambiguity,
+            "has_compat_names": self.has_compat_names,
+            "diff_status": self.diff_status,
+            "diff_complete": self.diff_complete,
+            "first_diff_path": self.first_diff_path,
+            "file_statuses": self.file_statuses,
+            "direct_folders": self.direct_folders,
+        }
 
     def to_acc_dict(self) -> dict[str, Any]:
         """Return a detached dictionary view compatible with build_cache_record."""
@@ -179,6 +227,8 @@ class DirectoryRecord:
         self.direct_files = []
         self.direct_folders = []
         self.normalized_entries = []
+        self.arrays_evicted = False
+        self.precomputed_subtree_digest = None
         self.child_paths = ()
         self.direct_has_internal_ambiguity = False
         self.direct_has_compat_names = False
