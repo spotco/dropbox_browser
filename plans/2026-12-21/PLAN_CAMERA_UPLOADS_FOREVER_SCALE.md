@@ -24,7 +24,7 @@ Scale Dropbox Browser (`Camera Uploads` and other massive flat folders from 27k 
 
 - [x] **Step 0 (Pillar 3)** — Request hygiene, SWR thumbnail lookup, concurrency throttling, disconnect cancellation, and adaptive `lsjson` timeouts (landed on `master` through `a571801`).
 - [x] **Step 1 (Pillar 1 — Fork & Contracts)** — Fork `rclone/rclone` at `v1.76.1` into `spotco/rclone_spotcobuild`, implement & verify `backend changes`, `backend thumbnail`, and Dropbox `thumbnails-batch` with unit tests, Windows/Linux builds, live read-only Dropbox + GDrive probes, and independent review (`APPROVE`).
-- [ ] **Step 2B** — Integrate `rclone backend thumbnail` (+ optional Dropbox `thumbnails-batch`) into `dropbox_browser` with automatic fallback to ImageMagick/FFmpeg and stock `rclone`.
+- [x] **Step 2B** — Integrate `rclone backend thumbnail` (+ optional Dropbox `thumbnails-batch`) into `dropbox_browser` with automatic fallback to ImageMagick/FFmpeg and stock `rclone`.
 - [ ] **Step 2C** — Implement stdlib SQLite (`sqlite3` WAL) directory/cursor/aggregate index and wire `rclone backend changes` (drive-wide root cursors for Dropbox + GDrive, O(1) single-file resolution, single-row sync patching, retirement of 21 MB `FolderInfo` / dual `ListingCache` JSON bloat).
 - [ ] **Step 3 (Pillar 4)** — Server-side windowed browsing (`> 5,000` rows) backed by SQLite with virtual-list windowed fetching and pre-materialized multi-backend comparison status.
 - [ ] **Step 4 (Final Release & Acceptance Gate)** — Full regression + live owner verification → publish `spotco/rclone_spotcobuild` Windows/Linux release assets, update `tools/build_tool_packs.py` (drop `darwin-x64`) & publish tool packs, merge `feature/camera-uploads-forever-scale` to `master`.
@@ -58,20 +58,20 @@ Scale Dropbox Browser (`Camera Uploads` and other massive flat folders from 27k 
 
 ### Step 2B — Cloud Thumbnail Integration in `dropbox_browser` (Dev Branch)
 
-- [ ] **Local dev binary harness (no publishing yet):**
-  - [ ] Verify existing `dropbox_browser` Python/JS tests and [`docs/canonical-paths.md`](../../docs/canonical-paths.md) encoding contract pass when pointed at the locally built `rclone_spotcobuild` (`v1.76.1-DEV`) binary via `--rclone`.
-- [ ] **`RcloneClient` thumbnail APIs (`dropbox_browser/rclone.py`):**
-  - [ ] Add `backend_thumbnail(remote, rel_path, *, out_path, size=..., format=..., file_id=..., file_size=..., cancel_token=..., timeout_seconds=...)` invoking `rclone backend thumbnail <remote> <rel_path> -o out=...` (or `-o id=...`) and parsing the uniform JSON result (`ok`, `content_type`, `bytes`, `version`, `reason`, `detail`).
-  - [ ] Add capability detection / per-executable caching so stock `rclone` (returning `ErrorCommandNotFound` / unsupported backend command) gracefully falls back without repeated failing probes.
-  - [ ] Add `backend_thumbnails_batch(...)` for Dropbox (up to 25 targets into a temp directory) and evaluate wiring it for viewport prefetch bursts.
-- [ ] **Image & video thumbnail pipeline (`dropbox_browser/thumbnails.py`, `dropbox_browser/video_thumbnails.py`, `dropbox_browser/handlers.py`):**
-  - [ ] For Dropbox and Google Drive **image thumbnails**, try `rclone backend thumbnail` first (passing `remote_id` when available and `file_size` for Dropbox's 20 MiB short-circuit); store/serve returned thumbnail bytes directly (or normalize to expected cache format) and fall back transparently to `rclone copyto` + ImageMagick when `ok: false` (`unsupported | too_large | unavailable`) or on non-Dropbox/GDrive remotes.
-  - [ ] For Dropbox and Google Drive **video thumbnails**, try `rclone backend thumbnail` first (since live probes confirmed both Dropbox `.mov`/`.mp4` and GDrive `video/mp4` cloud thumbnails work in `<1s` without FFmpeg), falling back cleanly to FFmpeg poster extraction when `ok: false`.
-  - [ ] Preserve existing thumbnail cache keys, `ArtifactIdentity` versioning, disconnect cancellation (`RcloneCancelToken`), and concurrency caps landed in `0996046`.
-- [ ] **Fake rclone & automated test coverage:**
-  - [ ] Extend `tests/fake_rclone.py` to support `backend thumbnail` (and `backend thumbnails-batch`) with configurable `ok: true` / `unsupported` / `too_large` / `unavailable` / stock-rclone error responses.
-  - [ ] Add focused unit tests in `tests/test_thumbnails.py`, `tests/test_video_thumbnails.py`, and `tests/test_rclone.py` covering cloud-hit (image + video, Dropbox + GDrive), every fallback reason, cancellation, atomic temp cleanup, and stock-rclone fallback.
-  - [ ] Run relevant Python groups (`thumbnails`, `video`, `rclone`, `web`), JS tests, and targeted Playwright specs.
+- [x] **Local dev binary harness (no publishing yet):**
+  - [x] Verify existing `dropbox_browser` Python/JS tests and [`docs/canonical-paths.md`](../../docs/canonical-paths.md) encoding contract pass when pointed at the locally built `rclone_spotcobuild` (`v1.76.1-DEV`) binary via `--rclone`.
+- [x] **`RcloneClient` thumbnail APIs (`dropbox_browser/rclone.py`):**
+  - [x] Add `backend_thumbnail(remote, rel_path, *, out_path, size=..., format=..., file_id=..., file_size=..., cancel_token=..., timeout_seconds=...)` invoking `rclone backend thumbnail <remote> <rel_path> -o out=...` (or `-o id=...`) and parsing the uniform JSON result (`ok`, `content_type`, `bytes`, `version`, `reason`, `detail`).
+  - [x] Add capability detection / per-executable caching so stock `rclone` (returning `ErrorCommandNotFound` / unsupported backend command) gracefully falls back without repeated failing probes.
+  - [x] Add `backend_thumbnails_batch(...)` for Dropbox (up to 25 targets into a temp directory) and evaluate wiring it for viewport prefetch bursts.
+- [x] **Image & video thumbnail pipeline (`dropbox_browser/thumbnails.py`, `dropbox_browser/video_thumbnails.py`, `dropbox_browser/handlers.py`):**
+  - [x] For Dropbox and Google Drive **image thumbnails**, try `rclone backend thumbnail` first (passing `remote_id` when available and `file_size` for Dropbox's 20 MiB short-circuit); store/serve returned thumbnail bytes directly (or normalize to expected cache format) and fall back transparently to `rclone copyto` + ImageMagick when `ok: false` (`unsupported | too_large | unavailable`) or on non-Dropbox/GDrive remotes.
+  - [x] For Dropbox and Google Drive **video thumbnails**, try `rclone backend thumbnail` first (since live probes confirmed both Dropbox `.mov`/`.mp4` and GDrive `video/mp4` cloud thumbnails work in `<1s` without FFmpeg), falling back cleanly to FFmpeg poster extraction when `ok: false`.
+  - [x] Preserve existing thumbnail cache keys, `ArtifactIdentity` versioning, disconnect cancellation (`RcloneCancelToken`), and concurrency caps landed in `0996046`.
+- [x] **Fake rclone & automated test coverage:**
+  - [x] Extend `tests/fake_rclone.py` to support `backend thumbnail` (and `backend thumbnails-batch`) with configurable `ok: true` / `unsupported` / `too_large` / `unavailable` / stock-rclone error responses.
+  - [x] Add focused unit tests in `tests/test_thumbnails.py`, `tests/test_video_thumbnails.py`, and `tests/test_rclone.py` covering cloud-hit (image + video, Dropbox + GDrive), every fallback reason, cancellation, atomic temp cleanup, and stock-rclone fallback.
+  - [x] Run relevant Python groups (`thumbnails`, `video`, `rclone`, `web`), JS tests, and targeted Playwright specs.
 
 ---
 

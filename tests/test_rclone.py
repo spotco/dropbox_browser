@@ -680,3 +680,349 @@ class RcloneLoggingTests(unittest.TestCase):
         )
         self.assertEqual(item["Path"], "dir/file.txt")
         self.assertEqual(item["Size"], 5)
+
+
+class RcloneBackendThumbnailTests(unittest.TestCase):
+    def test_backend_thumbnail_by_path_and_by_id_builds_expected_command(self) -> None:
+        captured_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                b'{"ok":true,"backend":"dropbox","content_type":"image/jpeg","bytes":123,"version":"rev1"}',
+                b"",
+            )
+
+        with (
+            patch("dropbox_browser.rclone.subprocess.run", side_effect=fake_run),
+            patch("dropbox_browser.rclone.logstore.append", return_value=1),
+            patch("dropbox_browser.rclone.logstore.update"),
+            patch("dropbox_browser.rclone.logoutput.log_start", return_value=1),
+            patch("dropbox_browser.rclone.logoutput.log_complete"),
+        ):
+            client = RcloneClient("rclone.exe", None, log_commands=False)
+            res_path = client.backend_thumbnail(
+                "dropbox:Camera Uploads",
+                " 2025 photo.jpg ",
+                out_path="C:\\temp\\thumb.jpg",
+                size=128,
+                format="jpeg",
+                file_size=4096,
+            )
+            res_id = client.backend_thumbnail(
+                "gdrive:",
+                out_path="C:\\temp\\thumb2.jpg",
+                size=256,
+                format="jpeg",
+                file_id="1AbCdEf",
+            )
+
+        self.assertTrue(res_path.ok)
+        self.assertEqual(res_path.backend, "dropbox")
+        self.assertEqual(res_path.content_type, "image/jpeg")
+        self.assertEqual(res_path.bytes_written, 123)
+        self.assertEqual(res_path.version, "rev1")
+        self.assertEqual(
+            captured_cmds[0],
+            [
+                "rclone.exe",
+                "backend",
+                "thumbnail",
+                "--timeout",
+                "15s",
+                "--contimeout",
+                "15s",
+                "-o",
+                "out=C:\\temp\\thumb.jpg",
+                "-o",
+                "size=128",
+                "-o",
+                "format=jpeg",
+                "-o",
+                "file_size=4096",
+                "--",
+                "dropbox:Camera Uploads",
+                " 2025 photo.jpg ",
+            ],
+        )
+        self.assertTrue(res_id.ok)
+        self.assertEqual(
+            captured_cmds[1],
+            [
+                "rclone.exe",
+                "backend",
+                "thumbnail",
+                "--timeout",
+                "15s",
+                "--contimeout",
+                "15s",
+                "-o",
+                "out=C:\\temp\\thumb2.jpg",
+                "-o",
+                "size=256",
+                "-o",
+                "format=jpeg",
+                "-o",
+                "id=1AbCdEf",
+                "--",
+                "gdrive:",
+            ],
+        )
+        self.assertIs(client.supports_backend_command("dropbox:", "thumbnail"), True)
+        self.assertIs(client.supports_backend_command("gdrive:", "thumbnail"), True)
+
+    def test_backend_thumbnail_caches_stock_rclone_unsupported_per_remote(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "dropbox:" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    b"",
+                    b"Failed to backend: Dropbox root '': doesn't support backend commands",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                b"",
+                b'Failed to backend: "thumbnail" command not found',
+            )
+
+        with (
+            patch("dropbox_browser.rclone.subprocess.run", side_effect=fake_run),
+            patch("dropbox_browser.rclone.logstore.append", return_value=1),
+            patch("dropbox_browser.rclone.logstore.update"),
+            patch("dropbox_browser.rclone.logoutput.log_start", return_value=1),
+            patch("dropbox_browser.rclone.logoutput.log_complete"),
+        ):
+            client = RcloneClient("rclone.exe", None, log_commands=False)
+            first_db = client.backend_thumbnail("dropbox:", "a.jpg", out_path="a.tmp")
+            second_db = client.backend_thumbnail("dropbox:SubFolder", "b.jpg", out_path="b.tmp")
+            first_gd = client.backend_thumbnail("gdrive:", "c.jpg", out_path="c.tmp")
+            second_gd = client.backend_thumbnail("gdrive:", "d.jpg", out_path="d.tmp")
+
+        self.assertFalse(first_db.ok)
+        self.assertEqual(first_db.reason, "command_unsupported")
+        self.assertFalse(second_db.ok)
+        self.assertEqual(second_db.reason, "command_unsupported")
+        self.assertEqual(second_db.detail, "cached_unsupported")
+        self.assertFalse(first_gd.ok)
+        self.assertEqual(first_gd.reason, "command_unsupported")
+        self.assertEqual(second_gd.detail, "cached_unsupported")
+        # Exactly one probe per remote prefix; second calls hit the capability cache.
+        self.assertEqual(len(calls), 2)
+
+    def test_backend_thumbnail_coalesces_concurrent_cold_stock_rclone_probes(self) -> None:
+        probe_count = 0
+        probe_guard = threading.Lock()
+        first_started = threading.Event()
+        release_first = threading.Event()
+
+        def fake_run(cmd, **_kwargs):
+            nonlocal probe_count
+            with probe_guard:
+                probe_count += 1
+            first_started.set()
+            release_first.wait(timeout=5.0)
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                b"",
+                b"Failed to backend: Dropbox root '': doesn't support backend commands",
+            )
+
+        with (
+            patch("dropbox_browser.rclone.subprocess.run", side_effect=fake_run),
+            patch("dropbox_browser.rclone.logstore.append", return_value=1),
+            patch("dropbox_browser.rclone.logstore.update"),
+            patch("dropbox_browser.rclone.logoutput.log_start", return_value=1),
+            patch("dropbox_browser.rclone.logoutput.log_complete"),
+        ):
+            client = RcloneClient("rclone.exe", None, log_commands=False)
+            results: list[object] = [None] * 4
+
+            def worker(idx: int) -> None:
+                results[idx] = client.backend_thumbnail("dropbox:", f"p{idx}.jpg", out_path=f"p{idx}.tmp")
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            threads[0].start()
+            self.assertTrue(first_started.wait(timeout=2.0))
+            for t in threads[1:]:
+                t.start()
+            import time
+            time.sleep(0.08)
+            release_first.set()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        self.assertEqual(probe_count, 1)
+        self.assertTrue(all(getattr(r, "reason", None) == "command_unsupported" for r in results))
+
+    def test_backend_thumbnail_does_not_cache_transient_nonzero_error(self) -> None:
+        calls = 0
+
+        def fake_run(cmd, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"temporary network error")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                b'{"ok":true,"backend":"dropbox","content_type":"image/jpeg","bytes":42,"version":"v1"}',
+                b"",
+            )
+
+        with (
+            patch("dropbox_browser.rclone.subprocess.run", side_effect=fake_run),
+            patch("dropbox_browser.rclone.logstore.append", return_value=1),
+            patch("dropbox_browser.rclone.logstore.update"),
+            patch("dropbox_browser.rclone.logoutput.log_start", return_value=1),
+            patch("dropbox_browser.rclone.logoutput.log_complete"),
+        ):
+            client = RcloneClient("rclone.exe", None, log_commands=False)
+            first = client.backend_thumbnail("dropbox:", "a.jpg", out_path="a.tmp")
+            second = client.backend_thumbnail("dropbox:", "a.jpg", out_path="a.tmp")
+
+        self.assertFalse(first.ok)
+        self.assertEqual(first.reason, "error")
+        self.assertTrue(second.ok)
+        self.assertEqual(calls, 2)
+
+    def test_backend_thumbnails_batch_parses_mixed_items_and_enforces_limit(self) -> None:
+        def fake_run(cmd, **_kwargs):
+            payload = (
+                '{"backend":"dropbox","count":2,"items":['
+                '{"target":"a.jpg","ok":true,"out_path":"/tmp/thumb_00.jpg","content_type":"image/jpeg","bytes":100,"version":"r1"},'
+                '{"target":"bad.txt","ok":false,"reason":"unsupported","detail":"unsupported_extension"}'
+                ']}'
+            ).encode("utf-8")
+            return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+        with (
+            patch("dropbox_browser.rclone.subprocess.run", side_effect=fake_run),
+            patch("dropbox_browser.rclone.logstore.append", return_value=1),
+            patch("dropbox_browser.rclone.logstore.update"),
+            patch("dropbox_browser.rclone.logoutput.log_start", return_value=1),
+            patch("dropbox_browser.rclone.logoutput.log_complete"),
+        ):
+            client = RcloneClient("rclone.exe", None, log_commands=False)
+            with self.assertRaises(ValueError):
+                client.backend_thumbnails_batch("dropbox:", [], out_dir="/tmp")
+            with self.assertRaises(ValueError):
+                client.backend_thumbnails_batch("dropbox:", [f"f{i}.jpg" for i in range(26)], out_dir="/tmp")
+
+            res = client.backend_thumbnails_batch("dropbox:", ["a.jpg", "bad.txt"], out_dir="/tmp")
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.backend, "dropbox")
+        self.assertEqual(res.count, 2)
+        self.assertEqual(len(res.items), 2)
+        self.assertTrue(res.items[0].ok)
+        self.assertEqual(res.items[0].out_path, "/tmp/thumb_00.jpg")
+        self.assertFalse(res.items[1].ok)
+        self.assertEqual(res.items[1].reason, "unsupported")
+
+    def test_fake_rclone_subprocess_backend_thumbnail_and_batch_integration(self) -> None:
+        import json
+        import os
+        import sys
+
+        fake_rclone_cmd = Path(__file__).resolve().parent / ("fake_rclone.cmd" if sys.platform == "win32" else "fake_rclone.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fixture_path = tmp / "fixture.json"
+            state_path = tmp / "state.json"
+            fixture_path.write_text(
+                json.dumps({
+                    "remotes": {
+                        "dropbox:": {
+                            "entries": [
+                                {"path": "Camera Uploads/shot.jpg", "type": "file", "content": "raw-jpg", "id": "id:db-shot"},
+                                {"path": "Camera Uploads/unavail.jpg", "type": "file", "content": "raw", "id": "id:db-unavail"},
+                            ],
+                            "backend_thumbnails": {
+                                "enabled": True,
+                                "paths": {
+                                    "Camera Uploads/unavail.jpg": {"ok": False, "reason": "unavailable", "detail": "conversion_error"},
+                                },
+                            },
+                        },
+                        "gdrive:": {
+                            "entries": [
+                                {"path": "clip.mp4", "type": "file", "content": "raw-mp4", "id": "gd-clip-1"},
+                            ],
+                            "backend_thumbnails": {
+                                "enabled": True,
+                            },
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            env_patch = {
+                "DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE": str(fixture_path),
+                "DROPBOX_BROWSER_FAKE_RCLONE_STATE": str(state_path),
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                client = RcloneClient(str(fake_rclone_cmd), None, log_commands=False)
+                out_db = tmp / "db.jpg"
+                db_hit = client.backend_thumbnail(
+                    "dropbox:",
+                    out_path=out_db,
+                    size=64,
+                    format="jpeg",
+                    file_id="id:db-shot",
+                )
+                self.assertTrue(db_hit.ok)
+                self.assertEqual(db_hit.backend, "dropbox")
+                self.assertEqual(db_hit.content_type, "image/jpeg")
+                self.assertTrue(out_db.is_file())
+                self.assertGreater(out_db.stat().st_size, 0)
+
+                out_large = tmp / "large.jpg"
+                db_large = client.backend_thumbnail(
+                    "dropbox:",
+                    "Camera Uploads/shot.jpg",
+                    out_path=out_large,
+                    file_size=21 * 1024 * 1024,
+                )
+                self.assertFalse(db_large.ok)
+                self.assertEqual(db_large.reason, "too_large")
+                self.assertFalse(out_large.exists())
+
+                out_gd = tmp / "gd.jpg"
+                gd_hit = client.backend_thumbnail(
+                    "gdrive:",
+                    out_path=out_gd,
+                    size=256,
+                    file_id="gd-clip-1",
+                )
+                self.assertTrue(gd_hit.ok)
+                self.assertEqual(gd_hit.backend, "drive")
+                self.assertTrue(out_gd.is_file())
+
+                batch_dir = tmp / "batch"
+                batch_res = client.backend_thumbnails_batch(
+                    "dropbox:",
+                    ["Camera Uploads/shot.jpg", "Camera Uploads/unavail.jpg"],
+                    out_dir=batch_dir,
+                    size=128,
+                    format="jpeg",
+                )
+                self.assertTrue(batch_res.ok)
+                self.assertEqual(batch_res.count, 2)
+                self.assertTrue(batch_res.items[0].ok)
+                self.assertTrue(Path(batch_res.items[0].out_path).is_file())
+                self.assertFalse(batch_res.items[1].ok)
+                self.assertEqual(batch_res.items[1].reason, "unavailable")
+
+                # Google Drive does not support thumbnails-batch -> cached unsupported.
+                gd_batch = client.backend_thumbnails_batch("gdrive:", ["clip.mp4"], out_dir=batch_dir)
+                self.assertFalse(gd_batch.ok)
+                self.assertEqual(gd_batch.reason, "command_unsupported")
+                self.assertIs(client.supports_backend_command("gdrive:", "thumbnails-batch"), False)

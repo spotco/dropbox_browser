@@ -379,3 +379,333 @@ class VideoThumbnailHttpTests(AppTestCase):
         self.assertEqual(results["a"].status, "generated")
         self.assertEqual(results["b"].status, "generated")
         self.assertNotIn("c.mov", generated_paths)
+
+
+class CloudVideoThumbnailTests(AppTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.temp_patcher = patch.object(video_thumbnails_module, "TEMP_DIR", self.temp_dir)
+        self.temp_patcher.start()
+        self.addCleanup(self.temp_patcher.stop)
+
+    def _thumbnail_config(self) -> ThumbnailConfig:
+        return ThumbnailConfig(
+            enabled=False,
+            configured_enabled=False,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=1024 * 1024,
+            timeout_seconds=1,
+        )
+
+    def _fake_rclone_client(self, fixture: dict) -> tuple[object, dict[str, str]]:
+        import json
+        import sys
+        from dropbox_browser.rclone import RcloneClient
+
+        fake_rclone_cmd = Path(__file__).resolve().parent / ("fake_rclone.cmd" if sys.platform == "win32" else "fake_rclone.py")
+        fixture_path = self.root / f"video-fixture-{id(fixture)}.json"
+        state_path = self.root / f"video-state-{id(fixture)}.json"
+        call_log_path = self.root / f"video-calls-{id(fixture)}.jsonl"
+        fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+        env = {
+            "DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE": str(fixture_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_STATE": str(state_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_CALL_LOG": str(call_log_path),
+        }
+        client = RcloneClient(str(fake_rclone_cmd), None, log_commands=False)
+        client._test_call_log = call_log_path  # type: ignore[attr-defined]
+        return client, env
+
+    def _read_calls(self, client: object) -> list[list[str]]:
+        import json
+
+        call_log: Path = getattr(client, "_test_call_log")
+        if not call_log.exists():
+            return []
+        return [json.loads(line)["args"] for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_dropbox_and_gdrive_cloud_video_thumbnails_skip_ffmpeg(self) -> None:
+        import os
+        from dropbox_browser.backends import build_backend_registry_from_config
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Camera Uploads/clip.mov", "type": "file", "content": "mov-bytes", "id": "id:vid-db-1"},
+                    ],
+                    "backend_thumbnails": {"enabled": True},
+                },
+                "gdrive:": {
+                    "entries": [
+                        {"path": "Videos/movie.mp4", "type": "file", "content": "mp4-bytes", "id": "gd-vid-42"},
+                    ],
+                    "backend_thumbnails": {"enabled": True},
+                },
+            }
+        })
+        # Even with ffmpeg_exe=None, cloud video thumbnails succeed when video_thumbnail_enabled=True!
+        vcfg = VideoToolsConfig(
+            ffmpeg_exe=None,
+            ffprobe_exe=None,
+            video_thumbnail_enabled=True,
+            video_thumbnail_size=256,
+            video_thumbnail_timeout_seconds=5,
+        )
+        registry = build_backend_registry_from_config(
+            {
+                "DefaultBackend": "dropbox",
+                "Backends": {
+                    "dropbox": {"Type": "rclone", "Root": "dropbox:"},
+                    "gdrive": {"Type": "rclone", "Root": "gdrive:"},
+                },
+            },
+            rclone=client,
+        )
+        from dropbox_browser.services import DropboxBrowser
+        from dropbox_browser.listingcache import ListingCacheManager
+
+        listing_cache = ListingCacheManager(ttl_seconds=1800)
+        app = DropboxBrowser(
+            client,
+            "dropbox:",
+            None,
+            folder_cache=None,
+            listing_cache=listing_cache,
+            client_render=True,
+            thumbnail_config=self._thumbnail_config(),
+            video_tools_config=vcfg,
+            backend_registry=registry,
+        )
+        self.addCleanup(app.shutdown)
+
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(
+                VideoThumbnailService,
+                "_run_ffmpeg",
+                side_effect=AssertionError("ffmpeg should not run on cloud video thumbnail hit"),
+            ):
+                with TestServer(app) as server:
+                    with urlopen(
+                        server.base_url + "/video/endpoints/thumbnail?backend=dropbox&path=Camera%20Uploads%2Fclip.mov&path_schema=2",
+                        timeout=5,
+                    ) as resp_db:
+                        self.assertEqual(resp_db.status, HTTPStatus.OK)
+                        self.assertEqual(resp_db.headers["Content-Type"], "image/jpeg")
+                        self.assertTrue(resp_db.read().startswith(b"\xff\xd8\xff"))
+
+                    with urlopen(
+                        server.base_url + "/video/endpoints/thumbnail?backend=gdrive&path=Videos%2Fmovie.mp4&path_schema=2",
+                        timeout=5,
+                    ) as resp_gd:
+                        self.assertEqual(resp_gd.status, HTTPStatus.OK)
+                        self.assertEqual(resp_gd.headers["Content-Type"], "image/jpeg")
+                        self.assertTrue(resp_gd.read().startswith(b"\xff\xd8\xff"))
+
+        calls = self._read_calls(client)
+        thumb_calls = [c for c in calls if c[:2] == ["backend", "thumbnail"]]
+        self.assertEqual(len(thumb_calls), 2)
+        self.assertIn("id=id:vid-db-1", thumb_calls[0])
+        self.assertIn("id=gd-vid-42", thumb_calls[1])
+        self.assertFalse(any(c[0] == "cat" for c in calls))
+        self.assertFalse(any(self.temp_dir.glob("video-thumbnail-cloud-*")))
+
+    def test_cloud_video_thumbnail_falls_back_to_ffmpeg_on_ok_false_and_stock_rclone(self) -> None:
+        import os
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "clip_unavail.mov", "type": "file", "content": "mov-bytes"},
+                        {"path": "clip_unsup.mkv", "type": "file", "content": "mkv-bytes"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "paths": {
+                            "clip_unavail.mov": {"ok": False, "reason": "unavailable", "detail": "conversion_error"},
+                            "clip_unsup.mkv": {"ok": False, "reason": "unsupported", "detail": "unsupported_extension"},
+                        },
+                    },
+                },
+                "gdrive:": {
+                    "entries": [
+                        {"path": "stock_vid.mp4", "type": "file", "content": "mp4-bytes"},
+                    ],
+                    "backend_thumbnails": {"mode": "stock"},
+                },
+            }
+        })
+        vcfg = VideoToolsConfig(
+            ffmpeg_exe=Path("ffmpeg.exe"),
+            ffprobe_exe=Path("ffprobe.exe"),
+            video_thumbnail_timeout_seconds=5,
+        )
+        service = VideoThumbnailService(
+            client,
+            "dropbox:",
+            None,
+            vcfg,
+            cache_dir=self.root / "ThumbnailCache",
+        )
+        ffmpeg_calls = 0
+
+        def fake_ffmpeg(command, **_kwargs):
+            nonlocal ffmpeg_calls
+            ffmpeg_calls += 1
+            Path(command[-1]).write_bytes(b"\xff\xd8\xff\xe0ffmpeg-fallback")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(service, "_run_ffmpeg", side_effect=fake_ffmpeg):
+                d_unavail = service.descriptor_for_path("clip_unavail.mov", "remote")
+                d_unsup = service.descriptor_for_path("clip_unsup.mkv", "remote")
+                d_stock = service._descriptor(
+                    "remote",
+                    "stock_vid.mp4",
+                    None,
+                    9,
+                    1710000000.0,
+                    backend_id="gdrive",
+                    rclone_target="gdrive:stock_vid.mp4",
+                    remote_root="gdrive:",
+                    provider_kind="gdrive",
+                )
+                r1 = service.ensure_thumbnail(d_unavail, remote_input_url="http://127.0.0.1:8000/file?path=clip_unavail.mov")
+                r2 = service.ensure_thumbnail(d_unsup, remote_input_url="http://127.0.0.1:8000/file?path=clip_unsup.mkv")
+                r3 = service.ensure_thumbnail(d_stock, remote_input_url="http://127.0.0.1:8000/file?path=stock_vid.mp4")
+
+        self.assertTrue(r1.ok)
+        self.assertTrue(r2.ok)
+        self.assertTrue(r3.ok)
+        self.assertEqual(ffmpeg_calls, 3)
+        self.assertIs(client.supports_backend_command("gdrive:", "thumbnail"), False)
+        self.assertFalse(any(self.temp_dir.glob("video-thumbnail-cloud-*")))
+
+    def test_cloud_video_thumbnail_cancellation_stops_without_ffmpeg_fallback(self) -> None:
+        import os
+        import threading
+        import time
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "slow_clip.mov", "type": "file", "content": "mov-bytes"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "delay_ms": 5000,
+                    },
+                },
+            }
+        })
+        vcfg = VideoToolsConfig(
+            ffmpeg_exe=Path("ffmpeg.exe"),
+            ffprobe_exe=Path("ffprobe.exe"),
+            video_thumbnail_timeout_seconds=5,
+        )
+        service = VideoThumbnailService(
+            client,
+            "dropbox:",
+            None,
+            vcfg,
+            cache_dir=self.root / "ThumbnailCache",
+        )
+        cancelled = threading.Event()
+        holder: dict[str, video_thumbnails_module.VideoThumbnailResult] = {}
+
+        with patch.dict(os.environ, env, clear=False):
+            desc = service.descriptor_for_path("slow_clip.mov", "remote")
+            assert desc is not None
+
+            def run_req() -> None:
+                holder["result"] = service.ensure_thumbnail(
+                    desc,
+                    remote_input_url="http://127.0.0.1:8000/file?path=slow_clip.mov",
+                    is_cancelled=cancelled.is_set,
+                )
+
+            with patch.object(
+                service,
+                "_run_ffmpeg",
+                side_effect=AssertionError("must not fall back to ffmpeg after cancellation"),
+            ):
+                t = threading.Thread(target=run_req)
+                t.start()
+                time.sleep(0.15)
+                cancelled.set()
+                t.join(timeout=4.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertEqual(holder["result"].status, "cancelled")
+        self.assertFalse(desc.cache_path.exists())
+        self.assertFalse(any(self.temp_dir.glob("video-thumbnail-cloud-*")))
+
+    def test_cloud_video_thumbnail_runs_before_local_max_input_bytes_and_enforces_limit_on_fallback(self) -> None:
+        import os
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "huge_video.mp4", "type": "file", "content": "mp4", "id": "id:vid-huge-1"},
+                        {"path": "huge_video_unavail.mp4", "type": "file", "content": "mp4", "id": "id:vid-huge-2"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "paths": {
+                            "id:vid-huge-2": {"ok": False, "reason": "unavailable", "detail": "conversion_error"},
+                        },
+                    },
+                },
+            }
+        })
+        vcfg = VideoToolsConfig(
+            ffmpeg_exe=Path("ffmpeg.exe"),
+            ffprobe_exe=Path("ffprobe.exe"),
+            video_thumbnail_max_input_bytes=1024,
+            video_thumbnail_timeout_seconds=5,
+        )
+        service = VideoThumbnailService(
+            client,
+            "dropbox:",
+            None,
+            vcfg,
+            cache_dir=self.root / "ThumbnailCache",
+        )
+
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(service, "_run_ffmpeg", side_effect=AssertionError("ffmpeg should not run")):
+                d_hit = service._descriptor(
+                    "remote",
+                    "huge_video.mp4",
+                    None,
+                    3 * 1024 * 1024 * 1024,
+                    1710000000.0,
+                    backend_id="dropbox",
+                    rclone_target="dropbox:huge_video.mp4",
+                    remote_root="dropbox:",
+                    remote_id="id:vid-huge-1",
+                    provider_kind="dropbox",
+                )
+                d_fallback = service._descriptor(
+                    "remote",
+                    "huge_video_unavail.mp4",
+                    None,
+                    3 * 1024 * 1024 * 1024,
+                    1710000000.0,
+                    backend_id="dropbox",
+                    rclone_target="dropbox:huge_video_unavail.mp4",
+                    remote_root="dropbox:",
+                    remote_id="id:vid-huge-2",
+                    provider_kind="dropbox",
+                )
+                r_hit = service.ensure_thumbnail(d_hit, remote_input_url="http://127.0.0.1:8000/file?path=huge_video.mp4")
+                r_fallback = service.ensure_thumbnail(d_fallback, remote_input_url="http://127.0.0.1:8000/file?path=huge_video_unavail.mp4")
+
+        self.assertTrue(r_hit.ok)
+        self.assertEqual(r_fallback.status, "oversized")
+        self.assertIsNone(r_fallback.path)

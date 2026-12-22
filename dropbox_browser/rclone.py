@@ -95,17 +95,18 @@ class RcloneCancelToken:
             self._cancel_event.set()
             process = self._process
         if process is not None and process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-            if sys.platform == "win32" and process.poll() is None:
+            if sys.platform == "win32" and isinstance(process, _ORIG_SUBPROCESS_POPEN):
                 threading.Thread(
                     target=_kill_process_tree,
                     args=(process,),
                     daemon=True,
                     name="rclone-kill-tree",
                 ).start()
+            else:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
 
 
 @dataclass(frozen=True)
@@ -242,6 +243,62 @@ _NON_RETRYABLE_QUOTA_MARKERS = (
     "insufficient space",
 )
 
+_BACKEND_COMMAND_UNSUPPORTED_MARKERS = (
+    "command not found",
+    "doesn't support backend commands",
+    "does not support backend commands",
+    'unknown command "backend"',
+)
+
+
+@dataclass(frozen=True)
+class BackendThumbnailResult:
+    ok: bool
+    backend: str = ""
+    content_type: str = ""
+    bytes_written: int = 0
+    version: str = ""
+    reason: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class BackendThumbnailBatchItem:
+    target: str
+    ok: bool
+    out_path: str = ""
+    content_type: str = ""
+    bytes_written: int = 0
+    version: str = ""
+    reason: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class BackendThumbnailBatchResult:
+    ok: bool
+    backend: str = ""
+    count: int = 0
+    items: tuple[BackendThumbnailBatchItem, ...] = ()
+    reason: str = ""
+    detail: str = ""
+
+
+def is_backend_command_unsupported_message(message: str) -> bool:
+    """True when rclone reports that a backend command is unavailable (e.g. stock rclone)."""
+    normalized = (message or "").strip().casefold()
+    if not normalized:
+        return False
+    return any(marker in normalized for marker in _BACKEND_COMMAND_UNSUPPORTED_MARKERS)
+
+
+def _remote_capability_scope(remote: str) -> str:
+    text = str(remote or "").strip()
+    colon = text.find(":")
+    if colon > 0:
+        return text[:colon + 1].casefold()
+    return text.casefold()
+
 
 def _looks_like_rclone_remote(value: str) -> bool:
     colon_index = value.find(":")
@@ -320,6 +377,79 @@ class RcloneClient:
         self._shutdown_event = threading.Event()
         self._active_process_guard = threading.Lock()
         self._active_processes: set[subprocess.Popen[bytes]] = set()
+        self._backend_command_guard = threading.Lock()
+        self._backend_command_support: dict[tuple[Any, str, str], bool] = {}
+        self._backend_command_probe_locks: dict[tuple[Any, str, str], threading.Lock] = {}
+
+    def _executable_identity(self) -> Any:
+        exe = str(self.executable or "")
+        try:
+            path = Path(exe)
+            if path.is_file():
+                st = path.stat()
+                return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            pass
+        return exe
+
+    def _backend_command_key(self, remote: str, command_name: str) -> tuple[Any, str, str]:
+        return (self._executable_identity(), _remote_capability_scope(remote), str(command_name))
+
+    def supports_backend_command(self, remote: str, command_name: str) -> bool | None:
+        key = self._backend_command_key(remote, command_name)
+        with self._backend_command_guard:
+            return self._backend_command_support.get(key)
+
+    def _set_backend_command_support(self, remote: str, command_name: str, supported: bool) -> None:
+        key = self._backend_command_key(remote, command_name)
+        with self._backend_command_guard:
+            self._backend_command_support[key] = bool(supported)
+
+    def clear_backend_command_cache(self) -> None:
+        with self._backend_command_guard:
+            self._backend_command_support.clear()
+            self._backend_command_probe_locks.clear()
+
+    @contextmanager
+    def _backend_command_probe_gate(
+        self,
+        remote: str,
+        command_name: str,
+        *,
+        cancel_token: RcloneCancelToken | None = None,
+    ) -> Iterator[bool | None]:
+        """Serialize only the first unknown-capability probe per (executable, remote, command).
+
+        Once cached as True or False, callers never contend on the probe lock.
+        """
+        key = self._backend_command_key(remote, command_name)
+        with self._backend_command_guard:
+            cached = self._backend_command_support.get(key)
+            if cached is not None:
+                probe_lock = None
+            else:
+                probe_lock = self._backend_command_probe_locks.get(key)
+                if probe_lock is None:
+                    probe_lock = threading.Lock()
+                    self._backend_command_probe_locks[key] = probe_lock
+        if probe_lock is None:
+            yield cached
+            return
+        acquired = False
+        while not acquired:
+            if self._shutdown_event.is_set() or (cancel_token is not None and cancel_token.cancelled):
+                raise RcloneCancelled()
+            acquired = probe_lock.acquire(timeout=0.05)
+        try:
+            with self._backend_command_guard:
+                cached = self._backend_command_support.get(key)
+            if cached is not None:
+                probe_lock.release()
+                acquired = False
+            yield cached
+        finally:
+            if acquired:
+                probe_lock.release()
 
     def shutdown(self) -> None:
         with self._shutdown_guard:
@@ -406,6 +536,8 @@ class RcloneClient:
     LSJSON_CONNECT_TIMEOUT_SECONDS = 15.0
     STAT_TIMEOUT_SECONDS = 20.0
     STREAM_IDLE_TIMEOUT_SECONDS = 30.0
+    BACKEND_THUMBNAIL_TIMEOUT_SECONDS = 15.0
+    BACKEND_THUMBNAIL_BATCH_MAX = 25
 
     def _run_popen_once(
         self,
@@ -804,6 +936,237 @@ class RcloneClient:
         if not isinstance(data, dict):
             raise BrowserError(HTTPStatus.BAD_GATEWAY, "Could not stat Dropbox path.")
         return data
+
+    def backend_thumbnail(
+        self,
+        remote: str,
+        rel_path: str = "",
+        *,
+        out_path: str | Path,
+        size: int | str = 128,
+        format: str = "jpeg",
+        mode: str | None = None,
+        file_id: str | None = None,
+        file_size: int | None = None,
+        cancel_token: RcloneCancelToken | None = None,
+        timeout_seconds: float | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> BackendThumbnailResult:
+        """Fetch one cloud-generated thumbnail via ``rclone backend thumbnail``."""
+        out_str = str(out_path or "").strip()
+        if not out_str:
+            raise ValueError("out_path is required for backend_thumbnail.")
+        clean_id = (file_id or "").strip()
+        if not clean_id and not rel_path:
+            raise ValueError("Either rel_path or file_id is required for backend_thumbnail.")
+
+        effective_timeout = (
+            self.BACKEND_THUMBNAIL_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else max(1.0, float(timeout_seconds))
+        )
+        args: list[str] = ["backend", "thumbnail"]
+        if extra_args:
+            args.extend(extra_args)
+        if self.LSJSON_IO_TIMEOUT_SECONDS > 0 and "--timeout" not in args:
+            io_timeout = min(self.LSJSON_IO_TIMEOUT_SECONDS, effective_timeout)
+            args.extend(["--timeout", f"{max(1.0, io_timeout):g}s"])
+        if self.LSJSON_CONNECT_TIMEOUT_SECONDS > 0 and "--contimeout" not in args:
+            args.extend(["--contimeout", f"{self.LSJSON_CONNECT_TIMEOUT_SECONDS:g}s"])
+        args.extend(["-o", f"out={out_str}"])
+        if size is not None and str(size).strip():
+            args.extend(["-o", f"size={size}"])
+        if format is not None and str(format).strip():
+            args.extend(["-o", f"format={format}"])
+        if mode is not None and str(mode).strip():
+            args.extend(["-o", f"mode={mode}"])
+        if clean_id:
+            args.extend(["-o", f"id={clean_id}"])
+        if file_size is not None:
+            args.extend(["-o", f"file_size={int(file_size)}"])
+        args.extend(["--", remote])
+        if not clean_id:
+            args.append(rel_path)
+
+        with self._backend_command_probe_gate(remote, "thumbnail", cancel_token=cancel_token) as cached_support:
+            if cached_support is False:
+                return BackendThumbnailResult(
+                    ok=False,
+                    reason="command_unsupported",
+                    detail="cached_unsupported",
+                )
+            proc = self.run(*args, cancel_token=cancel_token, timeout=effective_timeout)
+            if proc.returncode != 0:
+                stderr_text = proc.stderr.decode("utf-8", "replace").strip()
+                if is_backend_command_unsupported_message(stderr_text):
+                    self._set_backend_command_support(remote, "thumbnail", False)
+                    return BackendThumbnailResult(
+                        ok=False,
+                        reason="command_unsupported",
+                        detail=stderr_text,
+                    )
+                return BackendThumbnailResult(
+                    ok=False,
+                    reason="error",
+                    detail=stderr_text or f"exit_code_{proc.returncode}",
+                )
+            raw_stdout = proc.stdout.decode("utf-8", "replace").strip()
+            if not raw_stdout:
+                return BackendThumbnailResult(
+                    ok=False,
+                    reason="error",
+                    detail="empty_response",
+                )
+            try:
+                payload = json.loads(raw_stdout)
+            except ValueError:
+                return BackendThumbnailResult(
+                    ok=False,
+                    reason="error",
+                    detail="invalid_json",
+                )
+            if not isinstance(payload, dict) or "ok" not in payload:
+                return BackendThumbnailResult(
+                    ok=False,
+                    reason="error",
+                    detail="invalid_payload",
+                )
+            self._set_backend_command_support(remote, "thumbnail", True)
+        try:
+            bytes_written = int(payload.get("bytes") or 0)
+        except (TypeError, ValueError):
+            bytes_written = 0
+        return BackendThumbnailResult(
+            ok=bool(payload.get("ok")),
+            backend=str(payload.get("backend") or ""),
+            content_type=str(payload.get("content_type") or ""),
+            bytes_written=bytes_written,
+            version=str(payload.get("version") or ""),
+            reason=str(payload.get("reason") or ""),
+            detail=str(payload.get("detail") or ""),
+        )
+
+    def backend_thumbnails_batch(
+        self,
+        remote: str,
+        rel_paths: list[str] | tuple[str, ...],
+        *,
+        out_dir: str | Path,
+        size: int | str = 128,
+        format: str = "jpeg",
+        mode: str | None = None,
+        cancel_token: RcloneCancelToken | None = None,
+        timeout_seconds: float | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> BackendThumbnailBatchResult:
+        """Fetch up to 25 Dropbox thumbnails in one RPC via ``rclone backend thumbnails-batch``."""
+        targets = [str(p) for p in rel_paths if str(p)]
+        if not targets:
+            raise ValueError("rel_paths must contain at least 1 target for backend_thumbnails_batch.")
+        if len(targets) > self.BACKEND_THUMBNAIL_BATCH_MAX:
+            raise ValueError(
+                f"backend_thumbnails_batch supports at most {self.BACKEND_THUMBNAIL_BATCH_MAX} targets, got {len(targets)}."
+            )
+        out_dir_str = str(out_dir or "").strip()
+        if not out_dir_str:
+            raise ValueError("out_dir is required for backend_thumbnails_batch.")
+
+        effective_timeout = (
+            max(self.BACKEND_THUMBNAIL_TIMEOUT_SECONDS, 30.0)
+            if timeout_seconds is None
+            else max(1.0, float(timeout_seconds))
+        )
+        args: list[str] = ["backend", "thumbnails-batch"]
+        if extra_args:
+            args.extend(extra_args)
+        if self.LSJSON_IO_TIMEOUT_SECONDS > 0 and "--timeout" not in args:
+            io_timeout = min(self.LSJSON_IO_TIMEOUT_SECONDS, effective_timeout)
+            args.extend(["--timeout", f"{max(1.0, io_timeout):g}s"])
+        if self.LSJSON_CONNECT_TIMEOUT_SECONDS > 0 and "--contimeout" not in args:
+            args.extend(["--contimeout", f"{self.LSJSON_CONNECT_TIMEOUT_SECONDS:g}s"])
+        args.extend(["-o", f"out_dir={out_dir_str}"])
+        if size is not None and str(size).strip():
+            args.extend(["-o", f"size={size}"])
+        if format is not None and str(format).strip():
+            args.extend(["-o", f"format={format}"])
+        if mode is not None and str(mode).strip():
+            args.extend(["-o", f"mode={mode}"])
+        args.extend(["--", remote, *targets])
+
+        with self._backend_command_probe_gate(remote, "thumbnails-batch", cancel_token=cancel_token) as cached_support:
+            if cached_support is False:
+                return BackendThumbnailBatchResult(
+                    ok=False,
+                    reason="command_unsupported",
+                    detail="cached_unsupported",
+                )
+            proc = self.run(*args, cancel_token=cancel_token, timeout=effective_timeout)
+            if proc.returncode != 0:
+                stderr_text = proc.stderr.decode("utf-8", "replace").strip()
+                if is_backend_command_unsupported_message(stderr_text):
+                    self._set_backend_command_support(remote, "thumbnails-batch", False)
+                    return BackendThumbnailBatchResult(
+                        ok=False,
+                        reason="command_unsupported",
+                        detail=stderr_text,
+                    )
+                return BackendThumbnailBatchResult(
+                    ok=False,
+                    reason="error",
+                    detail=stderr_text or f"exit_code_{proc.returncode}",
+                )
+            raw_stdout = proc.stdout.decode("utf-8", "replace").strip()
+            if not raw_stdout:
+                return BackendThumbnailBatchResult(
+                    ok=False,
+                    reason="error",
+                    detail="empty_response",
+                )
+            try:
+                payload = json.loads(raw_stdout)
+            except ValueError:
+                return BackendThumbnailBatchResult(
+                    ok=False,
+                    reason="error",
+                    detail="invalid_json",
+                )
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                return BackendThumbnailBatchResult(
+                    ok=False,
+                    reason="error",
+                    detail="invalid_payload",
+                )
+            self._set_backend_command_support(remote, "thumbnails-batch", True)
+        parsed_items: list[BackendThumbnailBatchItem] = []
+        for raw_item in payload.get("items", []):
+            if not isinstance(raw_item, dict):
+                continue
+            try:
+                item_bytes = int(raw_item.get("bytes") or 0)
+            except (TypeError, ValueError):
+                item_bytes = 0
+            parsed_items.append(
+                BackendThumbnailBatchItem(
+                    target=str(raw_item.get("target") or ""),
+                    ok=bool(raw_item.get("ok")),
+                    out_path=str(raw_item.get("out_path") or ""),
+                    content_type=str(raw_item.get("content_type") or ""),
+                    bytes_written=item_bytes,
+                    version=str(raw_item.get("version") or ""),
+                    reason=str(raw_item.get("reason") or ""),
+                    detail=str(raw_item.get("detail") or ""),
+                )
+            )
+        try:
+            count = int(payload.get("count", len(parsed_items)))
+        except (TypeError, ValueError):
+            count = len(parsed_items)
+        return BackendThumbnailBatchResult(
+            ok=True,
+            backend=str(payload.get("backend") or ""),
+            count=count,
+            items=tuple(parsed_items),
+        )
 
     def copy_file_overwrite(
         self,

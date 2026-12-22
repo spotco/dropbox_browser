@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable
 
 from .cacheio import copy_file_atomic
@@ -14,8 +15,16 @@ from .config import TEMP_DIR, VideoToolsConfig
 from .errors import BrowserError
 from .formatting import parse_rclone_time
 from .paths import CanonicalPathError, PhysicalSource, canonical_basename, clean_rel_path, remote_target
-from .rclone import RcloneClient
-from .thumbnails import build_thumbnail_cache_key, thumbnail_source_for_row
+from .rclone import RcloneCancelToken, RcloneCancelled, RcloneClient, RcloneTimeoutError
+from .thumbnails import (
+    _CLOUD_THUMBNAIL_PROVIDER_KINDS,
+    build_thumbnail_cache_key,
+    cancel_token_for_callback,
+    cloud_thumbnail_file_id,
+    infer_cloud_thumbnail_provider_kind,
+    resolve_cloud_thumbnail_target,
+    thumbnail_source_for_row,
+)
 from .windows_names import ResolutionStatus, resolve_local_source
 from . import workertrace
 
@@ -45,6 +54,10 @@ class VideoThumbnailDescriptor:
     cache_path: Path
     backend_id: str | None = None
     backend_scope: str | None = None
+    rclone_target: str | None = None
+    remote_root: str | None = None
+    remote_id: str | None = None
+    provider_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -141,11 +154,46 @@ class VideoThumbnailService:
             return self._remote_descriptor(normalized)
         raise BrowserError(HTTPStatus.BAD_REQUEST, "Unsupported video thumbnail source.")
 
+    def _can_try_cloud_thumbnail(
+        self,
+        descriptor: VideoThumbnailDescriptor,
+        *,
+        rclone_client: RcloneClient | None = None,
+    ) -> bool:
+        if descriptor.source != "remote":
+            return False
+        client = rclone_client or self.rclone
+        if not callable(getattr(client, "backend_thumbnail", None)):
+            return False
+        provider_kind = infer_cloud_thumbnail_provider_kind(
+            provider_kind=descriptor.provider_kind,
+            backend_id=descriptor.backend_id,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        if provider_kind not in _CLOUD_THUMBNAIL_PROVIDER_KINDS:
+            return False
+        target_info = resolve_cloud_thumbnail_target(
+            descriptor.rel_path,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        if target_info is None:
+            return False
+        supports_fn = getattr(client, "supports_backend_command", None)
+        if callable(supports_fn) and supports_fn(target_info[0], "thumbnail") is False:
+            return False
+        return True
+
     def ensure_thumbnail(
         self,
         descriptor: VideoThumbnailDescriptor | None,
         *,
         remote_input_url: str | None = None,
+        rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
         is_cancelled: Callable[[], bool] | None = None,
     ) -> VideoThumbnailResult:
         if descriptor is None:
@@ -161,19 +209,28 @@ class VideoThumbnailService:
                 False,
                 "Client disconnected before video thumbnail generation started.",
             )
-        if not self.video_tools_config.video_thumbnail_enabled or self.video_tools_config.ffmpeg_exe is None:
+        can_try_cloud = self._can_try_cloud_thumbnail(descriptor, rclone_client=rclone_client)
+        if not self.video_tools_config.video_thumbnail_enabled:
+            return VideoThumbnailResult("disabled", descriptor, None, False, "ffmpeg video thumbnails are unavailable.")
+        if self.video_tools_config.ffmpeg_exe is None and not can_try_cloud:
             return VideoThumbnailResult("disabled", descriptor, None, False, "ffmpeg video thumbnails are unavailable.")
         max_input = int(self.video_tools_config.video_thumbnail_max_input_bytes or 0)
-        if max_input > 0 and descriptor.size_bytes is not None and descriptor.size_bytes > max_input:
+        if not can_try_cloud and max_input > 0 and descriptor.size_bytes is not None and descriptor.size_bytes > max_input:
             self._trace("video_thumbnail_oversized_input", descriptor)
             return VideoThumbnailResult("oversized", descriptor, None, False, "Input exceeds video thumbnail size limit.")
+        waiter_check_token = object()
         with self._inflight_guard:
             state = self._inflight.get(descriptor.cache_key)
             if state is None:
-                state = {"event": threading.Event(), "result": None}
+                state = {
+                    "event": threading.Event(),
+                    "result": None,
+                    "cancel_checks": {waiter_check_token: is_cancelled},
+                }
                 self._inflight[descriptor.cache_key] = state
                 owner = True
             else:
+                state["cancel_checks"][waiter_check_token] = is_cancelled
                 owner = False
         if not owner:
             wait_timeout = max(
@@ -181,7 +238,23 @@ class VideoThumbnailService:
                 float(getattr(self.video_tools_config, "video_thumbnail_timeout_seconds", 20.0)) * 3.0 + 10.0,
             )
             deadline = time.monotonic() + wait_timeout
-            while not state["event"].wait(timeout=0.05):
+            try:
+                while not state["event"].wait(timeout=0.05):
+                    if callable(is_cancelled) and is_cancelled():
+                        return VideoThumbnailResult(
+                            "cancelled",
+                            descriptor,
+                            None,
+                            False,
+                            "Client disconnected while waiting for video thumbnail generation.",
+                        )
+                    if time.monotonic() >= deadline:
+                        return VideoThumbnailResult(
+                            "timeout", descriptor, None, False, "Timed out waiting for in-flight video thumbnail generation."
+                        )
+                result = state.get("result")
+                if isinstance(result, VideoThumbnailResult):
+                    return result
                 if callable(is_cancelled) and is_cancelled():
                     return VideoThumbnailResult(
                         "cancelled",
@@ -190,40 +263,65 @@ class VideoThumbnailService:
                         False,
                         "Client disconnected while waiting for video thumbnail generation.",
                     )
-                if time.monotonic() >= deadline:
-                    return VideoThumbnailResult(
-                        "timeout", descriptor, None, False, "Timed out waiting for in-flight video thumbnail generation."
-                    )
-            result = state.get("result")
-            return result if isinstance(result, VideoThumbnailResult) else VideoThumbnailResult(
-                "failed", descriptor, None, False, "Video thumbnail generation failed."
-            )
+                return VideoThumbnailResult(
+                    "failed", descriptor, None, False, "Video thumbnail generation failed."
+                )
+            finally:
+                with self._inflight_guard:
+                    state["cancel_checks"].pop(waiter_check_token, None)
+
+        def _all_callers_cancelled() -> bool:
+            with self._inflight_guard:
+                checks = list(state["cancel_checks"].values())
+            if not checks:
+                return False
+            for check in checks:
+                if not callable(check):
+                    return False
+                try:
+                    if not check():
+                        return False
+                except Exception:
+                    return False
+            return True
+
         acquired = False
         try:
             while not acquired:
-                if callable(is_cancelled) and is_cancelled():
-                    return VideoThumbnailResult(
+                if _all_callers_cancelled():
+                    cancelled_result = VideoThumbnailResult(
                         "cancelled",
                         descriptor,
                         None,
                         False,
                         "Client disconnected before video thumbnail generation started.",
                     )
+                    state["result"] = cancelled_result
+                    return cancelled_result
                 acquired = self._gen_semaphore.acquire(timeout=0.05)
-            if callable(is_cancelled) and is_cancelled():
-                return VideoThumbnailResult(
+            if _all_callers_cancelled():
+                cancelled_result = VideoThumbnailResult(
                     "cancelled",
                     descriptor,
                     None,
                     False,
                     "Client disconnected before video thumbnail generation started.",
                 )
+                state["result"] = cancelled_result
+                return cancelled_result
             if descriptor.cache_path.exists():
                 self._trace("video_thumbnail_cache_hit", descriptor)
                 result = VideoThumbnailResult("ready", descriptor, descriptor.cache_path, True)
                 state["result"] = result
                 return result
-            result = self._generate(descriptor, remote_input_url=remote_input_url)
+            gen_kwargs: dict[str, Any] = {"remote_input_url": remote_input_url}
+            if rclone_client is not None and rclone_client is not self.rclone:
+                gen_kwargs["rclone_client"] = rclone_client
+            if extra_args:
+                gen_kwargs["extra_args"] = extra_args
+            if is_cancelled is not None:
+                gen_kwargs["is_cancelled"] = _all_callers_cancelled
+            result = self._generate(descriptor, **gen_kwargs)
             state["result"] = result
             return result
         finally:
@@ -231,6 +329,7 @@ class VideoThumbnailService:
                 self._gen_semaphore.release()
             state["event"].set()
             with self._inflight_guard:
+                state["cancel_checks"].pop(waiter_check_token, None)
                 self._inflight.pop(descriptor.cache_key, None)
 
     def _local_descriptor(self, rel_path: str) -> VideoThumbnailDescriptor | None:
@@ -249,19 +348,36 @@ class VideoThumbnailService:
         return self._descriptor("local", rel_path, local_path, stat.st_size, stat.st_mtime)
 
     def _remote_descriptor(self, rel_path: str) -> VideoThumbnailDescriptor | None:
-        stat = self.rclone.stat(remote_target(self.remote, rel_path))
+        remote_path = remote_target(self.remote, rel_path)
+        stat = self.rclone.stat(remote_path)
         if bool(stat.get("IsDir")):
             return None
         name = str(stat.get("Name") or stat.get("Path") or rel_path)
         if not is_video_thumbnailable(name):
             return None
-        return self._descriptor("remote", rel_path, None, stat.get("Size"), parse_rclone_time(stat.get("ModTime")))
+        return self._descriptor(
+            "remote",
+            rel_path,
+            None,
+            stat.get("Size"),
+            parse_rclone_time(stat.get("ModTime")),
+            rclone_target=remote_path,
+            remote_root=self.remote,
+            remote_id=str(stat.get("ID") or "") or None,
+            provider_kind=infer_cloud_thumbnail_provider_kind(
+                remote_root=self.remote,
+                rclone_target=remote_path,
+                fallback_remote=self.remote,
+            ),
+        )
 
     def descriptor_for_resolved_source(
         self,
         resolved: Any,
         *,
         preserve_legacy_key: bool = False,
+        remote_root: str | None = None,
+        provider_kind: str | None = None,
     ) -> VideoThumbnailDescriptor | None:
         normalized = clean_rel_path(resolved.canonical_path)
         if not is_video_thumbnailable(normalized):
@@ -274,11 +390,20 @@ class VideoThumbnailService:
             return None
         source = "local" if resolved.is_local else "remote"
         local_path = resolved.physical_path if resolved.is_local and isinstance(resolved.physical_path, Path) else None
+        rclone_target = None if resolved.is_local else str(resolved.physical_path)
         resolved_content_id = None if preserve_legacy_key else getattr(resolved, "content_id", None)
         backend_scope = (
             None
             if preserve_legacy_key
             else f"{resolved.resolved_backend_id}:{resolved.backend_fingerprint}:{resolved.source_version}"
+        )
+        resolved_remote_id = None if resolved.is_local else (getattr(resolved, "remote_id", None) or None)
+        effective_provider = None if resolved.is_local else infer_cloud_thumbnail_provider_kind(
+            provider_kind=provider_kind,
+            backend_id=resolved.resolved_backend_id,
+            remote_root=remote_root,
+            rclone_target=rclone_target,
+            fallback_remote=self.remote,
         )
         return self._descriptor(
             source,
@@ -289,6 +414,10 @@ class VideoThumbnailService:
             backend_id=resolved.resolved_backend_id,
             backend_scope=backend_scope,
             content_id=resolved_content_id,
+            rclone_target=rclone_target,
+            remote_root=None if resolved.is_local else remote_root,
+            remote_id=resolved_remote_id,
+            provider_kind=effective_provider,
         )
 
     def _descriptor(
@@ -302,6 +431,10 @@ class VideoThumbnailService:
         backend_id: str | None = None,
         backend_scope: str | None = None,
         content_id: str | None = None,
+        rclone_target: str | None = None,
+        remote_root: str | None = None,
+        remote_id: str | None = None,
+        provider_kind: str | None = None,
     ) -> VideoThumbnailDescriptor:
         size = max(16, int(self.video_tools_config.video_thumbnail_size or 256))
         key = build_video_thumbnail_cache_key(
@@ -326,9 +459,128 @@ class VideoThumbnailService:
             cache_path=self.cache_dir / "video" / key[:2] / key[2:4] / f"{key}.jpg",
             backend_id=backend_id,
             backend_scope=backend_scope,
+            rclone_target=rclone_target,
+            remote_root=remote_root,
+            remote_id=remote_id,
+            provider_kind=provider_kind,
         )
 
-    def _generate(self, descriptor: VideoThumbnailDescriptor, *, remote_input_url: str | None) -> VideoThumbnailResult:
+    def _try_cloud_thumbnail(
+        self,
+        descriptor: VideoThumbnailDescriptor,
+        *,
+        rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
+        cancel_token: RcloneCancelToken | None = None,
+    ) -> VideoThumbnailResult | None:
+        if not self._can_try_cloud_thumbnail(descriptor, rclone_client=rclone_client):
+            return None
+        provider_kind = infer_cloud_thumbnail_provider_kind(
+            provider_kind=descriptor.provider_kind,
+            backend_id=descriptor.backend_id,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        target_info = resolve_cloud_thumbnail_target(
+            descriptor.rel_path,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        if target_info is None:
+            return None
+        remote_root, decoded_rel = target_info
+        client = rclone_client or self.rclone
+        file_id = cloud_thumbnail_file_id(provider_kind, descriptor.remote_id)
+
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        temp_cloud_path = TEMP_DIR / f"video-thumbnail-cloud-{uuid.uuid4().hex}.tmp"
+        try:
+            cloud_resp = client.backend_thumbnail(
+                remote_root,
+                "" if file_id else decoded_rel,
+                out_path=temp_cloud_path,
+                size=int(descriptor.thumbnail_size),
+                format=VIDEO_THUMBNAIL_OUTPUT_FORMAT,
+                file_id=file_id,
+                cancel_token=cancel_token,
+                timeout_seconds=float(self.video_tools_config.video_thumbnail_timeout_seconds),
+                extra_args=extra_args,
+            )
+            if cloud_resp.ok and temp_cloud_path.exists() and temp_cloud_path.stat().st_size > 0:
+                copy_file_atomic(
+                    descriptor.cache_path,
+                    temp_cloud_path,
+                    prefix="video-thumbnail-cache-",
+                )
+                self._trace(
+                    "video_thumbnail_generation_success",
+                    descriptor,
+                    backend_source="cloud",
+                    cloud_backend=cloud_resp.backend or provider_kind,
+                    content_type=cloud_resp.content_type or None,
+                )
+                return VideoThumbnailResult("generated", descriptor, descriptor.cache_path, False)
+            self._trace(
+                "video_thumbnail_cloud_fallback",
+                descriptor,
+                cloud_backend=cloud_resp.backend or provider_kind,
+                reason=cloud_resp.reason or ("empty_output" if cloud_resp.ok else "unavailable"),
+                detail=cloud_resp.detail or None,
+            )
+            return None
+        finally:
+            try:
+                temp_cloud_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _generate(
+        self,
+        descriptor: VideoThumbnailDescriptor,
+        *,
+        remote_input_url: str | None,
+        rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> VideoThumbnailResult:
+        if descriptor.source == "remote":
+            try:
+                with cancel_token_for_callback(is_cancelled) as cancel_token:
+                    cloud_result = self._try_cloud_thumbnail(
+                        descriptor,
+                        rclone_client=rclone_client,
+                        extra_args=extra_args,
+                        cancel_token=cancel_token,
+                    )
+                    if cloud_result is not None:
+                        return cloud_result
+                    if cancel_token is not None and cancel_token.cancelled:
+                        return VideoThumbnailResult(
+                            "cancelled",
+                            descriptor,
+                            None,
+                            False,
+                            "Client disconnected during video thumbnail generation.",
+                        )
+            except RcloneCancelled:
+                return VideoThumbnailResult(
+                    "cancelled",
+                    descriptor,
+                    None,
+                    False,
+                    "Client disconnected during video thumbnail generation.",
+                )
+            except RcloneTimeoutError:
+                self._trace("video_thumbnail_generation_timeout", descriptor)
+                return VideoThumbnailResult("timeout", descriptor, None, False, "Video thumbnail generation timed out.")
+        if self.video_tools_config.ffmpeg_exe is None:
+            return VideoThumbnailResult("disabled", descriptor, None, False, "ffmpeg video thumbnails are unavailable.")
+        max_input = int(self.video_tools_config.video_thumbnail_max_input_bytes or 0)
+        if max_input > 0 and descriptor.size_bytes is not None and descriptor.size_bytes > max_input:
+            self._trace("video_thumbnail_oversized_input", descriptor)
+            return VideoThumbnailResult("oversized", descriptor, None, False, "Input exceeds video thumbnail size limit.")
         local_stat_before: tuple[int, int] | None = None
         extra_input_args: list[str] = []
         if descriptor.source == "local":
@@ -371,23 +623,11 @@ class VideoThumbnailService:
 
             timeout = float(self.video_tools_config.video_thumbnail_timeout_seconds)
             command = build_command(["-ss", str(VIDEO_THUMBNAIL_FRAME_SECONDS)])
-            proc = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-                timeout=timeout,
-            )
+            proc = self._run_ffmpeg(command, timeout=timeout)
             if not has_output(proc):
                 initial_error = proc.stderr.decode("utf-8", "replace").strip()
                 fallback_command = build_command(["-sseof", f"-{VIDEO_THUMBNAIL_END_SEEK_SECONDS:g}"])
-                fallback_proc = subprocess.run(
-                    fallback_command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=timeout,
-                )
+                fallback_proc = self._run_ffmpeg(fallback_command, timeout=timeout)
                 if has_output(fallback_proc):
                     self._trace(
                         "video_thumbnail_end_fallback",
@@ -428,6 +668,15 @@ class VideoThumbnailService:
                     output_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _run_ffmpeg(self, command: list[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=timeout,
+        )
 
     def _trace(self, event: str, descriptor: VideoThumbnailDescriptor, **fields: Any) -> None:
         workertrace.append(event, rel_path=descriptor.rel_path, source=descriptor.source, cache_key=descriptor.cache_key, **fields)

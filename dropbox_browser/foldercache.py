@@ -2767,16 +2767,33 @@ class FolderCacheManager:
                         record.consecutive_failures = 0
                     if self.listing_cache is not None:
                         if listing_gen is not None:
-                            stored = self.listing_cache.set(
-                                remote_path,
-                                items,
-                                expected_generation=listing_gen,
-                                namespace=cache_namespace,
-                            )
+                            try:
+                                stored = self.listing_cache.set(
+                                    remote_path,
+                                    items,
+                                    expected_generation=listing_gen,
+                                    namespace=cache_namespace,
+                                    skip_if_fresh=True,
+                                )
+                            except TypeError:
+                                stored = self.listing_cache.set(
+                                    remote_path,
+                                    items,
+                                    expected_generation=listing_gen,
+                                    namespace=cache_namespace,
+                                )
                             if not stored:
                                 return None, "superseded", None
                         else:
-                            self.listing_cache.set(remote_path, items, namespace=cache_namespace)
+                            try:
+                                self.listing_cache.set(
+                                    remote_path,
+                                    items,
+                                    namespace=cache_namespace,
+                                    skip_if_fresh=True,
+                                )
+                            except TypeError:
+                                self.listing_cache.set(remote_path, items, namespace=cache_namespace)
                     return items, ("rclone" if attempt == 1 else "rclone_retry"), None
                 if items is not None:
                     last_error = "invalid lsjson output: expected a JSON list"

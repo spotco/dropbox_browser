@@ -817,5 +817,466 @@ class ThumbnailHttpTests(AppTestCase):
         self.assertNotIn("photos/d.png", generated_paths)
 
 
+class CloudImageThumbnailTests(IsolatedPathsTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.thumbnail_cache_dir = self.root / "ThumbnailCache"
+        self.magick_exe = self.root / "ImageMagick" / "magick.exe"
+        self.magick_exe.parent.mkdir(parents=True, exist_ok=True)
+        self.magick_exe.write_bytes(b"")
+        self.config_patcher = patch.object(thumbnails_module, "THUMBNAIL_CACHE_DIR", self.thumbnail_cache_dir)
+        self.config_patcher.start()
+        self.addCleanup(self.config_patcher.stop)
+        self.temp_patcher = patch.object(thumbnails_module, "TEMP_DIR", self.temp_dir)
+        self.temp_patcher.start()
+        self.addCleanup(self.temp_patcher.stop)
+
+    def _thumbnail_config(
+        self,
+        *,
+        magick_exe: Path | None = None,
+        configured_enabled: bool = True,
+        max_input_bytes: int = 64 * 1024 * 1024,
+    ) -> ThumbnailConfig:
+        exe = self.magick_exe if magick_exe is None and configured_enabled else magick_exe
+        return ThumbnailConfig(
+            enabled=bool(configured_enabled and exe is not None),
+            configured_enabled=configured_enabled,
+            cache_dir=self.thumbnail_cache_dir,
+            magick_exe=exe,
+            size=64,
+            max_input_bytes=max_input_bytes,
+            timeout_seconds=2.0,
+        )
+
+    def _fake_rclone_client(self, fixture: dict) -> tuple[object, dict[str, str]]:
+        import json
+        import sys
+        from dropbox_browser.rclone import RcloneClient
+
+        fake_rclone_cmd = Path(__file__).resolve().parent / ("fake_rclone.cmd" if sys.platform == "win32" else "fake_rclone.py")
+        fixture_path = self.root / f"fixture-{id(fixture)}.json"
+        state_path = self.root / f"state-{id(fixture)}.json"
+        call_log_path = self.root / f"calls-{id(fixture)}.jsonl"
+        fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+        env = {
+            "DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE": str(fixture_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_STATE": str(state_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_CALL_LOG": str(call_log_path),
+        }
+        client = RcloneClient(str(fake_rclone_cmd), None, log_commands=False)
+        client._test_call_log = call_log_path  # type: ignore[attr-defined]
+        return client, env
+
+    def _read_calls(self, client: object) -> list[list[str]]:
+        import json
+
+        call_log: Path = getattr(client, "_test_call_log")
+        if not call_log.exists():
+            return []
+        return [json.loads(line)["args"] for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_dropbox_and_gdrive_cloud_thumbnail_hits_skip_copyto_and_magick(self) -> None:
+        import base64
+        import os
+
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBPfakewebp"
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/by_id.jpg", "type": "file", "content": "full-jpg", "id": "id:db-123"},
+                        {"path": "Photos/by_path.jpg", "type": "file", "content": "full-jpg-2"},
+                    ],
+                    "backend_thumbnails": {"enabled": True},
+                },
+                "gdrive:": {
+                    "entries": [
+                        {"path": "Album/pic.webp", "type": "file", "content": "full-webp", "id": "gd-id-99"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "paths": {
+                            "gd-id-99": {
+                                "ok": True,
+                                "base64": base64.b64encode(webp_bytes).decode("ascii"),
+                                "content_type": "image/webp",
+                            }
+                        },
+                    },
+                },
+            }
+        })
+        # Even without ImageMagick, cloud thumbnails succeed when configured_enabled=True.
+        cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.thumbnail_cache_dir,
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        service = ThumbnailService(client, "dropbox:", None, cfg)
+
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(service, "_run_magick", side_effect=AssertionError("magick should not run")):
+                desc_db_id = service.descriptor_for_path("Photos/by_id.jpg", "remote")
+                desc_db_path = service.descriptor_for_path("Photos/by_path.jpg", "remote")
+                res_db_id = service.ensure_thumbnail(desc_db_id)
+                res_db_path = service.ensure_thumbnail(desc_db_path)
+
+                desc_gd = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="Album/pic.webp",
+                    local_path=None,
+                    size_bytes=9,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="gdrive:Album/pic.webp",
+                    backend_id="gdrive",
+                    remote_root="gdrive:",
+                    remote_id="gd-id-99",
+                    provider_kind="gdrive",
+                )
+                res_gd = service.ensure_thumbnail(desc_gd)
+
+        self.assertTrue(res_db_id.ok)
+        self.assertTrue(res_db_path.ok)
+        self.assertTrue(res_gd.ok)
+        assert res_db_id.path is not None and res_gd.path is not None
+        self.assertEqual(res_db_id.path.read_bytes(), jpeg_bytes)
+        self.assertEqual(res_gd.path.read_bytes(), webp_bytes)
+        calls = self._read_calls(client)
+        self.assertFalse(any(c[0] == "copyto" for c in calls))
+        thumb_calls = [c for c in calls if c[:2] == ["backend", "thumbnail"]]
+        self.assertEqual(len(thumb_calls), 3)
+        self.assertIn("id=id:db-123", thumb_calls[0])
+        self.assertIn("Photos/by_path.jpg", thumb_calls[1])
+        self.assertIn("id=gd-id-99", thumb_calls[2])
+        self.assertFalse(any(self.temp_dir.glob("thumbnail-cloud-*")))
+
+    def test_cloud_thumbnail_falls_back_on_unsupported_too_large_unavailable_and_stock_rclone(self) -> None:
+        import os
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/unsupported.svg", "type": "file", "content": "<svg/>"},
+                        {"path": "Photos/too_large.jpg", "type": "file", "content": "big"},
+                        {"path": "Photos/unavailable.jpg", "type": "file", "content": "unavail"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "paths": {
+                            "Photos/unsupported.svg": {"ok": False, "reason": "unsupported", "detail": "unsupported_extension"},
+                            "Photos/unavailable.jpg": {"ok": False, "reason": "unavailable", "detail": "conversion_error"},
+                        },
+                    },
+                },
+                "gdrive:": {
+                    "entries": [
+                        {"path": "stock1.jpg", "type": "file", "content": "gd1"},
+                        {"path": "stock2.jpg", "type": "file", "content": "gd2"},
+                    ],
+                    "backend_thumbnails": {"mode": "stock"},
+                },
+                "s3:": {
+                    "entries": [
+                        {"path": "other.jpg", "type": "file", "content": "s3-img"},
+                    ],
+                },
+            }
+        })
+        service = ThumbnailService(client, "dropbox:", None, self._thumbnail_config())
+        magick_runs = 0
+
+        def fake_magick(input_path, output_path, thumbnail_size):
+            nonlocal magick_runs
+            magick_runs += 1
+            output_path.write_bytes(b"\x89PNG\r\n\x1a\nfallback")
+            return subprocess.CompletedProcess(["magick", str(input_path), str(output_path)], 0, b"", b"")
+
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(service, "_run_magick", side_effect=fake_magick):
+                d_unsup = service.descriptor_for_path("Photos/unsupported.svg", "remote")
+                r_unsup = service.ensure_thumbnail(d_unsup)
+
+                d_large = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="Photos/too_large.jpg",
+                    local_path=None,
+                    size_bytes=21 * 1024 * 1024,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="dropbox:Photos/too_large.jpg",
+                    remote_root="dropbox:",
+                    provider_kind="dropbox",
+                )
+                fake_in = self.root / "fake_in.jpg"
+                fake_in.write_bytes(b"big")
+                with patch.object(service, "_materialize_source", return_value=(fake_in, None)):
+                    r_large = service.ensure_thumbnail(d_large)
+
+                d_unavail = service.descriptor_for_path("Photos/unavailable.jpg", "remote")
+                r_unavail = service.ensure_thumbnail(d_unavail)
+
+                d_gd1 = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="stock1.jpg",
+                    local_path=None,
+                    size_bytes=3,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="gdrive:stock1.jpg",
+                    backend_id="gdrive",
+                    remote_root="gdrive:",
+                    provider_kind="gdrive",
+                )
+                d_gd2 = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="stock2.jpg",
+                    local_path=None,
+                    size_bytes=3,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="gdrive:stock2.jpg",
+                    backend_id="gdrive",
+                    remote_root="gdrive:",
+                    provider_kind="gdrive",
+                )
+                r_gd1 = service.ensure_thumbnail(d_gd1)
+                r_gd2 = service.ensure_thumbnail(d_gd2)
+
+                d_s3 = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="other.jpg",
+                    local_path=None,
+                    size_bytes=6,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="s3:other.jpg",
+                    backend_id="s3",
+                    remote_root="s3:",
+                    provider_kind=None,
+                )
+                r_s3 = service.ensure_thumbnail(d_s3)
+
+        self.assertTrue(r_unsup.ok)
+        self.assertTrue(r_large.ok)
+        self.assertTrue(r_unavail.ok)
+        self.assertTrue(r_gd1.ok)
+        self.assertTrue(r_gd2.ok)
+        self.assertTrue(r_s3.ok)
+        self.assertEqual(magick_runs, 6)
+        calls = self._read_calls(client)
+        gd_thumb_calls = [c for c in calls if c[:2] == ["backend", "thumbnail"] and "gdrive:" in c]
+        s3_thumb_calls = [c for c in calls if c[:2] == ["backend", "thumbnail"] and "s3:" in c]
+        self.assertEqual(len(gd_thumb_calls), 1, "stock rclone unsupported result must be cached after first probe")
+        self.assertEqual(len(s3_thumb_calls), 0, "non-Dropbox/GDrive remotes must skip backend thumbnail")
+        self.assertFalse(any(self.temp_dir.glob("thumbnail-cloud-*")))
+
+    def test_cloud_thumbnail_cancellation_aborts_subprocess_and_cleans_temp(self) -> None:
+        import os
+        import time
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/slow.jpg", "type": "file", "content": "slow"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "delay_ms": 5000,
+                    },
+                },
+            }
+        })
+        service = ThumbnailService(client, "dropbox:", None, self._thumbnail_config())
+        cancelled = threading.Event()
+        holder: dict[str, thumbnails_module.ThumbnailResult] = {}
+
+        with patch.dict(os.environ, env, clear=False):
+            desc = service.descriptor_for_path("Photos/slow.jpg", "remote")
+            assert desc is not None
+
+            def run_req() -> None:
+                holder["result"] = service.ensure_thumbnail(desc, is_cancelled=cancelled.is_set)
+
+            with patch.object(service, "_run_magick", side_effect=AssertionError("must not fall back after cancel")):
+                t = threading.Thread(target=run_req)
+                t.start()
+                time.sleep(0.15)
+                cancelled.set()
+                t.join(timeout=4.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertEqual(holder["result"].status, "cancelled")
+        self.assertFalse(desc.cache_path.exists())
+        self.assertFalse(any(self.temp_dir.glob("thumbnail-cloud-*")))
+
+    def test_prefetch_cloud_batch_populates_cache_and_cleans_temp_dir(self) -> None:
+        import os
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "dropbox:": {
+                    "entries": [
+                        {"path": "Photos/p1.jpg", "type": "file", "content": "a"},
+                        {"path": "Photos/p2.jpg", "type": "file", "content": "b"},
+                        {"path": "Photos/p3.jpg", "type": "file", "content": "c"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "paths": {
+                            "Photos/p3.jpg": {"ok": False, "reason": "unsupported", "detail": "unsupported_image"},
+                        },
+                    },
+                },
+            }
+        })
+        service = ThumbnailService(client, "dropbox:", None, self._thumbnail_config())
+
+        with patch.dict(os.environ, env, clear=False):
+            d1 = service.descriptor_for_path("Photos/p1.jpg", "remote")
+            d2 = service.descriptor_for_path("Photos/p2.jpg", "remote")
+            d3 = service.descriptor_for_path("Photos/p3.jpg", "remote")
+            assert d1 is not None and d2 is not None and d3 is not None
+            batch_results = service.prefetch_cloud_batch([d1, d2, d3])
+
+        self.assertIn(d1.cache_key, batch_results)
+        self.assertIn(d2.cache_key, batch_results)
+        self.assertNotIn(d3.cache_key, batch_results)
+        self.assertTrue(d1.cache_path.is_file())
+        self.assertTrue(d2.cache_path.is_file())
+        self.assertFalse(d3.cache_path.exists())
+        self.assertFalse(any(self.temp_dir.glob("thumbnail-batch-*")))
+
+    def test_cloud_thumbnail_runs_before_local_max_input_bytes_and_enforces_limit_on_fallback(self) -> None:
+        import os
+
+        client, env = self._fake_rclone_client({
+            "remotes": {
+                "gdrive:": {
+                    "entries": [
+                        {"path": "huge.jpg", "type": "file", "content": "big", "id": "gd-huge-1"},
+                        {"path": "huge_unavail.jpg", "type": "file", "content": "big", "id": "gd-huge-2"},
+                    ],
+                    "backend_thumbnails": {
+                        "enabled": True,
+                        "paths": {
+                            "gd-huge-2": {"ok": False, "reason": "unavailable", "detail": "no_thumbnail_link"},
+                        },
+                    },
+                },
+            }
+        })
+        service = ThumbnailService(client, "dropbox:", None, self._thumbnail_config(max_input_bytes=1024))
+
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(service, "_run_magick", side_effect=AssertionError("magick should not run")):
+                d_hit = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="huge.jpg",
+                    local_path=None,
+                    size_bytes=80 * 1024 * 1024,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="gdrive:huge.jpg",
+                    backend_id="gdrive",
+                    remote_root="gdrive:",
+                    remote_id="gd-huge-1",
+                    provider_kind="gdrive",
+                )
+                d_fallback = thumbnails_module._descriptor_from_parts(
+                    source="remote",
+                    rel_path="huge_unavail.jpg",
+                    local_path=None,
+                    size_bytes=80 * 1024 * 1024,
+                    modified_time=1710000000.0,
+                    thumbnail_size=64,
+                    cache_dir=self.thumbnail_cache_dir,
+                    rclone_target="gdrive:huge_unavail.jpg",
+                    backend_id="gdrive",
+                    remote_root="gdrive:",
+                    remote_id="gd-huge-2",
+                    provider_kind="gdrive",
+                )
+                r_hit = service.ensure_thumbnail(d_hit)
+                r_fallback = service.ensure_thumbnail(d_fallback)
+
+        self.assertTrue(r_hit.ok)
+        self.assertEqual(r_fallback.status, "oversized")
+        self.assertIsNone(r_fallback.path)
+        calls = self._read_calls(client)
+        self.assertFalse(any(c[0] == "copyto" for c in calls))
+
+
+class CloudThumbnailHttpContentTypeTests(AppTestCase):
+    def test_thumbnail_http_get_and_head_sniff_cloud_jpeg_content_type(self) -> None:
+        import json
+        import os
+        import sys
+        from dropbox_browser.rclone import RcloneClient
+
+        fake_rclone_cmd = Path(__file__).resolve().parent / ("fake_rclone.cmd" if sys.platform == "win32" else "fake_rclone.py")
+        fixture_path = self.root / "http-cloud-fixture.json"
+        state_path = self.root / "http-cloud-state.json"
+        fixture_path.write_text(
+            json.dumps({
+                "remotes": {
+                    "dropbox:": {
+                        "entries": [
+                            {"path": "Camera Uploads/IMG_0001.JPG", "type": "file", "content": "raw-jpg", "id": "id:img1"},
+                        ],
+                        "backend_thumbnails": {"enabled": True},
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE": str(fixture_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_STATE": str(state_path),
+        }
+        thumb_cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        with patch.dict(os.environ, env, clear=False):
+            client = RcloneClient(str(fake_rclone_cmd), None, log_commands=False)
+            app = self._build_app(client, local_root=None, workers=1, thumbnail_config=thumb_cfg)
+            with TestServer(app) as server:
+                with urlopen(
+                    server.base_url + "/thumbnail?path=Camera%20Uploads%2FIMG_0001.JPG&source=remote&path_schema=2",
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, HTTPStatus.OK)
+                    self.assertEqual(resp.headers["Content-Type"], "image/jpeg")
+                    body = resp.read()
+                    self.assertTrue(body.startswith(b"\xff\xd8\xff"))
+                st_head, hdrs_head, body_head = server.head(
+                    "/thumbnail?path=Camera%20Uploads%2FIMG_0001.JPG&source=remote&path_schema=2",
+                    timeout=5,
+                )
+                self.assertEqual(st_head, HTTPStatus.OK)
+                self.assertEqual(hdrs_head["content-type"], "image/jpeg")
+                self.assertEqual(body_head, b"")
+
+
 if __name__ == "__main__":
     unittest.main()

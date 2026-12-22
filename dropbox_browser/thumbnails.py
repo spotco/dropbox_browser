@@ -1,22 +1,34 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+import uuid
+from typing import Any, Callable, Iterator
 
+from .backends import _infer_provider_kind
 from .cacheio import copy_file_atomic
 from .config import TEMP_DIR, THUMBNAIL_CACHE_DIR, ThumbnailConfig
 from .errors import BrowserError
 from .formatting import parse_rclone_time
-from .paths import CanonicalPathError, PhysicalSource, canonical_basename, child_remote_path, clean_rel_path, remote_target
-from .rclone import RcloneClient
+from .paths import (
+    CanonicalPathError,
+    PhysicalSource,
+    canonical_basename,
+    child_remote_path,
+    clean_rel_path,
+    logical_segments,
+    remote_target,
+)
+from .rclone import RcloneCancelToken, RcloneCancelled, RcloneClient, RcloneTimeoutError
 from .windows_names import ResolutionStatus, resolve_local_source
 from . import workertrace
 
@@ -42,6 +54,127 @@ DEFAULT_MAX_CONCURRENT_THUMBNAIL_GENERATIONS = 6
 _IMAGE_MAGICK_INPUT_PREFIX = "thumbnail-src-"
 _IMAGE_MAGICK_OUTPUT_PREFIX = "thumbnail-out-"
 _IMAGE_MAGICK_OUTPUT_SUFFIX = ".png"
+_CLOUD_THUMBNAIL_PROVIDER_KINDS = frozenset({"dropbox", "gdrive"})
+_ALPHA_IMAGE_EXTENSIONS = frozenset({".apng", ".avif", ".gif", ".ico", ".png", ".svg", ".webp"})
+_DROPBOX_CLOUD_THUMBNAIL_MAX_BYTES = 20 * 1024 * 1024
+
+
+def sniff_image_content_type(header: bytes, *, default: str) -> str:
+    """Detect image MIME type from magic header bytes, falling back to ``default``."""
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return default
+
+
+def infer_cloud_thumbnail_provider_kind(
+    *,
+    provider_kind: str | None = None,
+    backend_id: str | None = None,
+    remote_root: str | None = None,
+    rclone_target: str | None = None,
+    fallback_remote: str = "",
+) -> str | None:
+    if provider_kind in _CLOUD_THUMBNAIL_PROVIDER_KINDS:
+        return provider_kind
+    if provider_kind is not None:
+        return None
+    root_hint = remote_root or rclone_target or fallback_remote or ""
+    inferred = _infer_provider_kind(str(backend_id or ""), str(root_hint))
+    return inferred if inferred in _CLOUD_THUMBNAIL_PROVIDER_KINDS else None
+
+
+def cloud_thumbnail_file_id(provider_kind: str | None, remote_id: str | None) -> str | None:
+    clean = str(remote_id or "").strip()
+    if not clean:
+        return None
+    if provider_kind == "dropbox":
+        return clean if clean.startswith(("id:", "rev:")) else None
+    if provider_kind == "gdrive":
+        return clean
+    return None
+
+
+def resolve_cloud_thumbnail_target(
+    rel_path: str,
+    *,
+    remote_root: str | None = None,
+    rclone_target: str | None = None,
+    fallback_remote: str = "",
+) -> tuple[str, str] | None:
+    """Resolve ``(remote_root, decoded_rel_path)`` suitable for ``rclone backend thumbnail``."""
+    try:
+        segments = logical_segments(rel_path)
+    except CanonicalPathError:
+        return None
+    if not segments:
+        return None
+    if any("/" in segment or "\\" in segment for segment in segments):
+        return None
+    decoded_rel = "/".join(segments)
+
+    effective_remote = str(remote_root or "")
+    if not effective_remote:
+        target_text = str(rclone_target or "")
+        fb_text = str(fallback_remote or "")
+        if target_text and ":" in target_text:
+            fb_norm = fb_text.rstrip("/")
+            if fb_norm and (
+                (fb_norm.endswith(":") and target_text.startswith(fb_norm))
+                or (not fb_norm.endswith(":") and target_text.startswith(fb_norm + "/"))
+            ):
+                effective_remote = fb_text
+            else:
+                effective_remote = target_text.split(":", 1)[0] + ":"
+        elif fb_text:
+            effective_remote = fb_text
+    if not effective_remote or ":" not in effective_remote:
+        return None
+    return effective_remote, decoded_rel
+
+
+@contextmanager
+def cancel_token_for_callback(
+    is_cancelled: Callable[[], bool] | None,
+    *,
+    poll_interval: float = 0.05,
+) -> Iterator[RcloneCancelToken | None]:
+    """Bridge a polling disconnect callback to an ``RcloneCancelToken`` for subprocess cancellation."""
+    if not callable(is_cancelled):
+        yield None
+        return
+    token = RcloneCancelToken()
+    stop_event = threading.Event()
+
+    def _safe_is_cancelled() -> bool:
+        try:
+            return bool(is_cancelled())
+        except Exception:
+            return False
+
+    if _safe_is_cancelled():
+        token.cancel()
+        yield token
+        return
+
+    def _watch() -> None:
+        while not stop_event.wait(poll_interval):
+            if _safe_is_cancelled():
+                token.cancel()
+                return
+
+    watcher = threading.Thread(target=_watch, daemon=True, name="thumbnail-cancel-watch")
+    watcher.start()
+    try:
+        yield token
+    finally:
+        stop_event.set()
+        watcher.join(timeout=0.2)
 
 
 @dataclass(frozen=True)
@@ -59,6 +192,9 @@ class ThumbnailDescriptor:
     rclone_target: str | None = None
     backend_id: str | None = None
     backend_scope: str | None = None
+    remote_root: str | None = None
+    remote_id: str | None = None
+    provider_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +316,9 @@ def _descriptor_from_parts(
     content_id: str | None = None,
     rclone_target: str | None = None,
     backend_id: str | None = None,
+    remote_root: str | None = None,
+    remote_id: str | None = None,
+    provider_kind: str | None = None,
 ) -> ThumbnailDescriptor:
     cache_key = build_thumbnail_cache_key(
         source=source,
@@ -206,6 +345,9 @@ def _descriptor_from_parts(
         rclone_target=rclone_target,
         backend_id=backend_id,
         backend_scope=backend_scope,
+        remote_root=remote_root,
+        remote_id=remote_id,
+        provider_kind=provider_kind,
     )
 
 
@@ -286,6 +428,8 @@ class ThumbnailService:
         resolved: Any,
         *,
         preserve_legacy_key: bool = False,
+        remote_root: str | None = None,
+        provider_kind: str | None = None,
     ) -> ThumbnailDescriptor | None:
         normalized_rel_path = clean_rel_path(resolved.canonical_path)
         if not is_thumbnailable_image(normalized_rel_path, False):
@@ -305,6 +449,14 @@ class ThumbnailService:
             if preserve_legacy_key
             else f"{resolved.resolved_backend_id}:{resolved.backend_fingerprint}:{resolved.source_version}"
         )
+        resolved_remote_id = None if resolved.is_local else (getattr(resolved, "remote_id", None) or None)
+        effective_provider = None if resolved.is_local else infer_cloud_thumbnail_provider_kind(
+            provider_kind=provider_kind,
+            backend_id=resolved.resolved_backend_id,
+            remote_root=remote_root,
+            rclone_target=rclone_target,
+            fallback_remote=self.remote,
+        )
         return _descriptor_from_parts(
             source=source,
             rel_path=normalized_rel_path,
@@ -316,7 +468,43 @@ class ThumbnailService:
             content_id=resolved_content_id,
             rclone_target=rclone_target,
             backend_id=resolved.resolved_backend_id,
+            remote_root=None if resolved.is_local else remote_root,
+            remote_id=resolved_remote_id,
+            provider_kind=effective_provider,
         )
+
+    def _can_try_cloud_thumbnail(
+        self,
+        descriptor: ThumbnailDescriptor,
+        *,
+        rclone_client: RcloneClient | None = None,
+    ) -> bool:
+        if descriptor.source != "remote":
+            return False
+        client = rclone_client or self.rclone
+        if not callable(getattr(client, "backend_thumbnail", None)):
+            return False
+        provider_kind = infer_cloud_thumbnail_provider_kind(
+            provider_kind=descriptor.provider_kind,
+            backend_id=descriptor.backend_id,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        if provider_kind not in _CLOUD_THUMBNAIL_PROVIDER_KINDS:
+            return False
+        target_info = resolve_cloud_thumbnail_target(
+            descriptor.rel_path,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        if target_info is None:
+            return False
+        supports_fn = getattr(client, "supports_backend_command", None)
+        if callable(supports_fn) and supports_fn(target_info[0], "thumbnail") is False:
+            return False
+        return True
 
     def ensure_thumbnail(
         self,
@@ -339,7 +527,17 @@ class ThumbnailService:
                 cache_hit=False,
                 error_message="Client disconnected before thumbnail generation started.",
             )
-        if not self.thumbnail_config.enabled or self.thumbnail_config.magick_exe is None:
+        can_try_cloud = self._can_try_cloud_thumbnail(descriptor, rclone_client=rclone_client)
+        if not self.thumbnail_config.configured_enabled:
+            self._trace_event("thumbnail_magick_missing", descriptor)
+            return ThumbnailResult(
+                status="disabled",
+                descriptor=descriptor,
+                path=None,
+                cache_hit=False,
+                error_message="Vendored ImageMagick is not available.",
+            )
+        if (not self.thumbnail_config.enabled or self.thumbnail_config.magick_exe is None) and not can_try_cloud:
             self._trace_event("thumbnail_magick_missing", descriptor)
             return ThumbnailResult(
                 status="disabled",
@@ -349,7 +547,8 @@ class ThumbnailService:
                 error_message="Vendored ImageMagick is not available.",
             )
         if (
-            descriptor.size_bytes is not None
+            not can_try_cloud
+            and descriptor.size_bytes is not None
             and descriptor.size_bytes > int(self.thumbnail_config.max_input_bytes)
         ):
             self._trace_event("thumbnail_oversized_input", descriptor)
@@ -360,18 +559,44 @@ class ThumbnailService:
                 cache_hit=False,
                 error_message="Input exceeds thumbnail size limit.",
             )
+        waiter_check_token = object()
         with self._inflight_guard:
             inflight = self._inflight.get(descriptor.cache_key)
             if inflight is None:
-                inflight = {"event": threading.Event(), "result": None}
+                inflight = {
+                    "event": threading.Event(),
+                    "result": None,
+                    "cancel_checks": {waiter_check_token: is_cancelled},
+                }
                 self._inflight[descriptor.cache_key] = inflight
                 owner = True
             else:
+                inflight["cancel_checks"][waiter_check_token] = is_cancelled
                 owner = False
         if not owner:
             wait_timeout = max(5.0, float(self.thumbnail_config.timeout_seconds) * 3.0 + 10.0)
             deadline = time.monotonic() + wait_timeout
-            while not inflight["event"].wait(timeout=0.05):
+            try:
+                while not inflight["event"].wait(timeout=0.05):
+                    if callable(is_cancelled) and is_cancelled():
+                        return ThumbnailResult(
+                            status="cancelled",
+                            descriptor=descriptor,
+                            path=None,
+                            cache_hit=False,
+                            error_message="Client disconnected while waiting for thumbnail generation.",
+                        )
+                    if time.monotonic() >= deadline:
+                        return ThumbnailResult(
+                            status="timeout",
+                            descriptor=descriptor,
+                            path=None,
+                            cache_hit=False,
+                            error_message="Timed out waiting for in-flight thumbnail generation.",
+                        )
+                result = inflight.get("result")
+                if isinstance(result, ThumbnailResult):
+                    return result
                 if callable(is_cancelled) and is_cancelled():
                     return ThumbnailResult(
                         status="cancelled",
@@ -380,42 +605,56 @@ class ThumbnailService:
                         cache_hit=False,
                         error_message="Client disconnected while waiting for thumbnail generation.",
                     )
-                if time.monotonic() >= deadline:
-                    return ThumbnailResult(
-                        status="timeout",
-                        descriptor=descriptor,
-                        path=None,
-                        cache_hit=False,
-                        error_message="Timed out waiting for in-flight thumbnail generation.",
-                    )
-            result = inflight.get("result")
-            return result if isinstance(result, ThumbnailResult) else ThumbnailResult(
-                status="failed",
-                descriptor=descriptor,
-                path=None,
-                cache_hit=False,
-                error_message="Thumbnail generation failed.",
-            )
+                return ThumbnailResult(
+                    status="failed",
+                    descriptor=descriptor,
+                    path=None,
+                    cache_hit=False,
+                    error_message="Thumbnail generation failed.",
+                )
+            finally:
+                with self._inflight_guard:
+                    inflight["cancel_checks"].pop(waiter_check_token, None)
+
+        def _all_callers_cancelled() -> bool:
+            with self._inflight_guard:
+                checks = list(inflight["cancel_checks"].values())
+            if not checks:
+                return False
+            for check in checks:
+                if not callable(check):
+                    return False
+                try:
+                    if not check():
+                        return False
+                except Exception:
+                    return False
+            return True
+
         acquired = False
         try:
             while not acquired:
-                if callable(is_cancelled) and is_cancelled():
-                    return ThumbnailResult(
+                if _all_callers_cancelled():
+                    cancelled_result = ThumbnailResult(
                         status="cancelled",
                         descriptor=descriptor,
                         path=None,
                         cache_hit=False,
                         error_message="Client disconnected before thumbnail generation started.",
                     )
+                    inflight["result"] = cancelled_result
+                    return cancelled_result
                 acquired = self._gen_semaphore.acquire(timeout=0.05)
-            if callable(is_cancelled) and is_cancelled():
-                return ThumbnailResult(
+            if _all_callers_cancelled():
+                cancelled_result = ThumbnailResult(
                     status="cancelled",
                     descriptor=descriptor,
                     path=None,
                     cache_hit=False,
                     error_message="Client disconnected before thumbnail generation started.",
                 )
+                inflight["result"] = cancelled_result
+                return cancelled_result
             if descriptor.cache_path.exists():
                 self._trace_event("thumbnail_cache_hit", descriptor)
                 result = ThumbnailResult(status="ready", descriptor=descriptor, path=descriptor.cache_path, cache_hit=True)
@@ -427,6 +666,8 @@ class ThumbnailService:
                 gen_kwargs["rclone_client"] = rclone_client
             if extra_args:
                 gen_kwargs["extra_args"] = extra_args
+            if is_cancelled is not None:
+                gen_kwargs["is_cancelled"] = _all_callers_cancelled
             result = self._generate_thumbnail(descriptor, **gen_kwargs)
             inflight["result"] = result
             return result
@@ -435,6 +676,7 @@ class ThumbnailService:
                 self._gen_semaphore.release()
             inflight["event"].set()
             with self._inflight_guard:
+                inflight["cancel_checks"].pop(waiter_check_token, None)
                 self._inflight.pop(descriptor.cache_key, None)
 
     def _local_descriptor(self, rel_path: str) -> ThumbnailDescriptor | None:
@@ -479,7 +721,192 @@ class ThumbnailService:
             size_bytes=stat.get("Size"),
             modified_time=parse_rclone_time(stat.get("ModTime")),
             thumbnail_size=self.thumbnail_config.size,
+            rclone_target=remote_path,
+            remote_root=self.remote,
+            remote_id=str(stat.get("ID") or "") or None,
+            provider_kind=infer_cloud_thumbnail_provider_kind(
+                remote_root=self.remote,
+                rclone_target=remote_path,
+                fallback_remote=self.remote,
+            ),
         )
+
+    def _try_cloud_thumbnail(
+        self,
+        descriptor: ThumbnailDescriptor,
+        *,
+        rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
+        cancel_token: RcloneCancelToken | None = None,
+        started: float,
+    ) -> ThumbnailResult | None:
+        if not self._can_try_cloud_thumbnail(descriptor, rclone_client=rclone_client):
+            return None
+        provider_kind = infer_cloud_thumbnail_provider_kind(
+            provider_kind=descriptor.provider_kind,
+            backend_id=descriptor.backend_id,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        target_info = resolve_cloud_thumbnail_target(
+            descriptor.rel_path,
+            remote_root=descriptor.remote_root,
+            rclone_target=descriptor.rclone_target,
+            fallback_remote=self.remote,
+        )
+        if target_info is None:
+            return None
+        remote_root, decoded_rel = target_info
+        client = rclone_client or self.rclone
+        ext = thumbnailable_image_extension(descriptor.rel_path)
+        requested_format = "png" if ext in _ALPHA_IMAGE_EXTENSIONS else "jpeg"
+        file_id = cloud_thumbnail_file_id(provider_kind, descriptor.remote_id)
+        file_size = descriptor.size_bytes if provider_kind == "dropbox" else None
+
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        temp_cloud_path = TEMP_DIR / f"thumbnail-cloud-{uuid.uuid4().hex}.tmp"
+        try:
+            cloud_resp = client.backend_thumbnail(
+                remote_root,
+                "" if file_id else decoded_rel,
+                out_path=temp_cloud_path,
+                size=int(descriptor.thumbnail_size),
+                format=requested_format,
+                file_id=file_id,
+                file_size=file_size,
+                cancel_token=cancel_token,
+                timeout_seconds=float(self.thumbnail_config.timeout_seconds),
+                extra_args=extra_args,
+            )
+            if cloud_resp.ok and temp_cloud_path.exists() and temp_cloud_path.stat().st_size > 0:
+                output_size_bytes = temp_cloud_path.stat().st_size
+                _write_file_atomic(descriptor.cache_path, temp_cloud_path)
+                self._trace_event(
+                    "thumbnail_generation_success",
+                    descriptor,
+                    elapsed_ms=self._elapsed_ms_since(started),
+                    output_size_bytes=output_size_bytes,
+                    backend_source="cloud",
+                    cloud_backend=cloud_resp.backend or provider_kind,
+                    content_type=cloud_resp.content_type or None,
+                )
+                return ThumbnailResult(
+                    status="generated",
+                    descriptor=descriptor,
+                    path=descriptor.cache_path,
+                    cache_hit=False,
+                )
+            self._trace_event(
+                "thumbnail_cloud_fallback",
+                descriptor,
+                elapsed_ms=self._elapsed_ms_since(started),
+                cloud_backend=cloud_resp.backend or provider_kind,
+                reason=cloud_resp.reason or ("empty_output" if cloud_resp.ok else "unavailable"),
+                detail=cloud_resp.detail or None,
+            )
+            return None
+        finally:
+            try:
+                temp_cloud_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def prefetch_cloud_batch(
+        self,
+        descriptors: list[ThumbnailDescriptor] | tuple[ThumbnailDescriptor, ...],
+        *,
+        rclone_client: RcloneClient | None = None,
+        extra_args: tuple[str, ...] = (),
+        cancel_token: RcloneCancelToken | None = None,
+    ) -> dict[str, ThumbnailResult]:
+        """Prefetch a batch of Dropbox image thumbnails via ``rclone backend thumbnails-batch``."""
+        results: dict[str, ThumbnailResult] = {}
+        if not self.thumbnail_config.configured_enabled:
+            return results
+        client = rclone_client or self.rclone
+        batch_fn = getattr(client, "backend_thumbnails_batch", None)
+        if not callable(batch_fn):
+            return results
+
+        grouped: dict[tuple[str, int, str], list[tuple[ThumbnailDescriptor, str]]] = {}
+        for descriptor in descriptors:
+            if descriptor is None or descriptor.source != "remote":
+                continue
+            if descriptor.cache_path.exists():
+                results[descriptor.cache_key] = ThumbnailResult(
+                    status="ready",
+                    descriptor=descriptor,
+                    path=descriptor.cache_path,
+                    cache_hit=True,
+                )
+                continue
+            provider_kind = infer_cloud_thumbnail_provider_kind(
+                provider_kind=descriptor.provider_kind,
+                backend_id=descriptor.backend_id,
+                remote_root=descriptor.remote_root,
+                rclone_target=descriptor.rclone_target,
+                fallback_remote=self.remote,
+            )
+            if provider_kind != "dropbox":
+                continue
+            if (
+                descriptor.size_bytes is not None
+                and descriptor.size_bytes > _DROPBOX_CLOUD_THUMBNAIL_MAX_BYTES
+            ):
+                continue
+            target_info = resolve_cloud_thumbnail_target(
+                descriptor.rel_path,
+                remote_root=descriptor.remote_root,
+                rclone_target=descriptor.rclone_target,
+                fallback_remote=self.remote,
+            )
+            if target_info is None:
+                continue
+            remote_root, decoded_rel = target_info
+            ext = thumbnailable_image_extension(descriptor.rel_path)
+            req_format = "png" if ext in _ALPHA_IMAGE_EXTENSIONS else "jpeg"
+            grouped.setdefault((remote_root, int(descriptor.thumbnail_size), req_format), []).append(
+                (descriptor, decoded_rel)
+            )
+
+        max_batch = int(getattr(client, "BACKEND_THUMBNAIL_BATCH_MAX", 25))
+        for (remote_root, size_px, req_format), group_items in grouped.items():
+            for offset in range(0, len(group_items), max_batch):
+                chunk = group_items[offset:offset + max_batch]
+                TEMP_DIR.mkdir(parents=True, exist_ok=True)
+                temp_dir = Path(tempfile.mkdtemp(prefix="thumbnail-batch-", dir=TEMP_DIR))
+                try:
+                    batch_resp = batch_fn(
+                        remote_root,
+                        [rel for _, rel in chunk],
+                        out_dir=temp_dir,
+                        size=size_px,
+                        format=req_format,
+                        cancel_token=cancel_token,
+                        timeout_seconds=max(float(self.thumbnail_config.timeout_seconds), 30.0),
+                        extra_args=extra_args,
+                    )
+                    if not batch_resp.ok:
+                        break
+                    for idx, item in enumerate(batch_resp.items):
+                        if idx >= len(chunk):
+                            break
+                        desc, _ = chunk[idx]
+                        if not item.ok or not item.out_path:
+                            continue
+                        out_file = Path(item.out_path)
+                        if out_file.exists() and out_file.stat().st_size > 0:
+                            _write_file_atomic(desc.cache_path, out_file)
+                            results[desc.cache_key] = ThumbnailResult(
+                                status="generated",
+                                descriptor=desc,
+                                path=desc.cache_path,
+                                cache_hit=False,
+                            )
+                finally:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+        return results
 
     def _generate_thumbnail(
         self,
@@ -487,6 +914,7 @@ class ThumbnailService:
         *,
         rclone_client: RcloneClient | None = None,
         extra_args: tuple[str, ...] = (),
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> ThumbnailResult:
         if descriptor.cache_path.exists():
             self._trace_event("thumbnail_cache_hit", descriptor)
@@ -497,11 +925,51 @@ class ThumbnailService:
         started = time.perf_counter()
         local_stat_before: tuple[int, int] | None = None
         try:
-            source_path, temp_input_path = self._materialize_source(
-                descriptor,
-                rclone_client=rclone_client,
-                extra_args=extra_args,
-            )
+            with cancel_token_for_callback(is_cancelled) as cancel_token:
+                cloud_result = self._try_cloud_thumbnail(
+                    descriptor,
+                    rclone_client=rclone_client,
+                    extra_args=extra_args,
+                    cancel_token=cancel_token,
+                    started=started,
+                )
+                if cloud_result is not None:
+                    return cloud_result
+                if cancel_token is not None and cancel_token.cancelled:
+                    return ThumbnailResult(
+                        status="cancelled",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Client disconnected during thumbnail generation.",
+                    )
+                if not self.thumbnail_config.enabled or self.thumbnail_config.magick_exe is None:
+                    self._trace_event("thumbnail_magick_missing", descriptor)
+                    return ThumbnailResult(
+                        status="disabled",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Vendored ImageMagick is not available.",
+                    )
+                if (
+                    descriptor.size_bytes is not None
+                    and descriptor.size_bytes > int(self.thumbnail_config.max_input_bytes)
+                ):
+                    self._trace_event("thumbnail_oversized_input", descriptor)
+                    return ThumbnailResult(
+                        status="oversized",
+                        descriptor=descriptor,
+                        path=None,
+                        cache_hit=False,
+                        error_message="Input exceeds thumbnail size limit.",
+                    )
+                source_path, temp_input_path = self._materialize_source(
+                    descriptor,
+                    rclone_client=rclone_client,
+                    extra_args=extra_args,
+                    cancel_token=cancel_token,
+                )
             if descriptor.source == "local" and source_path is not None:
                 try:
                     st_before = source_path.stat()
@@ -572,7 +1040,15 @@ class ThumbnailService:
                 path=descriptor.cache_path,
                 cache_hit=False,
             )
-        except subprocess.TimeoutExpired:
+        except RcloneCancelled:
+            return ThumbnailResult(
+                status="cancelled",
+                descriptor=descriptor,
+                path=None,
+                cache_hit=False,
+                error_message="Client disconnected during thumbnail generation.",
+            )
+        except (subprocess.TimeoutExpired, RcloneTimeoutError):
             self._trace_event(
                 "thumbnail_generation_timeout",
                 descriptor,
@@ -631,6 +1107,7 @@ class ThumbnailService:
         *,
         rclone_client: RcloneClient | None = None,
         extra_args: tuple[str, ...] = (),
+        cancel_token: RcloneCancelToken | None = None,
     ) -> tuple[Path, Path | None]:
         if descriptor.source == "local":
             if descriptor.local_path is None:
@@ -659,6 +1136,7 @@ class ThumbnailService:
                 size_bytes=descriptor.size_bytes,
                 timeout_seconds=float(self.thumbnail_config.timeout_seconds),
                 max_attempts=2,
+                cancel_token=cancel_token,
                 extra_args=extra_args,
             )
         else:
@@ -666,6 +1144,7 @@ class ThumbnailService:
                 target,
                 temp_input_path,
                 size_bytes=descriptor.size_bytes,
+                cancel_token=cancel_token,
             )
         if descriptor.size_bytes is not None:
             try:

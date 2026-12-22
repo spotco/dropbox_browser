@@ -616,6 +616,11 @@ class ListingResponseCacheAndSwrTests(IsolatedPathsTestCase):
                     allow_refresh_finish.wait(timeout=10.0)
                 return super().lsjson(remote_path, *args, **kwargs)
 
+            def run(self, *args, **kwargs):
+                if args and args[0] == "lsjson" and args[-1] == "dropbox:Camera Uploads":
+                    allow_refresh_finish.wait(timeout=10.0)
+                return super().run(*args, **kwargs)
+
         rclone = BlockingLsjsonRclone({
             "dropbox:": [
                 SimulatedLsjsonResponse(

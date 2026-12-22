@@ -560,7 +560,10 @@ def main() -> int:
             f"max_input={thumbnail_config.max_input_bytes} bytes)"
         )
     elif thumbnail_config.configured_enabled:
-        print("Thumbnails disabled: vendored ImageMagick not found at ImageMagick\\magick.exe")
+        print(
+            "Thumbnails disabled: vendored ImageMagick not found at ImageMagick\\magick.exe "
+            "(cloud thumbnails still available when supported by rclone)"
+        )
     else:
         print("Thumbnails disabled by config.")
     if video_tools_config.compatibility_available:

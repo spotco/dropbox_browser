@@ -460,6 +460,7 @@ class ListingCacheManager:
         *,
         expected_generation: int | None = None,
         namespace: str | None = None,
+        skip_if_fresh: bool = False,
     ) -> bool:
         """Write items to cache atomically if ``expected_generation`` is still current.
 
@@ -490,6 +491,12 @@ class ListingCacheManager:
             with self._lock:
                 if expected_generation is not None and self._generation_locked(remote_path, ns) != expected_generation:
                     return False
+                if skip_if_fresh:
+                    mem_entry = self._mem_cache.get((ns, remote_path))
+                    if mem_entry is not None and (time.time() - mem_entry[1]) <= self.ttl_seconds:
+                        inv_at = self._invalidated_at_locked(remote_path, ns)
+                        if inv_at is None or mem_entry[1] > inv_at:
+                            return True
             try:
                 # Serialize and write the temp file outside self._lock so large
                 # folder writes never stall concurrent reads or invalidations,

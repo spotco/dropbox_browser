@@ -102,7 +102,9 @@ class StatefulMultiRemoteRclone:
         bypass_singleflight: bool = False,
         extra_args: tuple[str, ...] | list[str] = (),
         cancel_token: Any = None,
+        timeout_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
+        del flight_key, bypass_singleflight, cancel_token, timeout_seconds
         with self._lock:
             self.calls.append({"cmd": "lsjson", "target": target, "extra_args": tuple(extra_args)})
             rk, rel_dir = self._split(target)

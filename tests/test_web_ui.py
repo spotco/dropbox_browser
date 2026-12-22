@@ -94,6 +94,8 @@ class WebUiTests(AppTestCase):
 
         with TestServer(app) as server:
             html = server.get_text("/")
+            self.assertEqual(folder_cache.requests, [])
+            server.get_json("/browse/endpoints/listing?path_schema=2")
 
         self.assertIn('data-client-render="1"', html)
         self.assertIn("Loading folder listing...", html)
@@ -314,7 +316,7 @@ class WebUiTests(AppTestCase):
         self.assertIn("Enable sync to Dropbox", html)
         self.assertIn("body.sync-to-local-enabled .sync-form[data-sync-direction=\"dropbox_to_local\"]", css)
         self.assertIn("body.sync-to-dropbox-enabled .sync-form[data-sync-direction=\"local_to_dropbox\"]", css)
-        self.assertIn("text-overflow: ellipsis;", css)
+        self.assertIn("text-overflow: clip;", css)
         self.assertIn("white-space: nowrap;", css)
         self.assertIn("Settings.get('sync-enable-to-local', false)", js)
         self.assertIn("Settings.get('sync-enable-write-dropbox', false)", js)
@@ -358,7 +360,8 @@ class WebUiTests(AppTestCase):
         self.assertIn("width: 100%", css)
         self.assertIn("padding: 24px 16px 0", css)
         self.assertIn("max-width: none", css)
-        self.assertIn("Sync All Local to Dropbox", html)
+        self.assertIn("Sync Folder", html)
+        self.assertIn("Plan Folder Sync", html)
         self.assertIn(".browse-image-hover-preview", css)
         self.assertIn(".browse-image-hover-preview-thumbnail", css)
         self.assertIn(".browse-image-hover-preview-shade", css)
@@ -1770,9 +1773,13 @@ class WebUiTests(AppTestCase):
         self.assertIn('<div class="topbar-actions">', html)
         self.assertIn('id="browse-column-reset"', html)
         self.assertIn(">Copy Folder Path</button>", html)
-        self.assertIn('<a class="dropbox-link" href="https://www.dropbox.com/home" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>', html)
+        self.assertIn(
+            '<a class="folder-open-item dropbox-link" role="menuitem" data-backend-id="dropbox" '
+            'href="https://www.dropbox.com/home" target="_blank" rel="noopener noreferrer">Go to Dropbox</a>',
+            html,
+        )
         self.assertIn('target="_blank"', html)
-        self.assertIn('class="copy-path"', html)
+        self.assertIn('class="folder-open-item copy-path"', html)
         self.assertIn(f'data-copy-path="{local_root}"', html)
         self.assertNotIn(">Copy Filepath</button>", html)
         self.assertIn("navigator.clipboard.writeText(path)", sync_js)

@@ -89,6 +89,7 @@ class ResolvedReadSource:
     modified_time: float | None = None
     hashes: tuple[tuple[str, str], ...] = ()
     content_id: str | None = None
+    remote_id: str | None = None
 
     @property
     def is_local(self) -> bool:
@@ -412,6 +413,7 @@ def _resolve_rclone_file(
                 primary_status="ok",
                 modified_time=_parse_mod_time_seconds(mod_time),
                 hashes=norm_hashes,
+                remote_id=(item_id or None),
             )
     raise MissingPathError("Remote file not found.")
 

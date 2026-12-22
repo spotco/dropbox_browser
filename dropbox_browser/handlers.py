@@ -66,7 +66,7 @@ from .streaming import (
     unsatisfiable_range_headers,
 )
 from .syncjobs import SyncJobManager
-from .thumbnails import ThumbnailResult, is_thumbnailable_image, thumbnail_source_for_row
+from .thumbnails import ThumbnailResult, is_thumbnailable_image, sniff_image_content_type, thumbnail_source_for_row
 from .video_thumbnails import VideoThumbnailResult, is_video_thumbnailable, video_thumbnail_source_for_row
 from .video import (
     HLS_INIT_SEGMENT_NAME,
@@ -1466,10 +1466,18 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if result.ok:
             assert result.path is not None
-            body = None if head_only else result.path.read_bytes()
-            body_size = result.path.stat().st_size if body is None else len(body)
+            if head_only:
+                with result.path.open("rb") as handle:
+                    header_bytes = handle.read(16)
+                body = None
+                body_size = result.path.stat().st_size
+            else:
+                body = result.path.read_bytes()
+                header_bytes = body[:16]
+                body_size = len(body)
+            effective_content_type = sniff_image_content_type(header_bytes, default=content_type)
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", effective_content_type)
             self._send_no_store_headers()
             self.send_header("Content-Length", str(body_size))
             self.end_headers()
@@ -1495,10 +1503,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         service = self.app.thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail service is unavailable.")
-        descriptor = service.descriptor_for_resolved_source(
-            resolved,
-            preserve_legacy_key=preserve_legacy_key,
-        )
+        descriptor_kwargs: dict[str, Any] = {"preserve_legacy_key": preserve_legacy_key}
+        if isinstance(resolved_adapter, RcloneBackendAdapter):
+            descriptor_kwargs["remote_root"] = resolved_adapter.root
+            descriptor_kwargs["provider_kind"] = resolved_adapter.provider_kind
+        try:
+            descriptor = service.descriptor_for_resolved_source(resolved, **descriptor_kwargs)
+        except TypeError:
+            descriptor = service.descriptor_for_resolved_source(
+                resolved,
+                preserve_legacy_key=preserve_legacy_key,
+            )
         rclone_client = (
             resolved_adapter.rclone or self.app.rclone
             if isinstance(resolved_adapter, RcloneBackendAdapter)
@@ -1529,7 +1544,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         _backend_id, active_adapter = self._resolve_browse_backend_access(params, operation="/video/endpoints/thumbnail")
         path_remote = None if active_adapter.is_local else active_adapter.root
         rel_path = http_path_param(params, remote=path_remote)
-        resolved, _resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
+        resolved, resolved_adapter, preserve_legacy_key = self._resolve_media_read_source(
             params,
             rel_path=rel_path,
             operation="/video/endpoints/thumbnail",
@@ -1537,9 +1552,26 @@ class RequestHandler(BaseHTTPRequestHandler):
         service = self.app.video_thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Video thumbnail service is unavailable.")
-        descriptor = service.descriptor_for_resolved_source(
-            resolved,
-            preserve_legacy_key=preserve_legacy_key,
+        descriptor_kwargs: dict[str, Any] = {"preserve_legacy_key": preserve_legacy_key}
+        if isinstance(resolved_adapter, RcloneBackendAdapter):
+            descriptor_kwargs["remote_root"] = resolved_adapter.root
+            descriptor_kwargs["provider_kind"] = resolved_adapter.provider_kind
+        try:
+            descriptor = service.descriptor_for_resolved_source(resolved, **descriptor_kwargs)
+        except TypeError:
+            descriptor = service.descriptor_for_resolved_source(
+                resolved,
+                preserve_legacy_key=preserve_legacy_key,
+            )
+        rclone_client = (
+            resolved_adapter.rclone or self.app.rclone
+            if isinstance(resolved_adapter, RcloneBackendAdapter)
+            else self.app.rclone
+        )
+        thumb_extra_args = (
+            rclone_flags_for_adapter(resolved_adapter)
+            if isinstance(resolved_adapter, RcloneBackendAdapter)
+            else ()
         )
         input_url = None
         pin_token = ""
@@ -1561,10 +1593,19 @@ class RequestHandler(BaseHTTPRequestHandler):
                     result = service.ensure_thumbnail(
                         descriptor,
                         remote_input_url=input_url,
+                        rclone_client=rclone_client,
+                        extra_args=thumb_extra_args,
                         is_cancelled=self._is_client_disconnected,
                     )
                 except TypeError:
-                    result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
+                    try:
+                        result = service.ensure_thumbnail(
+                            descriptor,
+                            remote_input_url=input_url,
+                            is_cancelled=self._is_client_disconnected,
+                        )
+                    except TypeError:
+                        result = service.ensure_thumbnail(descriptor, remote_input_url=input_url)
         finally:
             if pin_token:
                 _unregister_ephemeral_read_pin(self.app, pin_token)
