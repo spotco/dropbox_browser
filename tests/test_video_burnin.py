@@ -8,12 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dropbox_browser.video_burnin import (
+    SUBTITLE_BURNIN_FONT_NAME,
     SUBTITLE_BURNIN_PLAYRES_Y,
     build_ass_burnin_filter,
     build_force_style_arg,
     build_srt_extraction_command,
     build_srt_window_extraction_command,
     build_text_subtitle_burnin_filter,
+    burnin_fonts_dir,
     extract_subtitle_stream_to_srt,
     forced_burnin_requested,
     parse_hls_phase_playlist,
@@ -361,7 +363,7 @@ class AssConversionAndMultiPhaseTests(unittest.TestCase):
         self.assertIsNotNone(ass)
         assert ass is not None
         self.assertIn("PlayResY: 288", ass)
-        self.assertIn("Style: Default,Arial,18,", ass)
+        self.assertIn(f"Style: Default,{SUBTITLE_BURNIN_FONT_NAME},18,", ass)
         self.assertIn(",1,2,0,2,10,10,12,1", ass)
         self.assertIn(r"Dialogue: 0,0:00:01.25,0:00:03.50,Default,,0,0,0,,{\b1}Hello{\b0}\N{\i1}World{\i0}", ass)
 
@@ -370,6 +372,92 @@ class AssConversionAndMultiPhaseTests(unittest.TestCase):
             build_ass_burnin_filter("burnin.ass"),
             "format=yuv420p,ass=filename='burnin.ass'",
         )
+
+    def test_packaged_burnin_fonts_dir_and_filter_escaping(self) -> None:
+        fonts_dir = burnin_fonts_dir()
+        self.assertIsNotNone(fonts_dir)
+        assert fonts_dir is not None
+        for filename in (
+            "LiberationSans-Regular.ttf",
+            "LiberationSans-Bold.ttf",
+            "LiberationSans-Italic.ttf",
+            "LiberationSans-BoldItalic.ttf",
+        ):
+            self.assertTrue((fonts_dir / filename).is_file(), f"missing packaged font {filename}")
+        ass_filter = build_ass_burnin_filter("burnin.ass", fonts_dir=r"C:\dev\dropbox_browser\assets\fonts")
+        self.assertEqual(
+            ass_filter,
+            r"format=yuv420p,ass=filename='burnin.ass':fontsdir='C\:/dev/dropbox_browser/assets/fonts'",
+        )
+        srt_filter = build_text_subtitle_burnin_filter(
+            "burnin.srt",
+            font_name=SUBTITLE_BURNIN_FONT_NAME,
+            fonts_dir=r"C:\dev\dropbox_browser\assets\fonts",
+        )
+        self.assertIn(r":fontsdir='C\:/dev/dropbox_browser/assets/fonts'", srt_filter)
+        self.assertIn(f"Fontname={SUBTITLE_BURNIN_FONT_NAME}", srt_filter)
+
+    def test_packaged_font_renders_subtitles_with_empty_fontconfig(self) -> None:
+        import os
+        import tempfile
+        import shutil
+        from dropbox_browser.config import find_vendored_ffmpeg
+
+        ffmpeg_exe = find_vendored_ffmpeg() or shutil.which("ffmpeg")
+        if not ffmpeg_exe or not Path(ffmpeg_exe).is_file():
+            self.skipTest("ffmpeg binary not available")
+        fonts_dir = burnin_fonts_dir()
+        self.assertIsNotNone(fonts_dir)
+        assert fonts_dir is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ass_text = srt_to_burnin_ass_text(
+                "1\n00:00:00,000 --> 00:00:02,000\nHELLO WORLD TEST\n",
+                stroke_enabled=True,
+                shadow_enabled=False,
+                font_size_px=28,
+            )
+            assert ass_text is not None
+            (td / "burnin.ass").write_text(ass_text, encoding="utf-8")
+            empty_fc = td / "empty_fonts.conf"
+            empty_fc.write_text('<?xml version="1.0"?><fontconfig></fontconfig>\n', encoding="utf-8")
+            out_rgb = td / "frame.rgb"
+            vf = build_ass_burnin_filter("burnin.ass", fonts_dir=fonts_dir)
+            env = dict(os.environ, FONTCONFIG_FILE=str(empty_fc), FONTCONFIG_PATH=str(td))
+            proc = subprocess.run(
+                [
+                    str(ffmpeg_exe),
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=320x180:d=1",
+                    "-vf",
+                    vf,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    str(out_rgb),
+                ],
+                cwd=str(td),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            raw = out_rgb.read_bytes()
+            white_pixels = sum(
+                1 for i in range(0, len(raw), 3) if raw[i] > 200 and raw[i + 1] > 200 and raw[i + 2] > 200
+            )
+            self.assertGreater(white_pixels, 200, "Expected rendered white subtitle pixels using packaged Liberation Sans")
 
     def test_windowed_extraction_command_adds_ss_t_copyts_and_vn_an_dn(self) -> None:
         cmd = build_srt_extraction_command(

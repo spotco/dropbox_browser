@@ -403,11 +403,12 @@ export function createPhotoMap(L, element, options) {
       markerLayer.on(eventName, function (event) {
         if (eventName === 'unspiderfied') {
           setTimeout(function () {
+            if (destroyed) return;
             flushDeferredMarkerLayer();
             notifyVisibleMarkers();
           }, 0);
         } else if (eventName === 'spiderfied') {
-          notifyVisibleMarkers();
+          if (!destroyed) notifyVisibleMarkers();
         }
         debug.log('cluster-' + eventName, clusterDetails(event));
       });
@@ -420,10 +421,11 @@ export function createPhotoMap(L, element, options) {
           hasLayer: !!(event && event.layer),
           hasPopup: !!(event && event.popup),
         });
-        if (eventName === 'moveend' || eventName === 'zoomend') notifyVisibleMarkers();
+        if (!destroyed && (eventName === 'moveend' || eventName === 'zoomend')) notifyVisibleMarkers();
       });
     });
   }
+  var destroyed = false;
   var markerEntries = new Map();
   var layerEntries = new Map();
   var layerSyncDeferred = false;
@@ -453,7 +455,7 @@ export function createPhotoMap(L, element, options) {
     var generation = layerSyncGeneration;
     layerSyncScheduled = true;
     var run = function () {
-      if (generation !== layerSyncGeneration) return;
+      if (destroyed || generation !== layerSyncGeneration) return;
       layerSyncScheduled = false;
       callback();
     };
@@ -697,6 +699,7 @@ export function createPhotoMap(L, element, options) {
           }
           return;
         }
+        if (destroyed || popupFitVersion !== fitVersion) return;
         popupDiagnostics.viewportFitPans += 1;
         map.panBy([offsetX, offsetY], {animate: false});
         // Leaflet completes a non-animated pan synchronously, but its popup
@@ -1270,6 +1273,7 @@ function renderGroupCell(cell, member) {
     return updated;
   }
   function fitToItems(items) {
+    if (destroyed) return false;
     var points = (Array.isArray(items) ? items : []).map(function (item) {
       return [item.latitude, item.longitude];
     });
@@ -1334,7 +1338,10 @@ function renderGroupCell(cell, member) {
       entry.marker.openPopup();
       return true;
     },
-    invalidateSize: function () { map.invalidateSize({debounceMoveend: true}); },
+    invalidateSize: function () {
+      if (destroyed) return;
+      map.invalidateSize({debounceMoveend: true});
+    },
     setMarkerItems: setMarkerItems,
     setMarkerThumbnail: setMarkerThumbnail,
     setGroupedMemberThumbnail: setGroupedMemberThumbnail,
@@ -1345,10 +1352,31 @@ function renderGroupCell(cell, member) {
     isDebugEnabled: debug.isEnabled,
     fitToItems: fitToItems,
     destroy: function () {
+      if (destroyed) return;
+      destroyed = true;
+      popupFitVersion += 1;
+      if (popupFitFrame && windowImpl && typeof windowImpl.cancelAnimationFrame === 'function') {
+        windowImpl.cancelAnimationFrame(popupFitFrame);
+      }
+      popupFitFrame = null;
       debug.log('map-destroyed', {markerCount: markerEntries.size});
       invalidateLayerSync();
       markerEntries.clear();
       if (typeof map.stop === 'function') map.stop();
+      if (map._moveEndTimer && windowImpl && typeof windowImpl.clearTimeout === 'function') {
+        windowImpl.clearTimeout(map._moveEndTimer);
+        map._moveEndTimer = null;
+      }
+      if (map._animatingZoom && typeof map._onZoomTransitionEnd === 'function') {
+        try { map._onZoomTransitionEnd(); } catch (_zoomEndError) {}
+      }
+      map._zoomAnimated = false;
+      if (map._panAnim && typeof map._panAnim.stop === 'function') {
+        try { map._panAnim.stop(); } catch (_panStopError) {}
+      }
+      if (markerLayer && typeof map.removeLayer === 'function') {
+        try { map.removeLayer(markerLayer); } catch (_removeLayerError) {}
+      }
       map.remove();
     },
   };

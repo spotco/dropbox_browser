@@ -1071,3 +1071,42 @@ test("Photo Map defers membership changes until a spiderfied cluster closes", as
   assert.equal(markerLayer._layerAddCount, 3);
   assert.equal(createdMarkers[0].setLatLngCount, 1);
 });
+
+test("Photo Map destroy cancels pending Leaflet zoom/moveend animations and ignores post-destroy invalidateSize", async () => {
+  const mapModule = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/map.js");
+  const events = [];
+  const clearedTimers = [];
+  const fakeWindow = {
+    clearTimeout(id) { clearedTimers.push(id); },
+    cancelAnimationFrame() {},
+  };
+  const fakeMap = {
+    _moveEndTimer: 42,
+    _animatingZoom: true,
+    _zoomAnimated: true,
+    _panAnim: { stop() { events.push("panAnim.stop"); } },
+    _onZoomTransitionEnd() { events.push("_onZoomTransitionEnd"); },
+    setView() {},
+    stop() { events.push("stop"); },
+    invalidateSize() { events.push("invalidateSize"); },
+    fitBounds() { events.push("fitBounds"); },
+    removeLayer() { events.push("removeLayer"); },
+    remove() { events.push("remove"); },
+  };
+  const fakeLeaflet = {
+    map() { return fakeMap; },
+    tileLayer() { return {addTo() {}}; },
+    markerClusterGroup() { return {addTo() {}}; },
+  };
+
+  const controller = mapModule.createPhotoMap(fakeLeaflet, {}, {window: fakeWindow});
+  controller.destroy();
+  // Post-destroy calls must be safe no-ops and never touch Leaflet internals.
+  controller.invalidateSize();
+  assert.equal(controller.fitToItems([{latitude: 1, longitude: 2}]), false);
+  controller.destroy();
+
+  assert.deepEqual(clearedTimers, [42]);
+  assert.equal(fakeMap._zoomAnimated, false);
+  assert.deepEqual(events, ["stop", "_onZoomTransitionEnd", "panAnim.stop", "removeLayer", "remove"]);
+});

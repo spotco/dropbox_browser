@@ -86,6 +86,7 @@ async function waitBrowseReady(page, { expectedPath = null, expectedBackend = nu
     ({ expPath, expBackend }) => {
       const ds = document.body && document.body.dataset ? document.body.dataset : {};
       if (ds.browseClient !== "ready") return false;
+      if (ds.browseInPlaceRefresh === "running") return false;
       if (expPath !== null && ds.currentFolderPath !== expPath) return false;
       if (expBackend !== null && ds.activeBackend !== expBackend) return false;
       return true;
@@ -466,7 +467,16 @@ async function runChaosSuite(opts) {
         for (const ch of "2024") {
           await page.keyboard.type(ch, { delay: 75 });
         }
-        await sleep(650);
+        // Wait past the 160ms windowed query debounce and any in-place server filter refresh.
+        await sleep(300);
+        await page.waitForFunction(
+          () => {
+            const ds = document.body && document.body.dataset ? document.body.dataset : {};
+            return ds.browseClient === "ready" && ds.browseInPlaceRefresh !== "running" && ds.browseFilterActive === "1";
+          },
+          null,
+          { timeout: 10000 }
+        ).catch(() => {});
         await waitBrowseReady(page, { expectedPath: opts.path, timeoutMs: 15000 });
         const f2024 = await sampleBrowseDom(page);
         if (!f2024.filterActive) fails.push("filterActive not set after typing '2024'");

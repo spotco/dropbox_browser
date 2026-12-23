@@ -15,7 +15,7 @@
   "VideoBackpressureMediumWaterSeconds": 150.0,
   "VideoBackpressureHighWaterSeconds": 300.0,
   "VideoBackpressureMaxWaterSeconds": 600.0,
-  "VideoSubtitleFontFamily": "Arial, Helvetica, sans-serif",
+  "VideoSubtitleFontFamily": "\"Liberation Sans\", Arial, Helvetica, sans-serif",
   "VideoSubtitleFontSizePx": 28,
   "VideoSubtitleBold": true,
   "MusicWaveformCacheEntryLimit": 20,

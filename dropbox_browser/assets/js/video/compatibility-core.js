@@ -1,5 +1,25 @@
 export const HLS_SEGMENT_DURATION_SECONDS = 3;
 
+export function isIosPlaybackEnvironment(env) {
+  var info = env || {};
+  var ua = String(info.userAgent || '');
+  var platform = String(info.platform || '');
+  var maxTouchPoints = Number(info.maxTouchPoints) || 0;
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  if (platform === 'MacIntel' && maxTouchPoints > 1) return true;
+  return false;
+}
+
+export function shouldUseVirtualVodForPlayback(env) {
+  var info = env || {};
+  if (isIosPlaybackEnvironment(info)) return true;
+  var ua = String(info.userAgent || '');
+  if (/Android|Mobile/i.test(ua)) return true;
+  if (Boolean(info.coarsePointer) && Boolean(info.nativeHlsSupported)) return true;
+  if (!Boolean(info.hlsSupported) && Boolean(info.nativeHlsSupported)) return true;
+  return false;
+}
+
 export function playbackDurationSeconds(mediaDuration, probePayload, playbackMode) {
   if (playbackMode === 'compatibility' && probePayload) {
     var probeDuration = Number(probePayload.duration_seconds);
@@ -104,6 +124,111 @@ export function compatibilitySeekableRange(input) {
   };
 }
 
+export function compatibilityVirtualVodLoadedRange(input) {
+  var duration = Number(input && input.durationSeconds);
+  if (!Number.isFinite(duration) || duration <= 0) {
+    return {
+      startSeconds: 0,
+      endSeconds: 0,
+      startPercent: 0,
+      endPercent: 0,
+    };
+  }
+  var rawRanges = [];
+  function pushRange(rawStart, rawEnd) {
+    var s = Number(rawStart);
+    var e = Number(rawEnd);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) return;
+    s = Math.max(0, Math.min(duration, s));
+    e = Math.max(0, Math.min(duration, e));
+    if (e > s) rawRanges.push({start: s, end: e});
+  }
+  if (Array.isArray(input && input.encodedRanges)) {
+    for (var i = 0; i < input.encodedRanges.length; i += 1) {
+      var r = input.encodedRanges[i];
+      if (r) pushRange(r.start, r.end);
+    }
+  }
+  var encStart = Number(input && input.encodedMediaStartSeconds);
+  var encEnd = Number(input && input.encodedMediaEndSeconds);
+  if (Number.isFinite(encStart) && Number.isFinite(encEnd) && encEnd > encStart) {
+    pushRange(encStart, encEnd);
+  }
+  // Native HLS demuxers (iOS Safari / Chromium native HLS) can report
+  // video.buffered = [0, duration] for a synthetic #EXT-X-PLAYLIST-TYPE:VOD
+  // manifest even when only a few seconds are encoded on disk. Trust server-
+  // reported encoded ranges whenever present, and only fall back to non-full
+  // bufferedRanges before the server reports any encoded range.
+  if (!rawRanges.length && Array.isArray(input && input.bufferedRanges)) {
+    for (var j = 0; j < input.bufferedRanges.length; j += 1) {
+      var b = input.bufferedRanges[j];
+      if (!b) continue;
+      var bs = Number(b.start);
+      var be = Number(b.end);
+      if (!Number.isFinite(bs) || !Number.isFinite(be)) continue;
+      if (bs <= 0.5 && be >= duration - 0.5) continue;
+      pushRange(bs, be);
+    }
+  }
+  if (!rawRanges.length) {
+    return {
+      startSeconds: 0,
+      endSeconds: 0,
+      startPercent: 0,
+      endPercent: 0,
+    };
+  }
+  rawRanges.sort(function (a, b) {
+    return a.start !== b.start ? a.start - b.start : a.end - b.end;
+  });
+  var merged = [rawRanges[0]];
+  for (var k = 1; k < rawRanges.length; k += 1) {
+    var prev = merged[merged.length - 1];
+    var cur = rawRanges[k];
+    if (cur.start <= prev.end + 0.5) {
+      if (cur.end > prev.end) prev.end = cur.end;
+    }
+    else {
+      merged.push({start: cur.start, end: cur.end});
+    }
+  }
+  var focus = Number(input && input.focusSeconds);
+  var chosen = null;
+  if (Number.isFinite(focus) && focus >= 0) {
+    for (var m = 0; m < merged.length; m += 1) {
+      if (focus >= merged[m].start - 0.5 && focus <= merged[m].end + 0.5) {
+        chosen = merged[m];
+        break;
+      }
+    }
+    if (!chosen) {
+      for (var n = 0; n < merged.length; n += 1) {
+        if (focus >= merged[n].start - 3.5 && focus <= merged[n].end + 3.5) {
+          chosen = merged[n];
+          break;
+        }
+      }
+    }
+  }
+  if (!chosen && Number.isFinite(encStart) && encStart >= 0) {
+    for (var p = 0; p < merged.length; p += 1) {
+      if (encStart >= merged[p].start - 0.5 && encStart <= merged[p].end + 0.5) {
+        chosen = merged[p];
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    chosen = merged[merged.length - 1];
+  }
+  return {
+    startSeconds: chosen.start,
+    endSeconds: chosen.end,
+    startPercent: Math.round(Math.max(0, Math.min(100, (chosen.start / duration) * 100)) * 1e6) / 1e6,
+    endPercent: Math.round(Math.max(0, Math.min(100, (chosen.end / duration) * 100)) * 1e6) / 1e6,
+  };
+}
+
 export function compatibilityInSessionSeekDecision(input) {
   var target = Math.max(0, Number(input && input.targetSeconds) || 0);
   var sessionStart = Math.max(0, Number(input && input.sessionStartSeconds) || 0);
@@ -126,6 +251,14 @@ export function compatibilityInSessionSeekDecision(input) {
   var sessionSubtitle = normalizeStreamIndex(input.sessionSubtitleStreamIndex);
   if (selectedAudio !== sessionAudio || selectedSubtitle !== sessionSubtitle) {
     return {action: 'restart', reason: 'track-selection'};
+  }
+
+  if (input.virtualVod) {
+    return {
+      action: 'in-session',
+      reason: 'virtual-vod',
+      mediaTargetSeconds: target,
+    };
   }
 
   var trackedEncodedEnd = Number(input.encodedMediaEndSeconds);

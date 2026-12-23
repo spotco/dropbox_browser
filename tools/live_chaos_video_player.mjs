@@ -32,9 +32,15 @@
  *   6. Space play/pause shortcut (with text-input exemption), full-window
  *      toggle, and mobile portrait viewport (390x844) layout + real pointer seek.
  *   7. WebVTT sidecar opt-out path toggle + restore to forced burn-in.
- *   8. Debug Clear Cache, bottom-pane switching teardown, quiet-settle soak,
+ *   8. Mobile/iPhone Virtual VOD (virtual_vod=1) with WebVTT sidecar subtitles:
+ *      verifies playsInline, circular loading spinner, non-native progress bar
+ *      reflects real encoded window (not 100% VOD seekable), human pointer scrub
+ *      far past the 0–300s subtitle window (paused + playing) dismisses "Waiting
+ *      for subtitles" cleanly without hanging, backward scrub updates progress
+ *      bar, and zero session leak on close.
+ *   9. Debug Clear Cache, bottom-pane switching teardown, quiet-settle soak,
  *      recovery playback, and server session leak audit (session_count === 0).
- *   9. Global audit: zero JS errors, zero HTTP 5xx, zero read-only violations.
+ *  10. Global audit: zero JS errors, zero HTTP 5xx, zero read-only violations.
  *
  * Usage:
  *   node tools/live_chaos_video_player.mjs --url http://127.0.0.1:8000 --backend gdrive --path "anime/[bonkai77] Eureka Seven [BD-1080p] [DUAL-AUDIO] [x265] [HEVC] [AAC] [10bit] {FILTERED}"
@@ -863,7 +869,269 @@ async function runVideoChaosSuite(opts) {
     }
 
     // =========================================================================
-    // Scenario 8: Clear Cache, Bottom-Pane Switch Teardown & Quiet Soak Audit
+    // Scenario 8: Mobile/iPhone Virtual VOD + WebVTT Uncached Scrub + Progress Bar
+    //   Reproduces the real-phone workflow where Virtual VOD (virtual_vod=1)
+    //   with WebVTT sidecar subtitles (Force Burn-in OFF) scrubs far past the
+    //   0–300s startup subtitle window while stalled/paused, verifying:
+    //   - virtual_vod=1 is sent and playsInline stays true
+    //   - non-native progress bar tracks actual encoded window (not 100%)
+    //   - "Waiting for subtitles" overlay dismisses cleanly after window loads
+    //   - backward scrub updates progress bar without freezing
+    //   - .video-loading-spinner stays circular at 390x844 mobile viewport
+    // =========================================================================
+    if (!opts.cdp) {
+      const fails = [];
+      let mobCtx = null;
+      let mobPage = null;
+      const mobTelemetry = {
+        sessionCreates: [],
+        sessionIds: [],
+        sessionStops: [],
+        subtitleWindowRequests: [],
+        errors: [],
+        http5xx: [],
+      };
+      try {
+        mobCtx = await browser.newContext({
+          viewport: { width: 390, height: 844 },
+          userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+          hasTouch: true,
+          isMobile: true,
+        });
+        mobPage = await mobCtx.newPage();
+        for (const forbiddenRoute of FORBIDDEN_MUTATION_ROUTES) {
+          const patterns = [`**${forbiddenRoute}`, `**${forbiddenRoute}?*`, `**${forbiddenRoute}/*`];
+          for (const pattern of patterns) {
+            await mobPage.route(pattern, async (route) => {
+              const reqUrl = route.request().url();
+              if (isForbiddenUrl(reqUrl)) {
+                const msg = `READ-ONLY SAFEGUARD BLOCKED (mobile) ${route.request().method()} ${reqUrl}`;
+                telemetry.readOnlyViolations.push(msg);
+                report.readOnlyViolations.push(msg);
+                await route.abort("blockedbyclient");
+                return;
+              }
+              await route.continue();
+            });
+          }
+        }
+        mobPage.on("pageerror", (err) => mobTelemetry.errors.push(`pageerror: ${String(err)}`));
+        mobPage.on("console", (msg) => {
+          if (msg.type() !== "error") return;
+          const text = msg.text();
+          if (text.includes("hls.light.mjs.map") || text.includes("status of 409 (Conflict)")) return;
+          mobTelemetry.errors.push(`console.error: ${text}`);
+        });
+        mobPage.on("request", (req) => {
+          let pathname = "";
+          try { pathname = new URL(req.url()).pathname; } catch (_err) { return; }
+          if (pathname === "/video/endpoints/session" && req.method() === "POST") {
+            mobTelemetry.sessionCreates.push({ url: req.url(), body: req.postData() || "", ts: Date.now() });
+          } else if (pathname === "/video/endpoints/session/stop" && req.method() === "POST") {
+            mobTelemetry.sessionStops.push({ url: req.url(), body: req.postData() || "", ts: Date.now() });
+          } else if (pathname === "/video/endpoints/subtitles/window") {
+            mobTelemetry.subtitleWindowRequests.push({ url: req.url(), ts: Date.now() });
+          }
+        });
+        mobPage.on("response", async (resp) => {
+          if (resp.status() >= 500) mobTelemetry.http5xx.push({ status: resp.status(), url: resp.url() });
+          try {
+            const p = new URL(resp.url()).pathname;
+            if (p === "/video/endpoints/session" && resp.request().method() === "POST" && resp.status() === 200) {
+              const j = await resp.json().catch(() => null);
+              if (j && j.session_id) mobTelemetry.sessionIds.push(j.session_id);
+            }
+          } catch (_err) {}
+        });
+
+        const targetUrl = `${opts.url}/?backend=${encodeURIComponent(opts.backend)}&path=${encodeURIComponent(opts.path)}&path_schema=2`;
+        await mobPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+        await waitBrowseReady(mobPage, { timeoutMs: 30000 });
+        await mobPage.locator("#bottom-pane-mode").selectOption("video-player");
+        await mobPage.locator("#video-player-pane").waitFor({ state: "visible", timeout: 10000 });
+        await humanPause(HUMAN_BRIEF_MS);
+
+        await mobPage.locator("#video-library-load").click();
+        await mobPage.waitForFunction(
+          () => document.querySelectorAll("#video-library-tree .music-tree-row.music-tree-song, #video-library-tree .music-tree-row.music-tree-folder").length > 0,
+          null,
+          { timeout: 30000 }
+        );
+        for (let pass = 0; pass < 4; pass += 1) {
+          const toggles = mobPage.locator("#video-library-tree .music-tree-row.music-tree-folder[aria-expanded='false'] .music-tree-toggle:not([disabled])");
+          const count = await toggles.count();
+          if (count === 0) break;
+          for (let i = 0; i < Math.min(count, 4); i += 1) {
+            await toggles.nth(i).click().catch(() => {});
+            await humanPause(HUMAN_BRIEF_MS);
+          }
+        }
+        await mobPage.waitForFunction(
+          () => document.querySelectorAll("#video-library-tree .music-tree-row.music-tree-song").length > 0,
+          null,
+          { timeout: 30000 }
+        );
+
+        // Ensure Force Subtitle Burn-in is OFF so WebVTT sidecar waiting path is exercised.
+        const mobTrackPanel = mobPage.locator("#video-track-panel");
+        if (!(await mobTrackPanel.evaluate((el) => el.open))) {
+          await mobPage.locator("#video-track-panel summary").click();
+          await humanPause(HUMAN_BRIEF_MS);
+        }
+        const mobForceBox = mobPage.locator("#video-subtitle-force-burnin");
+        if (await mobForceBox.isChecked()) {
+          await mobForceBox.uncheck();
+          await humanPause(HUMAN_BRIEF_MS);
+          await mobPage.locator("#video-subtitle-style-apply").click();
+          await humanPause(HUMAN_BRIEF_MS);
+        }
+
+        // Start playback of the first episode by double-clicking it.
+        const firstLibRow = mobPage.locator("#video-library-tree .music-tree-row.music-tree-song").first();
+        await firstLibRow.dblclick();
+
+        // Check spinner circularity while overlay is active (or measure geometry directly).
+        const spinnerDims = await mobPage.evaluate(() => {
+          const spinner = document.querySelector("#video-loading-overlay .video-loading-spinner");
+          if (!spinner) return null;
+          const prevAnim = spinner.style.animation;
+          spinner.style.animation = "none";
+          const rect = spinner.getBoundingClientRect();
+          spinner.style.animation = prevAnim;
+          return { width: rect.width, height: rect.height };
+        });
+
+        const mobInit = await waitForVideoDecoding(mobPage, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.6 });
+        await humanPause(HUMAN_WATCH_MS);
+
+        const sawVirtualVodParam = mobTelemetry.sessionCreates.some((s) => s.body.includes("virtual_vod=1"));
+        if (!sawVirtualVodParam) {
+          fails.push("mobile iPhone session did not send virtual_vod=1");
+        }
+        const initChecks = await mobPage.evaluate(() => {
+          const v = document.getElementById("video-player-media");
+          const sl = document.getElementById("video-progress-slider");
+          const style = sl ? window.getComputedStyle(sl) : null;
+          return {
+            playsInline: Boolean(v && v.playsInline),
+            hasPlaysInlineAttr: Boolean(v && v.hasAttribute("playsinline")),
+            processedStart: style ? Number.parseFloat(style.getPropertyValue("--video-progress-processed-start")) : NaN,
+            processedEnd: style ? Number.parseFloat(style.getPropertyValue("--video-progress-processed-end")) : NaN,
+            sliderMax: sl ? Number(sl.max) : 0,
+          };
+        });
+        if (!initChecks.playsInline || !initChecks.hasPlaysInlineAttr) {
+          fails.push(`mobile video missing playsInline (${JSON.stringify(initChecks)})`);
+        }
+        if (initChecks.sliderMax >= 300 && initChecks.processedEnd >= 95) {
+          fails.push(`mobile Virtual VOD progress bar falsely showed ${initChecks.processedEnd}% loaded immediately`);
+        }
+        if (spinnerDims && spinnerDims.width > 0 && Math.abs(spinnerDims.width - spinnerDims.height) > 1.0) {
+          fails.push(`mobile loading spinner squished: ${spinnerDims.width.toFixed(1)}x${spinnerDims.height.toFixed(1)}`);
+        }
+
+        // Pause first (emulating iOS stall/pause during scrub so `playing` cannot mask a stuck overlay),
+        // then human-click the progress slider far past the 0–300s startup subtitle window (~55% of episode).
+        const dur = initChecks.sliderMax || 1200;
+        const farTarget = Math.min(dur - 60, Math.max(420, Math.round(dur * 0.55)));
+        const sessCountBeforeScrub = mobTelemetry.sessionCreates.length;
+        await clickVideoControl(mobPage, "#video-play-toggle");
+        await humanPause(HUMAN_BRIEF_MS);
+        await clickProgressSliderAtSeconds(mobPage, farTarget);
+
+        // Wait for loading overlay ("Waiting for subtitles") to dismiss cleanly (must NOT hang!)
+        await mobPage.waitForFunction(
+          () => {
+            const loading = document.getElementById("video-loading-overlay");
+            return !loading || loading.hidden || loading.classList.contains("hidden");
+          },
+          null,
+          { timeout: opts.playTimeoutMs }
+        );
+        await humanPause(HUMAN_THINK_MS);
+        // Resume playback and confirm video decodes smoothly at the seeked position.
+        const mobAfterFar = await waitForVideoDecoding(mobPage, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.5 });
+        const farBar = await mobPage.evaluate(() => {
+          const sl = document.getElementById("video-progress-slider");
+          const style = sl ? window.getComputedStyle(sl) : null;
+          return {
+            processedStart: style ? Number.parseFloat(style.getPropertyValue("--video-progress-processed-start")) : NaN,
+            processedEnd: style ? Number.parseFloat(style.getPropertyValue("--video-progress-processed-end")) : NaN,
+            loadingVisible: (() => {
+              const l = document.getElementById("video-loading-overlay");
+              return Boolean(l && !l.hidden && !l.classList.contains("hidden"));
+            })(),
+          };
+        });
+        if (mobTelemetry.sessionCreates.length !== sessCountBeforeScrub) {
+          fails.push(`mobile Virtual VOD scrub unexpectedly recreated session (${sessCountBeforeScrub} -> ${mobTelemetry.sessionCreates.length})`);
+        }
+        if (farBar.loadingVisible) {
+          fails.push("Waiting for subtitles / loading overlay stuck visible after Virtual VOD scrub");
+        }
+        if (mobAfterFar.state.mediaError) {
+          fails.push(`mobile Virtual VOD media error after scrub: ${JSON.stringify(mobAfterFar.state.mediaError)}`);
+        }
+
+        // Backward scrub to ~20% to verify progress bar tracks backward seek cleanly.
+        const backTarget = Math.max(60, Math.round(dur * 0.2));
+        await clickProgressSliderAtSeconds(mobPage, backTarget);
+        const mobAfterBack = await waitForVideoDecoding(mobPage, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.5 });
+        const backBar = await mobPage.evaluate(() => {
+          const sl = document.getElementById("video-progress-slider");
+          const style = sl ? window.getComputedStyle(sl) : null;
+          return {
+            processedStart: style ? Number.parseFloat(style.getPropertyValue("--video-progress-processed-start")) : NaN,
+            processedEnd: style ? Number.parseFloat(style.getPropertyValue("--video-progress-processed-end")) : NaN,
+          };
+        });
+        if (mobAfterBack.state.mediaError) {
+          fails.push(`mobile Virtual VOD media error after backward scrub: ${JSON.stringify(mobAfterBack.state.mediaError)}`);
+        }
+        if (mobTelemetry.http5xx.length > 0) {
+          fails.push(`mobile HTTP 5xx: ${mobTelemetry.http5xx.map((e) => `${e.status} ${e.url}`).join("; ")}`);
+        }
+        if (mobTelemetry.errors.length > 0) {
+          fails.push(`mobile browser errors: ${mobTelemetry.errors.slice(0, 3).join("; ")}`);
+        }
+
+        // Cleanly close mobile page to verify session teardown.
+        await mobPage.goto("about:blank");
+        await sleep(1500);
+        await mobCtx.close();
+        mobCtx = null;
+        mobPage = null;
+
+        const postMobStatus = await fetchServerVideoStatus(opts.url);
+        const leakedMobSessions = (postMobStatus.active_sessions || []).filter((s) =>
+          mobTelemetry.sessionIds.includes(s.session_id)
+        );
+        if (leakedMobSessions.length > 0) {
+          fails.push(`mobile Virtual VOD session leaked after page unload: ${leakedMobSessions.map((s) => s.session_id).join(",")} (stops=${mobTelemetry.sessionStops.length})`);
+        }
+
+        recordScenario("8_mobile_virtual_vod_webvtt_scrub_and_progress_bar", {
+          sawVirtualVodParam,
+          initProcessedRange: [initChecks.processedStart, initChecks.processedEnd],
+          farTargetSec: farTarget,
+          farProcessedRange: [farBar.processedStart, farBar.processedEnd],
+          backTargetSec: backTarget,
+          backProcessedRange: [backBar.processedStart, backBar.processedEnd],
+          subtitleWindowRequests: mobTelemetry.subtitleWindowRequests.length,
+          mobileUnloadStops: mobTelemetry.sessionStops.length,
+          mobileReadyMs: mobInit.readyMs,
+        }, fails);
+      } catch (mobErr) {
+        fails.push(`mobile scenario error: ${mobErr && mobErr.message ? mobErr.message : String(mobErr)}`);
+        recordScenario("8_mobile_virtual_vod_webvtt_scrub_and_progress_bar", { error: String(mobErr) }, fails);
+      } finally {
+        if (mobPage) await mobPage.close().catch(() => {});
+        if (mobCtx) await mobCtx.close().catch(() => {});
+      }
+    }
+
+    // =========================================================================
+    // Scenario 9: Clear Cache, Bottom-Pane Switch Teardown & Quiet Soak Audit
     // =========================================================================
     {
       const fails = [];
@@ -903,7 +1171,7 @@ async function runVideoChaosSuite(opts) {
         fails.push(`server sessions leaked after page unload: session_count=${finalSrvStatus.session_count} (stopsSent=${telemetry.sessionStopRequests.length - stopsBeforeUnload})`);
       }
 
-      recordScenario("8_clear_cache_pane_switch_and_leak_audit", {
+      recordScenario("9_clear_cache_pane_switch_and_leak_audit", {
         recoveryAfterClearMs: decAfterClear.readyMs,
         soakRequestDelta: reqsAfterSoak - reqsBeforeSoak,
         unloadStopsObserved: telemetry.sessionStopRequests.length - stopsBeforeUnload,
@@ -912,7 +1180,7 @@ async function runVideoChaosSuite(opts) {
     }
 
     // =========================================================================
-    // Scenario 9: Global Error, 5xx & Read-Only Safeguard Audit
+    // Scenario 10: Global Error, 5xx & Read-Only Safeguard Audit
     // =========================================================================
     {
       const fails = [];
@@ -928,7 +1196,7 @@ async function runVideoChaosSuite(opts) {
       if (telemetry.errors.length > 0) {
         fails.push(`Browser console/page errors: ${telemetry.errors.slice(0, 5).join("; ")}`);
       }
-      recordScenario("9_global_audit", {
+      recordScenario("10_global_audit", {
         probes: telemetry.probeRequests.length,
         sessionCreates: telemetry.sessionCreateRequests.length,
         sessionStops: telemetry.sessionStopRequests.length,

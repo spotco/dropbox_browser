@@ -5,8 +5,10 @@ import {
   compatibilityRecoveryRequiresSessionRestart,
   formatCorruptVideoToastMessage,
   HLS_SEGMENT_DURATION_SECONDS,
+  isIosPlaybackEnvironment,
   playbackDurationSeconds,
   shouldApplyDeferredCompatibilitySeek,
+  shouldUseVirtualVodForPlayback,
 } from '../video-core.js';
 import {
   COMPATIBILITY_PROGRESS_REPORT_BURST_MS,
@@ -67,10 +69,26 @@ async function pollCompatibilitySessionStatus() {
       && localSession.session_id === localSessionId
       && localSession.path === ctx.state.compatibilitySessionPath
     ) {
-      ctx.state.compatibilityEncodedMediaEndSeconds = Math.max(
-        ctx.state.compatibilityEncodedMediaEndSeconds || 0,
-        Number(localSession.encoded_media_end_seconds) || 0
-      );
+      if (ctx.state.compatibilityVirtualVod || localSession.virtual_vod) {
+        ctx.state.compatibilityVirtualVod = true;
+        ctx.state.compatibilityEncodedMediaStartSeconds = Math.max(
+          0,
+          Number(localSession.encoded_media_start_seconds) || 0
+        );
+        ctx.state.compatibilityEncodedMediaEndSeconds = Math.max(
+          0,
+          Number(localSession.encoded_media_end_seconds) || 0
+        );
+        ctx.state.compatibilityEncodedRanges = Array.isArray(localSession.encoded_ranges)
+          ? localSession.encoded_ranges
+          : [];
+      }
+      else {
+        ctx.state.compatibilityEncodedMediaEndSeconds = Math.max(
+          ctx.state.compatibilityEncodedMediaEndSeconds || 0,
+          Number(localSession.encoded_media_end_seconds) || 0
+        );
+      }
       ctx.syncPlaybackProgress();
       if (localSession.media_error && localSession.media_error.detected) {
         noteCompatibilitySessionMediaError(localSessionId, localSession.media_error);
@@ -799,7 +817,10 @@ function clearLocalCompatibilitySessionState() {
   ctx.state.compatibilitySessionAudioMode = '';
   ctx.state.compatibilitySessionAudioModeReason = '';
   ctx.state.compatibilitySegmentDurationSeconds = 0;
+  ctx.state.compatibilityEncodedMediaStartSeconds = 0;
   ctx.state.compatibilityEncodedMediaEndSeconds = 0;
+  ctx.state.compatibilityEncodedRanges = [];
+  ctx.state.compatibilityVirtualVod = false;
   ctx.state.compatibilitySubtitleStreamIndex = null;
   destroyHlsController();
   return sessionId;
@@ -1072,7 +1093,13 @@ function compatibilitySeekableRanges() {
   return ctx.mediaRangesSummary(ctx.els.videoEl.seekable);
 }
 
+function compatibilityBufferedRanges() {
+  if (!ctx.els.videoEl || !ctx.els.videoEl.buffered) return [];
+  return ctx.mediaRangesSummary(ctx.els.videoEl.buffered);
+}
+
 function noteEncodedMediaEndFromFragment(data) {
+  if (ctx.state.compatibilityVirtualVod) return;
   if (!data || !data.frag || data.frag.sn === 'initSegment') return;
   var sequence = Number(data.frag.sn);
   if (!Number.isFinite(sequence) || sequence < 0) return;
@@ -1275,6 +1302,8 @@ async function postStopCompatibilitySession(sessionId, options) {
   if (transitionToken != null && Number.isFinite(Number(transitionToken))) {
     body += '&transition_token=' + encodeURIComponent(String(Math.max(0, Math.trunc(Number(transitionToken)))));
   }
+  var alsoKeepaliveFetch = Boolean(options && options.alsoKeepaliveFetch);
+  var beaconQueued = false;
   if (unloadSafe && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
     try {
       // Prefer URLSearchParams (or plain string) over Blob: Blob-backed beacons
@@ -1282,7 +1311,8 @@ async function postStopCompatibilitySession(sessionId, options) {
       var beaconBody = typeof URLSearchParams === 'function'
         ? new URLSearchParams(body)
         : body;
-      if (navigator.sendBeacon('/video/endpoints/session/stop', beaconBody)) {
+      beaconQueued = Boolean(navigator.sendBeacon('/video/endpoints/session/stop', beaconBody));
+      if (beaconQueued && !alsoKeepaliveFetch) {
         return;
       }
     }
@@ -1290,6 +1320,7 @@ async function postStopCompatibilitySession(sessionId, options) {
       // Fall through to keepalive fetch when sendBeacon fails.
     }
   }
+  if (typeof fetch !== 'function') return;
   try {
     await fetch('/video/endpoints/session/stop', {
       method: 'POST',
@@ -1321,21 +1352,55 @@ async function stopCompatibilitySession(sessionIdOverride, options) {
   }
 }
 
-function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfaceSyncToken) {
+function currentPlaybackEnvironment() {
+  var nav = typeof navigator !== 'undefined' && navigator ? navigator : {};
+  var coarsePointer = false;
+  if (typeof window !== 'undefined' && window && typeof window.matchMedia === 'function') {
+    try {
+      coarsePointer = Boolean(window.matchMedia('(pointer: coarse)').matches);
+    }
+    catch (_error) {
+      coarsePointer = false;
+    }
+  }
+  var hlsSupported = Boolean(Hls && typeof Hls.isSupported === 'function' && Hls.isSupported());
+  var nativeHlsSupported = Boolean(
+    ctx.els.videoEl
+    && typeof ctx.els.videoEl.canPlayType === 'function'
+    && ctx.els.videoEl.canPlayType('application/vnd.apple.mpegurl')
+  );
+  return {
+    userAgent: String(nav.userAgent || ''),
+    platform: String(nav.platform || ''),
+    maxTouchPoints: Number(nav.maxTouchPoints) || 0,
+    hlsSupported: hlsSupported,
+    nativeHlsSupported: nativeHlsSupported,
+    coarsePointer: coarsePointer,
+  };
+}
+
+function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfaceSyncToken, options) {
   if (!ctx.els.videoEl) return;
   ctx.clearVideoSource();
   resetCompatibilityBufferState();
   armCompatibilityProgressBurst();
   var normalizedStartSeconds = Math.max(0, Number(startSeconds) || 0);
+  var isVirtualVod = Boolean(
+    (options && options.virtualVod !== undefined)
+      ? options.virtualVod
+      : ctx.state.compatibilityVirtualVod
+  );
+  ctx.state.compatibilityVirtualVod = isVirtualVod;
   ctx.reportCompatibilitySeekTiming('hls_attach_started', {
     playlist_url: playlistUrl || '',
     source_start_seconds: normalizedStartSeconds,
+    virtual_vod: isVirtualVod ? '1' : '0',
     encoded_media_end_seconds: ctx.state.compatibilityEncodedMediaEndSeconds || 0,
     seek_restart_in_progress: ctx.state.seekRestartInProgress,
     playback_sync_token: surfaceSyncToken,
   });
   ctx.reportPlaybackTiming('hls_attached');
-  ctx.state.compatibilityStartSeconds = normalizedStartSeconds;
+  ctx.state.compatibilityStartSeconds = isVirtualVod ? 0 : normalizedStartSeconds;
   ctx.els.videoEl.controls = false;
   ctx.els.videoEl.removeAttribute('controls');
   ctx.els.videoEl.playsInline = true;
@@ -1346,11 +1411,13 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
   resetCompatibilityRecoveryState();
   ctx.state.playbackMode = 'compatibility';
   scheduleCompatibilitySessionStatusPoll();
-  if (Hls && typeof Hls.isSupported === 'function' && Hls.isSupported()) {
+  var env = currentPlaybackEnvironment();
+  var preferNativeHls = isVirtualVod && env.nativeHlsSupported && (isIosPlaybackEnvironment(env) || !env.hlsSupported);
+  if (!preferNativeHls && env.hlsSupported) {
     ctx.state.hlsController = new Hls({
       autoStartLoad: false,
       enableWorker: true,
-      liveDurationInfinity: true,
+      liveDurationInfinity: !isVirtualVod,
       lowLatencyMode: false,
       maxLiveSyncPlaybackRate: 1,
       startFragPrefetch: true,
@@ -1428,7 +1495,7 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
         source_start_seconds: ctx.state.compatibilityStartSeconds,
       });
       if (ctx.state.hlsController && typeof ctx.state.hlsController.startLoad === 'function') {
-        ctx.state.hlsController.startLoad(0);
+        ctx.state.hlsController.startLoad(isVirtualVod && normalizedStartSeconds > 0 ? normalizedStartSeconds : 0);
       }
       if ((ctx.state.compatibilityEncodedMediaEndSeconds || 0) >= HLS_SEGMENT_DURATION_SECONDS) {
         ctx.state.compatibilityBufferedFragmentCount = Math.max(
@@ -1530,6 +1597,14 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
     ctx.els.videoEl.addEventListener('loadedmetadata', function onLoadedMetadata() {
       ctx.els.videoEl.removeEventListener('loadedmetadata', onLoadedMetadata);
       if (ctx.state.playbackMode !== 'compatibility' || !ctx.playbackSyncTokenIsCurrent(surfaceSyncToken)) return;
+      if (isVirtualVod && normalizedStartSeconds > 0) {
+        try {
+          ctx.els.videoEl.currentTime = normalizedStartSeconds;
+        }
+        catch (_seekError) {
+          // Ignore seek failures before native player becomes seekable.
+        }
+      }
       ctx.setStatus('Buffering compatibility playback before starting.');
     });
   }
@@ -1620,6 +1695,12 @@ async function createCompatibilitySession(item, audioStreamIndex, startSeconds, 
   if (options && options.forceAudioTranscode) {
     body += '&force_audio_transcode=1';
   }
+  var useVirtualVod = options && options.virtualVod !== undefined
+    ? Boolean(options.virtualVod)
+    : shouldUseVirtualVodForPlayback(currentPlaybackEnvironment());
+  if (useVirtualVod) {
+    body += '&virtual_vod=1';
+  }
   if (options && options.transitionToken != null && Number.isFinite(Number(options.transitionToken))) {
     body += '&transition_token=' + encodeURIComponent(String(Math.max(0, Math.trunc(Number(options.transitionToken)))));
   }
@@ -1698,6 +1779,7 @@ function trySeekCompatibilityInSession(active, probePayload, clampedTarget, reas
     sessionAudioStreamIndex: ctx.state.compatibilityAudioStreamIndex,
     selectedBurnedInSubtitleStreamIndex: ctx.selectedBurnedInSubtitleStreamIndex(active, probePayload),
     sessionSubtitleStreamIndex: ctx.state.compatibilitySessionBurnedInSubtitleStreamIndex,
+    virtualVod: Boolean(ctx.state.compatibilityVirtualVod),
   });
   ctx.reportCompatibilitySeekTiming('compatibility_seek_evaluated', {
     seek_reason: reason || '',
@@ -1728,27 +1810,34 @@ function trySeekCompatibilityInSession(active, probePayload, clampedTarget, reas
       media_target_seconds: decision.mediaTargetSeconds,
       session_id: ctx.state.compatibilitySessionId || '',
     },
-    ctx.currentProcessedRangeSnapshot(clampedTarget)
+    typeof ctx.currentProcessedRangeSnapshot === 'function' ? ctx.currentProcessedRangeSnapshot(clampedTarget) : {}
   ));
   ctx.state.requestedSeekSeconds = clampedTarget;
   if (ctx.els.progressSliderEl) ctx.els.progressSliderEl.value = String(clampedTarget);
-  if (ctx.els.elapsedTimeEl) ctx.els.elapsedTimeEl.textContent = ctx.formatNativePlaybackTime(clampedTarget);
+  if (ctx.els.elapsedTimeEl && typeof ctx.formatNativePlaybackTime === 'function') {
+    ctx.els.elapsedTimeEl.textContent = ctx.formatNativePlaybackTime(clampedTarget);
+  }
   ctx.els.videoEl.currentTime = decision.mediaTargetSeconds;
   ctx.state.requestedSeekSeconds = null;
-  ctx.setPlaybackSummary(
-    ctx.activeItemTitle(active),
-    'Playing through a local HLS compatibility session from '
-      + ctx.formatPlaybackTime(ctx.state.compatibilityStartSeconds) + '.'
-  );
-  ctx.setStatus('Compatibility playback at ' + ctx.formatPlaybackTime(clampedTarget) + '.');
-  if (probePayload) {
+  if (typeof ctx.setPlaybackSummary === 'function' && typeof ctx.formatPlaybackTime === 'function') {
+    ctx.setPlaybackSummary(
+      ctx.activeItemTitle(active),
+      'Playing through a local HLS compatibility session from '
+        + ctx.formatPlaybackTime(ctx.state.compatibilityStartSeconds) + '.'
+    );
+  }
+  if (typeof ctx.formatPlaybackTime === 'function') {
+    ctx.setStatus('Compatibility playback at ' + ctx.formatPlaybackTime(clampedTarget) + '.');
+  }
+  if (probePayload && typeof ctx.applySubtitlesForSeek === 'function') {
     void ctx.applySubtitlesForSeek(active, probePayload, ctx.state.compatibilityStartSeconds, {
       playbackSyncToken: ctx.state.playbackSyncToken,
       reloadReason: reason || 'scrub-in-session',
       coverageTargetSeconds: clampedTarget,
+      resumePlaybackAfterSubtitleWait: wasPlaying,
     });
   }
-  if (wasPlaying) ctx.requestVideoPlay();
+  if (wasPlaying && typeof ctx.requestVideoPlay === 'function') ctx.requestVideoPlay();
   ctx.reportPlaybackTiming('in_session_seek_complete', {
     requested_time: clampedTarget,
     seek_reason: reason || '',
@@ -1888,6 +1977,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     ctx.state.compatibilitySessionVideoModeReason = session.video_mode_reason || '';
     ctx.state.compatibilitySessionAudioMode = session.audio_mode || '';
     ctx.state.compatibilitySessionAudioModeReason = session.audio_mode_reason || '';
+    ctx.state.compatibilityVirtualVod = Boolean(session.virtual_vod);
     ctx.reportPlaybackTiming('session_create_complete', {
       requested_time: clampedTarget,
       server_session_create_elapsed_ms: session.session_create_elapsed_ms,
@@ -1910,10 +2000,17 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
       'Compatibility session is ready. Starting the video player.',
       0.72
     ));
+    ctx.state.compatibilityEncodedMediaStartSeconds = Math.max(
+      0,
+      Number(session.encoded_media_start_seconds) || 0
+    );
     ctx.state.compatibilityEncodedMediaEndSeconds = Math.max(
       0,
       Number(session.encoded_media_end_seconds) || 0
     );
+    ctx.state.compatibilityEncodedRanges = Array.isArray(session.encoded_ranges)
+      ? session.encoded_ranges
+      : [];
     ctx.state.compatibilitySegmentDurationSeconds = Math.max(
       0,
       Number(session.hls_segment_duration_seconds) || 0
@@ -1924,7 +2021,8 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
       ctx.activeItemTitle(active),
       'Playing through a local HLS compatibility session from ' + ctx.formatPlaybackTime(Number(session.start_time_seconds) || 0) + '.',
       Number(session.start_time_seconds) || clampedTarget,
-      syncToken
+      syncToken,
+      {virtualVod: Boolean(session.virtual_vod)}
     );
     ctx.state.compatibilitySubtitleStreamIndex = ctx.normalizeSubtitleStreamIndex(session.subtitle_stream_index);
     ctx.state.seekRestartInProgress = false;
@@ -2083,6 +2181,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   ctx.handleCompatibilityHlsError = handleCompatibilityHlsError;
   ctx.resetCompatibilityBufferState = resetCompatibilityBufferState;
   ctx.compatibilitySeekableRanges = compatibilitySeekableRanges;
+  ctx.compatibilityBufferedRanges = compatibilityBufferedRanges;
   ctx.noteEncodedMediaEndFromFragment = noteEncodedMediaEndFromFragment;
   ctx.compatibilityStartBufferReady = compatibilityStartBufferReady;
   ctx.compatibilityBufferedSecondsAhead = compatibilityBufferedSecondsAhead;
@@ -2125,12 +2224,28 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   if (ctx.els.videoEl) {
     ctx.els.videoEl.addEventListener('loadeddata', function () {
       if (ctx.state.playbackMode !== 'compatibility') return;
+      if (!ctx.state.hlsController) {
+        ctx.state.compatibilityBufferedFragmentCount = Math.max(
+          ctx.state.compatibilityBufferedFragmentCount,
+          COMPATIBILITY_START_BUFFER_FRAGMENTS
+        );
+        maybeRevealCompatibilityPlayback(ctx.activeItemTitle(ctx.activeQueueItem()), ctx.state.playbackSyncToken, 'native-loadeddata');
+        return;
+      }
       if (compatibilityBufferedSecondsAhead() >= 6) {
         maybeRevealCompatibilityPlayback(ctx.activeItemTitle(ctx.activeQueueItem()), ctx.state.playbackSyncToken, 'media-loadeddata');
       }
     });
     ctx.els.videoEl.addEventListener('canplay', function () {
       if (ctx.state.playbackMode !== 'compatibility') return;
+      if (!ctx.state.hlsController) {
+        ctx.state.compatibilityBufferedFragmentCount = Math.max(
+          ctx.state.compatibilityBufferedFragmentCount,
+          COMPATIBILITY_START_BUFFER_FRAGMENTS
+        );
+        maybeRevealCompatibilityPlayback(ctx.activeItemTitle(ctx.activeQueueItem()), ctx.state.playbackSyncToken, 'native-canplay');
+        return;
+      }
       if (compatibilityBufferedSecondsAhead() >= 6) {
         maybeRevealCompatibilityPlayback(ctx.activeItemTitle(ctx.activeQueueItem()), ctx.state.playbackSyncToken, 'media-canplay');
       }
@@ -2172,6 +2287,9 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
       if (ctx.state.playbackMode === 'compatibility') {
         armCompatibilityProgressBurst();
         requestCompatibilitySessionProgressReport('seeked', {burst: true});
+        if (ctx.state.compatibilityVirtualVod) {
+          void pollCompatibilitySessionStatus();
+        }
         var requestedTime = ctx.state.requestedSeekSeconds;
         var actualTime = ctx.currentGlobalPlaybackSeconds();
         ctx.reportVideoDiagnostic({

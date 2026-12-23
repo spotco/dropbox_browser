@@ -38,11 +38,18 @@
       body.set('message', message || '');
       body.set('url', window.location.href);
       body.set('details', JSON.stringify(safeDetails(details)));
+      // Do not set keepalive: true on routine diagnostic logs. Chromium shares a
+      // strict 64KB per-page keepalive/sendBeacon budget across all keepalive
+      // requests; high-frequency video/music diagnostics can exhaust that quota
+      // and silently block pagehide/beforeunload session cleanup beacons.
       fetch('/client-log', {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'},
         body: body.toString(),
-        keepalive: true,
+      }).then(function (response) {
+        if (response && response.body && typeof response.body.cancel === 'function') {
+          return response.body.cancel();
+        }
       }).catch(function () {});
       return true;
     }

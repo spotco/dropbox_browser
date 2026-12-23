@@ -419,8 +419,8 @@ def main() -> int:
         app_config.get("MusicWaveformMaxResolution")
     )
     app.video_subtitle_font_family = str(
-        app_config.get("VideoSubtitleFontFamily", "Arial, Helvetica, sans-serif")
-    ).strip() or "Arial, Helvetica, sans-serif"
+        app_config.get("VideoSubtitleFontFamily", '"Liberation Sans", Arial, Helvetica, sans-serif')
+    ).strip() or '"Liberation Sans", Arial, Helvetica, sans-serif'
     app.video_subtitle_font_size_px = max(10, int(app_config.get("VideoSubtitleFontSizePx", 28) or 28))
     app.video_subtitle_bold = bool(app_config.get("VideoSubtitleBold", True))
     app.video_probe_cache_ttl_seconds = max(

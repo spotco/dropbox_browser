@@ -1535,6 +1535,33 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
   var coverageTargetSeconds = options.coverageTargetSeconds === undefined
     ? fetchStartSeconds
     : Math.max(0, Number(options.coverageTargetSeconds) || 0);
+  var showedSubtitleWaitStage = false;
+  var shouldResumeAfterSubtitleWait = Boolean(
+    options.resumePlaybackAfterSubtitleWait
+    || ctx.state.transportWantsPlay
+    || (typeof ctx.playbackShouldBeRunning === 'function' && ctx.playbackShouldBeRunning())
+  );
+  function finishSubtitleWaitStageIfNeeded() {
+    if (subtitlePlaybackRequestIsStale(options)) return;
+    if (
+      ctx.state.playbackMode === 'compatibility'
+      && ctx.state.compatibilityPlaybackRevealed
+      && (showedSubtitleWaitStage || ctx.state.compatibilitySubtitleWaitStageActive)
+    ) {
+      if (typeof ctx.hideLoadingOverlay === 'function') {
+        ctx.hideLoadingOverlay();
+      }
+      if (
+        shouldResumeAfterSubtitleWait
+        && ctx.els.videoEl
+        && ctx.els.videoEl.paused
+        && !ctx.els.videoEl.ended
+        && typeof ctx.requestVideoPlay === 'function'
+      ) {
+        ctx.requestVideoPlay();
+      }
+    }
+  }
   persistSubtitleSelectionFromUi(item);
   if (!item || !ctx.els.videoEl) return;
   if (subtitlePlaybackRequestIsStale(options)) return;
@@ -1542,6 +1569,7 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
   var streamIndex = resolvedSubtitleStreamIndex(item, cachedPayload);
   if (streamIndex === '') {
     clearSubtitleTrack();
+    finishSubtitleWaitStageIfNeeded();
     return;
   }
   if (subtitlesAreMounted(item, streamIndex, fetchStartSeconds, coverageTargetSeconds)) {
@@ -1550,6 +1578,7 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
       message: 'Subtitle mount skipped',
       skip_reason: 'already-mounted',
     });
+    finishSubtitleWaitStageIfNeeded();
     return;
   }
   ctx.reportSubtitleSyncDiagnostic({
@@ -1564,7 +1593,10 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
       cachedPayload = await ctx.ensureSubtitleTracksForItem(item);
       if (!cachedPayload || item.path !== ctx.activeItemPath()) return;
       streamIndex = resolvedSubtitleStreamIndex(item, cachedPayload);
-      if (streamIndex === '') return;
+      if (streamIndex === '') {
+        finishSubtitleWaitStageIfNeeded();
+        return;
+      }
     }
     if (mountSubtitleTrackForItem(item, cachedPayload, streamIndex, fetchStartSeconds, {
       playbackSyncToken: options.playbackSyncToken,
@@ -1572,6 +1604,7 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
       coverageTargetSeconds: coverageTargetSeconds,
     })) {
       if (!options.silent) ctx.setStatus('Subtitle track is ready.');
+      finishSubtitleWaitStageIfNeeded();
       return;
     }
     var path = item.path || '';
@@ -1579,6 +1612,7 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
     var currentCoverage = cachedCoverage ? cachedCoverage[String(streamIndex)] : null;
     if (!subtitleRangesCoverWindow(currentCoverage, coverageTargetSeconds, coverageTargetSeconds)) {
       if (ctx.state.playbackMode === 'compatibility') {
+        showedSubtitleWaitStage = true;
         ctx.showCompatibilitySubtitleWaitStage(item);
       }
       ctx.reportSubtitleSyncDiagnostic({
@@ -1606,6 +1640,7 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
     })) {
       throw new Error('Subtitle mount failed.');
     }
+    finishSubtitleWaitStageIfNeeded();
   }
   catch (error) {
     ctx.reportSubtitleSyncDiagnostic({

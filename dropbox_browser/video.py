@@ -52,8 +52,11 @@ DEFAULT_PROBE_PROBE_SIZE_BYTES = 2 * 1024 * 1024
 DEFAULT_PROBE_ANALYZE_DURATION_US = 3_000_000
 HLS_PLAYLIST_NAME = "stream.m3u8"
 HLS_SEGMENT_PATTERN = "segment_%05d.m4s"
+HLS_VOD_SEGMENT_PATTERN = "segment_%05d.ts"
 HLS_SEGMENT_DURATION_SECONDS = 3.0
 HLS_INIT_SEGMENT_NAME = "init.mp4"
+HLS_VOD_WAIT_AHEAD_SEGMENTS = 4
+_VOD_SEGMENT_NAME_RE = re.compile(r"^segment_(\d{5})\.ts$")
 HLS_SESSION_TTL_SECONDS = 15 * 60
 HLS_MIN_READY_SEGMENTS = 2
 HLS_READY_TIMEOUT_SECONDS = 20.0
@@ -1885,6 +1888,61 @@ def build_ffmpeg_batch_webvtt_command(
     return command
 
 
+def compute_virtual_vod_segment_durations(
+    duration_seconds: float,
+    segment_duration: float = HLS_SEGMENT_DURATION_SECONDS,
+) -> list[float]:
+    total = max(0.0, float(duration_seconds or 0.0))
+    seg_dur = max(0.5, float(segment_duration or HLS_SEGMENT_DURATION_SECONDS))
+    if total <= 0.0:
+        return []
+    full_count = int(total // seg_dur)
+    remainder = round(total - (full_count * seg_dur), 6)
+    durations: list[float] = [seg_dur] * full_count
+    if remainder >= 0.25 or not durations:
+        durations.append(round(remainder if remainder > 0.0 else total, 6))
+    elif remainder > 0.0:
+        durations[-1] = round(durations[-1] + remainder, 6)
+    return durations
+
+
+def build_virtual_vod_playlist(
+    session_id: str,
+    duration_seconds: float,
+    *,
+    segment_duration: float = HLS_SEGMENT_DURATION_SECONDS,
+) -> bytes:
+    durations = compute_virtual_vod_segment_durations(duration_seconds, segment_duration)
+    if not durations:
+        durations = [max(0.5, float(segment_duration or HLS_SEGMENT_DURATION_SECONDS))]
+    target_duration = max(1, int(math.ceil(max(durations))))
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{target_duration}",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+    ]
+    for index, dur in enumerate(durations):
+        seg_name = HLS_VOD_SEGMENT_PATTERN % index
+        seg_url = "/video/endpoints/session/file?" + urlencode({"id": session_id, "name": seg_name})
+        lines.append(f"#EXTINF:{dur:.6f},")
+        lines.append(seg_url)
+    lines.append("#EXT-X-ENDLIST")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def parse_virtual_vod_segment_index(name: str) -> int | None:
+    match = _VOD_SEGMENT_NAME_RE.match(str(name or "").strip())
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
 def build_ffmpeg_hls_command(
     ffmpeg_exe: Path,
     input_url: str,
@@ -1899,6 +1957,9 @@ def build_ffmpeg_hls_command(
     duration_limit_seconds: float | None = None,
     init_segment_name: str = HLS_INIT_SEGMENT_NAME,
     segment_filename_pattern: str | None = None,
+    segment_type: str = "fmp4",
+    start_number: int | None = None,
+    output_ts_offset_seconds: float | None = None,
     read_rate: float = 0.0,
     read_rate_initial_burst_seconds: float = 0.0,
     read_rate_catchup: float = 0.0,
@@ -1912,7 +1973,11 @@ def build_ffmpeg_hls_command(
     video_crf: int = 23,
     video_max_bitrate_kbps: int = 6000,
 ) -> list[str]:
-    segment_pattern = segment_filename_pattern or HLS_SEGMENT_PATTERN
+    normalized_segment_type = str(segment_type or "fmp4").strip().lower()
+    if normalized_segment_type not in {"fmp4", "mpegts"}:
+        normalized_segment_type = "fmp4"
+    default_pattern = HLS_VOD_SEGMENT_PATTERN if normalized_segment_type == "mpegts" else HLS_SEGMENT_PATTERN
+    segment_pattern = segment_filename_pattern or default_pattern
     command = [
         str(ffmpeg_exe),
         "-hide_banner",
@@ -2031,6 +2096,11 @@ def build_ffmpeg_hls_command(
             "-ar",
             "48000",
         ])
+    if output_ts_offset_seconds is not None and float(output_ts_offset_seconds) > 0:
+        command.extend([
+            "-output_ts_offset",
+            _format_ffmpeg_seconds(float(output_ts_offset_seconds)),
+        ])
     command.extend([
         "-f",
         "hls",
@@ -2043,9 +2113,19 @@ def build_ffmpeg_hls_command(
         "-hls_flags",
         "independent_segments+temp_file",
         "-hls_segment_type",
-        "fmp4",
-        "-hls_fmp4_init_filename",
-        str(init_segment_name or HLS_INIT_SEGMENT_NAME),
+        normalized_segment_type,
+    ])
+    if normalized_segment_type == "fmp4":
+        command.extend([
+            "-hls_fmp4_init_filename",
+            str(init_segment_name or HLS_INIT_SEGMENT_NAME),
+        ])
+    if start_number is not None and int(start_number) >= 0:
+        command.extend([
+            "-start_number",
+            str(int(start_number)),
+        ])
+    command.extend([
         "-hls_base_url",
         segment_base_url,
         "-hls_segment_filename",
@@ -2842,6 +2922,14 @@ class VideoHlsSession:
     all_phases_complete: bool = False
     init_segment_name: str = HLS_INIT_SEGMENT_NAME
     burnin_cache_key: str | None = None
+    virtual_vod: bool = False
+    vod_segment_count: int = 0
+    vod_segment_duration: float = HLS_SEGMENT_DURATION_SECONDS
+    vod_encoder_start_segment: int = 0
+    vod_generation: int = 0
+    vod_current_playlist_path: Path | None = None
+    vod_encode_params: dict[str, Any] = field(default_factory=dict, repr=False)
+    _vod_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _phase_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _cleanup_callbacks: list[Any] = field(default_factory=list, repr=False)
@@ -3045,8 +3133,10 @@ class VideoSessionManager:
         background_enabled: bool,
     ) -> tuple[str | None, str | None, str | None]:
         from .video_burnin import (
+            SUBTITLE_BURNIN_FONT_NAME,
             build_ass_burnin_filter,
             build_text_subtitle_burnin_filter,
+            burnin_fonts_dir,
             rebase_srt_text,
             sanitize_srt_text,
             srt_to_burnin_ass_text,
@@ -3056,6 +3146,7 @@ class VideoSessionManager:
         rebased = rebase_srt_text(sanitized, start_time_seconds)
         if not rebased.strip():
             return None, None, None
+        fonts_dir = burnin_fonts_dir()
         ass_text = srt_to_burnin_ass_text(
             rebased,
             stroke_enabled=stroke_enabled,
@@ -3067,7 +3158,7 @@ class VideoSessionManager:
         if ass_text is not None:
             ass_path = session_dir / f"{target_stem}.ass"
             ass_path.write_text(ass_text, encoding="utf-8", newline="")
-            return build_ass_burnin_filter(ass_path.name), "text_ass_filter", ass_path.name
+            return build_ass_burnin_filter(ass_path.name, fonts_dir=fonts_dir), "text_ass_filter", ass_path.name
         srt_path = session_dir / f"{target_stem}.srt"
         srt_path.write_text(rebased, encoding="utf-8", newline="")
         return (
@@ -3078,6 +3169,8 @@ class VideoSessionManager:
                 font_size_px=scaled_font_size,
                 offset_px=scaled_offset_px,
                 background_enabled=background_enabled,
+                font_name=SUBTITLE_BURNIN_FONT_NAME,
+                fonts_dir=fonts_dir,
             ),
             "text_subtitles_filter",
             srt_path.name,
@@ -3295,16 +3388,25 @@ class VideoSessionManager:
         ).start()
 
     def session_playlist_bytes(self, session_id: str) -> bytes | None:
-        """Return dynamically stitched playlist bytes for multi-phase sessions, or None for single-phase."""
+        """Return synthetic VOD or dynamically stitched playlist bytes, or None for standard single-phase."""
         from .video_burnin import parse_hls_phase_playlist, stitch_hls_phase_playlists
 
         with self._lock:
             self._cleanup_expired_locked()
             session = self._get_session_locked(session_id)
-            if session is None or not session.multi_phase:
+            if session is None or (not session.multi_phase and not session.virtual_vod):
                 return None
             session.touch()
             self._active_session_id = session.session_id
+        if session.virtual_vod:
+            duration = float(session.duration_seconds or 0.0)
+            if duration <= 0.0:
+                duration = float(max(1, session.vod_segment_count)) * float(session.vod_segment_duration)
+            return build_virtual_vod_playlist(
+                session.session_id,
+                duration,
+                segment_duration=session.vod_segment_duration,
+            )
         with session._phase_lock:
             phase_paths = list(session.phase_playlist_paths)
             all_complete = bool(session.all_phases_complete)
@@ -3341,6 +3443,7 @@ class VideoSessionManager:
         start_time_seconds: float = 0.0,
         force_video_transcode: bool = False,
         force_audio_transcode: bool = False,
+        virtual_vod: bool = False,
         transition_token: int | None = None,
         backend_id: str | None = None,
         pinned_backend_id: str | None = None,
@@ -3439,17 +3542,46 @@ class VideoSessionManager:
                 audio_streams = probe_payload.get("audio_streams")
                 if isinstance(audio_streams, list):
                     probe_has_audio = len(audio_streams) > 0
+            virtual_vod_active = (
+                bool(virtual_vod)
+                and probe_duration_seconds is not None
+                and float(probe_duration_seconds) >= HLS_SEGMENT_DURATION_SECONDS
+            )
+            vod_segment_durations: list[float] = (
+                compute_virtual_vod_segment_durations(float(probe_duration_seconds), HLS_SEGMENT_DURATION_SECONDS)
+                if virtual_vod_active and probe_duration_seconds is not None
+                else []
+            )
+            vod_segment_count = len(vod_segment_durations)
+            if virtual_vod_active and vod_segment_count <= 0:
+                virtual_vod_active = False
+            vod_start_segment = 0
+            effective_start_seconds = max(0.0, float(start_time_seconds or 0.0))
+            if virtual_vod_active:
+                vod_start_segment = max(
+                    0,
+                    min(vod_segment_count - 1, int(effective_start_seconds // HLS_SEGMENT_DURATION_SECONDS)),
+                )
+                effective_start_seconds = round(vod_start_segment * HLS_SEGMENT_DURATION_SECONDS, 6)
+                force_video_transcode = True
+                force_audio_transcode = True
             video_mode, video_mode_reason = compatibility_video_mode_for_probe(
                 probe_payload,
                 subtitle_stream_index=subtitle_stream_index,
                 force_video_transcode=force_video_transcode,
             )
+            if virtual_vod_active:
+                video_mode = "video_transcode"
+                video_mode_reason = "virtual_vod"
             audio_mode, audio_mode_reason = compatibility_audio_mode_for_probe(
                 probe_payload,
                 rel_path=rel_path,
                 audio_stream_index=audio_stream_index,
                 force_audio_transcode=force_audio_transcode,
             )
+            if virtual_vod_active:
+                audio_mode = "audio_transcode"
+                audio_mode_reason = "virtual_vod"
             session_id = uuid.uuid4().hex
             input_url = _media_input_url(
                 base_url,
@@ -3470,10 +3602,16 @@ class VideoSessionManager:
             burnin_srt_name: str | None = None
             text_burnin_dropped = False
             multi_phase = False
+            vod_needs_bg_extract = False
             phase0_duration_limit: float | None = None
-            phase0_playlist_path = playlist_path
+            phase0_playlist_path = (session_dir / "vod_gen_0.m3u8") if virtual_vod_active else playlist_path
             phase0_init_name = HLS_INIT_SEGMENT_NAME
-            phase0_segment_pattern: str | None = None
+            phase0_segment_pattern: str | None = HLS_VOD_SEGMENT_PATTERN if virtual_vod_active else None
+            phase0_segment_type = "mpegts" if virtual_vod_active else "fmp4"
+            phase0_start_number: int | None = vod_start_segment if virtual_vod_active else None
+            phase0_output_ts_offset: float | None = (
+                effective_start_seconds if (virtual_vod_active and effective_start_seconds > 0) else None
+            )
             burnin_cache_key: str | None = None
             burnin_extraction_url: str = ""
             scaled_font_size: int | None = None
@@ -3494,6 +3632,7 @@ class VideoSessionManager:
             ) and _subtitle_stream_supports_text_burnin(
                 probe_payload, subtitle_stream_index
             )
+            vod_force_burnin_capable = bool(force_burnin_requested)
             if force_burnin_requested:
                 try:
                     backend_scope = _video_backend_scope(
@@ -3545,8 +3684,8 @@ class VideoSessionManager:
                         extra_video_filter, burnin_mode, burnin_srt_name = self._materialize_burnin_filter(
                             raw_srt_text,
                             session_dir=session_dir,
-                            target_stem="burnin",
-                            start_time_seconds=start_time_seconds,
+                            target_stem="burnin_g0" if virtual_vod_active else "burnin",
+                            start_time_seconds=effective_start_seconds,
                             stroke_enabled=subtitle_stroke_enabled,
                             shadow_enabled=subtitle_shadow_enabled,
                             scaled_font_size=scaled_font_size,
@@ -3563,19 +3702,23 @@ class VideoSessionManager:
                             and int(file_size) > VIDEO_BURNIN_TWO_PHASE_MIN_BYTES
                             and (
                                 probe_duration_seconds is None
-                                or (probe_duration_seconds - start_time_seconds)
+                                or (probe_duration_seconds - effective_start_seconds)
                                 > (VIDEO_BURNIN_PHASE1_WINDOW_SECONDS + 15.0)
                             )
                         )
                         if use_two_phase:
-                            multi_phase = True
-                            phase0_duration_limit = VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
-                            phase0_playlist_path = session_dir / "phase_0.m3u8"
-                            phase0_init_name = "init_0.mp4"
-                            phase0_segment_pattern = "seg_0_%05d.m4s"
-                            win_start = max(0.0, start_time_seconds - VIDEO_BURNIN_WINDOW_LEAD_SECONDS)
+                            if virtual_vod_active:
+                                vod_needs_bg_extract = True
+                                phase0_duration_limit = VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
+                            else:
+                                multi_phase = True
+                                phase0_duration_limit = VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
+                                phase0_playlist_path = session_dir / "phase_0.m3u8"
+                                phase0_init_name = "init_0.mp4"
+                                phase0_segment_pattern = "seg_0_%05d.m4s"
+                            win_start = max(0.0, effective_start_seconds - VIDEO_BURNIN_WINDOW_LEAD_SECONDS)
                             win_end = (
-                                start_time_seconds
+                                effective_start_seconds
                                 + VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
                                 + VIDEO_BURNIN_WINDOW_TAIL_SECONDS
                             )
@@ -3593,8 +3736,8 @@ class VideoSessionManager:
                                 extra_video_filter, burnin_mode, burnin_srt_name = self._materialize_burnin_filter(
                                     raw_win_text,
                                     session_dir=session_dir,
-                                    target_stem="burnin_p0",
-                                    start_time_seconds=start_time_seconds,
+                                    target_stem="burnin_g0" if virtual_vod_active else "burnin_p0",
+                                    start_time_seconds=effective_start_seconds,
                                     stroke_enabled=subtitle_stroke_enabled,
                                     shadow_enabled=subtitle_shadow_enabled,
                                     scaled_font_size=scaled_font_size,
@@ -3607,7 +3750,7 @@ class VideoSessionManager:
                                 pass
                             if extra_video_filter is None:
                                 # Silent intro window: Phase 0 renders cleanly without filter,
-                                # while Phase 1+ burns in subsequent dialogue.
+                                # while subsequent windows/phases burn in dialogue.
                                 text_burnin_dropped = True
                         else:
                             raw_srt_path = session_dir / "burnin_raw.srt"
@@ -3636,8 +3779,8 @@ class VideoSessionManager:
                             extra_video_filter, burnin_mode, burnin_srt_name = self._materialize_burnin_filter(
                                 sanitized_full,
                                 session_dir=session_dir,
-                                target_stem="burnin",
-                                start_time_seconds=start_time_seconds,
+                                target_stem="burnin_g0" if virtual_vod_active else "burnin",
+                                start_time_seconds=effective_start_seconds,
                                 stroke_enabled=subtitle_stroke_enabled,
                                 shadow_enabled=subtitle_shadow_enabled,
                                 scaled_font_size=scaled_font_size,
@@ -3651,7 +3794,7 @@ class VideoSessionManager:
                                     self.app,
                                     "session_create_burnin_no_cues_after_rebase",
                                     path=rel_path,
-                                    start_time_seconds=start_time_seconds,
+                                    start_time_seconds=effective_start_seconds,
                                     subtitle_stream_index=subtitle_stream_index,
                                 )
                 except RuntimeError:
@@ -3660,7 +3803,8 @@ class VideoSessionManager:
                         HTTPStatus.SERVICE_UNAVAILABLE,
                         "Forced subtitle burn-in extraction failed.",
                     )
-            if not multi_phase and callable(release_loopback_pin):
+            keep_loopback_pin = multi_phase or vod_needs_bg_extract
+            if not keep_loopback_pin and callable(release_loopback_pin):
                 # Single-phase extraction is already complete; release the ephemeral pin now.
                 try:
                     release_loopback_pin()
@@ -3684,10 +3828,13 @@ class VideoSessionManager:
                 subtitle_stream_index=subtitle_stream_index,
                 subtitle_stroke_enabled=subtitle_stroke_enabled,
                 subtitle_shadow_enabled=subtitle_shadow_enabled,
-                start_time_seconds=start_time_seconds,
+                start_time_seconds=effective_start_seconds,
                 duration_limit_seconds=phase0_duration_limit,
                 init_segment_name=phase0_init_name,
                 segment_filename_pattern=phase0_segment_pattern,
+                segment_type=phase0_segment_type,
+                start_number=phase0_start_number,
+                output_ts_offset_seconds=phase0_output_ts_offset,
                 read_rate=read_rate_val,
                 read_rate_initial_burst_seconds=burst_val,
                 read_rate_catchup=catchup_val,
@@ -3783,6 +3930,34 @@ class VideoSessionManager:
             if session_pin_ref is not None:
                 session_cleanup_callbacks.append(session_pin_ref)
 
+            vod_encode_params: dict[str, Any] = {}
+            if virtual_vod_active:
+                vod_encode_params = {
+                    "ffmpeg_exe": ffmpeg_exe,
+                    "input_url": input_url,
+                    "segment_base_url": segment_base_url,
+                    "audio_stream_index": audio_stream_index,
+                    "subtitle_stream_index": subtitle_stream_index,
+                    "subtitle_stroke_enabled": subtitle_stroke_enabled,
+                    "subtitle_shadow_enabled": subtitle_shadow_enabled,
+                    "subtitle_background_enabled": subtitle_background_enabled,
+                    "scaled_font_size": scaled_font_size,
+                    "scaled_offset_px": scaled_offset_px,
+                    "force_burnin_capable": vod_force_burnin_capable,
+                    "burnin_cache_key": burnin_cache_key,
+                    "burnin_extraction_url": burnin_extraction_url,
+                    "copy_audio": (audio_mode == "audio_copy"),
+                    "read_rate": read_rate_val,
+                    "read_rate_initial_burst_seconds": burst_val,
+                    "read_rate_catchup": catchup_val,
+                    "threads": threads_val,
+                    "filter_threads": filter_threads_val,
+                    "video_preset": video_preset_val,
+                    "video_crf": video_crf_val,
+                    "video_max_bitrate_kbps": video_max_bitrate_val,
+                    "priority_popen_kwargs": priority_popen_kwargs,
+                }
+
             session = VideoHlsSession(
                 session_id=session_id,
                 rel_path=rel_path,
@@ -3797,7 +3972,7 @@ class VideoSessionManager:
                 client_id=str(client_id or ""),
                 audio_stream_index=audio_stream_index,
                 subtitle_stream_index=subtitle_stream_index,
-                start_time_seconds=start_time_seconds,
+                start_time_seconds=(effective_start_seconds if virtual_vod_active else start_time_seconds),
                 video_mode=video_mode,
                 video_mode_reason=video_mode_reason,
                 audio_mode=audio_mode,
@@ -3815,10 +3990,17 @@ class VideoSessionManager:
                 untagged_input_url=untagged_input_url,
                 multi_phase=multi_phase,
                 phase_playlist_paths=([phase0_playlist_path] if multi_phase else []),
-                phase_processes=([process] if multi_phase else []),
+                phase_processes=([process] if (multi_phase or virtual_vod_active) else []),
                 all_phases_complete=(not multi_phase),
                 init_segment_name=phase0_init_name,
-                burnin_cache_key=(burnin_cache_key if multi_phase else None),
+                burnin_cache_key=(burnin_cache_key if (multi_phase or vod_needs_bg_extract) else None),
+                virtual_vod=virtual_vod_active,
+                vod_segment_count=vod_segment_count,
+                vod_segment_duration=HLS_SEGMENT_DURATION_SECONDS,
+                vod_encoder_start_segment=vod_start_segment,
+                vod_generation=0,
+                vod_current_playlist_path=(phase0_playlist_path if virtual_vod_active else None),
+                vod_encode_params=vod_encode_params,
                 _cleanup_callbacks=session_cleanup_callbacks,
             )
             self._start_session_stderr_monitor(session)
@@ -3842,7 +4024,7 @@ class VideoSessionManager:
             if client_stop_cancelled:
                 self._stop_session_resources(session)
                 raise BrowserError(HTTPStatus.CONFLICT, "Video session was stopped before it became ready.")
-            if multi_phase and burnin_cache_key is not None and subtitle_stream_index is not None:
+            if (multi_phase or vod_needs_bg_extract) and burnin_cache_key is not None and subtitle_stream_index is not None:
                 self._start_burnin_full_extract(
                     session_id=session_id,
                     cache_key=burnin_cache_key,
@@ -3853,6 +4035,7 @@ class VideoSessionManager:
                     local_stat_before=local_stat_before,
                     cleanup_callback=_make_pin_release_ref(),
                 )
+            if multi_phase and burnin_cache_key is not None and subtitle_stream_index is not None:
                 self._start_multi_phase_controller(
                     session,
                     ffmpeg_exe=ffmpeg_exe,
@@ -4010,7 +4193,26 @@ class VideoSessionManager:
         assert session is not None
         existed_initially = asset_path.is_file()
         wait_started = time.monotonic()
-        if not self._wait_for_asset(session, asset_path):
+        if session.virtual_vod:
+            vod_seg_idx = parse_virtual_vod_segment_index(asset_path.name)
+            if vod_seg_idx is None:
+                raise BrowserError(HTTPStatus.NOT_FOUND, "Video session asset not found.")
+            if vod_seg_idx < 0 or vod_seg_idx >= session.vod_segment_count:
+                raise BrowserError(HTTPStatus.NOT_FOUND, "Video session segment out of range.")
+            if not self._ensure_virtual_vod_segment(session, vod_seg_idx, asset_path):
+                wait_ms = round((time.monotonic() - wait_started) * 1000, 3)
+                log_video_debug(
+                    self.app,
+                    "vod_asset_missing_after_wait",
+                    session_id=session_id,
+                    name=asset_path.name,
+                    seg_idx=vod_seg_idx,
+                    existed_initially=existed_initially,
+                    wait_ms=wait_ms,
+                    process_returncode=session.process.poll(),
+                )
+                raise BrowserError(HTTPStatus.NOT_FOUND, "Video session asset not found.")
+        elif not self._wait_for_asset(session, asset_path):
             wait_ms = round((time.monotonic() - wait_started) * 1000, 3)
             log_video_debug(
                 self.app,
@@ -4185,12 +4387,22 @@ class VideoSessionManager:
                 reported_playback_seconds = session.reported_playback_seconds
                 ahead_seconds = None
                 if reported_playback_seconds is not None:
-                    ahead_seconds = max(
-                        0.0,
-                        session.start_time_seconds
-                        + self._encoded_media_end_seconds(session)
-                        - float(reported_playback_seconds),
-                    )
+                    if session.virtual_vod:
+                        encoder_start_sec = float(session.vod_encoder_start_segment) * float(session.vod_segment_duration)
+                        if float(reported_playback_seconds) < (encoder_start_sec - 15.0):
+                            ahead_seconds = 0.0
+                        else:
+                            ahead_seconds = max(
+                                0.0,
+                                self._encoded_media_end_seconds(session) - float(reported_playback_seconds),
+                            )
+                    else:
+                        ahead_seconds = max(
+                            0.0,
+                            session.start_time_seconds
+                            + self._encoded_media_end_seconds(session)
+                            - float(reported_playback_seconds),
+                        )
                 decision = self._backpressure_decision_for_session(session, ahead_seconds=ahead_seconds)
         self._drain_deferred_session_stops()
         return decision
@@ -4253,7 +4465,244 @@ class VideoSessionManager:
         )
         return payload
 
+    def _vod_current_head_segment(self, session: VideoHlsSession) -> int:
+        playlist = session.vod_current_playlist_path
+        if playlist is not None and playlist.is_file():
+            names = _playlist_segment_names(playlist)
+            for name in reversed(names):
+                idx = parse_virtual_vod_segment_index(name)
+                if idx is not None:
+                    return idx
+        # Fallback: scan contiguously from vod_encoder_start_segment
+        head = session.vod_encoder_start_segment - 1
+        idx = session.vod_encoder_start_segment
+        while idx < session.vod_segment_count:
+            if (session.session_dir / (HLS_VOD_SEGMENT_PATTERN % idx)).is_file():
+                head = idx
+                idx += 1
+            else:
+                break
+        return head
+
+    def _ensure_virtual_vod_segment(
+        self,
+        session: VideoHlsSession,
+        seg_idx: int,
+        asset_path: Path,
+    ) -> bool:
+        if asset_path.is_file():
+            return True
+        if session.stop_event.is_set():
+            return False
+
+        expected_gen = 0
+        with session._vod_lock:
+            if asset_path.is_file():
+                return True
+            if session.stop_event.is_set():
+                return False
+            proc_alive = session.process.poll() is None
+            head_seg = self._vod_current_head_segment(session)
+            max_wait_seg = max(session.vod_encoder_start_segment, head_seg) + HLS_VOD_WAIT_AHEAD_SEGMENTS
+            if proc_alive and session.vod_encoder_start_segment <= seg_idx <= max_wait_seg:
+                expected_gen = session.vod_generation
+            else:
+                # Restart FFmpeg on-demand at seg_idx with exact MPEG-TS timestamp alignment.
+                old_proc = session.process
+                if old_proc is not None and old_proc.poll() is None:
+                    _kill_process_tree(old_proc)
+                    try:
+                        old_proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                if old_proc is not None and old_proc.stderr is not None:
+                    try:
+                        old_proc.stderr.close()
+                    except OSError:
+                        pass
+                session.vod_generation += 1
+                gen = session.vod_generation
+                session.vod_encoder_start_segment = seg_idx
+                seek_time = round(float(seg_idx) * float(session.vod_segment_duration), 6)
+                gen_playlist = session.session_dir / f"vod_gen_{gen}.m3u8"
+                params = session.vod_encode_params
+                extra_video_filter: str | None = None
+                text_burnin_dropped = False
+                duration_limit_seconds: float | None = None
+                if params.get("force_burnin_capable") and params.get("burnin_cache_key"):
+                    from .video_burnin import extract_subtitle_window_to_srt
+
+                    cached_bytes = _subtitle_cache_store(self.app).read_bytes(
+                        str(params["burnin_cache_key"]),
+                        suffix=".srt",
+                    )
+                    if cached_bytes is not None:
+                        raw_srt = cached_bytes.decode("utf-8", errors="replace")
+                        extra_video_filter, _, _ = self._materialize_burnin_filter(
+                            raw_srt,
+                            session_dir=session.session_dir,
+                            target_stem=f"burnin_g{gen}",
+                            start_time_seconds=seek_time,
+                            stroke_enabled=bool(params.get("subtitle_stroke_enabled", True)),
+                            shadow_enabled=bool(params.get("subtitle_shadow_enabled", True)),
+                            scaled_font_size=params.get("scaled_font_size"),
+                            scaled_offset_px=params.get("scaled_offset_px"),
+                            background_enabled=bool(params.get("subtitle_background_enabled", False)),
+                        )
+                        if extra_video_filter is None:
+                            text_burnin_dropped = True
+                    else:
+                        duration_limit_seconds = VIDEO_BURNIN_PHASE1_WINDOW_SECONDS
+                        win_start = max(0.0, seek_time - VIDEO_BURNIN_WINDOW_LEAD_SECONDS)
+                        win_end = seek_time + VIDEO_BURNIN_PHASE1_WINDOW_SECONDS + VIDEO_BURNIN_WINDOW_TAIL_SECONDS
+                        win_srt_path = session.session_dir / f"burnin_g{gen}_raw.srt"
+                        extracted_ok = extract_subtitle_window_to_srt(
+                            params["ffmpeg_exe"],
+                            str(params.get("burnin_extraction_url") or ""),
+                            win_srt_path,
+                            subtitle_stream_index=int(params["subtitle_stream_index"]),
+                            start_time_seconds=win_start,
+                            end_time_seconds=win_end,
+                        )
+                        if extracted_ok:
+                            raw_win = win_srt_path.read_text(encoding="utf-8", errors="replace")
+                            extra_video_filter, _, _ = self._materialize_burnin_filter(
+                                raw_win,
+                                session_dir=session.session_dir,
+                                target_stem=f"burnin_g{gen}",
+                                start_time_seconds=seek_time,
+                                stroke_enabled=bool(params.get("subtitle_stroke_enabled", True)),
+                                shadow_enabled=bool(params.get("subtitle_shadow_enabled", True)),
+                                scaled_font_size=params.get("scaled_font_size"),
+                                scaled_offset_px=params.get("scaled_offset_px"),
+                                background_enabled=bool(params.get("subtitle_background_enabled", False)),
+                            )
+                        try:
+                            win_srt_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        if extra_video_filter is None:
+                            text_burnin_dropped = True
+
+                new_cmd = build_ffmpeg_hls_command(
+                    params["ffmpeg_exe"],
+                    str(params["input_url"]),
+                    gen_playlist,
+                    segment_base_url=str(params["segment_base_url"]),
+                    audio_stream_index=params.get("audio_stream_index"),
+                    subtitle_stream_index=params.get("subtitle_stream_index"),
+                    subtitle_stroke_enabled=bool(params.get("subtitle_stroke_enabled", True)),
+                    subtitle_shadow_enabled=bool(params.get("subtitle_shadow_enabled", True)),
+                    start_time_seconds=seek_time,
+                    duration_limit_seconds=duration_limit_seconds,
+                    segment_filename_pattern=HLS_VOD_SEGMENT_PATTERN,
+                    segment_type="mpegts",
+                    start_number=seg_idx,
+                    output_ts_offset_seconds=(seek_time if seek_time > 0 else None),
+                    read_rate=float(params.get("read_rate") or 0.0),
+                    read_rate_initial_burst_seconds=float(params.get("read_rate_initial_burst_seconds") or 0.0),
+                    read_rate_catchup=float(params.get("read_rate_catchup") or 0.0),
+                    threads=int(params.get("threads") or 0),
+                    filter_threads=int(params.get("filter_threads") or 0),
+                    copy_video=False,
+                    copy_audio=bool(params.get("copy_audio", False)),
+                    extra_video_filter=extra_video_filter,
+                    burn_in_subtitles=not text_burnin_dropped,
+                    video_preset=str(params.get("video_preset") or "superfast"),
+                    video_crf=int(params.get("video_crf") or 23),
+                    video_max_bitrate_kbps=int(params.get("video_max_bitrate_kbps") or 0),
+                )
+                new_proc: subprocess.Popen[bytes] = subprocess.Popen(  # type: ignore[type-var]
+                    new_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    cwd=session.session_dir,
+                    **(params.get("priority_popen_kwargs") or {}),
+                )
+                session.process = new_proc
+                session.command = new_cmd
+                session.vod_current_playlist_path = gen_playlist
+                with session._phase_lock:
+                    session.phase_processes.append(new_proc)
+                self._start_session_stderr_monitor(session, process=new_proc)
+                expected_gen = gen
+                log_video_debug(
+                    self.app,
+                    "vod_encoder_restarted",
+                    session_id=session.session_id,
+                    seg_idx=seg_idx,
+                    seek_time_seconds=seek_time,
+                    vod_generation=gen,
+                    duration_limit_seconds=duration_limit_seconds,
+                )
+
+        deadline = time.monotonic() + HLS_ASSET_READY_TIMEOUT_PROCESS_ALIVE_SECONDS
+        while time.monotonic() < deadline:
+            if asset_path.is_file():
+                return True
+            if session.stop_event.is_set() or session.vod_generation != expected_gen:
+                return asset_path.is_file()
+            with self._lock:
+                if self._get_session_locked(session.session_id) is not session:
+                    return False
+            if session.process.poll() is not None and not _hls_asset_temp_path(asset_path).is_file():
+                return asset_path.is_file()
+            time.sleep(0.05)
+        return asset_path.is_file()
+
+    def _vod_encoded_ranges(self, session: VideoHlsSession) -> list[dict[str, float]]:
+        indices: list[int] = []
+        try:
+            for entry in session.session_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                idx = parse_virtual_vod_segment_index(entry.name)
+                if idx is not None and 0 <= idx < session.vod_segment_count:
+                    indices.append(idx)
+        except OSError:
+            return []
+        if not indices:
+            return []
+        indices.sort()
+        seg_dur = float(session.vod_segment_duration or HLS_SEGMENT_DURATION_SECONDS)
+        max_dur = float(session.duration_seconds) if session.duration_seconds is not None and float(session.duration_seconds) > 0 else None
+        ranges: list[dict[str, float]] = []
+        run_start = indices[0]
+        run_end = indices[0]
+        for idx in indices[1:]:
+            if idx == run_end + 1:
+                run_end = idx
+            else:
+                start_sec = round(run_start * seg_dur, 3)
+                end_sec = round((run_end + 1) * seg_dur, 3)
+                if max_dur is not None:
+                    end_sec = round(min(max_dur, end_sec), 3)
+                ranges.append({"start": start_sec, "end": end_sec})
+                run_start = idx
+                run_end = idx
+        start_sec = round(run_start * seg_dur, 3)
+        end_sec = round((run_end + 1) * seg_dur, 3)
+        if max_dur is not None:
+            end_sec = round(min(max_dur, end_sec), 3)
+        ranges.append({"start": start_sec, "end": end_sec})
+        return ranges
+
+    def _vod_active_encoded_range(self, session: VideoHlsSession) -> tuple[float, float]:
+        seg_dur = float(session.vod_segment_duration or HLS_SEGMENT_DURATION_SECONDS)
+        start_idx = max(0, int(session.vod_encoder_start_segment))
+        start_sec = round(start_idx * seg_dur, 3)
+        head_seg = self._vod_current_head_segment(session)
+        if head_seg < start_idx:
+            return start_sec, start_sec
+        end_sec = round((head_seg + 1) * seg_dur, 3)
+        if session.duration_seconds is not None and float(session.duration_seconds) > 0:
+            end_sec = round(min(float(session.duration_seconds), end_sec), 3)
+        return start_sec, max(start_sec, end_sec)
+
     def _encoded_media_end_seconds(self, session: VideoHlsSession) -> float:
+        if session.virtual_vod:
+            _active_start, active_end = self._vod_active_encoded_range(session)
+            return active_end
         if session.multi_phase:
             from .video_burnin import parse_hls_phase_playlist
 
@@ -4396,6 +4845,16 @@ class VideoSessionManager:
             payload["source_version"] = session.pinned_version
         payload["source"] = "local" if session.is_local else "remote"
         payload["fallback_used"] = bool(session.fallback_used)
+        if session.virtual_vod:
+            active_start, active_end = self._vod_active_encoded_range(session)
+            payload["virtual_vod"] = True
+            payload["vod_segment_count"] = session.vod_segment_count
+            payload["vod_segment_duration_seconds"] = session.vod_segment_duration
+            payload["encoded_media_start_seconds"] = active_start
+            payload["encoded_media_end_seconds"] = active_end
+            payload["encoded_ranges"] = self._vod_encoded_ranges(session)
+            if session.duration_seconds is not None:
+                payload["duration_seconds"] = session.duration_seconds
         media_error = session.media_error_payload()
         if media_error is not None:
             payload["media_error"] = media_error
@@ -4612,6 +5071,8 @@ class VideoSessionManager:
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             if _playlist_ready_for_playback(session):
+                if session.virtual_vod:
+                    return True
                 check_playlist = (
                     session.phase_playlist_paths[0]
                     if (session.multi_phase and session.phase_playlist_paths)
@@ -4957,6 +5418,20 @@ def _playlist_ready_for_playback(
 ) -> bool:
     if min_segments <= 0:
         return False
+    if session.virtual_vod:
+        start_idx = max(0, int(session.vod_encoder_start_segment))
+        first_seg = session.session_dir / (HLS_VOD_SEGMENT_PATTERN % start_idx)
+        if not first_seg.is_file():
+            return False
+        second_idx = start_idx + 1
+        if second_idx < session.vod_segment_count:
+            second_seg = session.session_dir / (HLS_VOD_SEGMENT_PATTERN % second_idx)
+            if second_seg.is_file():
+                return True
+            if session.process.poll() is not None:
+                return True
+            return False
+        return True
     init_name = session.init_segment_name or HLS_INIT_SEGMENT_NAME
     if not (session.session_dir / init_name).is_file():
         return False

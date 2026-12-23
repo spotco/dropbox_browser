@@ -194,9 +194,8 @@ function syncTransportControls() {
     ctx.els.volumeSliderEl.value = String(ctx.els.videoEl.muted ? 0 : ctx.els.videoEl.volume);
   }
   if (ctx.els.fullscreenButton) {
-    var fullscreenHost = ctx.fullscreenHostElement();
-    var isFullscreen = document.fullscreenElement === fullscreenHost;
-    ctx.els.fullscreenButton.disabled = !canControl || !fullscreenHost || typeof fullscreenHost.requestFullscreen !== 'function';
+    var isFullscreen = isNativeFullscreenActive();
+    ctx.els.fullscreenButton.disabled = !canControl || !canEnterVideoNativeFullscreen();
     ctx.setControlButtonState(
       ctx.els.fullscreenButton,
       isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
@@ -617,9 +616,20 @@ function eventTargetIsTextEntry(target) {
   return Boolean(target.isContentEditable);
 }
 
+function canEnterVideoNativeFullscreen() {
+  var fullscreenHost = ctx.fullscreenHostElement();
+  if (fullscreenHost && typeof fullscreenHost.requestFullscreen === 'function') {
+    return true;
+  }
+  return Boolean(ctx.els.videoEl && typeof ctx.els.videoEl.webkitEnterFullscreen === 'function');
+}
+
 function isNativeFullscreenActive() {
   var fullscreenHost = ctx.fullscreenHostElement();
-  return Boolean(fullscreenHost && document.fullscreenElement === fullscreenHost);
+  if (fullscreenHost && typeof document !== 'undefined' && document.fullscreenElement === fullscreenHost) {
+    return true;
+  }
+  return Boolean(ctx.els.videoEl && ctx.els.videoEl.webkitDisplayingFullscreen);
 }
 
 function isFullWindowActive() {
@@ -876,17 +886,30 @@ function handleBottomPanelFullWindowChange(event) {
 async function exitNativeFullscreenIfNeeded() {
   var fullscreenHost = ctx.fullscreenHostElement();
   if (
-    !fullscreenHost
-    || document.fullscreenElement !== fullscreenHost
-    || typeof document.exitFullscreen !== 'function'
+    fullscreenHost
+    && typeof document !== 'undefined'
+    && document.fullscreenElement === fullscreenHost
+    && typeof document.exitFullscreen === 'function'
   ) {
+    try {
+      await document.exitFullscreen();
+    }
+    catch (_error) {
+      // Browser may reject exitFullscreen outside a user gesture; ignore.
+    }
     return;
   }
-  try {
-    await document.exitFullscreen();
-  }
-  catch (_error) {
-    // Browser may reject exitFullscreen outside a user gesture; ignore.
+  if (
+    ctx.els.videoEl
+    && ctx.els.videoEl.webkitDisplayingFullscreen
+    && typeof ctx.els.videoEl.webkitExitFullscreen === 'function'
+  ) {
+    try {
+      ctx.els.videoEl.webkitExitFullscreen();
+    }
+    catch (_error) {
+      // Ignore WebKit fullscreen exit errors.
+    }
   }
 }
 
@@ -903,19 +926,26 @@ async function exitFullWindow() {
 
 async function enterNativeFullscreen() {
   var fullscreenHost = ctx.fullscreenHostElement();
-  if (!ctx.els.videoEl || !fullscreenHost || typeof fullscreenHost.requestFullscreen !== 'function') {
+  if (!ctx.els.videoEl || !canEnterVideoNativeFullscreen()) {
     return;
   }
   // Mutual exclusion: leave CSS full-window layout before native fullscreen.
   if (isFullWindowActive()) {
     exitFullWindowLayout();
   }
-  if (document.fullscreenElement === fullscreenHost) {
+  if (fullscreenHost && typeof fullscreenHost.requestFullscreen === 'function') {
+    if (typeof document !== 'undefined' && document.fullscreenElement === fullscreenHost) {
+      ctx.state.preferredExpandedMode = 'fullscreen';
+      return;
+    }
+    await fullscreenHost.requestFullscreen();
     ctx.state.preferredExpandedMode = 'fullscreen';
     return;
   }
-  await fullscreenHost.requestFullscreen();
-  ctx.state.preferredExpandedMode = 'fullscreen';
+  if (typeof ctx.els.videoEl.webkitEnterFullscreen === 'function') {
+    ctx.els.videoEl.webkitEnterFullscreen();
+    ctx.state.preferredExpandedMode = 'fullscreen';
+  }
 }
 
 async function exitToEmbeddedPlaybackLayout() {
@@ -951,8 +981,7 @@ function handleFullscreenChange() {
 }
 
 async function toggleVideoFullscreen() {
-  var fullscreenHost = ctx.fullscreenHostElement();
-  if (!ctx.els.videoEl || !fullscreenHost || !videoControlsAvailable()) return;
+  if (!ctx.els.videoEl || !canEnterVideoNativeFullscreen() || !videoControlsAvailable()) return;
   try {
     if (isNativeFullscreenActive()) {
       await exitNativeFullscreenIfNeeded();
@@ -1213,6 +1242,7 @@ async function toggleFullWindowMode() {
   if (ctx.els.videoEl) {
     ctx.els.videoEl.addEventListener('loadedmetadata', syncPlaybackProgress);
     ctx.els.videoEl.addEventListener('durationchange', syncPlaybackProgress);
+    ctx.els.videoEl.addEventListener('progress', syncPlaybackProgress);
     ctx.els.videoEl.addEventListener('timeupdate', function () {
       syncPlaybackProgress();
       ctx.syncSubtitlesForCurrentPlaybackTime('timeupdate');
@@ -1235,6 +1265,8 @@ async function toggleFullWindowMode() {
       syncTransportControls();
     });
     ctx.els.videoEl.addEventListener('volumechange', syncTransportControls);
+    ctx.els.videoEl.addEventListener('webkitbeginfullscreen', handleFullscreenChange);
+    ctx.els.videoEl.addEventListener('webkitendfullscreen', handleFullscreenChange);
     if (typeof document !== 'undefined') {
       document.addEventListener('fullscreenchange', handleFullscreenChange);
       document.addEventListener('keydown', handleVideoKeyboardShortcut);

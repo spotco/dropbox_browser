@@ -62,7 +62,7 @@ GROUPS: dict[str, list[str]] = {
     "rclone": ["tests.test_rclone", "tests.test_canonical_path_runtime", "tests.test_index_db"],
     "thumbnails": ["tests.test_thumbnails"],
     "video-thumbnails": ["tests.test_video_thumbnails"],
-    "video": ["tests.test_video_endpoints", "tests.test_video_benchmark", "tests.test_video_burnin", "tests.test_video_corrupt_recovery"],
+    "video": ["tests.test_video_endpoints", "tests.test_video_benchmark", "tests.test_video_burnin", "tests.test_video_corrupt_recovery", "tests.test_video_virtual_vod"],
     "video-endpoints": ["tests.test_video_endpoints"],
 }
 

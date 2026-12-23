@@ -110,7 +110,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(config["VideoBackpressureMediumWaterSeconds"], 150.0)
         self.assertEqual(config["VideoBackpressureHighWaterSeconds"], 300.0)
         self.assertEqual(config["VideoBackpressureMaxWaterSeconds"], 600.0)
-        self.assertEqual(config["VideoSubtitleFontFamily"], "Arial, Helvetica, sans-serif")
+        self.assertEqual(config["VideoSubtitleFontFamily"], '"Liberation Sans", Arial, Helvetica, sans-serif')
         self.assertEqual(config["VideoSubtitleFontSizePx"], 28)
         self.assertTrue(config["VideoSubtitleBold"])
         self.assertEqual(config["VideoProbeCacheTTLSeconds"], 7 * 24 * 60 * 60)
@@ -135,7 +135,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(config["VideoBackpressureMediumWaterSeconds"], 150.0)
         self.assertEqual(config["VideoBackpressureHighWaterSeconds"], 300.0)
         self.assertEqual(config["VideoBackpressureMaxWaterSeconds"], 600.0)
-        self.assertEqual(config["VideoSubtitleFontFamily"], "Arial, Helvetica, sans-serif")
+        self.assertEqual(config["VideoSubtitleFontFamily"], '"Liberation Sans", Arial, Helvetica, sans-serif')
         self.assertEqual(config["VideoSubtitleFontSizePx"], 28)
         self.assertTrue(config["VideoSubtitleBold"])
 

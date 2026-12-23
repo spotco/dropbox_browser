@@ -3455,6 +3455,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 start_time_seconds = parse_video_start_seconds(params.get("start_time_seconds", [""])[0])
                 force_video_transcode = params.get("force_video_transcode", [""])[0].strip() == "1"
                 force_audio_transcode = params.get("force_audio_transcode", [""])[0].strip() == "1"
+                virtual_vod = params.get("virtual_vod", [""])[0].strip() == "1"
                 transition_token = parse_video_transition_token(params.get("transition_token", [""])[0])
                 base_url = self._internal_http_base_url()
                 pin_token = ""
@@ -3490,6 +3491,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                             start_time_seconds=start_time_seconds,
                             force_video_transcode=force_video_transcode,
                             force_audio_transcode=force_audio_transcode,
+                            virtual_vod=virtual_vod,
                             transition_token=transition_token,
                             loopback_pin=(pin_token or None),
                             release_loopback_pin=(_release_session_pin if pin_token else None),
@@ -4044,6 +4046,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             and parts[2].endswith(".svg")
         ):
             content_type = "image/svg+xml; charset=utf-8"
+        elif (
+            len(parts) == 2
+            and parts[0] == "fonts"
+            and parts[1].endswith(".ttf")
+        ):
+            content_type = "font/ttf"
         else:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Not found.")
 

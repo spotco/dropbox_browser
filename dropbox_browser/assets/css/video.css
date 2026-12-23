@@ -1,3 +1,35 @@
+@font-face {
+  font-family: "Liberation Sans";
+  src: url("../fonts/LiberationSans-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Liberation Sans";
+  src: url("../fonts/LiberationSans-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Liberation Sans";
+  src: url("../fonts/LiberationSans-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Liberation Sans";
+  src: url("../fonts/LiberationSans-BoldItalic.ttf") format("truetype");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
 #video-player-pane {
   --video-playback-stage-aspect-ratio: 16 / 9;
   --video-playback-stage-min-height: 180px;
@@ -391,7 +423,7 @@
 .video-player-media::cue {
   background: var(--video-subtitle-background, transparent);
   color: #f8fbff;
-  font-family: var(--video-subtitle-font-family, Arial, Helvetica, sans-serif);
+  font-family: var(--video-subtitle-font-family, "Liberation Sans", Arial, Helvetica, sans-serif);
   font-size: var(--video-subtitle-font-size, 28px);
   font-weight: var(--video-subtitle-font-weight, 700);
   text-shadow: var(
@@ -445,7 +477,7 @@
   background: var(--video-subtitle-background, transparent);
   bottom: calc(8% + var(--video-subtitle-offset, 0px));
   color: #f8fbff;
-  font-family: var(--video-subtitle-font-family, Arial, Helvetica, sans-serif);
+  font-family: var(--video-subtitle-font-family, "Liberation Sans", Arial, Helvetica, sans-serif);
   font-size: var(--video-subtitle-font-size, 28px);
   font-weight: var(--video-subtitle-font-weight, 700);
   left: 50%;
@@ -551,6 +583,7 @@
   gap: 14px;
   inset: 0;
   justify-content: center;
+  overflow: hidden;
   padding: 24px;
   position: absolute;
   text-align: center;
@@ -563,10 +596,15 @@
 
 .video-loading-spinner {
   animation: video-loading-spin 0.9s linear infinite;
+  aspect-ratio: 1 / 1;
   border: 3px solid rgba(255, 255, 255, 0.16);
   border-radius: 50%;
   border-top-color: #8ec5ff;
+  box-sizing: border-box;
+  flex: 0 0 auto;
   height: 42px;
+  min-height: 42px;
+  min-width: 42px;
   width: 42px;
 }
 
@@ -741,6 +779,47 @@
   min-width: 8px;
 }
 
+.video-progress-slider-wrap {
+  align-items: center;
+  display: flex;
+  height: 16px;
+  position: relative;
+  width: 100%;
+}
+
+.video-progress-track {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  height: 4px;
+  left: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.video-progress-track-segment {
+  bottom: 0;
+  left: 0;
+  position: absolute;
+  top: 0;
+  width: 0;
+}
+
+.video-progress-track-media {
+  background: rgba(155, 178, 206, 0.58);
+}
+
+.video-progress-track-subtitle {
+  background: rgba(196, 128, 32, 0.78);
+}
+
+.video-progress-track-processed {
+  background: rgba(255, 255, 255, 0.96);
+}
+
 .video-progress-slider {
   --video-progress-media-start: 0%;
   --video-progress-media-end: 0%;
@@ -754,7 +833,9 @@
   cursor: pointer;
   height: 16px;
   margin: 0;
+  position: relative;
   width: 100%;
+  z-index: 1;
 }
 
 .video-volume-slider {
@@ -783,34 +864,7 @@
 }
 
 .video-progress-slider::-webkit-slider-runnable-track {
-  background:
-    linear-gradient(
-      90deg,
-      rgba(255, 255, 255, 0.16) 0%,
-      rgba(255, 255, 255, 0.16) var(--video-progress-media-start),
-      rgba(170, 186, 208, 0.6) var(--video-progress-media-start),
-      rgba(170, 186, 208, 0.6) var(--video-progress-media-end),
-      rgba(255, 255, 255, 0.16) var(--video-progress-media-end),
-      rgba(255, 255, 255, 0.16) 100%
-    ),
-    linear-gradient(
-      90deg,
-      transparent 0%,
-      transparent var(--video-progress-subtitle-start),
-      rgba(120, 72, 10, 0.78) var(--video-progress-subtitle-start),
-      rgba(120, 72, 10, 0.78) var(--video-progress-subtitle-end),
-      transparent var(--video-progress-subtitle-end),
-      transparent 100%
-    ),
-    linear-gradient(
-      90deg,
-      transparent 0%,
-      rgba(255, 255, 255, 0.52) var(--video-progress-processed-start),
-      rgba(255, 255, 255, 0.98) var(--video-progress-processed-start),
-      rgba(255, 255, 255, 0.98) var(--video-progress-processed-end),
-      rgba(255, 255, 255, 0.52) var(--video-progress-processed-end),
-      transparent 100%
-    );
+  background: transparent;
 }
 
 .video-volume-slider::-webkit-slider-runnable-track {
@@ -838,34 +892,7 @@
 }
 
 .video-progress-slider::-moz-range-track {
-  background:
-    linear-gradient(
-      90deg,
-      rgba(255, 255, 255, 0.16) 0%,
-      rgba(255, 255, 255, 0.16) var(--video-progress-media-start),
-      rgba(170, 186, 208, 0.6) var(--video-progress-media-start),
-      rgba(170, 186, 208, 0.6) var(--video-progress-media-end),
-      rgba(255, 255, 255, 0.16) var(--video-progress-media-end),
-      rgba(255, 255, 255, 0.16) 100%
-    ),
-    linear-gradient(
-      90deg,
-      transparent 0%,
-      transparent var(--video-progress-subtitle-start),
-      rgba(120, 72, 10, 0.78) var(--video-progress-subtitle-start),
-      rgba(120, 72, 10, 0.78) var(--video-progress-subtitle-end),
-      transparent var(--video-progress-subtitle-end),
-      transparent 100%
-    ),
-    linear-gradient(
-      90deg,
-      transparent 0%,
-      rgba(255, 255, 255, 0.52) var(--video-progress-processed-start),
-      rgba(255, 255, 255, 0.98) var(--video-progress-processed-start),
-      rgba(255, 255, 255, 0.98) var(--video-progress-processed-end),
-      rgba(255, 255, 255, 0.52) var(--video-progress-processed-end),
-      transparent 100%
-    );
+  background: transparent;
 }
 
 .video-volume-slider::-moz-range-track {

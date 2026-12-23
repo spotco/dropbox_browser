@@ -368,7 +368,8 @@ export function initPhotoMap(options) {
   }
 
   function invalidateMapSize() {
-    if (mapController) mapController.invalidateSize();
+    if (!active || !mapController) return;
+    mapController.invalidateSize();
   }
 
   function clearMapMarkers() {

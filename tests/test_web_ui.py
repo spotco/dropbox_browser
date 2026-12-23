@@ -1413,8 +1413,9 @@ class WebUiTests(AppTestCase):
         self.assertIn("Compatibility playback hit a media error; attempting recovery.", video_compatibility_js)
         self.assertIn("Compatibility playback hit a network error; retrying the stream.", video_compatibility_js)
         self.assertIn("autoStartLoad: false", video_compatibility_js)
-        self.assertIn("liveDurationInfinity: true", video_compatibility_js)
-        self.assertIn("startLoad(0)", video_compatibility_js)
+        self.assertIn("liveDurationInfinity: !isVirtualVod", video_compatibility_js)
+        self.assertIn("startLoad(isVirtualVod && normalizedStartSeconds > 0 ? normalizedStartSeconds : 0)", video_compatibility_js)
+        self.assertIn("virtual_vod=1", video_compatibility_js)
         self.assertIn("hls_live_sync_mode: 'file-start'", video_compatibility_js)
         self.assertLess(
             video_compatibility_js.index("Hls && typeof Hls.isSupported"),
@@ -1850,6 +1851,20 @@ class WebUiTests(AppTestCase):
                     urlopen(server.base_url + f"/assets/icons/file-type-icons/{blocked}", timeout=5)
                 self.assertEqual(ctx.exception.code, 404)
                 ctx.exception.close()
+            for font_name in (
+                "LiberationSans-Regular.ttf",
+                "LiberationSans-Bold.ttf",
+                "LiberationSans-Italic.ttf",
+                "LiberationSans-BoldItalic.ttf",
+            ):
+                with urlopen(server.base_url + f"/assets/fonts/{font_name}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type", ""), "font/ttf")
+                    self.assertGreater(len(resp.read()), 100_000)
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(server.base_url + "/assets/fonts/LICENSE-Liberation-OFL.txt", timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+            ctx.exception.close()
 
         self.assertIn('viewBox="0 0 100 100"', folder_svg)
         self.assertIn('viewBox="0 0 100 100"', image_svg)

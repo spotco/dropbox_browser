@@ -58,7 +58,7 @@ _APP_CONFIG_DEFAULTS: dict = {
     "VideoBackpressureMediumWaterSeconds": 150.0,
     "VideoBackpressureHighWaterSeconds": 300.0,
     "VideoBackpressureMaxWaterSeconds": 600.0,
-    "VideoSubtitleFontFamily": "Arial, Helvetica, sans-serif",
+    "VideoSubtitleFontFamily": '"Liberation Sans", Arial, Helvetica, sans-serif',
     "VideoSubtitleFontSizePx": 28,
     "VideoSubtitleBold": True,
     "VideoProbeCacheTTLSeconds": 7 * 24 * 60 * 60,

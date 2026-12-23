@@ -1,5 +1,6 @@
 import {
   compatibilitySeekableRange,
+  compatibilityVirtualVodLoadedRange,
   playbackDurationSeconds,
 } from '../video-core.js';
 import {
@@ -11,15 +12,20 @@ export function initShared(ctx) {
   ctx.body = typeof document !== 'undefined' ? document.body : null;
 function setControlIcon(button, iconUrl) {
   var icon;
+  var currentSrc;
   if (!button) return;
   icon = button.querySelector('.video-control-icon');
-  if (icon) icon.src = iconUrl;
+  if (!icon) return;
+  currentSrc = typeof icon.getAttribute === 'function' ? icon.getAttribute('src') : icon.src;
+  if (currentSrc !== iconUrl) icon.src = iconUrl;
 }
 
 function setControlButtonState(button, label, iconUrl) {
   if (!button) return;
-  button.setAttribute('aria-label', label);
-  button.title = label;
+  if (typeof button.getAttribute !== 'function' || button.getAttribute('aria-label') !== label) {
+    button.setAttribute('aria-label', label);
+  }
+  if (button.title !== label) button.title = label;
   setControlIcon(button, iconUrl);
 }
 
@@ -159,6 +165,34 @@ function showSubtitleFailureState(options) {
   }
 }
 
+function currentCompatibilityMediaLoadedRange(duration, focusSeconds) {
+  if (ctx.state.compatibilityVirtualVod) {
+    return compatibilityVirtualVodLoadedRange({
+      durationSeconds: duration,
+      focusSeconds: focusSeconds,
+      encodedRanges: ctx.state.compatibilityEncodedRanges,
+      bufferedRanges: typeof ctx.compatibilityBufferedRanges === 'function'
+        ? ctx.compatibilityBufferedRanges()
+        : (ctx.els.videoEl ? mediaRangesSummary(ctx.els.videoEl.buffered) : []),
+      encodedMediaStartSeconds: ctx.state.compatibilityEncodedMediaStartSeconds,
+      encodedMediaEndSeconds: ctx.state.compatibilityEncodedMediaEndSeconds,
+    });
+  }
+  return compatibilitySeekableRange({
+    durationSeconds: duration,
+    sessionStartSeconds: ctx.state.compatibilityStartSeconds,
+    seekableRanges: ctx.compatibilitySeekableRanges(),
+  });
+}
+
+function setProgressBarSegmentGeometry(el, startPercent, endPercent) {
+  if (!el || !el.style) return;
+  var start = Math.max(0, Math.min(100, Number(startPercent) || 0));
+  var end = Math.max(start, Math.min(100, Number(endPercent) || 0));
+  el.style.left = start.toFixed(3) + '%';
+  el.style.width = Math.max(0, end - start).toFixed(3) + '%';
+}
+
 function resetProcessedProgressTrack() {
   if (!ctx.els.progressSliderEl) return;
   ctx.els.progressSliderEl.style.setProperty('--video-progress-media-start', '0%');
@@ -167,6 +201,9 @@ function resetProcessedProgressTrack() {
   ctx.els.progressSliderEl.style.setProperty('--video-progress-subtitle-end', '0%');
   ctx.els.progressSliderEl.style.setProperty('--video-progress-processed-start', '0%');
   ctx.els.progressSliderEl.style.setProperty('--video-progress-processed-end', '0%');
+  setProgressBarSegmentGeometry(ctx.els.progressMediaBarEl, 0, 0);
+  setProgressBarSegmentGeometry(ctx.els.progressSubtitleBarEl, 0, 0);
+  setProgressBarSegmentGeometry(ctx.els.progressProcessedBarEl, 0, 0);
   ctx.els.progressSliderEl.removeAttribute('data-subtitle-coverage-state');
   ctx.els.progressSliderEl.title = '';
 }
@@ -220,6 +257,26 @@ function fullSubtitleCoverageRangeForActiveItem(duration) {
   };
 }
 
+function currentProgressFocusSeconds(overrideSeconds) {
+  if (
+    overrideSeconds !== null
+    && overrideSeconds !== undefined
+    && overrideSeconds !== ''
+    && Number.isFinite(Number(overrideSeconds))
+  ) {
+    return Number(overrideSeconds);
+  }
+  if (
+    ctx.state.requestedSeekSeconds !== null
+    && ctx.state.requestedSeekSeconds !== undefined
+    && ctx.state.requestedSeekSeconds !== ''
+    && Number.isFinite(Number(ctx.state.requestedSeekSeconds))
+  ) {
+    return Number(ctx.state.requestedSeekSeconds);
+  }
+  return currentGlobalPlaybackSeconds();
+}
+
 function currentProgressDebugLines(durationOverride, targetSecondsOverride) {
   var active = activeQueueItem();
   var probePayload = active ? ctx.state.probeCache[active.path || ''] || null : null;
@@ -232,20 +289,10 @@ function currentProgressDebugLines(durationOverride, targetSecondsOverride) {
     );
   }
   if (!Number.isFinite(duration) || duration <= 0) return [];
-  var mediaRange = compatibilitySeekableRange({
-    durationSeconds: duration,
-    sessionStartSeconds: ctx.state.compatibilityStartSeconds,
-    seekableRanges: ctx.compatibilitySeekableRanges(),
-  });
+  var focusSeconds = currentProgressFocusSeconds(targetSecondsOverride);
+  var mediaRange = currentCompatibilityMediaLoadedRange(duration, focusSeconds);
   var bufferAheadSeconds = Math.max(0, mediaRange.endSeconds - currentGlobalPlaybackSeconds());
   var backpressureState = currentVideoBackpressureState();
-  var focusSeconds = Number.isFinite(Number(targetSecondsOverride))
-    ? Number(targetSecondsOverride)
-    : (
-      Number.isFinite(Number(ctx.state.requestedSeekSeconds))
-        ? Number(ctx.state.requestedSeekSeconds)
-        : currentGlobalPlaybackSeconds()
-    );
   var subtitleCoverageRange = fullSubtitleCoverageRangeForActiveItem(duration);
   var streamIndex = null;
   if (active && active.path && probePayload && typeof ctx.resolvedSubtitleStreamIndex === 'function') {
@@ -289,20 +336,14 @@ function currentProgressDebugLines(durationOverride, targetSecondsOverride) {
 
 function syncProcessedProgressTrack(duration) {
   if (!ctx.els.progressSliderEl) return;
-  var mediaRange = compatibilitySeekableRange({
-    durationSeconds: duration,
-    sessionStartSeconds: ctx.state.compatibilityStartSeconds,
-    seekableRanges: ctx.compatibilitySeekableRanges(),
-  });
+  var focusSeconds = currentProgressFocusSeconds();
+  var mediaRange = currentCompatibilityMediaLoadedRange(duration, focusSeconds);
   var processedRange = {
     startSeconds: mediaRange.startSeconds,
     endSeconds: mediaRange.endSeconds,
     startPercent: mediaRange.startPercent,
     endPercent: mediaRange.endPercent,
   };
-  var focusSeconds = Number.isFinite(Number(ctx.state.requestedSeekSeconds))
-    ? Number(ctx.state.requestedSeekSeconds)
-    : currentGlobalPlaybackSeconds();
   var subtitleCoverageRange = fullSubtitleCoverageRangeForActiveItem(duration)
     || selectedSubtitleCoverageRangeForPlaybackTarget(duration, focusSeconds);
   var subtitleCoverageState = 'off';
@@ -357,6 +398,9 @@ function syncProcessedProgressTrack(duration) {
     '--video-progress-processed-end',
     processedRange.endPercent.toFixed(3) + '%'
   );
+  setProgressBarSegmentGeometry(ctx.els.progressMediaBarEl, mediaRange.startPercent, mediaRange.endPercent);
+  setProgressBarSegmentGeometry(ctx.els.progressSubtitleBarEl, subtitleStartPercent, subtitleEndPercent);
+  setProgressBarSegmentGeometry(ctx.els.progressProcessedBarEl, processedRange.startPercent, processedRange.endPercent);
   ctx.els.progressSliderEl.setAttribute('data-subtitle-coverage-state', subtitleCoverageState);
   ctx.els.progressSliderEl.title = '';
 }
@@ -370,11 +414,10 @@ function currentProcessedRangeSnapshot(targetSeconds, durationOverride) {
       ctx.state.playbackMode
     );
   }
-  var processedRange = compatibilitySeekableRange({
-    durationSeconds: duration,
-    sessionStartSeconds: ctx.state.compatibilityStartSeconds,
-    seekableRanges: ctx.compatibilitySeekableRanges(),
-  });
+  var processedRange = currentCompatibilityMediaLoadedRange(
+    duration,
+    currentProgressFocusSeconds(targetSeconds)
+  );
   var normalizedTarget = Number(targetSeconds);
   var tolerance = 0.25;
   var targetInProcessedRange = Number.isFinite(normalizedTarget)

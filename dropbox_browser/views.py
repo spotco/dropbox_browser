@@ -44,11 +44,11 @@ def asset_version_token() -> str:
     app_css = ASSET_DIR / "app.css"
     if app_css.is_file():
         candidates.append(app_css)
-    for sub in ("css", "js"):
+    for sub in ("css", "js", "fonts"):
         root = ASSET_DIR / sub
         if root.is_dir():
             for p in root.rglob("*"):
-                if p.is_file() and p.suffix in {".css", ".js"}:
+                if p.is_file() and p.suffix in {".css", ".js", ".ttf"}:
                     candidates.append(p)
     for path in sorted(candidates, key=lambda item: item.relative_to(ASSET_DIR).as_posix()):
         rel = path.relative_to(ASSET_DIR).as_posix()
@@ -392,8 +392,8 @@ def client_browse_filter_html() -> str:
 
 def _subtitle_style_attr(app: Any) -> str:
     font_family = str(
-        getattr(app, "video_subtitle_font_family", "Arial, Helvetica, sans-serif")
-        or "Arial, Helvetica, sans-serif"
+        getattr(app, "video_subtitle_font_family", '"Liberation Sans", Arial, Helvetica, sans-serif')
+        or '"Liberation Sans", Arial, Helvetica, sans-serif'
     ).strip()
     font_size_px = int(getattr(app, "video_subtitle_font_size_px", 28) or 28)
     font_weight = "700" if bool(getattr(app, "video_subtitle_bold", True)) else "400"

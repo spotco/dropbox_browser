@@ -273,6 +273,7 @@ async function syncPlaybackForActiveItem(options) {
     ctx.state.compatibilitySessionVideoModeReason = session.video_mode_reason || '';
     ctx.state.compatibilitySessionAudioMode = session.audio_mode || '';
     ctx.state.compatibilitySessionAudioModeReason = session.audio_mode_reason || '';
+    ctx.state.compatibilityVirtualVod = Boolean(session.virtual_vod);
     ctx.reportPlaybackTiming('session_create_complete', {
       server_session_create_elapsed_ms: session.session_create_elapsed_ms,
       video_mode: session.video_mode || '',
@@ -283,16 +284,24 @@ async function syncPlaybackForActiveItem(options) {
       'Compatibility session is ready. Starting the video player.',
       0.72
     ));
+    ctx.state.compatibilityEncodedMediaStartSeconds = Math.max(
+      0,
+      Number(session.encoded_media_start_seconds) || 0
+    );
     ctx.state.compatibilityEncodedMediaEndSeconds = Math.max(
       0,
       Number(session.encoded_media_end_seconds) || 0
     );
+    ctx.state.compatibilityEncodedRanges = Array.isArray(session.encoded_ranges)
+      ? session.encoded_ranges
+      : [];
     ctx.attachCompatibilityVideo(
       session.playlist_url,
       ctx.activeItemTitle(active),
       'Playing through a local HLS compatibility session.',
       Number(session.start_time_seconds) || 0,
-      syncToken
+      syncToken,
+      {virtualVod: Boolean(session.virtual_vod)}
     );
     ctx.state.compatibilitySubtitleStreamIndex = ctx.normalizeSubtitleStreamIndex(session.subtitle_stream_index);
     if (waitingForSelectedSubtitles) ctx.showCompatibilitySubtitleWaitStage(active);

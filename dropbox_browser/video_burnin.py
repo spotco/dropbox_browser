@@ -57,6 +57,21 @@ def _escape_subtitles_filter_path(path_text: str) -> str:
 #   Fontsize = css_font_size_px * SUBTITLE_BURNIN_PLAYRES_Y / display_height_px
 SUBTITLE_BURNIN_PLAYRES_Y = 288
 SUBTITLE_BURNIN_DEFAULT_FONT_SIZE = 16
+SUBTITLE_BURNIN_FONT_NAME = "Liberation Sans"
+SUBTITLE_BURNIN_FONTS_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
+
+
+def burnin_fonts_dir() -> Path | None:
+    """Return the packaged subtitle font directory when bundled fonts exist on disk."""
+    try:
+        if SUBTITLE_BURNIN_FONTS_DIR.is_dir() and any(
+            entry.is_file() and entry.suffix.lower() in {".ttf", ".otf"}
+            for entry in SUBTITLE_BURNIN_FONTS_DIR.iterdir()
+        ):
+            return SUBTITLE_BURNIN_FONTS_DIR
+    except OSError:
+        return None
+    return None
 
 
 def scale_burnin_font_size(
@@ -110,6 +125,7 @@ def build_force_style_arg(
     font_size_px: int | None = None,
     offset_px: int | None = None,
     background_enabled: bool = False,
+    font_name: str | None = None,
 ) -> str:
     """Map the shared subtitle style options onto an ASS ``force_style`` string.
 
@@ -123,6 +139,9 @@ def build_force_style_arg(
     - positive ``offset_px`` moves subtitles up like the overlay does.
     """
     parts: list[str] = []
+    normalized_font_name = str(font_name or "").strip()
+    if normalized_font_name:
+        parts.append(f"Fontname={normalized_font_name}")
     if background_enabled:
         parts.extend([
             "BorderStyle=3",
@@ -158,6 +177,8 @@ def build_text_subtitle_burnin_filter(
     font_size_px: int | None = None,
     offset_px: int | None = None,
     background_enabled: bool = False,
+    font_name: str | None = None,
+    fonts_dir: Path | str | None = None,
 ) -> str:
     """Build the ``subtitles`` filter fragment for burned-in text subtitles."""
     if isinstance(subtitle_path, Path):
@@ -170,12 +191,21 @@ def build_text_subtitle_burnin_filter(
         font_size_px=font_size_px,
         offset_px=offset_px,
         background_enabled=background_enabled,
+        font_name=font_name,
     )
     escaped = _escape_subtitles_filter_path(path_text)
-    return f"subtitles=filename='{escaped}':force_style='{force_style}'"
+    fragment = f"subtitles=filename='{escaped}'"
+    if fonts_dir is not None and str(fonts_dir).strip():
+        fonts_text = fonts_dir.as_posix() if isinstance(fonts_dir, Path) else str(fonts_dir)
+        fragment += f":fontsdir='{_escape_subtitles_filter_path(fonts_text)}'"
+    return f"{fragment}:force_style='{force_style}'"
 
 
-def build_ass_burnin_filter(ass_path: Path | str) -> str:
+def build_ass_burnin_filter(
+    ass_path: Path | str,
+    *,
+    fonts_dir: Path | str | None = None,
+) -> str:
     """Build the fast ``format=yuv420p,ass=filename=...`` filter fragment.
 
     Using a pre-styled ``.ass`` file with ``ass=`` avoids ffmpeg's SRT demuxer
@@ -187,7 +217,11 @@ def build_ass_burnin_filter(ass_path: Path | str) -> str:
     else:
         path_text = str(ass_path)
     escaped = _escape_subtitles_filter_path(path_text)
-    return f"format=yuv420p,ass=filename='{escaped}'"
+    fragment = f"format=yuv420p,ass=filename='{escaped}'"
+    if fonts_dir is not None and str(fonts_dir).strip():
+        fonts_text = fonts_dir.as_posix() if isinstance(fonts_dir, Path) else str(fonts_dir)
+        fragment += f":fontsdir='{_escape_subtitles_filter_path(fonts_text)}'"
+    return fragment
 
 
 def _format_srt_timestamp(total_seconds: float) -> str:
@@ -351,6 +385,7 @@ def srt_to_burnin_ass_text(
     font_size_px: int | None = None,
     offset_px: int | None = None,
     background_enabled: bool = False,
+    font_name: str = SUBTITLE_BURNIN_FONT_NAME,
 ) -> str | None:
     """Convert sanitized, rebased SRT text into a clean pre-styled ASS script.
 
@@ -400,6 +435,7 @@ def srt_to_burnin_ass_text(
     fontsize = int(font_size_px) if (font_size_px is not None and int(font_size_px) > 0) else SUBTITLE_BURNIN_DEFAULT_FONT_SIZE
     margin_v = max(0, int(offset_px)) if (offset_px is not None and int(offset_px) != 0) else 10
 
+    resolved_font_name = str(font_name or SUBTITLE_BURNIN_FONT_NAME).strip() or SUBTITLE_BURNIN_FONT_NAME
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -410,7 +446,7 @@ def srt_to_burnin_ass_text(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,Arial,{fontsize},&H00FFFFFF,&H000000FF,&H00000000,{back_colour},"
+        f"Style: Default,{resolved_font_name},{fontsize},&H00FFFFFF,&H000000FF,&H00000000,{back_colour},"
         f"0,0,0,0,100,100,0,0,{border_style},{outline},{shadow},2,10,10,{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"

@@ -105,6 +105,9 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
       back15Button: document.getElementById('video-back-15'),
       forward15Button: document.getElementById('video-forward-15'),
       progressSliderEl: document.getElementById('video-progress-slider'),
+      progressMediaBarEl: document.getElementById('video-progress-media-bar'),
+      progressSubtitleBarEl: document.getElementById('video-progress-subtitle-bar'),
+      progressProcessedBarEl: document.getElementById('video-progress-processed-bar'),
       elapsedTimeEl: document.getElementById('video-elapsed-time'),
       totalTimeEl: document.getElementById('video-total-time'),
       trackPanelEl: document.getElementById('video-track-panel'),
@@ -291,7 +294,9 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
       compatibilitySessionVideoModeReason: '',
       compatibilitySessionAudioMode: '',
       compatibilitySessionAudioModeReason: '',
+      compatibilityEncodedMediaStartSeconds: 0,
       compatibilityEncodedMediaEndSeconds: 0,
+      compatibilityEncodedRanges: [],
       compatibilitySegmentDurationSeconds: 0,
       compatibilityPlaylistSegmentCount: 0,
       compatibilityCurrentSegmentIndex: 0,
@@ -308,6 +313,7 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
       compatibilityRecoveryTimer: 0,
       compatibilityRecoveryScheduled: false,
       compatibilityStartSeconds: 0,
+      compatibilityVirtualVod: false,
       compatibilityBufferedFragmentCount: 0,
       compatibilitySessionStatusRequestInFlight: false,
       compatibilitySessionStatusTimer: 0,
@@ -527,12 +533,26 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
     }
   });
 
-  function stopVideoSessionOnUnload() {
+  function stopVideoSessionOnUnload(event) {
     ctx.clearCompatibilityRecoveryTimer();
+    if (typeof ctx.clearCompatibilitySessionStatusPoll === 'function') {
+      ctx.clearCompatibilitySessionStatusPoll();
+    }
+    if (typeof ctx.clearCompatibilitySessionProgressReport === 'function') {
+      ctx.clearCompatibilitySessionProgressReport();
+    }
+    if (ctx.els && ctx.els.videoEl) {
+      try { ctx.els.videoEl.pause(); } catch (_pauseErr) {}
+    }
+    if (typeof ctx.destroyHlsController === 'function') {
+      try { ctx.destroyHlsController(); } catch (_hlsErr) {}
+    }
     var unloadSessionId = String(ctx.state.compatibilitySessionId || '');
+    var isPageHide = Boolean(event && event.type === 'pagehide');
     void ctx.compatibilityApi.stopSession(unloadSessionId, {
       unloadSafe: true,
       clientOwned: true,
+      alsoKeepaliveFetch: isPageHide,
       transitionToken: ctx.state.playbackSyncToken,
     });
   }
