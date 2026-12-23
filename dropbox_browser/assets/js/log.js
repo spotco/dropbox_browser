@@ -366,16 +366,17 @@
   window.addEventListener('bottom-pane-mode-changed', function (ev) {
     if (!ev.detail) return;
     if (ev.detail.mode === 'music-player') ensureMusicPaneHeight();
+    if (ev.detail.mode === 'video-player') ensureMusicPaneHeight();
     if (ev.detail.mode === 'server-log') scrollLogToBottom();
   });
 
   // bottom-pane.js restores the persisted mode before this classic script is
-  // loaded, so the initial Music Player selection does not emit an event that
-  // the listener above can observe. Only a first visit (no saved height) gets
-  // the music minimum, in memory only; a saved height or minimized state is
-  // restored as-is instead of being overwritten on every load.
+  // loaded, so the initial Music/Video Player selection does not emit an event
+  // that the listener above can observe. Only a first visit (no saved height)
+  // gets the player minimum, in memory only; a saved height or minimized state
+  // is restored as-is instead of being overwritten on every load.
   if (
-    modeSelect && modeSelect.value === 'music-player'
+    modeSelect && (modeSelect.value === 'music-player' || modeSelect.value === 'video-player')
     && !hasSavedHeight && !minimized && !fullWindowActive
   ) {
     var initialMusicHeight = clampHeight(musicMinHeight());

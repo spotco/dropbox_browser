@@ -586,6 +586,10 @@
   width: min(100%, 520px);
 }
 
+.music-playlist-load-card .music-playlist-modal-body {
+  overflow-y: auto;
+}
+
 .music-playlist-recent-card {
   height: min(620px, 100%);
   max-width: min(900px, 100%);
@@ -666,7 +670,7 @@
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  min-height: 0;
+  min-height: 96px;
   overflow: hidden;
 }
 

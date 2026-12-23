@@ -2001,6 +2001,17 @@ def build_ffmpeg_hls_command(
         "-i",
         input_url,
     ])
+    # When fast input seek (-ss before -i) is combined with transcoded video and
+    # stream-copied audio (-c:a copy), demuxers like Matroska seek to the
+    # preceding keyframe cluster (often 3-10s before start_time_seconds).
+    # Video decoding trims frames prior to start_time_seconds, whereas -c:a copy
+    # otherwise retains pre-seek audio packets from that earlier cluster,
+    # pushing segment_00000 video PTS ahead of #EXTINF cumulative durations by
+    # up to a full GOP and causing hls.js in-session seeks to stall in a buffer
+    # hole. Adding output "-ss 0" trims copied audio packets before the seek
+    # target while preserving zero-CPU audio stream copy and A/V sync.
+    if start_time_seconds > 0 and copy_audio and not (copy_video and subtitle_stream_index is None):
+        command.extend(["-ss", "0"])
     if duration_limit_seconds is not None and float(duration_limit_seconds) > 0:
         command.extend(["-t", _format_ffmpeg_seconds(float(duration_limit_seconds))])
     if filter_threads > 0:

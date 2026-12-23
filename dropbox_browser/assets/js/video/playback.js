@@ -83,7 +83,7 @@ async function syncPlaybackForActiveItem(options) {
     ctx.state.transportWantsPlay = false;
     ctx.renderAudioTrackSelector(null, null);
     ctx.renderSubtitleTrackSelector(null, null);
-    await ctx.stopCompatibilitySession(localSessionId);
+    await ctx.stopCompatibilitySession(localSessionId, {clearLocalFirst: true});
     resetPlaybackSurface();
     ctx.showPlaybackPlaceholder(
       'No video selected',
@@ -127,7 +127,10 @@ async function syncPlaybackForActiveItem(options) {
   resetPlaybackSurface();
   ctx.resetSubtitlesForActiveItemChange(active);
   if (previousSessionPath !== activePath) {
-    await ctx.stopCompatibilitySession(previousSessionId, {transitionToken: syncToken});
+    await ctx.stopCompatibilitySession(previousSessionId, {
+      clearLocalFirst: true,
+      transitionToken: syncToken,
+    });
     if (syncToken !== ctx.state.playbackSyncToken) return;
   }
 
@@ -150,7 +153,7 @@ async function syncPlaybackForActiveItem(options) {
     ctx.state.playbackMode = 'compatibility-unavailable';
     ctx.renderAudioTrackSelector(active, null);
     ctx.renderSubtitleTrackSelector(active, null);
-    await ctx.stopCompatibilitySession(unavailableSessionId);
+    await ctx.stopCompatibilitySession(unavailableSessionId, {clearLocalFirst: true});
     if (syncToken !== ctx.state.playbackSyncToken) return;
     ctx.showPlaybackPlaceholder(ctx.activeItemTitle(active), ctx.compatibilityNeededMeta(active));
     ctx.setStatus(ctx.compatibilityNeededStatus());

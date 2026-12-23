@@ -1392,3 +1392,192 @@ test("in-session compatibility scrub preserves playbackSyncToken for active HLS 
   assert.equal(ctx.els.videoEl.currentTime, 2.5);
   assert.equal(ctx.state.playbackSyncToken, 7);
 });
+
+test("fragment-reload stall loop stops hls load and schedules session restart", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const {compatibilityRecoveryRequiresSessionRestart} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility-core.js");
+  const item = {path: "Videos/eureka.mkv"};
+  const ctx = createCtx(item);
+  ctx.state.playbackSyncToken = 7;
+  ctx.state.compatibilityStartSeconds = 601.168;
+  ctx.state.compatibilityPlaybackRevealed = true;
+  ctx.els.videoEl.paused = false;
+  ctx.els.videoEl.readyState = 1;
+  ctx.els.videoEl.currentTime = 72.43;
+  ctx.els.videoEl.buffered = {
+    length: 1,
+    start() { return 76.10; },
+    end() { return 82.10; },
+  };
+  ctx.mediaRangesSummary = function (ranges) {
+    if (!ranges || !ranges.length) return [];
+    return [{start: ranges.start(0), end: ranges.end(0)}];
+  };
+  ctx.currentGlobalPlaybackSeconds = function () {
+    return 601.168 + ctx.els.videoEl.currentTime;
+  };
+  let stopLoadCalls = 0;
+  ctx.state.hlsController = {
+    stopLoad() {
+      stopLoadCalls += 1;
+    },
+  };
+  const scheduled = [];
+  global.window = {
+    setTimeout(callback, delay) {
+      scheduled.push({callback, delay});
+      return scheduled.length;
+    },
+    clearTimeout() {},
+  };
+  initCompatibility(ctx);
+
+  // Feed alternating segment 25 <-> 26 reloads at frozen currentTime (72.43s)
+  for (const sn of [25, 26, 25, 26, 25, 26]) {
+    ctx.noteCompatibilityFragmentBuffered(
+      {frag: {sn, url: `/video/endpoints/session/file?id=session-1&name=segment_000${sn}.m4s`}},
+      "Movie",
+      7
+    );
+  }
+
+  assert.equal(stopLoadCalls, 1);
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, true);
+  assert.equal(scheduled.length, 1);
+  assert.equal(compatibilityRecoveryRequiresSessionRestart("hls-stall-loop-recovery"), true);
+  assert.ok(
+    ctx._diagnostics.some(
+      (entry) => entry && entry.message === "Compatibility fragment-reload stall loop detected; restarting session"
+    )
+  );
+});
+
+test("fragment-reload stall loop nudges past small buffer hole before restarting", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = {path: "Videos/eureka.mkv"};
+  const ctx = createCtx(item);
+  ctx.state.playbackSyncToken = 7;
+  ctx.state.compatibilityPlaybackRevealed = true;
+  ctx.els.videoEl.paused = false;
+  ctx.els.videoEl.readyState = 1;
+  ctx.els.videoEl.currentTime = 41.93;
+  ctx.els.videoEl.buffered = {
+    length: 1,
+    start() { return 43.11; },
+    end() { return 52.0; },
+  };
+  ctx.mediaRangesSummary = function (ranges) {
+    if (!ranges || !ranges.length) return [];
+    return [{start: ranges.start(0), end: ranges.end(0)}];
+  };
+  let stopLoadCalls = 0;
+  ctx.state.hlsController = {
+    stopLoad() {
+      stopLoadCalls += 1;
+    },
+  };
+  global.window = {
+    setTimeout() { return 1; },
+    clearTimeout() {},
+  };
+  initCompatibility(ctx);
+
+  for (const sn of [19, 20, 19, 20, 19, 20]) {
+    ctx.noteCompatibilityFragmentBuffered(
+      {frag: {sn, url: `/video/endpoints/session/file?id=session-1&name=segment_000${sn}.m4s`}},
+      "Movie",
+      7
+    );
+  }
+
+  assert.equal(stopLoadCalls, 0);
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, false);
+  assert.ok(Math.abs(ctx.els.videoEl.currentTime - 43.16) < 0.01);
+  assert.ok(
+    ctx._diagnostics.some(
+      (entry) => entry && entry.message === "Compatibility fragment-reload stall nudged past buffer hole"
+    )
+  );
+});
+
+test("distinct forward fragment buffering does not trigger stall loop recovery", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = {path: "Videos/eureka.mkv"};
+  const ctx = createCtx(item);
+  ctx.state.playbackSyncToken = 7;
+  ctx.state.compatibilityPlaybackRevealed = true;
+  ctx.els.videoEl.paused = false;
+  ctx.els.videoEl.readyState = 2;
+  ctx.els.videoEl.currentTime = 10.0;
+  let stopLoadCalls = 0;
+  ctx.state.hlsController = {
+    stopLoad() {
+      stopLoadCalls += 1;
+    },
+  };
+  global.window = {
+    setTimeout() { return 1; },
+    clearTimeout() {},
+  };
+  initCompatibility(ctx);
+
+  for (let sn = 0; sn < 10; sn += 1) {
+    ctx.noteCompatibilityFragmentBuffered(
+      {frag: {sn, url: `/video/endpoints/session/file?id=session-1&name=segment_0000${sn}.m4s`}},
+      "Movie",
+      7
+    );
+  }
+
+  assert.equal(stopLoadCalls, 0);
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, false);
+});
+
+test("switching playlists, switching episodes, and hiding video pane tear down local HLS state before stopping server session", async () => {
+  const {initPlayback} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/playback.js");
+  const {initPane} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/pane.js");
+  const itemA = {path: "Videos/ep01.mkv"};
+  const itemB = {path: "Videos/ep02.mkv"};
+  const ctx = createCtx(itemA);
+  ctx.pane = makeEl();
+  ctx.state.playbackStatusLoaded = true;
+  ctx.state.compatibilitySessionId = "sess-ep01";
+  ctx.state.compatibilitySessionPath = itemA.path;
+  ctx.state.probeFailures = Object.create(null);
+  ctx.state.libraryRequested = true;
+  ctx.currentFolderPath = () => "";
+  ctx.updateCurrentFolder = () => {};
+  ctx.loadPlaybackStatus = async () => {};
+  ctx.releaseVideoMediaSession = () => {};
+  ctx.clearCompatibilityStallWatchdog = () => {};
+  const stopCalls = [];
+  ctx.stopCompatibilitySession = async function (sessionId, options) {
+    stopCalls.push({sessionId, options: options || null});
+  };
+  initPlayback(ctx);
+  initPane(ctx);
+
+  // 1. Loading a new playlist clears active item -> must pass clearLocalFirst: true
+  ctx.activeQueueItem = () => null;
+  await ctx.syncPlaybackForActiveItem();
+  assert.equal(stopCalls.length, 1);
+  assert.equal(stopCalls[0].sessionId, "sess-ep01");
+  assert.equal(stopCalls[0].options && stopCalls[0].options.clearLocalFirst, true);
+
+  // 2. Switching directly to another episode -> must pass clearLocalFirst: true
+  ctx.state.compatibilitySessionId = "sess-ep01b";
+  ctx.state.compatibilitySessionPath = itemA.path;
+  ctx.activeQueueItem = () => itemB;
+  ctx.state.compatibilityAvailable = false;
+  await ctx.syncPlaybackForActiveItem();
+  assert.ok(stopCalls.length >= 2);
+  assert.equal(stopCalls[1].sessionId, "sess-ep01b");
+  assert.equal(stopCalls[1].options && stopCalls[1].options.clearLocalFirst, true);
+
+  // 3. Switching bottom pane away from video-player -> must pass clearLocalFirst: true
+  ctx.state.compatibilitySessionId = "sess-ep02";
+  ctx.syncPaneMode("server-log");
+  const lastCall = stopCalls[stopCalls.length - 1];
+  assert.equal(lastCall.sessionId, "sess-ep02");
+  assert.equal(lastCall.options && lastCall.options.clearLocalFirst, true);
+});

@@ -108,6 +108,9 @@ var COMPATIBILITY_STALL_WATCHDOG_INTERVAL_MS = 1000;
 var COMPATIBILITY_STALL_THRESHOLD_MS = 4500;
 var COMPATIBILITY_SERVER_PROBE_GRACE_MS = 25000;
 var COMPATIBILITY_MAX_MEDIA_ERROR_SKIPS = 25;
+var COMPATIBILITY_FRAGMENT_LOOP_REPEAT_THRESHOLD = 4;
+var COMPATIBILITY_FRAGMENT_LOOP_MAX_NUDGE_HOLE_SECONDS = 2.0;
+var COMPATIBILITY_FRAGMENT_LOOP_RECOVERY_COOLDOWN_MS = 10000;
 
 function ensureToastVisibleForVideoStage() {
   var toastEl = ctx.els && ctx.els.playlistSaveToast;
@@ -195,6 +198,7 @@ function checkCompatibilityPlaybackStall() {
   var nowMs = Date.now();
   if (
     !videoEl
+    || typeof ctx.playbackShouldBeRunning !== 'function'
     || !ctx.playbackShouldBeRunning()
     || videoEl.paused
     || videoEl.ended
@@ -822,6 +826,7 @@ function clearLocalCompatibilitySessionState() {
   ctx.state.compatibilityEncodedRanges = [];
   ctx.state.compatibilityVirtualVod = false;
   ctx.state.compatibilitySubtitleStreamIndex = null;
+  resetCompatibilityFragmentLoopState();
   destroyHlsController();
   return sessionId;
 }
@@ -1070,6 +1075,13 @@ async function handleCompatibilityHlsError(data) {
   scheduleCompatibilityRecovery('hls-fatal-error', ctx.currentGlobalPlaybackSeconds(), data);
 }
 
+function resetCompatibilityFragmentLoopState() {
+  ctx.state.compatibilityFragmentLoopMediaTime = null;
+  ctx.state.compatibilityFragmentLoopRepeatCount = 0;
+  ctx.state.compatibilityFragmentLoopSeenSns = Object.create(null);
+  ctx.state.compatibilityFragmentLoopLastNudgeMediaTime = null;
+}
+
 function resetCompatibilityBufferState() {
   ctx.state.compatibilityBufferedFragmentCount = 0;
   ctx.state.compatibilityPlaylistSegmentCount = 0;
@@ -1086,6 +1098,7 @@ function resetCompatibilityBufferState() {
   ctx.state.compatibilityPlaybackRevealed = false;
   ctx.state.compatibilityPlaybackRevealPending = false;
   ctx.state.compatibilitySubtitleWaitStageActive = false;
+  resetCompatibilityFragmentLoopState();
 }
 
 function compatibilitySeekableRanges() {
@@ -1223,6 +1236,131 @@ function maybeRevealCompatibilityPlayback(title, surfaceSyncToken, reason) {
   void revealCompatibilityPlaybackWhenReady(title, surfaceSyncToken, reason);
 }
 
+function maybeRecoverFromCompatibilityFragmentLoop(data) {
+  var videoEl = ctx.els && ctx.els.videoEl;
+  if (
+    !videoEl
+    || typeof ctx.playbackShouldBeRunning !== 'function'
+    || !ctx.playbackShouldBeRunning()
+    || videoEl.paused
+    || videoEl.ended
+    || ctx.state.seekRestartInProgress
+    || !ctx.state.compatibilityPlaybackRevealed
+    || ctx.state.compatibilityRecoveryScheduled
+  ) {
+    resetCompatibilityFragmentLoopState();
+    return false;
+  }
+  var readyState = Number(videoEl.readyState);
+  if (Number.isFinite(readyState) && readyState >= 3) {
+    resetCompatibilityFragmentLoopState();
+    return false;
+  }
+  if (!data || !data.frag || data.frag.sn === 'initSegment') return false;
+  var sn = Number(data.frag.sn);
+  if (!Number.isFinite(sn) || sn < 0) return false;
+  var mediaNow = Number(videoEl.currentTime);
+  if (!Number.isFinite(mediaNow) || mediaNow < 0) return false;
+
+  if (
+    ctx.state.compatibilityFragmentLoopMediaTime === null
+    || ctx.state.compatibilityFragmentLoopMediaTime === undefined
+    || Math.abs(mediaNow - Number(ctx.state.compatibilityFragmentLoopMediaTime)) > 0.05
+  ) {
+    ctx.state.compatibilityFragmentLoopMediaTime = mediaNow;
+    ctx.state.compatibilityFragmentLoopRepeatCount = 0;
+    ctx.state.compatibilityFragmentLoopSeenSns = Object.create(null);
+    ctx.state.compatibilityFragmentLoopSeenSns[String(sn)] = true;
+    return false;
+  }
+
+  if (!ctx.state.compatibilityFragmentLoopSeenSns) {
+    ctx.state.compatibilityFragmentLoopSeenSns = Object.create(null);
+  }
+  if (!ctx.state.compatibilityFragmentLoopSeenSns[String(sn)]) {
+    ctx.state.compatibilityFragmentLoopSeenSns[String(sn)] = true;
+    return false;
+  }
+
+  ctx.state.compatibilityFragmentLoopRepeatCount = (Number(ctx.state.compatibilityFragmentLoopRepeatCount) || 0) + 1;
+  if (ctx.state.compatibilityFragmentLoopRepeatCount < COMPATIBILITY_FRAGMENT_LOOP_REPEAT_THRESHOLD) {
+    return false;
+  }
+
+  var bufferedRanges = compatibilityBufferedRanges();
+  var nudgeRange = null;
+  for (var i = 0; i < bufferedRanges.length; i += 1) {
+    var range = bufferedRanges[i];
+    if (!range) continue;
+    var rStart = Number(range.start);
+    var rEnd = Number(range.end);
+    if (
+      Number.isFinite(rStart)
+      && Number.isFinite(rEnd)
+      && rEnd > rStart + 0.1
+      && rStart > mediaNow + 0.05
+      && (rStart - mediaNow) <= COMPATIBILITY_FRAGMENT_LOOP_MAX_NUDGE_HOLE_SECONDS
+    ) {
+      nudgeRange = range;
+      break;
+    }
+  }
+  var lastNudge = ctx.state.compatibilityFragmentLoopLastNudgeMediaTime;
+  if (
+    nudgeRange
+    && (lastNudge === null || lastNudge === undefined || Math.abs(mediaNow - Number(lastNudge)) > 0.25)
+  ) {
+    var nudgeTarget = Number(nudgeRange.start) + 0.05;
+    ctx.state.compatibilityFragmentLoopLastNudgeMediaTime = mediaNow;
+    ctx.state.compatibilityFragmentLoopMediaTime = nudgeTarget;
+    ctx.state.compatibilityFragmentLoopRepeatCount = 0;
+    ctx.state.compatibilityFragmentLoopSeenSns = Object.create(null);
+    ctx.reportVideoDiagnostic({
+      level: 'warn',
+      message: 'Compatibility fragment-reload stall nudged past buffer hole',
+      media_time: mediaNow,
+      nudge_target_media_time: nudgeTarget,
+      repeated_sn: sn,
+      ready_state: readyState,
+      media_buffered: bufferedRanges,
+    });
+    videoEl.currentTime = nudgeTarget;
+    return true;
+  }
+
+  var nowMs = Date.now();
+  var globalNow = ctx.currentGlobalPlaybackSeconds();
+  var lastRecoveryMs = Number(ctx.state.compatibilityFragmentLoopLastRecoveryMs) || 0;
+  var lastRecoveryGlobal = ctx.state.compatibilityFragmentLoopLastRecoveryGlobalTime;
+  if (
+    lastRecoveryMs > 0
+    && (nowMs - lastRecoveryMs) < COMPATIBILITY_FRAGMENT_LOOP_RECOVERY_COOLDOWN_MS
+    && lastRecoveryGlobal !== null
+    && lastRecoveryGlobal !== undefined
+    && Math.abs(globalNow - Number(lastRecoveryGlobal)) < 1.0
+  ) {
+    return false;
+  }
+
+  ctx.state.compatibilityFragmentLoopLastRecoveryMs = nowMs;
+  ctx.state.compatibilityFragmentLoopLastRecoveryGlobalTime = globalNow;
+  resetCompatibilityFragmentLoopState();
+  if (ctx.state.hlsController && typeof ctx.state.hlsController.stopLoad === 'function') {
+    ctx.state.hlsController.stopLoad();
+  }
+  ctx.reportVideoDiagnostic({
+    level: 'warn',
+    message: 'Compatibility fragment-reload stall loop detected; restarting session',
+    media_time: mediaNow,
+    global_time: globalNow,
+    repeated_sn: sn,
+    repeat_count: COMPATIBILITY_FRAGMENT_LOOP_REPEAT_THRESHOLD,
+    ready_state: readyState,
+    media_buffered: bufferedRanges,
+  });
+  return scheduleCompatibilityRecovery('hls-stall-loop-recovery', globalNow, data);
+}
+
 function noteCompatibilityFragmentBuffered(data, title, surfaceSyncToken) {
   if (ctx.state.playbackMode !== 'compatibility' || !ctx.playbackSyncTokenIsCurrent(surfaceSyncToken)) return;
   noteEncodedMediaEndFromFragment(data);
@@ -1268,6 +1406,7 @@ function noteCompatibilityFragmentBuffered(data, title, surfaceSyncToken) {
     ctx.syncSubtitleDebugDisplay();
   }
   maybeRevealCompatibilityPlayback(title, surfaceSyncToken, 'hls-fragment-buffered');
+  maybeRecoverFromCompatibilityFragmentLoop(data);
 }
 
 function failCompatibilityPlayback(item, meta, status) {
@@ -2216,6 +2355,7 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
   ctx.probeAndRecoverFromCorruptSection = probeAndRecoverFromCorruptSection;
   ctx.maybeHandlePendingMediaError = maybeHandlePendingMediaError;
   ctx.clearCompatibilityStallWatchdog = clearCompatibilityStallWatchdog;
+  ctx.noteCompatibilityFragmentBuffered = noteCompatibilityFragmentBuffered;
   ctx.compatibilityApi = {
     restartAt: restartCompatibilityAt,
     stopSession: stopCompatibilitySession,

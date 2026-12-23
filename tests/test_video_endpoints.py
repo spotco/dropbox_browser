@@ -3998,6 +3998,55 @@ class VideoEndpointTests(AppTestCase):
         self.assertNotIn("-ac", command)
         self.assertNotIn("-ar", command)
         self.assertNotIn("aac", [value for value in command if value == "aac"])
+        self.assertNotIn("-ss", command)
+
+    def test_build_ffmpeg_hls_command_adds_output_seek_trim_when_audio_copy_with_start_time(self) -> None:
+        command = build_ffmpeg_hls_command(
+            Path("C:/tools/ffmpeg/bin/ffmpeg.exe"),
+            "http://127.0.0.1:8000/file?path=movie.mkv&source=remote",
+            Path("E:/dev/dropbox_browser/Temp/video_sessions/test/stream.m3u8"),
+            segment_base_url="/video/endpoints/session/file?id=test&name=",
+            start_time_seconds=601.168,
+            copy_video=False,
+            copy_audio=True,
+        )
+
+        input_idx = command.index("-i")
+        ss_indices = [idx for idx, token in enumerate(command) if token == "-ss"]
+        self.assertEqual(len(ss_indices), 2)
+        self.assertLess(ss_indices[0], input_idx)
+        self.assertEqual(command[ss_indices[0] + 1], "601.168")
+        self.assertEqual(ss_indices[1], input_idx + 2)
+        self.assertEqual(command[ss_indices[1] + 1], "0")
+
+        # Remux (copy_video + copy_audio without burn-in) keeps only the input -ss.
+        remux_cmd = build_ffmpeg_hls_command(
+            Path("C:/tools/ffmpeg/bin/ffmpeg.exe"),
+            "http://127.0.0.1:8000/file?path=movie.mkv&source=remote",
+            Path("E:/dev/dropbox_browser/Temp/video_sessions/test/stream.m3u8"),
+            segment_base_url="/video/endpoints/session/file?id=test&name=",
+            start_time_seconds=601.168,
+            copy_video=True,
+            copy_audio=True,
+        )
+        self.assertEqual([idx for idx, token in enumerate(remux_cmd) if token == "-ss"], [remux_cmd.index("-ss")])
+        self.assertLess(remux_cmd.index("-ss"), remux_cmd.index("-i"))
+
+        # Audio transcode already trims accurately without output -ss 0.
+        audio_transcode_cmd = build_ffmpeg_hls_command(
+            Path("C:/tools/ffmpeg/bin/ffmpeg.exe"),
+            "http://127.0.0.1:8000/file?path=movie.mkv&source=remote",
+            Path("E:/dev/dropbox_browser/Temp/video_sessions/test/stream.m3u8"),
+            segment_base_url="/video/endpoints/session/file?id=test&name=",
+            start_time_seconds=601.168,
+            copy_video=False,
+            copy_audio=False,
+        )
+        self.assertEqual(
+            [idx for idx, token in enumerate(audio_transcode_cmd) if token == "-ss"],
+            [audio_transcode_cmd.index("-ss")],
+        )
+        self.assertLess(audio_transcode_cmd.index("-ss"), audio_transcode_cmd.index("-i"))
 
     def test_build_ffmpeg_hls_command_burns_in_selected_bitmap_subtitle_stream(self) -> None:
         command = build_ffmpeg_hls_command(

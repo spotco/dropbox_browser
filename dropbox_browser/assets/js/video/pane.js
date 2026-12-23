@@ -15,7 +15,7 @@ function syncPaneMode(mode) {
       ctx.syncTransportControls();
     }
     var localSessionId = String(ctx.state.compatibilitySessionId || '');
-    void ctx.stopCompatibilitySession(localSessionId);
+    void ctx.stopCompatibilitySession(localSessionId, {clearLocalFirst: true});
     ctx.resetPlaybackSurface();
     // Clears the system media card only while video still owns it; a music
     // session (and the music element) is left alone.

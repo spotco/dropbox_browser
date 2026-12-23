@@ -381,6 +381,110 @@ class VideoVirtualVodIntegrationTests(AppTestCase):
             self.assertGreaterEqual(seg7_start, 21.0)
             self.assertGreater(session.vod_generation, gen_before)
 
+    def test_seek_with_audio_copy_and_transcoded_video_aligns_fmp4_segment_start_times(self) -> None:
+        ffmpeg_exe, ffprobe_exe = _resolve_media_tools()
+        if ffmpeg_exe is None or ffprobe_exe is None:
+            self.skipTest("vendored ffmpeg/ffprobe unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mkv_path = td_path / "long_gop.mkv"
+            # Fixed 10-second GOP (240 frames @ 24fps) so seeking to 14.5s lands
+            # 4.5s past the 10.0s keyframe cluster — matching real anime MKVs.
+            subprocess.run(
+                [
+                    str(ffmpeg_exe),
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=26:size=320x240:rate=24",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=26",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-g",
+                    "240",
+                    "-keyint_min",
+                    "240",
+                    "-sc_threshold",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    str(mkv_path),
+                ],
+                check=True,
+            )
+            out_dir = td_path / "hls"
+            out_dir.mkdir()
+            playlist_path = out_dir / "stream.m3u8"
+            cmd = build_ffmpeg_hls_command(
+                ffmpeg_exe,
+                str(mkv_path),
+                playlist_path,
+                segment_base_url="/video/endpoints/session/file?id=test&name=",
+                start_time_seconds=14.5,
+                copy_video=False,
+                copy_audio=True,
+                video_preset="ultrafast",
+            )
+            subprocess.run(cmd, cwd=out_dir, check=True)
+
+            init_bytes = (out_dir / "init.mp4").read_bytes()
+
+            def _probe_segment_streams(seg_name: str) -> dict[str, float]:
+                combined = td_path / f"probe_{seg_name}.mp4"
+                combined.write_bytes(init_bytes + (out_dir / seg_name).read_bytes())
+                raw = subprocess.check_output(
+                    [
+                        str(ffprobe_exe),
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type,start_time",
+                        "-of",
+                        "json",
+                        str(combined),
+                    ]
+                )
+                return {
+                    str(stream["codec_type"]): float(stream["start_time"])
+                    for stream in json.loads(raw.decode("utf-8"))["streams"]
+                }
+
+            seg0 = _probe_segment_streams("segment_00000.m4s")
+            self.assertIn("video", seg0)
+            self.assertIn("audio", seg0)
+            # Without output "-ss 0", video start_time was ~4.5s while audio was 0.0s.
+            self.assertLess(seg0["video"], 0.25)
+            self.assertLess(seg0["audio"], 0.25)
+            self.assertLess(abs(seg0["video"] - seg0["audio"]), 0.25)
+
+            playlist_text = playlist_path.read_text(encoding="utf-8")
+            extinfs = [
+                float(line.split(":", 1)[1].rstrip(","))
+                for line in playlist_text.splitlines()
+                if line.startswith("#EXTINF:")
+            ]
+            self.assertGreaterEqual(len(extinfs), 3)
+            seg2 = _probe_segment_streams("segment_00002.m4s")
+            expected_seg2_start = extinfs[0] + extinfs[1]
+            # Segment tfdt must stay aligned with cumulative #EXTINF times so
+            # hls.js in-session seeks never land in a multi-second buffer hole.
+            self.assertLess(abs(seg2["video"] - expected_seg2_start), 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()
