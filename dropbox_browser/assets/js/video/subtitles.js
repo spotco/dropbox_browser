@@ -1536,11 +1536,12 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
     ? fetchStartSeconds
     : Math.max(0, Number(options.coverageTargetSeconds) || 0);
   var showedSubtitleWaitStage = false;
-  var shouldResumeAfterSubtitleWait = Boolean(
-    options.resumePlaybackAfterSubtitleWait
-    || ctx.state.transportWantsPlay
-    || (typeof ctx.playbackShouldBeRunning === 'function' && ctx.playbackShouldBeRunning())
-  );
+  function shouldResumePlaybackAfterSubtitleWait() {
+    if (typeof ctx.playbackShouldBeRunning === 'function') {
+      return Boolean(ctx.playbackShouldBeRunning());
+    }
+    return Boolean(ctx.state.transportWantsPlay);
+  }
   function finishSubtitleWaitStageIfNeeded() {
     if (subtitlePlaybackRequestIsStale(options)) return;
     if (
@@ -1551,8 +1552,11 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
       if (typeof ctx.hideLoadingOverlay === 'function') {
         ctx.hideLoadingOverlay();
       }
+      if (typeof ctx.syncTransportControls === 'function') {
+        ctx.syncTransportControls();
+      }
       if (
-        shouldResumeAfterSubtitleWait
+        shouldResumePlaybackAfterSubtitleWait()
         && ctx.els.videoEl
         && ctx.els.videoEl.paused
         && !ctx.els.videoEl.ended
@@ -1651,6 +1655,9 @@ async function applySubtitlesForSeek(item, probePayload, seekSeconds, options) {
     });
     if (ctx.state.playbackMode === 'compatibility' && typeof ctx.hideLoadingOverlay === 'function') {
       ctx.hideLoadingOverlay();
+      if (typeof ctx.syncTransportControls === 'function') {
+        ctx.syncTransportControls();
+      }
     }
     if (typeof ctx.showSubtitleFailureState === 'function') {
       if (!subtitlesAlreadyActive()) {

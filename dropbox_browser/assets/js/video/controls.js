@@ -30,8 +30,16 @@ function setControlsOverlayIdle(isIdle) {
   else ctx.els.controlsOverlayEl.classList.remove('is-idle');
 }
 
+function controlsOverlayShouldPersist() {
+  if (ctx.state.loadingOverlayVisible || ctx.state.seekRestartInProgress) return true;
+  if (ctx.state.controlsPointerInside) return true;
+  if (!videoControlsAvailable()) return true;
+  if (!playbackShouldBeRunning()) return true;
+  return false;
+}
+
 function showControlsOverlay() {
-  if (!ctx.els.controlsOverlayEl || !videoControlsAvailable()) return;
+  if (!ctx.els.controlsOverlayEl) return;
   ctx.els.controlsOverlayEl.hidden = false;
   ctx.els.controlsOverlayEl.classList.remove('is-hidden');
   ctx.state.controlsOverlayVisible = true;
@@ -50,17 +58,26 @@ function hideControlsOverlay() {
 
 function scheduleControlsIdleHide() {
   clearControlsIdleTimer();
-  if (!ctx.els.videoEl || !videoControlsAvailable()) {
-    hideControlsOverlay();
+  if (controlsOverlayShouldPersist()) {
+    showControlsOverlay();
     return;
   }
   ctx.state.controlsIdleTimer = window.setTimeout(function () {
     ctx.state.controlsIdleTimer = 0;
+    if (controlsOverlayShouldPersist()) {
+      showControlsOverlay();
+      return;
+    }
     hideControlsOverlay();
   }, CONTROLS_IDLE_HIDE_MS);
 }
 
 function scheduleControlsIdleHideIfNotActive() {
+  if (controlsOverlayShouldPersist()) {
+    clearControlsIdleTimer();
+    showControlsOverlay();
+    return;
+  }
   if (ctx.state.controlsIdleTimer) return;
   scheduleControlsIdleHide();
 }
@@ -85,14 +102,69 @@ function controlsPointerMoveIsSignificant(event) {
 }
 
 function revealControlsOverlay(event) {
-  if (!videoControlsAvailable()) return;
-  if (event && !controlsPointerMoveIsSignificant(event)) return;
+  if (event && event.type === 'mousemove' && !controlsPointerMoveIsSignificant(event)) return;
   showControlsOverlay();
+  if (controlsOverlayShouldPersist()) {
+    clearControlsIdleTimer();
+    return;
+  }
   scheduleControlsIdleHide();
+}
+
+function syncAudioButtons() {
+  if (!ctx.els.videoEl) return;
+  if (ctx.els.muteToggleButton) {
+    var isMuted = ctx.els.videoEl.muted || ctx.els.videoEl.volume === 0;
+    var volumeLevel = ctx.els.videoEl.muted ? 0 : ctx.els.videoEl.volume;
+    ctx.els.muteToggleButton.disabled = false;
+    ctx.setControlButtonState(
+      ctx.els.muteToggleButton,
+      isMuted ? 'Unmute' : 'Mute',
+      ctx.volumeIconForLevel(volumeLevel, isMuted)
+    );
+  }
+  if (ctx.els.volumeSliderEl) {
+    ctx.els.volumeSliderEl.disabled = false;
+    ctx.els.volumeSliderEl.value = String(ctx.els.videoEl.muted ? 0 : ctx.els.videoEl.volume);
+  }
+}
+
+function syncLayoutButtons() {
+  if (ctx.els.fullscreenButton) {
+    var isFullscreen = isNativeFullscreenActive();
+    ctx.els.fullscreenButton.disabled = !isFullscreen && !canEnterVideoNativeFullscreen();
+    ctx.setControlButtonState(
+      ctx.els.fullscreenButton,
+      isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
+      isFullscreen ? VIDEO_ICONS.fullscreenExit : VIDEO_ICONS.fullscreen
+    );
+  }
+  if (ctx.els.fullWindowButton) {
+    var isFullWindow = isFullWindowActive();
+    ctx.els.fullWindowButton.disabled = false;
+    ctx.els.fullWindowButton.setAttribute('aria-pressed', isFullWindow ? 'true' : 'false');
+    ctx.els.fullWindowButton.classList.toggle('is-active', isFullWindow);
+    ctx.setControlButtonState(
+      ctx.els.fullWindowButton,
+      isFullWindow ? 'Exit full window' : 'Full window',
+      isFullWindow ? VIDEO_ICONS.fullWindowExit : VIDEO_ICONS.fullWindowEnter
+    );
+  }
+}
+
+function canToggleVideoPlayback() {
+  if (!ctx.els.videoEl) return false;
+  if (ctx.activeQueueItem()) return true;
+  return Array.isArray(ctx.state.queue) && ctx.state.queue.length > 0;
+}
+
+function canScrubVideoProgress() {
+  return Boolean(ctx.els.videoEl && ctx.activeQueueItem());
 }
 
 function resetPlaybackProgress() {
   var canControl = videoControlsAvailable();
+  var canScrub = canControl || canScrubVideoProgress();
   var progressSliderActive = Boolean(ctx.state.progressSliderActive);
   var pendingProgressPercent = ctx.state.pendingProgressPercent == null
     ? Number.NaN
@@ -101,43 +173,37 @@ function resetPlaybackProgress() {
     pendingProgressPercent = 0;
   }
   if (ctx.els.playToggleButton) {
-    ctx.setControlButtonState(ctx.els.playToggleButton, 'Play', VIDEO_ICONS.play);
-    ctx.els.playToggleButton.disabled = !canControl;
+    var isPaused = !playbackShouldBeRunning();
+    ctx.setControlButtonState(
+      ctx.els.playToggleButton,
+      isPaused ? 'Play' : 'Pause',
+      isPaused ? VIDEO_ICONS.play : VIDEO_ICONS.pause
+    );
+    ctx.els.playToggleButton.disabled = !canToggleVideoPlayback();
   }
-  if (ctx.els.muteToggleButton) {
-    ctx.setControlButtonState(ctx.els.muteToggleButton, 'Mute', VIDEO_ICONS.volume);
-    ctx.els.muteToggleButton.disabled = !canControl;
-  }
-  if (ctx.els.volumeSliderEl) {
-    ctx.els.volumeSliderEl.disabled = !canControl;
-  }
-  if (ctx.els.fullscreenButton) {
-    ctx.setControlButtonState(ctx.els.fullscreenButton, 'Fullscreen', VIDEO_ICONS.fullscreen);
-    ctx.els.fullscreenButton.disabled = !canControl;
-  }
-  if (ctx.els.fullWindowButton) {
-    ctx.setControlButtonState(ctx.els.fullWindowButton, 'Full window', VIDEO_ICONS.fullWindowEnter);
-    ctx.els.fullWindowButton.setAttribute('aria-pressed', 'false');
-    ctx.els.fullWindowButton.classList.remove('is-active');
-    ctx.els.fullWindowButton.disabled = !canControl;
-  }
+  syncAudioButtons();
+  syncLayoutButtons();
   syncLoopQueueButton();
-  syncQueueNavigationButtons(canControl);
+  syncQueueNavigationButtons();
   syncSeekStepButtons(false, 0);
   if (ctx.els.progressSliderEl) {
     ctx.els.progressSliderEl.min = '0';
-    ctx.els.progressSliderEl.max = canControl ? '100' : '0';
-    ctx.els.progressSliderEl.value = canControl ? String(pendingProgressPercent * 100) : '0';
-    ctx.els.progressSliderEl.disabled = !canControl;
+    ctx.els.progressSliderEl.max = canScrub ? '100' : '0';
+    ctx.els.progressSliderEl.value = canScrub ? String(pendingProgressPercent * 100) : '0';
+    ctx.els.progressSliderEl.disabled = !canScrub;
   }
   ctx.resetProcessedProgressTrack();
   if (ctx.els.elapsedTimeEl) ctx.els.elapsedTimeEl.textContent = '0:00';
   if (ctx.els.totalTimeEl) ctx.els.totalTimeEl.textContent = '0:00';
   ctx.state.progressSliderActive = progressSliderActive;
-  if (!ctx.state.loadingOverlayVisible && !ctx.state.seekRestartInProgress && !ctx.state.controlsScrubReveal) {
+  if (controlsOverlayShouldPersist() || ctx.state.controlsScrubReveal) {
+    showControlsOverlay();
+    if (controlsOverlayShouldPersist()) clearControlsIdleTimer();
+  }
+  else {
     hideControlsOverlay();
   }
-  if (canControl) syncTransportControls();
+  syncTransportControls();
 }
 
 function videoControlsAvailable() {
@@ -155,15 +221,11 @@ function playbackShouldBeRunning() {
 function syncTransportControls() {
   if (!ctx.els.videoEl) return;
   var canControl = videoControlsAvailable();
+  var canScrub = canControl || canScrubVideoProgress();
   var duration = currentPlaybackDurationSeconds();
-  if (!canControl) {
-    if (!ctx.state.loadingOverlayVisible && !ctx.state.controlsScrubReveal) {
-      hideControlsOverlay();
-    }
-  }
-  else if (ctx.state.loadingOverlayVisible || !playbackShouldBeRunning() || ctx.state.controlsScrubReveal) {
+  if (controlsOverlayShouldPersist() || ctx.state.controlsScrubReveal) {
     showControlsOverlay();
-    if (ctx.state.loadingOverlayVisible || !playbackShouldBeRunning()) {
+    if (controlsOverlayShouldPersist()) {
       clearControlsIdleTimer();
       setControlsOverlayIdle(false);
     }
@@ -172,51 +234,19 @@ function syncTransportControls() {
   else if (ctx.state.controlsOverlayVisible) scheduleControlsIdleHideIfNotActive();
   if (ctx.els.playToggleButton) {
     var isPaused = !playbackShouldBeRunning();
-    ctx.els.playToggleButton.disabled = !canControl;
+    ctx.els.playToggleButton.disabled = !canToggleVideoPlayback();
     ctx.setControlButtonState(
       ctx.els.playToggleButton,
       isPaused ? 'Play' : 'Pause',
       isPaused ? VIDEO_ICONS.play : VIDEO_ICONS.pause
     );
   }
-  if (ctx.els.muteToggleButton) {
-    var isMuted = ctx.els.videoEl.muted || ctx.els.videoEl.volume === 0;
-    var volumeLevel = ctx.els.videoEl.muted ? 0 : ctx.els.videoEl.volume;
-    ctx.els.muteToggleButton.disabled = !canControl;
-    ctx.setControlButtonState(
-      ctx.els.muteToggleButton,
-      isMuted ? 'Unmute' : 'Mute',
-      ctx.volumeIconForLevel(volumeLevel, isMuted)
-    );
-  }
-  if (ctx.els.volumeSliderEl) {
-    ctx.els.volumeSliderEl.disabled = !canControl;
-    ctx.els.volumeSliderEl.value = String(ctx.els.videoEl.muted ? 0 : ctx.els.videoEl.volume);
-  }
-  if (ctx.els.fullscreenButton) {
-    var isFullscreen = isNativeFullscreenActive();
-    ctx.els.fullscreenButton.disabled = !canControl || !canEnterVideoNativeFullscreen();
-    ctx.setControlButtonState(
-      ctx.els.fullscreenButton,
-      isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
-      isFullscreen ? VIDEO_ICONS.fullscreenExit : VIDEO_ICONS.fullscreen
-    );
-  }
-  if (ctx.els.fullWindowButton) {
-    var isFullWindow = Boolean(ctx.state.fullWindowActive);
-    ctx.els.fullWindowButton.disabled = !canControl;
-    ctx.els.fullWindowButton.setAttribute('aria-pressed', isFullWindow ? 'true' : 'false');
-    ctx.els.fullWindowButton.classList.toggle('is-active', isFullWindow);
-    ctx.setControlButtonState(
-      ctx.els.fullWindowButton,
-      isFullWindow ? 'Exit full window' : 'Full window',
-      isFullWindow ? VIDEO_ICONS.fullWindowExit : VIDEO_ICONS.fullWindowEnter
-    );
-  }
+  syncAudioButtons();
+  syncLayoutButtons();
   syncLoopQueueButton();
-  syncQueueNavigationButtons(canControl);
-  syncUnknownDurationProgress(canControl, duration);
-  syncSeekStepButtons(canControl, duration);
+  syncQueueNavigationButtons();
+  syncUnknownDurationProgress(canScrub, duration);
+  syncSeekStepButtons(canScrub, duration);
 }
 
 function syncUnknownDurationProgress(canControl, duration) {
@@ -287,15 +317,23 @@ function currentPlaybackDurationSeconds() {
   );
 }
 
-function syncQueueNavigationButtons(canControl) {
-  var queueLength = ctx.state.queue.length;
+function syncQueueNavigationButtons() {
+  var queueLength = Array.isArray(ctx.state.queue) ? ctx.state.queue.length : 0;
   var activeIndex = ctx.state.activeQueueIndex;
+  var hasPrevious = previousQueueIndex(queueLength, activeIndex, ctx.state.loopQueue) >= 0;
+  var hasNext = nextQueueIndex(queueLength, activeIndex, ctx.state.loopQueue) >= 0;
+  if (ctx.state.shuffleEnabled && queueLength > 1 && activeIndex >= 0) {
+    var seq = Array.isArray(ctx.state.shuffleSequence) ? ctx.state.shuffleSequence : [];
+    var cursor = Number.isInteger(ctx.state.shuffleCursor) ? ctx.state.shuffleCursor : -1;
+    hasPrevious = Boolean(ctx.state.loopQueue || cursor > 0);
+    hasNext = Boolean(ctx.state.loopQueue || seq.length === 0 || cursor + 1 < seq.length);
+  }
   if (ctx.els.previousButton) {
-    ctx.els.previousButton.disabled = !canControl || previousQueueIndex(queueLength, activeIndex, ctx.state.loopQueue) < 0;
+    ctx.els.previousButton.disabled = !hasPrevious;
     ctx.setControlButtonState(ctx.els.previousButton, 'Previous video', VIDEO_ICONS.previous);
   }
   if (ctx.els.nextButton) {
-    ctx.els.nextButton.disabled = !canControl || nextQueueIndex(queueLength, activeIndex, ctx.state.loopQueue) < 0;
+    ctx.els.nextButton.disabled = !hasNext;
     ctx.setControlButtonState(ctx.els.nextButton, 'Next video', VIDEO_ICONS.next);
   }
 }
@@ -371,7 +409,7 @@ function requestVideoSeekRestart(target, reason) {
 }
 
 function seekBySeconds(deltaSeconds) {
-  if (!ctx.els.videoEl || !videoControlsAvailable()) return;
+  if (!ctx.els.videoEl || !canScrubVideoProgress()) return;
   var duration = currentPlaybackDurationSeconds();
   if (!Number.isFinite(duration) || duration <= 0) return;
   // During a restart, step from the queued target so repeated presses add up.
@@ -587,7 +625,7 @@ function releaseVideoMediaSession() {
 }
 
 function playVideoFromTransport() {
-  if (!ctx.els.videoEl || ctx.els.videoEl.hidden) return;
+  if (!ctx.els.videoEl) return;
   if (ctx.state.loadingOverlayVisible || ctx.state.seekRestartInProgress) {
     // Same as the space bar during loading: remember the intent; the session
     // that is already starting autoplays. Never start a second HLS session.
@@ -596,15 +634,45 @@ function playVideoFromTransport() {
     syncTransportControls();
     return;
   }
+  var active = ctx.activeQueueItem();
+  if (!active) {
+    if (Array.isArray(ctx.state.queue) && ctx.state.queue.length > 0) {
+      if (ctx.playbackApi && typeof ctx.playbackApi.playPlaylistIndex === 'function') {
+        ctx.playbackApi.playPlaylistIndex(0);
+      }
+      else {
+        playQueueIndexFromControls(0);
+      }
+    }
+    return;
+  }
+  if (ctx.els.videoEl.hidden || ctx.state.playbackMode !== 'compatibility') {
+    ctx.state.transportWantsPlay = true;
+    ctx.state.pendingAutoplay = true;
+    syncTransportControls();
+    if (!ctx.state.compatibilityAvailable && typeof ctx.loadPlaybackStatus === 'function') {
+      void ctx.loadPlaybackStatus();
+    }
+    else if (ctx.playbackApi && typeof ctx.playbackApi.syncForActiveItem === 'function') {
+      void ctx.playbackApi.syncForActiveItem({preservePin: false});
+    }
+    return;
+  }
   if (playbackShouldBeRunning() && !ctx.els.videoEl.paused) return;
   requestVideoPlay();
 }
 
 function pauseVideoFromTransport() {
-  if (!ctx.els.videoEl || ctx.els.videoEl.hidden) return;
+  if (!ctx.els.videoEl) return;
+  videoPlayRequestToken += 1;
   ctx.state.transportWantsPlay = false;
   ctx.state.pendingAutoplay = false;
-  ctx.els.videoEl.pause();
+  if (typeof ctx.els.videoEl.pause === 'function') {
+    try {
+      ctx.els.videoEl.pause();
+    }
+    catch (_error) {}
+  }
   syncTransportControls();
   claimVideoMediaSession();
 }
@@ -618,7 +686,11 @@ function eventTargetIsTextEntry(target) {
 
 function canEnterVideoNativeFullscreen() {
   var fullscreenHost = ctx.fullscreenHostElement();
-  if (fullscreenHost && typeof fullscreenHost.requestFullscreen === 'function') {
+  if (
+    fullscreenHost
+    && (typeof fullscreenHost.requestFullscreen === 'function'
+      || typeof fullscreenHost.webkitRequestFullscreen === 'function')
+  ) {
     return true;
   }
   return Boolean(ctx.els.videoEl && typeof ctx.els.videoEl.webkitEnterFullscreen === 'function');
@@ -626,8 +698,18 @@ function canEnterVideoNativeFullscreen() {
 
 function isNativeFullscreenActive() {
   var fullscreenHost = ctx.fullscreenHostElement();
-  if (fullscreenHost && typeof document !== 'undefined' && document.fullscreenElement === fullscreenHost) {
-    return true;
+  if (typeof document !== 'undefined') {
+    var fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+    if (
+      fsEl
+      && (
+        !fullscreenHost
+        || fsEl === fullscreenHost
+        || (typeof fullscreenHost.contains === 'function' && fullscreenHost.contains(fsEl))
+      )
+    ) {
+      return true;
+    }
   }
   return Boolean(ctx.els.videoEl && ctx.els.videoEl.webkitDisplayingFullscreen);
 }
@@ -653,7 +735,7 @@ function handleVideoKeyboardShortcut(event) {
     return;
   }
   if (event.key === ' ') {
-    if (!videoControlsAvailable()) return;
+    if (!canToggleVideoPlayback()) return;
     event.preventDefault();
     toggleVideoPlayPause();
     revealControlsOverlay();
@@ -751,6 +833,7 @@ function requestVideoPlay() {
   if (playPromise && typeof playPromise.catch === 'function') {
     playPromise.catch(function () {
       if (requestedSyncToken !== ctx.state.playbackSyncToken) return;
+      if (playRequestToken !== videoPlayRequestToken) return;
       ctx.state.pendingAutoplay = false;
       ctx.state.transportWantsPlay = false;
       ctx.setStatus('Playback is ready. Press play if the browser blocked autoplay.');
@@ -758,7 +841,6 @@ function requestVideoPlay() {
       // The card went to "playing" optimistically; a rejected play() (autoplay
       // block) puts it back to "paused" unless a newer play request or item
       // has taken over since.
-      if (playRequestToken !== videoPlayRequestToken) return;
       if (activeVideoArtworkKey() !== requestedItemKey) return;
       if (ctx.els.videoEl && !ctx.els.videoEl.paused) return;
       publishVideoMediaSession('paused', true);
@@ -769,7 +851,7 @@ function requestVideoPlay() {
 }
 
 function toggleVideoPlayPause() {
-  if (!ctx.els.videoEl || ctx.els.videoEl.hidden) return;
+  if (!ctx.els.videoEl) return;
   if (!playbackShouldBeRunning()) {
     playVideoFromTransport();
     return;
@@ -778,7 +860,7 @@ function toggleVideoPlayPause() {
 }
 
 function toggleVideoMute() {
-  if (!ctx.els.videoEl || !videoControlsAvailable()) return;
+  if (!ctx.els.videoEl) return;
   if (ctx.els.videoEl.muted || ctx.els.videoEl.volume === 0) {
     if (ctx.els.videoEl.volume === 0) ctx.els.videoEl.volume = 1;
     ctx.els.videoEl.muted = false;
@@ -807,10 +889,15 @@ function logPanelApi() {
 function clearShellInlineGridTemplate() {
   if (ctx.els.playerShell && ctx.els.playerShell.style) {
     ctx.els.playerShell.style.removeProperty('grid-template-columns');
+    ctx.els.playerShell.style.removeProperty('grid-template-rows');
   }
 }
 
 function restoreShellPaneLayoutAfterFullWindow() {
+  if (ctx.layoutApi && typeof ctx.layoutApi.restoreMusicPanePercents === 'function') {
+    ctx.layoutApi.restoreMusicPanePercents();
+    return;
+  }
   if (
     ctx.layoutApi
     && typeof ctx.layoutApi.applyMusicPanePercents === 'function'
@@ -881,23 +968,59 @@ function handleBottomPanelFullWindowChange(event) {
   ctx.state.bottomPanelFullWindowOwned = false;
   applyFullWindowLayoutClasses(false);
   restoreShellPaneLayoutAfterFullWindow();
+  syncTransportControls();
+}
+
+async function awaitBoundedPromise(promise, timeoutMs) {
+  if (!promise || typeof promise.then !== 'function') return;
+  var timedOut = false;
+  var timeoutId = 0;
+  try {
+    await Promise.race([
+      promise,
+      new Promise(function (resolve) {
+        timeoutId = window.setTimeout(function () {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+  }
+  finally {
+    if (timeoutId) window.clearTimeout(timeoutId);
+  }
+  if (timedOut && typeof promise.catch === 'function') {
+    promise.catch(function () {});
+  }
 }
 
 async function exitNativeFullscreenIfNeeded() {
   var fullscreenHost = ctx.fullscreenHostElement();
-  if (
-    fullscreenHost
-    && typeof document !== 'undefined'
-    && document.fullscreenElement === fullscreenHost
-    && typeof document.exitFullscreen === 'function'
-  ) {
-    try {
-      await document.exitFullscreen();
+  if (typeof document !== 'undefined') {
+    var fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+    var matchesHost = Boolean(
+      fsEl && (
+        !fullscreenHost
+        || fsEl === fullscreenHost
+        || (typeof fullscreenHost.contains === 'function' && fullscreenHost.contains(fsEl))
+      )
+    );
+    if (matchesHost) {
+      var exitFn = typeof document.exitFullscreen === 'function'
+        ? document.exitFullscreen.bind(document)
+        : (typeof document.webkitExitFullscreen === 'function'
+          ? document.webkitExitFullscreen.bind(document)
+          : null);
+      if (exitFn) {
+        try {
+          await awaitBoundedPromise(exitFn(), 400);
+        }
+        catch (_error) {
+          // Browser may reject exitFullscreen outside a user gesture; ignore.
+        }
+        return;
+      }
     }
-    catch (_error) {
-      // Browser may reject exitFullscreen outside a user gesture; ignore.
-    }
-    return;
   }
   if (
     ctx.els.videoEl
@@ -914,9 +1037,11 @@ async function exitNativeFullscreenIfNeeded() {
 }
 
 async function enterFullWindow() {
-  await exitNativeFullscreenIfNeeded();
+  var exitPromise = exitNativeFullscreenIfNeeded();
   enterFullWindowLayout();
   ctx.state.preferredExpandedMode = 'full-window';
+  syncTransportControls();
+  await exitPromise;
 }
 
 async function exitFullWindow() {
@@ -926,23 +1051,30 @@ async function exitFullWindow() {
 
 async function enterNativeFullscreen() {
   var fullscreenHost = ctx.fullscreenHostElement();
-  if (!ctx.els.videoEl || !canEnterVideoNativeFullscreen()) {
+  if (!canEnterVideoNativeFullscreen()) {
     return;
   }
   // Mutual exclusion: leave CSS full-window layout before native fullscreen.
   if (isFullWindowActive()) {
     exitFullWindowLayout();
   }
-  if (fullscreenHost && typeof fullscreenHost.requestFullscreen === 'function') {
-    if (typeof document !== 'undefined' && document.fullscreenElement === fullscreenHost) {
+  if (fullscreenHost) {
+    var requestFn = typeof fullscreenHost.requestFullscreen === 'function'
+      ? fullscreenHost.requestFullscreen.bind(fullscreenHost)
+      : (typeof fullscreenHost.webkitRequestFullscreen === 'function'
+        ? fullscreenHost.webkitRequestFullscreen.bind(fullscreenHost)
+        : null);
+    if (requestFn) {
+      if (isNativeFullscreenActive()) {
+        ctx.state.preferredExpandedMode = 'fullscreen';
+        return;
+      }
       ctx.state.preferredExpandedMode = 'fullscreen';
+      await awaitBoundedPromise(requestFn(), 1000);
       return;
     }
-    await fullscreenHost.requestFullscreen();
-    ctx.state.preferredExpandedMode = 'fullscreen';
-    return;
   }
-  if (typeof ctx.els.videoEl.webkitEnterFullscreen === 'function') {
+  if (ctx.els.videoEl && typeof ctx.els.videoEl.webkitEnterFullscreen === 'function') {
     ctx.els.videoEl.webkitEnterFullscreen();
     ctx.state.preferredExpandedMode = 'fullscreen';
   }
@@ -967,9 +1099,18 @@ async function enterPreferredExpandedMode() {
 async function handlePlaybackSurfaceDoubleClick() {
   if (isFullWindowActive() || isNativeFullscreenActive()) {
     await exitToEmbeddedPlaybackLayout();
+    syncTransportControls();
     return;
   }
-  await enterPreferredExpandedMode();
+  try {
+    await enterPreferredExpandedMode();
+  }
+  catch (_error) {
+    ctx.setStatus('Fullscreen is unavailable in this browser context.');
+  }
+  finally {
+    syncTransportControls();
+  }
 }
 
 function handleFullscreenChange() {
@@ -981,7 +1122,7 @@ function handleFullscreenChange() {
 }
 
 async function toggleVideoFullscreen() {
-  if (!ctx.els.videoEl || !canEnterVideoNativeFullscreen() || !videoControlsAvailable()) return;
+  if (!isNativeFullscreenActive() && !canEnterVideoNativeFullscreen()) return;
   try {
     if (isNativeFullscreenActive()) {
       await exitNativeFullscreenIfNeeded();
@@ -998,7 +1139,6 @@ async function toggleVideoFullscreen() {
 }
 
 async function toggleFullWindowMode() {
-  if (!videoControlsAvailable()) return;
   try {
     if (isFullWindowActive()) {
       await exitFullWindow();
@@ -1089,20 +1229,32 @@ async function toggleFullWindowMode() {
   ctx.exitToEmbeddedPlaybackLayout = exitToEmbeddedPlaybackLayout;
   ctx.toggleFullWindowMode = toggleFullWindowMode;
 
+  function handlePlaybackSurfaceMouseLeave() {
+    ctx.state.controlsPointerInside = false;
+    if (controlsOverlayShouldPersist()) {
+      showControlsOverlay();
+      clearControlsIdleTimer();
+      return;
+    }
+    hideControlsOverlay();
+  }
+
   if (ctx.els.playbackSurfaceEl) {
     ctx.els.playbackSurfaceEl.addEventListener('mousemove', function (event) {
       revealControlsOverlay(event);
     });
-    ctx.els.playbackSurfaceEl.addEventListener('mouseenter', revealControlsOverlay);
-    ctx.els.playbackSurfaceEl.addEventListener('mouseleave', hideControlsOverlay);
+    ctx.els.playbackSurfaceEl.addEventListener('mouseenter', function () {
+      revealControlsOverlay();
+    });
+    ctx.els.playbackSurfaceEl.addEventListener('mouseleave', handlePlaybackSurfaceMouseLeave);
     ctx.els.playbackSurfaceEl.addEventListener('click', function (event) {
-      if (!videoControlsAvailable()) return;
       if (event.target && event.target.closest && event.target.closest('#video-controls-overlay')) return;
-      toggleVideoPlayPause();
+      if (canToggleVideoPlayback()) {
+        toggleVideoPlayPause();
+      }
       revealControlsOverlay();
     });
     ctx.els.playbackSurfaceEl.addEventListener('dblclick', function (event) {
-      if (!videoControlsAvailable()) return;
       if (event.target && event.target.closest && event.target.closest('#video-controls-overlay')) return;
       void handlePlaybackSurfaceDoubleClick();
       revealControlsOverlay();
@@ -1112,13 +1264,32 @@ async function toggleFullWindowMode() {
     ctx.els.playbackStageEl.addEventListener('mousemove', function (event) {
       revealControlsOverlay(event);
     });
-    ctx.els.playbackStageEl.addEventListener('mouseenter', revealControlsOverlay);
+    ctx.els.playbackStageEl.addEventListener('mouseenter', function () {
+      revealControlsOverlay();
+    });
   }
   if (ctx.els.controlsOverlayEl) {
+    function markControlsPointerInside() {
+      ctx.state.controlsPointerInside = true;
+      showControlsOverlay();
+      clearControlsIdleTimer();
+    }
+    function markControlsPointerOutside() {
+      ctx.state.controlsPointerInside = false;
+      if (!controlsOverlayShouldPersist()) {
+        scheduleControlsIdleHide();
+      }
+    }
+    ctx.els.controlsOverlayEl.addEventListener('pointerenter', markControlsPointerInside);
+    ctx.els.controlsOverlayEl.addEventListener('pointerleave', markControlsPointerOutside);
+    ctx.els.controlsOverlayEl.addEventListener('mouseenter', markControlsPointerInside);
+    ctx.els.controlsOverlayEl.addEventListener('mouseleave', markControlsPointerOutside);
     ctx.els.controlsOverlayEl.addEventListener('mousemove', function (event) {
       revealControlsOverlay(event);
     });
-    ctx.els.controlsOverlayEl.addEventListener('focusin', revealControlsOverlay);
+    ctx.els.controlsOverlayEl.addEventListener('focusin', function () {
+      revealControlsOverlay();
+    });
   }
   if (ctx.els.playToggleButton) {
     ctx.els.playToggleButton.addEventListener('click', function (event) {
@@ -1269,6 +1440,8 @@ async function toggleFullWindowMode() {
     ctx.els.videoEl.addEventListener('webkitendfullscreen', handleFullscreenChange);
     if (typeof document !== 'undefined') {
       document.addEventListener('fullscreenchange', handleFullscreenChange);
+      document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+      document.addEventListener('fullscreenerror', handleFullscreenChange);
       document.addEventListener('keydown', handleVideoKeyboardShortcut);
       document.addEventListener('bottom-panel-full-window-changed', handleBottomPanelFullWindowChange);
     }

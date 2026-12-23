@@ -95,6 +95,9 @@ export function initMediaLibraryBridge(ctx) {
     ctx.state.currentPlaylistIndex = next.currentPlaylistIndex;
     ctx.state.activeQueueIndex = next.activeQueueIndex;
     ctx.state.selectedQueueIndex = next.selectedQueueIndex;
+    if (typeof ctx.syncTransportControls === 'function') {
+      ctx.syncTransportControls();
+    }
   }
 
   function clearCurrentSong() {
@@ -244,6 +247,9 @@ export function initMediaLibraryBridge(ctx) {
     if (ctx.els.shuffleButton) {
       ctx.els.shuffleButton.setAttribute('aria-pressed', ctx.state.shuffleEnabled ? 'true' : 'false');
     }
+    if (typeof ctx.syncTransportControls === 'function') {
+      ctx.syncTransportControls();
+    }
   }
 
   function restoreShuffleEnabled() {
@@ -256,6 +262,9 @@ export function initMediaLibraryBridge(ctx) {
     ctx.state.shuffleEnabled = stored;
     if (ctx.els.shuffleButton) {
       ctx.els.shuffleButton.setAttribute('aria-pressed', ctx.state.shuffleEnabled ? 'true' : 'false');
+    }
+    if (typeof ctx.syncTransportControls === 'function') {
+      ctx.syncTransportControls();
     }
   }
 

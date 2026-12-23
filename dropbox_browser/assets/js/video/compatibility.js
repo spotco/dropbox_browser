@@ -1207,6 +1207,9 @@ async function revealCompatibilityPlaybackWhenReady(title, surfaceSyncToken, rea
   if (ctx.state.compatibilityPlaybackRevealed) return;
   ctx.state.compatibilityPlaybackRevealed = true;
   ctx.hideLoadingOverlay();
+  if (typeof ctx.syncTransportControls === 'function') {
+    ctx.syncTransportControls();
+  }
   ctx.setStatus('Compatibility playback session is ready.');
   if (ctx.state.compatibilityStartSeconds > 0) {
     ctx.setStatus('Compatibility playback session is ready at ' + ctx.formatPlaybackTime(ctx.state.compatibilityStartSeconds) + '.');
@@ -2079,7 +2082,11 @@ async function restartCompatibilityAt(targetSeconds, reason, options) {
     ctx.state.pendingAutoplay = false;
     ctx.state.transportWantsPlay = false;
     ctx.state.seekRestartInProgress = false;
+    ctx.hideLoadingOverlay();
     ctx.setStatus('Could not inspect video tracks.');
+    if (typeof ctx.syncTransportControls === 'function') {
+      ctx.syncTransportControls();
+    }
     return;
   }
   await stopCompatibilitySession('', {

@@ -11,6 +11,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 
 DEFAULT_MOD_TIME = "2024-01-01T12:00:00Z"
 # Real Dropbox rclone lsjson returns a placeholder ModTime for directories.
@@ -999,6 +1004,23 @@ def _with_state_lock(callback):
     state_path = _state_path()
     state_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = state_path.with_name(state_path.name + ".lock")
+    if fcntl is not None:
+        # Kernel-managed flock is released automatically if a fake_rclone
+        # subprocess is terminated/killed mid-request (e.g. cancelled thumbnail).
+        with open(lock_path, "a+") as lock_file:
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Timed out acquiring fake_rclone state lock")
+                    time.sleep(0.01)
+            try:
+                return callback()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     deadline = time.monotonic() + 10.0
     fd = None
     while True:

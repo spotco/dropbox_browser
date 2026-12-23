@@ -374,6 +374,7 @@ import {contextMenuEventShouldDismiss} from './media-library/context-menu-positi
       progressSliderActive: false,
       controlsIdleTimer: 0,
       controlsOverlayVisible: false,
+      controlsPointerInside: false,
       loadingOverlayVisible: false,
       loadingOverlayMeta: '',
       compatibilityManifestStallTimer: 0,

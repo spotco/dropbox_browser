@@ -41,6 +41,11 @@
  *      restore, pause/play (button, stage click, Space shortcut + text-input
  *      exemption), and mute/volume slider — verifying playback survives every
  *      layout/viewport transition cleanly.
+ *   5b. Button resilience across all states & load transitions: hover-idle over
+ *      controls bar (>2.8s), Full Window across Next-episode transition, paused
+ *      mouseleave persistence, external session stop/expiry while in Full
+ *      Window (button exit, dblclick exit, and Play recovery), and narrow
+ *      700x700 viewport Full Window stage geometry.
  *   6. Forward & next video, previous video, rapid human double-skip (mid-load
  *      next -> next), shuffle & loop toggles, and direct episode jump in the
  *      active real playlist.
@@ -196,16 +201,17 @@ async function revealVideoControls(page) {
   await sleep(150);
   const vp = page.viewportSize() || { width: 1280, height: 800 };
   const box = await stage.boundingBox();
+  const paneBox = await page.locator("#video-playback-pane").boundingBox();
   if (box) {
-    const visTop = Math.max(0, box.y);
-    const visBottom = Math.min(vp.height - 2, box.y + box.height);
-    const visLeft = Math.max(0, box.x);
-    const visRight = Math.min(vp.width - 2, box.x + box.width);
-    const midY = visTop + Math.max(10, (visBottom - visTop) * 0.55);
+    const visTop = Math.max(0, box.y, paneBox ? paneBox.y : 0);
+    const visBottom = Math.min(vp.height - 2, box.y + box.height, paneBox ? paneBox.y + paneBox.height - 2 : vp.height - 2);
+    const visLeft = Math.max(0, box.x, paneBox ? paneBox.x : 0);
+    const visRight = Math.min(vp.width - 2, box.x + box.width, paneBox ? paneBox.x + paneBox.width - 2 : vp.width - 2);
+    const midY = visTop + Math.max(6, (visBottom - visTop) * 0.55);
     const x1 = visLeft + (visRight - visLeft) * 0.42;
     const x2 = visLeft + (visRight - visLeft) * 0.52;
     await page.mouse.move(x1, midY, { steps: 4 });
-    await page.mouse.move(x2, midY + 4, { steps: 4 });
+    await page.mouse.move(x2, Math.min(visBottom - 2, midY + 4), { steps: 4 });
   } else {
     await stage.hover({ timeout: 5000 });
   }
@@ -280,6 +286,58 @@ async function clickVolumeSliderAtFraction(page, fraction) {
   await sleep(100);
   await page.mouse.click(clickX, clickY);
   return true;
+}
+
+async function sampleVideoControlsUi(page) {
+  return page.evaluate(() => {
+    const el = (id) => document.getElementById(id);
+    const overlay = el("video-controls-overlay");
+    const loading = el("video-loading-overlay");
+    const placeholder = el("video-playback-placeholder");
+    const video = el("video-player-media");
+    const pane = el("video-player-pane");
+    const stage = el("video-playback-stage");
+    const overlayStyle = overlay ? window.getComputedStyle(overlay) : null;
+    const overlayVisible = Boolean(
+      overlay
+      && !overlay.hidden
+      && !overlay.classList.contains("is-hidden")
+      && overlayStyle
+      && overlayStyle.display !== "none"
+      && Number(overlayStyle.opacity) > 0
+    );
+    const btn = (id) => {
+      const node = el(id);
+      if (!node) return null;
+      return {
+        disabled: Boolean(node.disabled),
+        ariaPressed: node.getAttribute("aria-pressed"),
+        ariaLabel: node.getAttribute("aria-label"),
+        isActive: node.classList.contains("is-active"),
+      };
+    };
+    const stageRect = stage ? stage.getBoundingClientRect() : null;
+    return {
+      overlayVisible,
+      loadingVisible: Boolean(loading && !loading.hidden && !loading.classList.contains("hidden")),
+      placeholderVisible: Boolean(placeholder && !placeholder.hidden && !placeholder.classList.contains("hidden")),
+      videoHidden: Boolean(!video || video.hidden || video.classList.contains("hidden")),
+      paneFullWindow: Boolean(pane && pane.classList.contains("video-full-window")),
+      fullscreenActive: Boolean(document.fullscreenElement),
+      stageHeight: stageRect ? Math.round(stageRect.height) : 0,
+      viewportHeight: window.innerHeight || 0,
+      statusText: (el("video-player-status")?.textContent || "").trim(),
+      buttons: {
+        play: btn("video-play-toggle"),
+        fullWindow: btn("video-full-window-toggle"),
+        fullscreen: btn("video-fullscreen-toggle"),
+        mute: btn("video-mute-toggle"),
+        volume: btn("video-volume-slider"),
+        prev: btn("video-previous"),
+        next: btn("video-next"),
+      },
+    };
+  });
 }
 
 async function sampleVideoState(page) {
@@ -521,9 +579,11 @@ async function runVideoChaosSuite(opts) {
     http404s: [],
     http4xxUnexpected: [],
     consoleErrors409: 0,
+    expectedInducedStop404s: 0,
     errors: [],
     readOnlyViolations: [],
   };
+  let expectingInducedSessionStop404 = false;
 
   function recordScenario(name, data, failures = []) {
     const status = failures.length === 0 ? "PASS" : "FAIL";
@@ -560,6 +620,10 @@ async function runVideoChaosSuite(opts) {
       if (text.includes("hls.light.mjs.map")) return;
       if (text.includes("status of 409 (Conflict)")) {
         telemetry.consoleErrors409 += 1;
+        return;
+      }
+      if (expectingInducedSessionStop404 && text.includes("status of 404 (Not Found)")) {
+        telemetry.expectedInducedStop404s += 1;
         return;
       }
       telemetry.errors.push(`console.error: ${text}`);
@@ -618,6 +682,34 @@ async function runVideoChaosSuite(opts) {
       await page.locator("#bottom-pane-mode").selectOption("video-player");
       await page.locator("#video-player-pane").waitFor({ state: "visible", timeout: 10000 });
       await humanPause(HUMAN_BRIEF_MS);
+
+      // Verify controls remain visible and layout/audio buttons work on placeholder before any video loads
+      const placeholderControls = await sampleVideoControlsUi(page);
+      let placeholderFullWindowWorked = false;
+      if (!placeholderControls.overlayVisible) {
+        fails.push("controls overlay was hidden in placeholder state before any video was loaded");
+      }
+      if (placeholderControls.buttons.fullWindow?.disabled) {
+        fails.push("#video-full-window-toggle was disabled in placeholder state");
+      }
+      if (placeholderControls.buttons.fullscreen?.disabled) {
+        fails.push("#video-fullscreen-toggle was disabled in placeholder state");
+      }
+      if (placeholderControls.buttons.mute?.disabled || placeholderControls.buttons.volume?.disabled) {
+        fails.push("mute/volume controls were disabled in placeholder state");
+      }
+      if (placeholderControls.overlayVisible && !placeholderControls.buttons.fullWindow?.disabled) {
+        await page.locator("#video-full-window-toggle").click();
+        await sleep(250);
+        const phEntered = await sampleVideoControlsUi(page);
+        await page.locator("#video-full-window-toggle").click();
+        await sleep(250);
+        const phExited = await sampleVideoControlsUi(page);
+        placeholderFullWindowWorked = Boolean(phEntered.paneFullWindow && !phExited.paneFullWindow);
+        if (!placeholderFullWindowWorked) {
+          fails.push("Full Window toggle did not enter/exit cleanly in placeholder state");
+        }
+      }
 
       const pullRes = await syncPullRealPlaylists(page);
       availablePlaylists = await listAvailableRealPlaylists(page);
@@ -679,6 +771,56 @@ async function runVideoChaosSuite(opts) {
       const tStart = Date.now();
       await firstRow.dblclick();
 
+      // Verify controls stay visible & functional mid-load (probe/session create, while videoEl is hidden)
+      let loadSamplesCount = 0;
+      let loadBrokenSamples = 0;
+      let playToggleDuringLoadWorked = false;
+      let fullWindowDuringLoadWorked = false;
+      for (let i = 0; i < 40; i += 1) {
+        const ui = await sampleVideoControlsUi(page);
+        if (!ui.loadingVisible) {
+          if (i > 4 && !ui.videoHidden) break;
+          await sleep(80);
+          continue;
+        }
+        loadSamplesCount += 1;
+        if (!ui.overlayVisible || ui.buttons.fullWindow?.disabled || ui.buttons.fullscreen?.disabled || ui.buttons.play?.disabled) {
+          loadBrokenSamples += 1;
+        }
+        if (!playToggleDuringLoadWorked && ui.videoHidden && ui.overlayVisible && !ui.buttons.play?.disabled) {
+          const beforeLabel = ui.buttons.play.ariaLabel;
+          await page.locator("#video-play-toggle").click();
+          await sleep(100);
+          const afterPause = await sampleVideoControlsUi(page);
+          await page.locator("#video-play-toggle").click();
+          await sleep(100);
+          const afterResume = await sampleVideoControlsUi(page);
+          playToggleDuringLoadWorked = Boolean(
+            beforeLabel !== afterPause.buttons.play?.ariaLabel
+            && afterPause.buttons.play?.ariaLabel !== afterResume.buttons.play?.ariaLabel
+          );
+          if (!playToggleDuringLoadWorked) {
+            fails.push(`Play/Pause button did not toggle during initial load while videoEl.hidden (${beforeLabel} -> ${afterPause.buttons.play?.ariaLabel} -> ${afterResume.buttons.play?.ariaLabel})`);
+          }
+        }
+        if (!fullWindowDuringLoadWorked && ui.overlayVisible && !ui.buttons.fullWindow?.disabled) {
+          await page.locator("#video-full-window-toggle").click();
+          await sleep(120);
+          const fwIn = await sampleVideoControlsUi(page);
+          await page.locator("#video-full-window-toggle").click();
+          await sleep(120);
+          const fwOut = await sampleVideoControlsUi(page);
+          fullWindowDuringLoadWorked = Boolean(fwIn.paneFullWindow && !fwOut.paneFullWindow);
+          if (!fullWindowDuringLoadWorked) {
+            fails.push("Full Window button did not toggle cleanly during initial load");
+          }
+        }
+        await sleep(100);
+      }
+      if (loadBrokenSamples > 0) {
+        fails.push(`controls vanished or buttons disabled during initial load (${loadBrokenSamples}/${loadSamplesCount} samples)`);
+      }
+
       const dec = await waitForVideoDecoding(page, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.8 });
       const headDelta = telemetry.headFileRequests.length - headBefore;
       const newSessions = telemetry.sessionCreateRequests.slice(sessBefore);
@@ -724,6 +866,10 @@ async function runVideoChaosSuite(opts) {
         subSidecarDelta,
         audioTrackCount: afterPlay.audioOptions.length,
         subTrackCount: afterPlay.subOptions.length,
+        loadSamplesCount,
+        loadBrokenSamples,
+        playToggleDuringLoadWorked,
+        fullWindowDuringLoadWorked,
       }, fails);
     }
 
@@ -1151,6 +1297,193 @@ async function runVideoChaosSuite(opts) {
         finalLogPanelHeight: stEnd.logPanelHeight,
         paused: stEnd.paused,
       }, fails);
+    }
+
+    // =========================================================================
+    // Scenario 5b: Button Resilience Across Hover-Idle, Full-Window Next
+    //              Transition, Paused Mouseleave, Session Expiry & Narrow Layout
+    // =========================================================================
+    {
+      const fails = [];
+      const resChecks = {
+        hoverIdleKeptControlsVisible: false,
+        fullWindowNextTransitionBrokenSamples: 0,
+        pausedMouseLeaveKeptControlsVisible: false,
+        sessionStopDetectedInFullWindow: false,
+        sessionStopControlsAndExitWorked: false,
+        sessionStopDblClickExitWorked: false,
+        sessionStopPlayRecoveryWorked: false,
+        narrowFullWindowStageHeight: 0,
+      };
+
+      // 5b-1. Hover over #video-full-window-toggle during active playback for > 2.8s idle timeout
+      await revealVideoControls(page);
+      const fwLoc = page.locator("#video-full-window-toggle");
+      const fwBox = await fwLoc.boundingBox();
+      if (fwBox && fwBox.width > 0 && fwBox.height > 0) {
+        await page.mouse.move(fwBox.x + fwBox.width / 2, fwBox.y + fwBox.height / 2, { steps: 4 });
+        await sleep(3300);
+        const afterIdleHover = await sampleVideoControlsUi(page);
+        resChecks.hoverIdleKeptControlsVisible = afterIdleHover.overlayVisible;
+        if (!afterIdleHover.overlayVisible) {
+          fails.push("controls overlay vanished under cursor while hovering #video-full-window-toggle for 3.3s");
+        }
+        // Enter Full Window right from hovered button
+        if (afterIdleHover.overlayVisible) {
+          await fwLoc.click();
+          await sleep(300);
+        } else {
+          await clickVideoControl(page, "#video-full-window-toggle");
+          await sleep(300);
+        }
+      } else {
+        await clickVideoControl(page, "#video-full-window-toggle");
+        await sleep(300);
+      }
+
+      // 5b-2. Click #video-next while IN Full Window and sample throughout load transition
+      const stBeforeNext = await sampleVideoState(page);
+      if (stBeforeNext.playlistCount >= 2) {
+        await clickVideoControl(page, "#video-next");
+        let transitionSamples = 0;
+        let brokenTransitionSamples = 0;
+        for (let i = 0; i < 45; i += 1) {
+          const ui = await sampleVideoControlsUi(page);
+          transitionSamples += 1;
+          if (
+            !ui.overlayVisible
+            || !ui.paneFullWindow
+            || ui.buttons.fullWindow?.disabled
+            || !ui.buttons.fullWindow?.isActive
+            || ui.buttons.fullWindow?.ariaPressed !== "true"
+            || ui.buttons.fullscreen?.disabled
+            || ui.buttons.play?.disabled
+          ) {
+            brokenTransitionSamples += 1;
+          }
+          if (!ui.loadingVisible && !ui.videoHidden && i >= 10) break;
+          await sleep(100);
+        }
+        resChecks.fullWindowNextTransitionBrokenSamples = brokenTransitionSamples;
+        if (brokenTransitionSamples > 0) {
+          fails.push(`buttons disabled/hidden or lost active state during Full Window #video-next transition (${brokenTransitionSamples}/${transitionSamples} samples)`);
+        }
+        await waitForVideoDecoding(page, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.5 });
+      }
+
+      // 5b-3. Pause & move mouse off stage -> controls must stay visible while paused
+      await clickVideoControl(page, "#video-play-toggle");
+      await sleep(250);
+      await page.mouse.move(4, 4, { steps: 3 });
+      await sleep(400);
+      const pausedLeaveUi = await sampleVideoControlsUi(page);
+      resChecks.pausedMouseLeaveKeptControlsVisible = pausedLeaveUi.overlayVisible;
+      if (!pausedLeaveUi.overlayVisible) {
+        fails.push("controls overlay hid on mouseleave while playback was paused");
+      }
+      await clickVideoControl(page, "#video-play-toggle");
+      await waitForVideoDecoding(page, { timeoutMs: 12000, minAdvanceSec: 0.4 });
+
+      // 5b-4. Simulate long-playback session expiry/stop externally while IN Full Window
+      //       (stops ONLY the active HLS session created by this browser via /video/endpoints/session/stop)
+      expectingInducedSessionStop404 = true;
+      try {
+        const srvBeforeStop = await fetchServerVideoStatus(opts.url);
+        const activeSessions = Array.isArray(srvBeforeStop.active_sessions) ? srvBeforeStop.active_sessions : [];
+        for (const sess of activeSessions) {
+          if (!sess || !sess.session_id) continue;
+          await page.request.post(`${opts.url}/video/endpoints/session/stop`, {
+            form: { id: String(sess.session_id) },
+          });
+        }
+        // Wait for client progress report or HLS error to detect missing session
+        for (let i = 0; i < 60; i += 1) {
+          const ui = await sampleVideoControlsUi(page);
+          if (
+            ui.placeholderVisible
+            || /stopped|not found|longer available|expired|evicted/i.test(ui.statusText)
+          ) {
+            resChecks.sessionStopDetectedInFullWindow = true;
+            break;
+          }
+          await sleep(250);
+        }
+        if (!resChecks.sessionStopDetectedInFullWindow) {
+          fails.push("client did not detect externally stopped HLS session within 15s");
+        } else {
+          await sleep(300);
+          const missingUi = await sampleVideoControlsUi(page);
+          if (
+            !missingUi.overlayVisible
+            || missingUi.buttons.fullWindow?.disabled
+            || missingUi.buttons.fullscreen?.disabled
+            || missingUi.buttons.play?.disabled
+            || (stBeforeNext.playlistCount >= 2 && missingUi.buttons.prev?.disabled && missingUi.buttons.next?.disabled)
+          ) {
+            fails.push(`user trapped after session missing in Full Window: ${JSON.stringify(missingUi)}`);
+          } else {
+            // Test button exit from Full Window
+            await page.locator("#video-full-window-toggle").click();
+            await sleep(300);
+            const afterBtnExit = await sampleVideoControlsUi(page);
+            resChecks.sessionStopControlsAndExitWorked = !afterBtnExit.paneFullWindow;
+            if (!resChecks.sessionStopControlsAndExitWorked) {
+              fails.push("#video-full-window-toggle failed to exit Full Window after session stopped");
+            }
+            // Re-enter Full Window and verify surface double-click exits cleanly with no session
+            await page.locator("#video-full-window-toggle").click();
+            await sleep(250);
+            const stageBox = await page.locator("#video-playback-stage").boundingBox();
+            if (stageBox) {
+              await page.mouse.dblclick(stageBox.x + stageBox.width / 2, stageBox.y + stageBox.height / 2);
+              await sleep(300);
+            }
+            const afterDblExit = await sampleVideoControlsUi(page);
+            resChecks.sessionStopDblClickExitWorked = !afterDblExit.paneFullWindow;
+            if (!resChecks.sessionStopDblClickExitWorked) {
+              fails.push("stage double-click failed to exit Full Window after session stopped");
+            }
+            // Ensure exited from Full Window before testing Play recovery
+            if (afterDblExit.paneFullWindow) {
+              await page.keyboard.press("Escape");
+              await sleep(250);
+            }
+            // Test Play button recovery starts a fresh session & resumes decoding
+            await page.locator("#video-play-toggle").click();
+            await waitForVideoDecoding(page, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.5 });
+            resChecks.sessionStopPlayRecoveryWorked = true;
+          }
+        }
+      } finally {
+        expectingInducedSessionStop404 = false;
+      }
+
+      // 5b-5. Narrow viewport (700x700) Full Window fills viewport height instead of collapsing to row 3
+      const prevViewport = page.viewportSize() || { width: 1280, height: 800 };
+      try {
+        await page.setViewportSize({ width: 700, height: 700 });
+        await sleep(400);
+        await clickVideoControl(page, "#video-full-window-toggle");
+        await sleep(350);
+        const narrowFw = await sampleVideoControlsUi(page);
+        resChecks.narrowFullWindowStageHeight = narrowFw.stageHeight;
+        if (!narrowFw.paneFullWindow || narrowFw.stageHeight < 520) {
+          fails.push(`narrow viewport Full Window stage collapsed (paneFullWindow=${narrowFw.paneFullWindow}, stageHeight=${narrowFw.stageHeight}px / 700px)`);
+        }
+        await clickVideoControl(page, "#video-full-window-toggle");
+        await sleep(350);
+      } finally {
+        await page.setViewportSize(prevViewport);
+        await sleep(400);
+      }
+
+      // Return to Episode 1 (if we advanced to Episode 2) so Scenario 6 starts cleanly
+      if (stBeforeNext.playlistCount >= 2) {
+        await clickVideoControl(page, "#video-previous");
+        await waitForVideoDecoding(page, { timeoutMs: opts.playTimeoutMs, minAdvanceSec: 0.5 });
+      }
+
+      recordScenario("5b_controls_resilience_transitions_expiry_and_narrow", resChecks, fails);
     }
 
     // =========================================================================
@@ -1660,6 +1993,7 @@ async function runVideoChaosSuite(opts) {
         http404Urls: telemetry.http404s.slice(0, 10).map((e) => e.url),
         http4xxUnexpectedCount: telemetry.http4xxUnexpected.length,
         superseded409ConsoleCount: telemetry.consoleErrors409,
+        expectedInducedStop404s: telemetry.expectedInducedStop404s,
         browserErrorsCount: telemetry.errors.length,
         readOnlyViolationsCount: telemetry.readOnlyViolations.length,
       }, fails);

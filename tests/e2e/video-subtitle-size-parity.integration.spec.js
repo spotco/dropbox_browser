@@ -212,7 +212,10 @@ async function measureBurnInFrameFraction(page) {
             whiteCount += 1;
           }
         }
-        if (whiteCount > w * 0.05) rows.push(y);
+        // Cue 1 ("BITMAP-TEXT-SUBTITLE", 20 chars) has ~29-31 >225 pixels on
+        // vertical-stem rows at 640px width (~4.5%); 3% (~19px) stays far above
+        // the 0px black background without splitting the glyph band in half.
+        if (whiteCount > w * 0.03) rows.push(y);
       }
       if (rows.length) {
         let bestStart = rows[0];

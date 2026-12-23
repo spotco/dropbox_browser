@@ -3220,6 +3220,9 @@ test("full cached subtitles stay mounted across timeupdate without remount flick
   await waitForScrubberReady(page);
   await fullPreloadResponse;
   await waitForMountedSubtitleTrackReady(page, 3);
+  await expect
+    .poll(async () => (await readProgressCoverageState(page)).subtitleCoverageState, { timeout: 10000 })
+    .toBe("full");
   await setPlaybackTimeForSubtitleChecks(page, 10.5);
   await waitForDisplayedSubtitleDebugText(page, "SEEK-WINDOW-ENG");
 

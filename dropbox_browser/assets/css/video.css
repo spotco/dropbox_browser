@@ -334,11 +334,12 @@
    Classes applied by controls.js: body.video-full-window-mode,
    #video-player-pane.video-full-window, .video-playback-stage.video-full-window */
 #video-player-pane.video-full-window .video-player-shell {
-  /* !important: media-library layout.js may leave inline multi-column
-     grid-template-columns after pane drag; without this, hidden library/
-     playlist tracks still reserve columns and pin playback to column 1. */
+  /* !important: media-library layout.js may leave inline multi-column/row
+     grid templates after pane drag (wide or narrow layout); without this,
+     hidden library/playlist tracks still reserve columns/rows and squash
+     playback into one cell. */
   grid-template-columns: minmax(0, 1fr) !important;
-  grid-template-rows: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) !important;
 }
 
 #video-player-pane.video-full-window #video-library-pane,
@@ -356,6 +357,8 @@
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
+  grid-column: 1 !important;
+  grid-row: 1 !important;
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -768,10 +771,7 @@
 
 .video-volume-group:hover .video-volume-slider,
 .video-volume-group:focus-within .video-volume-slider {
-  margin-left: 6px;
   opacity: 1;
-  pointer-events: auto;
-  width: 72px;
 }
 
 .video-controls-spacer {
@@ -844,11 +844,11 @@
   background: transparent;
   cursor: pointer;
   height: 16px;
-  margin: 0;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s ease, width 0.15s ease;
-  width: 0;
+  margin: 0 0 0 4px;
+  opacity: 0.88;
+  pointer-events: auto;
+  transition: opacity 0.15s ease;
+  width: 64px;
 }
 
 .video-progress-slider:disabled,
@@ -1239,8 +1239,7 @@
     display: none;
   }
 
-  .video-volume-group:hover .video-volume-slider,
-  .video-volume-group:focus-within .video-volume-slider {
+  .video-volume-slider {
     width: 56px;
   }
 }

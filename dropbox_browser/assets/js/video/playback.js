@@ -127,6 +127,11 @@ async function syncPlaybackForActiveItem(options) {
   resetPlaybackSurface();
   ctx.resetSubtitlesForActiveItemChange(active);
   if (previousSessionPath !== activePath) {
+    ctx.showLoadingOverlay(ctx.loadingOverlayCopy(
+      active,
+      'Preparing compatibility playback.',
+      0.1
+    ));
     await ctx.stopCompatibilitySession(previousSessionId, {
       clearLocalFirst: true,
       transitionToken: syncToken,
