@@ -516,6 +516,10 @@ def _patch_isolated_paths(temp_root: Path) -> None:
     index_db_module.CACHE_DIR = temp_root / "Cache"
     listingcache_module.CACHE_DIR = listing_cache_dir
     artifact_identity_module.CACHE_DIR = temp_root / "Cache"
+    from dropbox_browser import video as video_module
+    video_module.TEMP_DIR = temp_dir
+    video_module.SUBTITLE_CACHE_DIR = temp_dir / "subtitle_cache"
+    video_module.VIDEO_DEBUG_LOG_PATH = temp_dir / "video_debug.jsonl"
     workertrace_module.TEMP_DIR = temp_dir
     workertrace_module.TRACE_LOG_PATH = temp_dir / "foldercache_threads.jsonl"
 
