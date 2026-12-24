@@ -1416,6 +1416,8 @@ class CacheInvalidationTests(AppTestCase):
                 "cached_at": time.time(),
                 "complete": True,
                 "diff_complete": True,
+                "lightweight": True,
+                "direct_folders": [],
             }), encoding="utf-8")
         with cache._lock:
             live_rec = cache._get_or_create_record_locked("dropbox:music/live")
@@ -1735,3 +1737,74 @@ class FolderCacheFlushInvalidationRaceTests(AppTestCase):
             "stale staged flush resurrected a tree-invalidated cache record",
         )
         self.assertIsNone(cache.get(child_path))
+
+    def test_invalidate_tree_avoids_full_disk_scan_and_persists_cutoff_across_restart(self) -> None:
+        from unittest.mock import patch
+
+        rclone = SimulatedRclone()
+        app = self._build_app(rclone, local_root=None, workers=1)
+        fcache = app.folder_cache
+        lcache = app.listing_cache
+        assert fcache is not None and lcache is not None
+
+        # Seed a descendant cache file plus an unrelated cache file in both FolderInfo and ListingCache.
+        lcache.set("dropbox:Camera Uploads", [{"Name": "a.jpg"}])
+        lcache.set("dropbox:Camera Uploads/sub", [{"Name": "b.jpg"}])
+        lcache.set("dropbox:OtherFolder", [{"Name": "c.jpg"}])
+        other_listing_file = lcache._cache_path("dropbox:OtherFolder")
+        sub_listing_file = lcache._cache_path("dropbox:Camera Uploads/sub")
+
+        for rel in ("Camera Uploads", "Camera Uploads/sub", "OtherFolder"):
+            key, remote_path, _ = fcache._key_for_backend("dropbox", rel)
+            fp = fcache._cache_path_for_key(key)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(json.dumps({
+                "remote_path": remote_path,
+                "backend_id": key[0],
+                "backend_fingerprint": key[1],
+                "rel_path": key[2],
+                "schema_version": DIFF_CACHE_SCHEMA_VERSION,
+                "local_root": None,
+                "cached_at": time.time(),
+                "complete": True,
+                "diff_complete": True,
+                "lightweight": True,
+                "direct_folders": [],
+            }), encoding="utf-8")
+        other_folder_file = fcache._cache_path_for_key(fcache._key_for_backend("dropbox", "OtherFolder")[0])
+        sub_folder_file = fcache._cache_path_for_key(fcache._key_for_backend("dropbox", "Camera Uploads/sub")[0])
+
+        # Patch glob on Path so any full-directory *.json scan inside invalidate_tree fails immediately!
+        orig_glob = Path.glob
+        scanned_dirs: list[Path] = []
+
+        def _guarded_glob(self_path: Path, pattern: str):
+            if pattern == "*.json":
+                scanned_dirs.append(self_path)
+            return orig_glob(self_path, pattern)
+
+        with patch.object(Path, "glob", _guarded_glob):
+            lcache.invalidate_tree("dropbox:Camera Uploads")
+            fcache.invalidate_tree_for_backend("dropbox", "Camera Uploads")
+            time.sleep(0.1)
+
+        self.assertEqual(
+            scanned_dirs,
+            [],
+            f"invalidate_tree must not eagerly glob-scan *.json directories (scanned: {scanned_dirs})",
+        )
+        self.assertTrue(other_listing_file.exists())
+        self.assertTrue(other_folder_file.exists())
+
+        # Simulate a server restart with fresh cache managers pointing at the same isolated Cache/ dir.
+        lcache_restarted = ListingCacheManager(ttl_seconds=1800)
+        self.assertIsNone(lcache_restarted.get("dropbox:Camera Uploads/sub"))
+        self.assertFalse(sub_listing_file.exists(), "stale listing descendant should be unlinked lazily on read")
+        self.assertEqual(lcache_restarted.get("dropbox:OtherFolder"), [{"Name": "c.jpg"}])
+
+        app_restarted = self._build_app(rclone, local_root=None, workers=1)
+        fcache_restarted = app_restarted.folder_cache
+        assert fcache_restarted is not None
+        self.assertIsNone(fcache_restarted.get_for_backend("dropbox", "Camera Uploads/sub"))
+        self.assertFalse(sub_folder_file.exists(), "stale folder-cache descendant should be unlinked lazily on read")
+        self.assertIsNotNone(fcache_restarted.get_for_backend("dropbox", "OtherFolder"))

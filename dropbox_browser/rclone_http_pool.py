@@ -33,7 +33,8 @@ _DEFAULT_STARTUP_TIMEOUT_SECONDS = 12.0
 _DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
 _VFS_READ_CHUNK_SIZE = "8M"
 _VFS_READ_CHUNK_SIZE_LIMIT = "64M"
-_DIR_CACHE_TIME = "60s"
+_DIR_CACHE_TIME = "24h"
+_POLL_INTERVAL = "1m"
 
 
 def _split_remote_target(target: str) -> tuple[str, str] | None:
@@ -259,6 +260,8 @@ class RcloneHttpServePool:
             password,
             "--dir-cache-time",
             _DIR_CACHE_TIME,
+            "--poll-interval",
+            _POLL_INTERVAL,
             "--vfs-cache-mode",
             "off",
             "--vfs-read-chunk-size",

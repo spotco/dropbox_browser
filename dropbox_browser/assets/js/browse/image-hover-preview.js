@@ -12,7 +12,18 @@ const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
   ".webp",
 ]);
 
+// Animated and vector formats keep streaming the original /file so playback and
+// crisp vector rendering are preserved.
+const DIRECT_FILE_ONLY_IMAGE_EXTENSIONS = new Set([
+  ".apng",
+  ".gif",
+  ".svg",
+]);
+
 const DEFAULT_MARGIN_PX = 18;
+const DEFAULT_HOVER_DELAY_MS = 120;
+const DEFAULT_PREVIEW_THUMBNAIL_SIZE = 1024;
+const PREVIEW_BLOB_CACHE_LIMIT = 16;
 
 function clamp(value, min, max) {
   if (value < min) return min;
@@ -41,6 +52,50 @@ function fileExtensionForHref(href, baseHref) {
 
 export function isPreviewableImageHref(href, baseHref) {
   return PREVIEWABLE_IMAGE_EXTENSIONS.has(fileExtensionForHref(href, baseHref));
+}
+
+function isLocalFileHref(href, baseHref) {
+  if (!href) return false;
+  try {
+    const url = new URL(href, baseHref || (typeof window !== "undefined" ? window.location.href : "http://127.0.0.1/"));
+    const source = (url.searchParams.get("source") || "").trim().toLowerCase();
+    if (source === "local") return true;
+    const backend = (url.searchParams.get("backend") || "").trim().toLowerCase();
+    if (backend === "local") return true;
+    return false;
+  } catch (_error) {
+    return false;
+  }
+}
+
+export function resolveHoverPreviewSource(link, baseHref) {
+  const rawHref = link ? (link.getAttribute && link.getAttribute("href")) || link.href || "" : "";
+  if (!rawHref) {
+    return {primaryUrl: "", fallbackUrl: ""};
+  }
+  const ext = fileExtensionForHref(rawHref, baseHref);
+  if (!ext || DIRECT_FILE_ONLY_IMAGE_EXTENSIONS.has(ext) || isLocalFileHref(rawHref, baseHref)) {
+    return {primaryUrl: rawHref, fallbackUrl: ""};
+  }
+  const icon = link && typeof link.querySelector === "function"
+    ? link.querySelector(".file-icon[data-thumbnail-href]")
+    : null;
+  if (!icon || typeof icon.getAttribute !== "function") {
+    return {primaryUrl: rawHref, fallbackUrl: ""};
+  }
+  if (icon.getAttribute("data-thumbnail-kind") === "video") {
+    return {primaryUrl: rawHref, fallbackUrl: ""};
+  }
+  const thumbHref = icon.getAttribute("data-thumbnail-href") || "";
+  if (!thumbHref || thumbHref.indexOf("/thumbnail?") !== 0) {
+    return {primaryUrl: rawHref, fallbackUrl: ""};
+  }
+  const sep = thumbHref.indexOf("?") >= 0 ? "&" : "?";
+  const previewThumbUrl = thumbHref + sep + "size=" + String(DEFAULT_PREVIEW_THUMBNAIL_SIZE) + "&mode=preview";
+  return {
+    primaryUrl: previewThumbUrl,
+    fallbackUrl: rawHref,
+  };
 }
 
 export function readLoadedThumbnailSrc(link) {
@@ -110,13 +165,95 @@ export function initImageHoverPreview(options) {
     return function cleanup() {};
   }
 
+  const hoverDelayMs = (options && Number.isFinite(options.hoverDelayMs))
+    ? Math.max(0, Number(options.hoverDelayMs))
+    : DEFAULT_HOVER_DELAY_MS;
   const elements = ensurePreviewElements(doc);
+  const previewBlobCache = new Map();
   const state = {
+    pendingLink: null,
     activeLink: null,
+    hoverTimer: null,
+    abortController: null,
+    activePreload: null,
     requestToken: 0,
     pointerX: 0,
     pointerY: 0,
   };
+
+  function urlApi() {
+    return win.URL || (typeof URL !== "undefined" ? URL : null);
+  }
+
+  function revokeBlobUrl(blobUrl) {
+    const api = urlApi();
+    if (!blobUrl || !api || typeof api.revokeObjectURL !== "function") return;
+    try {
+      api.revokeObjectURL(blobUrl);
+    } catch (_error) {}
+  }
+
+  function getCachedPreview(cacheKey) {
+    if (!cacheKey || !previewBlobCache.has(cacheKey)) return "";
+    const val = previewBlobCache.get(cacheKey);
+    previewBlobCache.delete(cacheKey);
+    previewBlobCache.set(cacheKey, val);
+    return val;
+  }
+
+  function rememberCachedPreview(cacheKey, blobUrl) {
+    if (!cacheKey || !blobUrl) return;
+    if (previewBlobCache.has(cacheKey)) {
+      const old = previewBlobCache.get(cacheKey);
+      if (old !== blobUrl) revokeBlobUrl(old);
+      previewBlobCache.delete(cacheKey);
+    }
+    previewBlobCache.set(cacheKey, blobUrl);
+    while (previewBlobCache.size > PREVIEW_BLOB_CACHE_LIMIT) {
+      const oldestKey = previewBlobCache.keys().next().value;
+      const oldestUrl = previewBlobCache.get(oldestKey);
+      previewBlobCache.delete(oldestKey);
+      if (elements.image && elements.image.src === oldestUrl) {
+        continue;
+      }
+      revokeBlobUrl(oldestUrl);
+    }
+  }
+
+  function clearAllCachedPreviews() {
+    for (const blobUrl of previewBlobCache.values()) {
+      revokeBlobUrl(blobUrl);
+    }
+    previewBlobCache.clear();
+  }
+
+  function clearHoverTimer() {
+    if (state.hoverTimer !== null) {
+      if (typeof win.clearTimeout === "function") {
+        win.clearTimeout(state.hoverTimer);
+      } else {
+        clearTimeout(state.hoverTimer);
+      }
+      state.hoverTimer = null;
+    }
+  }
+
+  function abortInFlight() {
+    if (state.abortController) {
+      try {
+        state.abortController.abort();
+      } catch (_error) {}
+      state.abortController = null;
+    }
+    if (state.activePreload) {
+      try {
+        state.activePreload.onload = null;
+        state.activePreload.onerror = null;
+        state.activePreload.src = "";
+      } catch (_error) {}
+      state.activePreload = null;
+    }
+  }
 
   function updatePosition() {
     if (!state.activeLink || elements.root.classList.contains("hidden")) return;
@@ -157,10 +294,13 @@ export function initImageHoverPreview(options) {
   }
 
   function hidePreview() {
+    clearHoverTimer();
+    abortInFlight();
     if (moveFrame && typeof win.cancelAnimationFrame === "function") {
       win.cancelAnimationFrame(moveFrame);
       moveFrame = 0;
     }
+    state.pendingLink = null;
     state.activeLink = null;
     state.requestToken += 1;
     elements.root.classList.add("hidden");
@@ -183,36 +323,142 @@ export function initImageHoverPreview(options) {
 
   function showImage(link, src) {
     if (state.activeLink !== link) return;
+    elements.root.classList.remove("hidden");
+    elements.root.setAttribute("aria-hidden", "false");
     elements.image.src = src;
     elements.caption.textContent = link.textContent || "";
     elements.root.dataset.state = "loaded";
     updatePosition();
   }
 
+  function loadWithImageFallback(link, token, primaryUrl, fallbackUrl) {
+    const ImageCtor = win.Image;
+    if (typeof ImageCtor !== "function") {
+      hidePreview();
+      return;
+    }
+    function attempt(url, nextFallback) {
+      const preload = new ImageCtor();
+      state.activePreload = preload;
+      preload.decoding = "async";
+      preload.onload = function onload() {
+        if (state.activePreload === preload) state.activePreload = null;
+        if (token !== state.requestToken || state.activeLink !== link) return;
+        showImage(link, url);
+      };
+      preload.onerror = function onerror() {
+        if (state.activePreload === preload) state.activePreload = null;
+        if (token !== state.requestToken || state.activeLink !== link) return;
+        if (nextFallback && nextFallback !== url) {
+          attempt(nextFallback, "");
+          return;
+        }
+        hidePreview();
+      };
+      preload.src = url;
+    }
+    attempt(primaryUrl, fallbackUrl);
+  }
+
   function loadPreview(link) {
+    clearHoverTimer();
+    abortInFlight();
+    state.pendingLink = link;
     state.activeLink = link;
     state.requestToken += 1;
     const token = state.requestToken;
-    const href = link.href || link.getAttribute("href") || "";
-    showLoading(link);
-    const preload = new win.Image();
-    preload.decoding = "async";
-    preload.onload = function onload() {
-      if (token !== state.requestToken || state.activeLink !== link) return;
-      showImage(link, href);
-    };
-    preload.onerror = function onerror() {
-      if (token !== state.requestToken || state.activeLink !== link) return;
+    const baseHref = win.location && win.location.href;
+    const resolved = resolveHoverPreviewSource(link, baseHref);
+    const primaryUrl = resolved.primaryUrl;
+    const fallbackUrl = resolved.fallbackUrl;
+    if (!primaryUrl) {
       hidePreview();
-    };
-    preload.src = href;
+      return;
+    }
+
+    const cachedBlobUrl = getCachedPreview(primaryUrl) || (fallbackUrl ? getCachedPreview(fallbackUrl) : "");
+    if (cachedBlobUrl) {
+      showImage(link, cachedBlobUrl);
+      return;
+    }
+
+    showLoading(link);
+
+    const AbortControllerCtor = win.AbortController || (typeof AbortController !== "undefined" ? AbortController : null);
+    const api = urlApi();
+    if (
+      typeof win.fetch === "function" &&
+      typeof AbortControllerCtor === "function" &&
+      api &&
+      typeof api.createObjectURL === "function"
+    ) {
+      const controller = new AbortControllerCtor();
+      state.abortController = controller;
+
+      function fetchPreviewUrl(url, nextFallback) {
+        let reqPromise;
+        try {
+          reqPromise = Promise.resolve(win.fetch(url, {signal: controller.signal}));
+        } catch (syncErr) {
+          reqPromise = Promise.reject(syncErr);
+        }
+        return reqPromise
+          .then(function (resp) {
+            if (token !== state.requestToken || state.activeLink !== link) return;
+            if (!resp || !resp.ok) {
+              if (nextFallback && nextFallback !== url) {
+                return fetchPreviewUrl(nextFallback, "");
+              }
+              hidePreview();
+              return;
+            }
+            return resp.blob().then(function (blob) {
+              if (token !== state.requestToken || state.activeLink !== link) return;
+              if (state.abortController === controller) state.abortController = null;
+              const blobUrl = api.createObjectURL(blob);
+              rememberCachedPreview(url, blobUrl);
+              showImage(link, blobUrl);
+            });
+          })
+          .catch(function (err) {
+            if (err && err.name === "AbortError") return;
+            if (token !== state.requestToken || state.activeLink !== link) return;
+            if (nextFallback && nextFallback !== url) {
+              return fetchPreviewUrl(nextFallback, "");
+            }
+            if (state.abortController === controller) state.abortController = null;
+            hidePreview();
+          });
+      }
+
+      fetchPreviewUrl(primaryUrl, fallbackUrl);
+      return;
+    }
+
+    loadWithImageFallback(link, token, primaryUrl, fallbackUrl);
+  }
+
+  function scheduleLoadPreview(link) {
+    clearHoverTimer();
+    abortInFlight();
+    state.pendingLink = link;
+    if (hoverDelayMs <= 0) {
+      loadPreview(link);
+      return;
+    }
+    const setTimer = typeof win.setTimeout === "function" ? win.setTimeout.bind(win) : setTimeout;
+    state.hoverTimer = setTimer(function () {
+      state.hoverTimer = null;
+      if (state.pendingLink !== link) return;
+      loadPreview(link);
+    }, hoverDelayMs);
   }
 
   function previewLinkForTarget(target) {
     if (!target || !target.closest) return null;
-    const link = target.closest('a.name');
+    const link = target.closest("a.name");
     if (!link || !rootNode.contains(link)) return null;
-    const href = link.href || link.getAttribute("href") || "";
+    const href = (link.getAttribute && link.getAttribute("href")) || link.href || "";
     if (!isPreviewableImageHref(href, win.location && win.location.href)) return null;
     return link;
   }
@@ -226,19 +472,24 @@ export function initImageHoverPreview(options) {
       updatePosition();
       return;
     }
-    loadPreview(link);
+    if (state.pendingLink === link && state.hoverTimer !== null) {
+      return;
+    }
+    scheduleLoadPreview(link);
   }
 
   function onPointerMove(event) {
-    if (!state.activeLink) return;
+    if (!state.activeLink && !state.pendingLink) return;
     state.pointerX = event.clientX;
     state.pointerY = event.clientY;
-    schedulePositionUpdate();
+    if (state.activeLink) {
+      schedulePositionUpdate();
+    }
   }
 
   function onPointerOut(event) {
     const link = previewLinkForTarget(event.target);
-    if (!link || link !== state.activeLink) return;
+    if (!link || (link !== state.activeLink && link !== state.pendingLink)) return;
     if (event.relatedTarget && link.contains(event.relatedTarget)) return;
     hidePreview();
   }
@@ -256,6 +507,7 @@ export function initImageHoverPreview(options) {
 
   return function cleanup() {
     hidePreview();
+    clearAllCachedPreviews();
     rootNode.removeEventListener("pointerover", onPointerOver);
     rootNode.removeEventListener("pointermove", onPointerMove);
     rootNode.removeEventListener("pointerout", onPointerOut);

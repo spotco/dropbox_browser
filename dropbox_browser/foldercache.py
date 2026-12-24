@@ -367,6 +367,7 @@ class FolderCacheManager:
         self._cleanup_threads: set[threading.Thread] = set()
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._load_tree_invalidations()
         workertrace.append(
             "manager_started",
             workers=worker_count,
@@ -1031,6 +1032,8 @@ class FolderCacheManager:
         with self._lock:
             invalidated_at = self._invalidated_at_locked(key)
         if invalidated_at is not None and data.get("cached_at", 0) <= invalidated_at:
+            self._evict_disk_read_cache(p)
+            self._unlink_stale_disk_file(p, expected_mtime_ns=mtime_ns, expected_size=size_bytes)
             return None
         expected_local_root = self._expected_local_root_for_key(key)
         is_legacy_disk_envelope = (
@@ -1430,8 +1433,77 @@ class FolderCacheManager:
                 self.index_db.invalidate_folder_aggregates_tree(root_key[0], root_key[1], root_key[2])
             except Exception:
                 pass
-        self._start_tree_cleanup(root_key, invalidated_at)
+        # Persist the bounded tree-invalidation cutoffs so stale descendant files on disk
+        # are rejected across restarts and lazily unlinked on read — without spawning
+        # multi-threaded full-directory *.json scans that thrash the GIL on large caches.
+        self._persist_tree_invalidations()
         return sorted(keys.values(), key=str.casefold)
+
+    def _tree_invalidations_state_path(self) -> Path:
+        return CACHE_DIR / "_tree_invalidations.state"
+
+    def _load_tree_invalidations(self) -> None:
+        state_path = self._tree_invalidations_state_path()
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        evicted = raw.get("evicted")
+        entries = raw.get("entries")
+        with self._lock:
+            if isinstance(evicted, (int, float)):
+                self._evicted_invalidated_at = (
+                    float(evicted)
+                    if self._evicted_invalidated_at is None
+                    else max(self._evicted_invalidated_at, float(evicted))
+                )
+            if isinstance(entries, list):
+                for item in entries:
+                    if not isinstance(item, list) or len(item) != 4:
+                        continue
+                    bid, fp, rel, cutoff = item
+                    if not isinstance(cutoff, (int, float)):
+                        continue
+                    key: RecordKey = (str(bid), str(fp), str(rel))
+                    prev = self._tree_invalidations.get(key)
+                    self._tree_invalidations[key] = float(cutoff) if prev is None else max(prev, float(cutoff))
+                    self._tree_invalidations.move_to_end(key)
+                while len(self._tree_invalidations) > _MAX_TREE_INVALIDATIONS:
+                    _old_root, old_cutoff = self._tree_invalidations.popitem(last=False)
+                    self._evicted_invalidated_at = (
+                        old_cutoff
+                        if self._evicted_invalidated_at is None
+                        else max(self._evicted_invalidated_at, old_cutoff)
+                    )
+
+    def _persist_tree_invalidations(self) -> None:
+        with self._lock:
+            payload = {
+                "schema_version": 1,
+                "evicted": self._evicted_invalidated_at,
+                "entries": [
+                    [k[0], k[1], k[2], float(cutoff)]
+                    for k, cutoff in self._tree_invalidations.items()
+                ],
+            }
+        try:
+            write_json_atomic(self._tree_invalidations_state_path(), payload)
+        except Exception:
+            pass
+
+    def _unlink_stale_disk_file(self, path: Path, *, expected_mtime_ns: int, expected_size: int) -> None:
+        with self._lock:
+            try:
+                st = path.stat()
+            except OSError:
+                return
+            if st.st_mtime_ns == expected_mtime_ns and st.st_size == expected_size:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def invalidate_tree_for_backend(self, backend_id: str, rel_path: str) -> list[str]:
         root_key, target, _ = self._key_for_backend(backend_id, rel_path)
@@ -1441,60 +1513,6 @@ class FolderCacheManager:
         """Forget cached and in-memory metadata for a folder and known descendants."""
         root_key, target, _ = self._resolve_legacy_remote_path(remote_path)
         return self._invalidate_tree_key(root_key, target)
-
-    def _start_tree_cleanup(self, root_key: RecordKey, invalidated_at: float) -> None:
-        thread = threading.Thread(
-            target=self._cleanup_tree,
-            args=(root_key, invalidated_at),
-            daemon=True,
-            name="folder-cache-cleanup",
-        )
-        with self._lock:
-            if self._shutdown:
-                return
-            self._cleanup_threads.add(thread)
-        thread.start()
-
-    def _cleanup_tree(self, root_key: RecordKey, invalidated_at: float) -> None:
-        try:
-            for cache_file in list(CACHE_DIR.glob("*.json")):
-                if self._shutdown:
-                    return
-                try:
-                    data = json.loads(cache_file.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                file_key = (
-                    str(data.get("backend_id") or ""),
-                    str(data.get("backend_fingerprint") or ""),
-                    str(data.get("rel_path") or ""),
-                )
-                cached_at = data.get("cached_at", 0)
-                if not (_same_or_child_key(file_key, root_key) and cached_at <= invalidated_at):
-                    continue
-                with self._lock:
-                    if self._shutdown:
-                        return
-                    try:
-                        data = json.loads(cache_file.read_text(encoding="utf-8"))
-                    except Exception:
-                        continue
-                    file_key = (
-                        str(data.get("backend_id") or ""),
-                        str(data.get("backend_fingerprint") or ""),
-                        str(data.get("rel_path") or ""),
-                    )
-                    cached_at = data.get("cached_at", 0)
-                    if _same_or_child_key(file_key, root_key) and cached_at <= invalidated_at:
-                        try:
-                            cache_file.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-        finally:
-            with self._lock:
-                self._cleanup_threads.discard(threading.current_thread())
 
     def _cache_record_data_locked(self, key: RecordKey, complete: bool) -> dict[str, Any]:
         """Build a lightweight aggregate-only cache snapshot under lock (zero 3x file-array copies)."""

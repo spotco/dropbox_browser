@@ -1277,6 +1277,105 @@ class CloudThumbnailHttpContentTypeTests(AppTestCase):
                 self.assertEqual(hdrs_head["content-type"], "image/jpeg")
                 self.assertEqual(body_head, b"")
 
+    def test_thumbnail_http_preview_size_and_mode_pass_bucket_size_and_isolate_cache_key(self) -> None:
+        import json
+        import os
+        import sys
+        from dropbox_browser.rclone import RcloneClient
+
+        fake_rclone_cmd = Path(__file__).resolve().parent / ("fake_rclone.cmd" if sys.platform == "win32" else "fake_rclone.py")
+        fixture_path = self.root / "http-preview-fixture.json"
+        state_path = self.root / "http-preview-state.json"
+        call_log_path = self.root / "http-preview-calls.jsonl"
+        fixture_path.write_text(
+            json.dumps({
+                "remotes": {
+                    "dropbox:": {
+                        "entries": [
+                            {"path": "Camera Uploads/IMG_0002.JPG", "type": "file", "content": "raw-jpg", "id": "id:img2"},
+                        ],
+                        "backend_thumbnails": {"enabled": True},
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "DROPBOX_BROWSER_FAKE_RCLONE_FIXTURE": str(fixture_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_STATE": str(state_path),
+            "DROPBOX_BROWSER_FAKE_RCLONE_CALL_LOG": str(call_log_path),
+        }
+        thumb_cfg = ThumbnailConfig(
+            enabled=False,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=None,
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        with patch.dict(os.environ, env, clear=False), patch.object(
+            thumbnails_module, "THUMBNAIL_CACHE_DIR", thumb_cfg.cache_dir
+        ), patch.object(
+            thumbnails_module, "TEMP_DIR", self.temp_dir
+        ):
+            client = RcloneClient(str(fake_rclone_cmd), None, log_commands=False)
+            app = self._build_app(client, local_root=None, workers=1, thumbnail_config=thumb_cfg)
+            with TestServer(app) as server:
+                # 1) Default 64px thumbnail
+                with urlopen(
+                    server.base_url + "/thumbnail?path=Camera%20Uploads%2FIMG_0002.JPG&source=remote&path_schema=2",
+                    timeout=5,
+                ) as resp_small:
+                    self.assertEqual(resp_small.status, HTTPStatus.OK)
+                    resp_small.read()
+                # 2) Hover-preview 1024px thumbnail
+                with urlopen(
+                    server.base_url + "/thumbnail?path=Camera%20Uploads%2FIMG_0002.JPG&source=remote&path_schema=2&size=1024&mode=preview",
+                    timeout=5,
+                ) as resp_preview:
+                    self.assertEqual(resp_preview.status, HTTPStatus.OK)
+                    self.assertEqual(resp_preview.headers["Content-Type"], "image/jpeg")
+                    body = resp_preview.read()
+                    self.assertTrue(body.startswith(b"\xff\xd8\xff"))
+                # 3) Arbitrary oversized request clamps to 1024 bucket (cache hit, no extra rclone RPC!)
+                with urlopen(
+                    server.base_url + "/thumbnail?path=Camera%20Uploads%2FIMG_0002.JPG&source=remote&path_schema=2&size=9999&mode=preview",
+                    timeout=5,
+                ) as resp_clamped:
+                    self.assertEqual(resp_clamped.status, HTTPStatus.OK)
+                    resp_clamped.read()
+
+        calls = [json.loads(line)["args"] for line in call_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        thumb_calls = [c for c in calls if c[:2] == ["backend", "thumbnail"]]
+        sizes = [arg.split("=", 1)[1] for c in thumb_calls for arg in c if arg.startswith("size=")]
+        self.assertEqual(sizes, ["64", "1024"])
+
+    def test_imagemagick_preview_mode_omits_square_extent_padding(self) -> None:
+        cfg = ThumbnailConfig(
+            enabled=True,
+            configured_enabled=True,
+            cache_dir=self.root / "ThumbnailCache",
+            magick_exe=Path("/usr/bin/magick"),
+            size=64,
+            max_input_bytes=64 * 1024 * 1024,
+            timeout_seconds=5.0,
+        )
+        service = ThumbnailService(SimulatedRclone(), "dropbox:", None, cfg)
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with patch("dropbox_browser.thumbnails.subprocess.run", side_effect=_fake_run):
+            service._run_magick(Path("/tmp/in.jpg"), Path("/tmp/out.png"), 64, mode="square")
+            service._run_magick(Path("/tmp/in.jpg"), Path("/tmp/out.png"), 1024, mode="preview")
+
+        self.assertIn("-extent", seen_cmds[0])
+        self.assertNotIn("-extent", seen_cmds[1])
+        self.assertIn("1024x1024>", seen_cmds[1])
+
 
 class CloudThumbnailBatchPrefetchTests(AppTestCase):
     def setUp(self) -> None:
