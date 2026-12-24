@@ -86,7 +86,7 @@ _ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 def _video_session_dir() -> Path:
-    return TEMP_DIR / "video_sessions"
+    return _active_temp_dir() / "video_sessions"
 
 
 def ffmpeg_popen_kwargs_for_priority(priority: str) -> dict[str, int]:

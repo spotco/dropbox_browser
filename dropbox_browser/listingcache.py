@@ -75,6 +75,7 @@ class ListingCacheManager:
         # without blocking reads or writes of other folders on self._lock.
         self._write_stripes: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._load_tree_invalidations()
 
     @staticmethod
     def _scoped_key(remote_path: str, namespace: str | None = None) -> ScopedListingKey:
@@ -343,6 +344,13 @@ class ListingCacheManager:
             else self._invalidated_at(remote_path, namespace=ns)
         )
         if invalidated_at is not None and cached_at <= invalidated_at:
+            self._evict_mem_cache(remote_path, namespace=ns)
+            self._unlink_stale_disk_file(
+                p,
+                expected_mtime_ns=mtime_ns,
+                expected_size=size_bytes,
+                lock_held=lock_held,
+            )
             return None
         if not allow_stale and time.time() - cached_at > self.ttl_seconds:
             return None
@@ -674,8 +682,87 @@ class ListingCacheManager:
                 self._cache_path(remote_path, namespace=ns).unlink(missing_ok=True)
             except Exception:
                 pass
-        self._start_tree_cleanup(remote_path, invalidated_at, ns)
+        # Persist the bounded tree-invalidation cutoffs so stale descendant files on disk
+        # are rejected across restarts and lazily unlinked on read — without spawning
+        # full-directory *.json scans that thrash the GIL on large ListingCache directories.
+        self._persist_tree_invalidations()
         return [remote_path]
+
+    def _tree_invalidations_state_path(self) -> Path:
+        return CACHE_DIR / "_tree_invalidations.state"
+
+    def _load_tree_invalidations(self) -> None:
+        state_path = self._tree_invalidations_state_path()
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        evicted = raw.get("evicted")
+        entries = raw.get("entries")
+        with self._lock:
+            if isinstance(evicted, (int, float)):
+                self._evicted_invalidated_at = (
+                    float(evicted)
+                    if self._evicted_invalidated_at is None
+                    else max(self._evicted_invalidated_at, float(evicted))
+                )
+            if isinstance(entries, list):
+                for item in entries:
+                    if not isinstance(item, list) or len(item) != 3:
+                        continue
+                    ns_val, root_val, cutoff = item
+                    if not isinstance(cutoff, (int, float)):
+                        continue
+                    key: ScopedListingKey = (_normalize_namespace(str(ns_val)), str(root_val))
+                    self._invalidation_seq += 1
+                    self._tree_invalidated_seq[key] = self._invalidation_seq
+                    self._tree_invalidated_seq.move_to_end(key)
+                    prev = self._tree_invalidations.get(key)
+                    self._tree_invalidations[key] = float(cutoff) if prev is None else max(prev, float(cutoff))
+                    self._tree_invalidations.move_to_end(key)
+                self._bound_invalidations_locked()
+
+    def _persist_tree_invalidations(self) -> None:
+        with self._lock:
+            payload = {
+                "schema_version": 1,
+                "evicted": self._evicted_invalidated_at,
+                "entries": [
+                    [k[0], k[1], float(cutoff)]
+                    for k, cutoff in self._tree_invalidations.items()
+                ],
+            }
+        try:
+            write_json_atomic(self._tree_invalidations_state_path(), payload)
+        except Exception:
+            pass
+
+    def _unlink_stale_disk_file(
+        self,
+        path: Path,
+        *,
+        expected_mtime_ns: int,
+        expected_size: int,
+        lock_held: bool,
+    ) -> None:
+        def _do_unlink() -> None:
+            try:
+                st = path.stat()
+            except OSError:
+                return
+            if st.st_mtime_ns == expected_mtime_ns and st.st_size == expected_size:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if lock_held:
+            _do_unlink()
+        else:
+            with self._lock:
+                _do_unlink()
 
     def _invalidated_at(self, remote_path: str, *, namespace: str | None = None) -> float | None:
         with self._lock:
@@ -700,48 +787,3 @@ class ListingCacheManager:
             if tree_ns == ns and _same_or_child_path(remote_path, root):
                 invalidated_at = cutoff if invalidated_at is None else max(invalidated_at, cutoff)
         return invalidated_at
-
-    def _start_tree_cleanup(self, remote_path: str, invalidated_at: float, ns: str) -> None:
-        thread = threading.Thread(
-            target=self._cleanup_tree,
-            args=(remote_path, invalidated_at, ns),
-            daemon=True,
-            name="listing-cache-cleanup",
-        )
-        thread.start()
-
-    def _cleanup_tree(self, remote_path: str, invalidated_at: float, ns: str) -> None:
-        # Pre-filter candidate files outside self._lock so disk scans never stall
-        # concurrent get()/set()/invalidate() calls across backends, then re-verify
-        # under self._lock immediately before unlinking each matching file.
-        for cache_file in list(CACHE_DIR.glob("*.json")):
-            try:
-                data = json.loads(cache_file.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(data, dict) or data.get("namespace") != ns:
-                continue
-            cached_path = data.get("remote_path")
-            cached_at = data.get("cached_at", 0)
-            if not (
-                isinstance(cached_path, str)
-                and _same_or_child_path(cached_path, remote_path)
-                and cached_at <= invalidated_at
-            ):
-                continue
-            with self._lock:
-                try:
-                    fresh_data = json.loads(cache_file.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if (
-                    isinstance(fresh_data, dict)
-                    and fresh_data.get("namespace") == ns
-                    and isinstance(fresh_data.get("remote_path"), str)
-                    and _same_or_child_path(fresh_data["remote_path"], remote_path)
-                    and fresh_data.get("cached_at", 0) <= invalidated_at
-                ):
-                    try:
-                        cache_file.unlink(missing_ok=True)
-                    except Exception:
-                        pass

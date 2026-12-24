@@ -1110,3 +1110,145 @@ test("Photo Map destroy cancels pending Leaflet zoom/moveend animations and igno
   assert.equal(fakeMap._zoomAnimated, false);
   assert.deepEqual(events, ["stop", "_onZoomTransitionEnd", "panAnim.stop", "removeLayer", "remove"]);
 });
+
+test("Photo Map pads mobile MarkerClusterGroup bounds so an open popup marker is not culled on small pans", async () => {
+  const mapModule = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/map.js");
+  const padCalls = [];
+  const baseBounds = {
+    pad(ratio) {
+      padCalls.push(ratio);
+      return {padded: ratio};
+    },
+  };
+  let clusterLayer;
+  const fakeMap = {
+    setView() {},
+    invalidateSize() {},
+    remove() {},
+    getBounds() { return baseBounds; },
+  };
+  const fakeLeaflet = {
+    Browser: {mobile: true},
+    map() { return fakeMap; },
+    tileLayer() { return {addTo() {}}; },
+    markerClusterGroup() {
+      clusterLayer = {
+        options: {removeOutsideVisibleBounds: true},
+        _map: fakeMap,
+        _checkBoundsMaxLat(bounds) { return Object.assign({checked: true}, bounds); },
+        _getExpandedVisibleBounds() { return {original: true}; },
+        addTo() {},
+        addLayer() {},
+        removeLayer() {},
+      };
+      return clusterLayer;
+    },
+  };
+
+  createPhotoMap(mapModule, fakeLeaflet);
+  const mobileBounds = clusterLayer._getExpandedVisibleBounds();
+  assert.deepEqual(padCalls, [0.5]);
+  assert.deepEqual(mobileBounds, {checked: true, padded: 0.5});
+
+  fakeLeaflet.Browser.mobile = false;
+  const desktopBounds = clusterLayer._getExpandedVisibleBounds();
+  assert.deepEqual(desktopBounds, {original: true});
+});
+
+test("Photo Map clamps popup panBy so the marker stays inside map bounds and sets viewport CSS budget", async () => {
+  const mapModule = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/map.js");
+  const cssProps = {};
+  const classToggles = {};
+  const panCalls = [];
+  const listeners = {};
+  const mapContainer = {
+    getBoundingClientRect() {
+      return {left: 0, top: 200, right: 390, bottom: 660, width: 390, height: 460};
+    },
+    style: {
+      setProperty(name, value) { cssProps[name] = value; },
+    },
+    classList: {
+      toggle(name, value) { classToggles[name] = value; },
+    },
+  };
+  const selection = {innerHTML: ""};
+  const grid = {
+    clientHeight: 120,
+    scrollTop: 0,
+    addEventListener() {},
+    removeEventListener() {},
+    querySelectorAll() { return []; },
+  };
+  const popupRoot = {
+    addEventListener() {},
+    removeEventListener() {},
+    getBoundingClientRect() {
+      // Simulate a tall popup whose top is above the map viewport while its
+      // marker is already close to the bottom edge of the map.
+      return {left: 10, top: 60, right: 270, bottom: 520, width: 260, height: 460};
+    },
+    querySelector(selector) {
+      if (selector === "[data-photo-map-group-grid]") return grid;
+      if (selector === "[data-photo-map-group-selection]") return selection;
+      return null;
+    },
+  };
+  const popupInstance = {
+    options: {autoPan: true},
+    getElement() { return popupRoot; },
+    update() {},
+  };
+  const fakeMap = {
+    setView() {},
+    invalidateSize() {},
+    remove() {},
+    getContainer() { return mapContainer; },
+    latLngToContainerPoint() { return {x: 140, y: 420}; },
+    panBy(offset) { panCalls.push(offset); },
+  };
+  let marker;
+  const fakeLeaflet = {
+    map() { return fakeMap; },
+    tileLayer() { return {addTo() {}}; },
+    markerClusterGroup() { return {addTo() {}, addLayer() {}, removeLayer() {}}; },
+    divIcon(options) { return options; },
+    marker() {
+      marker = {
+        bindPopup() {},
+        setPopupContent() {},
+        getPopup() { return popupInstance; },
+        getLatLng() { return {lat: 40.5, lng: -74}; },
+        on(name, cb) { listeners[name] = cb; },
+        trigger(name, event) { if (listeners[name]) listeners[name](event); },
+      };
+      return marker;
+    },
+  };
+
+  const controller = createPhotoMap(mapModule, fakeLeaflet);
+  assert.equal(cssProps["--photo-map-popup-max-height"], "278px");
+  assert.equal(cssProps["--photo-map-popup-max-width"], "280px");
+  assert.equal(classToggles["photo-map-compact-viewport"], true);
+
+  controller.setMarkerItems([{
+    path: "group",
+    display_name: "35 media items",
+    photoMapGrouped: true,
+    photoMapGroupCount: 35,
+    latitude: 40.5,
+    longitude: -74,
+    photoMapGroupMembers: [
+      {path: "a.jpg", display_name: "a.jpg", latitude: 40.5, longitude: -74},
+      {path: "b.jpg", display_name: "b.jpg", latitude: 40.5, longitude: -74},
+    ],
+  }]);
+  marker.trigger("popupopen", {popup: popupInstance});
+  controller.showGroupedMemberForPath("group", "a.jpg");
+
+  // Unclamped offsetY would be 60 - 200 - 8 = -148, which would push
+  // marker.y from 420 to 568 (108px below the 460px map bottom!).
+  // Clamped offsetY must keep marker.y <= 460 - 14 = 446 -> offsetY >= 420 - 446 = -26.
+  assert.equal(panCalls.length, 1);
+  assert.equal(panCalls[0][1], -26);
+});

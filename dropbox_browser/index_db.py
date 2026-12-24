@@ -1990,6 +1990,41 @@ class IndexDB:
 
         return self._run_read(_query, default=[])
 
+    def count_children(
+        self,
+        backend_id: str,
+        backend_fingerprint: str,
+        parent_path: str = "",
+        *,
+        case_sensitive: bool = False,
+    ) -> int:
+        """Return direct child count for one directory via covering index."""
+        norm_parent = _safe_clean_rel_path(parent_path)
+        parent_key = path_compare_key(norm_parent)
+
+        def _query(conn: sqlite3.Connection) -> int:
+            if case_sensitive:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint, norm_parent),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM entries
+                    WHERE backend_id = ? AND backend_fingerprint = ?
+                      AND parent_path_key = ? AND rel_path != ''
+                    """,
+                    (backend_id, backend_fingerprint, parent_key),
+                ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+        return int(self._run_read(_query, default=0) or 0)
+
     def lookup_entry(
         self,
         backend_id: str,
@@ -3113,7 +3148,13 @@ class IndexDB:
         self._clear_window_landmarks(view_key)
         return res
 
-    def invalidate_window_views(self, rel_path: str | None = None, *, recursive: bool = False) -> int:
+    def invalidate_window_views(
+        self,
+        rel_path: str | None = None,
+        *,
+        recursive: bool = False,
+        preserve_exact: bool = False,
+    ) -> int:
         """Delete cached materialized window views for one folder (or all folders when rel_path is None)."""
         def _write(conn: sqlite3.Connection) -> int:
             if rel_path is None:
@@ -3122,15 +3163,34 @@ class IndexDB:
                 norm_rel = _safe_clean_rel_path(rel_path)
                 if recursive and norm_rel:
                     prefix = _escape_like(norm_rel + "/") + "%"
-                    keys = [
-                        str(r[0])
-                        for r in conn.execute(
-                            "SELECT view_key FROM browse_window_views WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'",
-                            (norm_rel, prefix),
-                        ).fetchall()
-                    ]
+                    if preserve_exact:
+                        keys = [
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT view_key FROM browse_window_views WHERE rel_path LIKE ? ESCAPE '\\'",
+                                (prefix,),
+                            ).fetchall()
+                        ]
+                    else:
+                        keys = [
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT view_key FROM browse_window_views WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'",
+                                (norm_rel, prefix),
+                            ).fetchall()
+                        ]
                 elif recursive and not norm_rel:
-                    keys = [str(r[0]) for r in conn.execute("SELECT view_key FROM browse_window_views").fetchall()]
+                    if preserve_exact:
+                        keys = [
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT view_key FROM browse_window_views WHERE rel_path != ''",
+                            ).fetchall()
+                        ]
+                    else:
+                        keys = [str(r[0]) for r in conn.execute("SELECT view_key FROM browse_window_views").fetchall()]
+                elif preserve_exact:
+                    keys = []
                 else:
                     keys = [
                         str(r[0])

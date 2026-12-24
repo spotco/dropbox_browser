@@ -1010,6 +1010,60 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._send_no_store_headers()
         self.end_headers()
 
+    _HTTP_SERVE_LARGE_DIR_FULL_READ_THRESHOLD = 500
+
+    def _should_use_http_serve_for_file(
+        self,
+        *,
+        rel_path: str,
+        stream_adapter: RcloneBackendAdapter | None,
+        is_partial: bool,
+        is_tagged_video: bool,
+    ) -> bool:
+        """Decide whether to route a remote `/file` read through pooled `rclone serve http`.
+
+        Ranged reads and tagged video streams always prefer the pooled loopback sidecar
+        (amortizing dir-cache across dozens of range requests). Full non-ranged reads in
+        very large remote directories (>= 500 entries) bypass `rclone serve http` in favor
+        of `rclone cat --files-from ... --no-traverse`, avoiding a multi-second VFS
+        `ReadDir()` across 27k+ entries on a cold directory.
+        """
+        if is_partial or is_tagged_video:
+            return True
+        if stream_adapter is None or getattr(stream_adapter, "is_local", False):
+            return True
+        parent_rel = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        known_count: int | None = None
+        index_db = getattr(self.app, "index_db", None)
+        if index_db is not None and callable(getattr(index_db, "count_children", None)):
+            try:
+                cnt = int(
+                    index_db.count_children(
+                        stream_adapter.backend_id,
+                        stream_adapter.fingerprint,
+                        parent_rel,
+                        case_sensitive=bool(stream_adapter.capabilities.case_sensitive),
+                    )
+                )
+                if cnt > 0:
+                    known_count = cnt
+            except Exception:
+                known_count = None
+        if known_count is None:
+            listing_cache = getattr(self.app, "listing_cache", None)
+            if listing_cache is not None and callable(getattr(listing_cache, "known_item_count", None)):
+                try:
+                    known_count = listing_cache.known_item_count(
+                        stream_adapter.target(parent_rel),
+                        namespace=stream_adapter.cache_namespace,
+                    )
+                except Exception:
+                    known_count = None
+        threshold = int(getattr(self, "_HTTP_SERVE_LARGE_DIR_FULL_READ_THRESHOLD", 500))
+        if known_count is not None and known_count >= threshold:
+            return False
+        return True
+
     def serve_file(self, query: str, inline: bool, head_only: bool = False) -> None:
         params = parse_qs(query, keep_blank_values=True)
         rel_path = http_path_param(params, remote=self.app.remote)
@@ -1243,7 +1297,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             open_cat_started = time.monotonic()
             cat_flags = rclone_flags_for_adapter(stream_adapter) if stream_adapter is not None else ()
             open_http_fn = getattr(rclone_client, "open_http_range_stream", None)
-            if callable(open_http_fn):
+            use_http_serve = callable(open_http_fn) and self._should_use_http_serve_for_file(
+                rel_path=remote_rel_path,
+                stream_adapter=stream_adapter,
+                is_partial=plan.is_partial,
+                is_tagged_video=bool(video_session_id),
+            )
+            if use_http_serve:
                 try:
                     http_stream = open_http_fn(
                         rclone_target,
@@ -1543,7 +1603,22 @@ class RequestHandler(BaseHTTPRequestHandler):
         service = self.app.thumbnail_service
         if service is None:
             raise BrowserError(HTTPStatus.NOT_FOUND, "Thumbnail service is unavailable.")
-        descriptor_kwargs: dict[str, Any] = {"preserve_legacy_key": preserve_legacy_key}
+        from .thumbnails import normalize_thumbnail_mode, normalize_thumbnail_request_size
+
+        raw_size = self._parse_single_optional_param(params, "size")
+        raw_mode = self._parse_single_optional_param(params, "mode")
+        thumb_cfg = getattr(service, "thumbnail_config", None)
+        default_thumb_size = int(getattr(thumb_cfg, "size", 64) or 64)
+        requested_size = normalize_thumbnail_request_size(
+            raw_size,
+            default_size=default_thumb_size,
+        )
+        requested_mode = normalize_thumbnail_mode(raw_mode)
+        descriptor_kwargs: dict[str, Any] = {
+            "preserve_legacy_key": preserve_legacy_key,
+            "thumbnail_size": requested_size,
+            "mode": requested_mode,
+        }
         if isinstance(resolved_adapter, RcloneBackendAdapter):
             descriptor_kwargs["remote_root"] = resolved_adapter.root
             descriptor_kwargs["provider_kind"] = resolved_adapter.provider_kind
@@ -4513,14 +4588,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not active_adapter.is_local
             else f"{active_adapter.backend_id}:{rel_path}"
         )
-        # When the client-rendered UI clicks non-recursive `refresh` (`defer_reload=1`),
+        # When the client-rendered UI clicks `refresh` or Shift+`refresh` (`defer_reload=1`),
         # the follow-up `GET /browse/endpoints/listing?refresh=1` runs `poll_delta` on
-        # every cursor-indexed remote backend and rescans local disk. Preserve existing
-        # SQLite materialized window views here so zero-change refreshes reuse them in
-        # <1s instead of forcing an unnecessary 27k-row FTS5 rebuild (while any real
-        # delta or local change immediately updates `source_sig` and rematerializes).
+        # every cursor-indexed remote backend and rescans local disk. Preserve the exact
+        # folder's SQLite materialized window view here (while still invalidating any
+        # descendant window views when `recursive=1`) so zero-change refreshes reuse it in
+        # <1s instead of forcing an unnecessary 27k-row FTS5 rebuild (while any real delta,
+        # local change, or subfolder metadata invalidation updates `source_sig` and rematerializes).
         preserve_window_views = False
-        if not recursive and defer_reload:
+        if defer_reload:
             idx_db = getattr(self.app, "index_db", None)
             idx_sync = getattr(self.app, "index_sync", None)
             if idx_db is not None and idx_sync is not None:
@@ -4572,6 +4648,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 invalidate_ancestor_listings=False,
                 invalidate_window_views=not preserve_window_views,
             )
+        if recursive and preserve_window_views and getattr(self.app, "index_db", None) is not None:
+            try:
+                self.app.index_db.invalidate_window_views(rel_path, recursive=True, preserve_exact=True)
+            except Exception:
+                pass
         cache = self.app.folder_cache
         page_time = time.time()
         if cache:

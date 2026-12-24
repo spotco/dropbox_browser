@@ -52,6 +52,35 @@ THUMBNAILABLE_IMAGE_EXTENSIONS = frozenset({
 THUMBNAIL_OUTPUT_FORMAT = "png"
 THUMBNAILER_VERSION = "imagick-v1"
 DEFAULT_MAX_CONCURRENT_THUMBNAIL_GENERATIONS = 6
+PREVIEW_THUMBNAIL_SIZE_BUCKETS = (64, 128, 256, 512, 640, 1024)
+THUMBNAIL_MODE_SQUARE = "square"
+THUMBNAIL_MODE_PREVIEW = "preview"
+
+
+def normalize_thumbnail_request_size(raw_size: str | int | None, *, default_size: int) -> int:
+    """Normalize an optional HTTP `size` parameter to a bounded discrete bucket."""
+    if raw_size is None:
+        return int(default_size)
+    text = str(raw_size).strip()
+    if not text:
+        return int(default_size)
+    try:
+        requested = int(text)
+    except ValueError:
+        return int(default_size)
+    if requested <= 0:
+        return int(default_size)
+    for bucket in PREVIEW_THUMBNAIL_SIZE_BUCKETS:
+        if requested <= bucket:
+            return bucket
+    return PREVIEW_THUMBNAIL_SIZE_BUCKETS[-1]
+
+
+def normalize_thumbnail_mode(raw_mode: str | None) -> str:
+    mode = str(raw_mode or "").strip().lower()
+    if mode == THUMBNAIL_MODE_PREVIEW:
+        return THUMBNAIL_MODE_PREVIEW
+    return THUMBNAIL_MODE_SQUARE
 _IMAGE_MAGICK_INPUT_PREFIX = "thumbnail-src-"
 _IMAGE_MAGICK_OUTPUT_PREFIX = "thumbnail-out-"
 _IMAGE_MAGICK_OUTPUT_SUFFIX = ".png"
@@ -196,6 +225,7 @@ class ThumbnailDescriptor:
     remote_root: str | None = None
     remote_id: str | None = None
     provider_kind: str | None = None
+    mode: str = THUMBNAIL_MODE_SQUARE
 
 
 @dataclass(frozen=True)
@@ -320,7 +350,10 @@ def _descriptor_from_parts(
     remote_root: str | None = None,
     remote_id: str | None = None,
     provider_kind: str | None = None,
+    mode: str = THUMBNAIL_MODE_SQUARE,
 ) -> ThumbnailDescriptor:
+    norm_mode = normalize_thumbnail_mode(mode)
+    extra_key_fields = {"mode": norm_mode} if norm_mode != THUMBNAIL_MODE_SQUARE else None
     cache_key = build_thumbnail_cache_key(
         source=source,
         rel_path=rel_path,
@@ -331,6 +364,7 @@ def _descriptor_from_parts(
         thumbnailer_version=thumbnailer_version,
         backend_scope=backend_scope,
         content_id=content_id,
+        extra_fields=extra_key_fields,
     )
     return ThumbnailDescriptor(
         source=source,
@@ -349,6 +383,7 @@ def _descriptor_from_parts(
         remote_root=remote_root,
         remote_id=remote_id,
         provider_kind=provider_kind,
+        mode=norm_mode,
     )
 
 
@@ -438,6 +473,8 @@ class ThumbnailService:
         preserve_legacy_key: bool = False,
         remote_root: str | None = None,
         provider_kind: str | None = None,
+        thumbnail_size: int | None = None,
+        mode: str = THUMBNAIL_MODE_SQUARE,
     ) -> ThumbnailDescriptor | None:
         normalized_rel_path = clean_rel_path(resolved.canonical_path)
         if not is_thumbnailable_image(normalized_rel_path, False):
@@ -465,13 +502,18 @@ class ThumbnailService:
             rclone_target=rclone_target,
             fallback_remote=self.remote,
         )
+        effective_size = (
+            int(thumbnail_size)
+            if thumbnail_size is not None and int(thumbnail_size) > 0
+            else self.thumbnail_config.size
+        )
         return _descriptor_from_parts(
             source=source,
             rel_path=normalized_rel_path,
             local_path=local_path,
             size_bytes=resolved.size,
             modified_time=resolved.modified_time,
-            thumbnail_size=self.thumbnail_config.size,
+            thumbnail_size=effective_size,
             backend_scope=backend_scope,
             content_id=resolved_content_id,
             rclone_target=rclone_target,
@@ -479,6 +521,7 @@ class ThumbnailService:
             remote_root=None if resolved.is_local else remote_root,
             remote_id=resolved_remote_id,
             provider_kind=effective_provider,
+            mode=mode,
         )
 
     def _can_try_cloud_thumbnail(
@@ -1225,7 +1268,15 @@ class ThumbnailService:
                 except OSError:
                     local_stat_before = None
             temp_output_path = self._thumbnail_output_temp_path()
-            proc = self._run_magick(source_path, temp_output_path, descriptor.thumbnail_size)
+            if descriptor.mode != THUMBNAIL_MODE_SQUARE:
+                proc = self._run_magick(
+                    source_path,
+                    temp_output_path,
+                    descriptor.thumbnail_size,
+                    mode=descriptor.mode,
+                )
+            else:
+                proc = self._run_magick(source_path, temp_output_path, descriptor.thumbnail_size)
             if proc.returncode != 0:
                 stderr = proc.stderr.decode("utf-8", "replace").strip()
                 self._trace_event(
@@ -1416,7 +1467,14 @@ class ThumbnailService:
         ) as handle:
             return Path(handle.name)
 
-    def _run_magick(self, input_path: Path, output_path: Path, thumbnail_size: int) -> subprocess.CompletedProcess[bytes]:
+    def _run_magick(
+        self,
+        input_path: Path,
+        output_path: Path,
+        thumbnail_size: int,
+        *,
+        mode: str = THUMBNAIL_MODE_SQUARE,
+    ) -> subprocess.CompletedProcess[bytes]:
         assert self.thumbnail_config.magick_exe is not None
         size_px = int(thumbnail_size)
         geometry = f"{size_px}x{size_px}>"
@@ -1431,14 +1489,17 @@ class ThumbnailService:
             "-auto-orient",
             "-thumbnail",
             geometry,
-            "-background",
-            "none",
-            "-gravity",
-            "center",
-            "-extent",
-            extent,
-            f"png:{output_path}",
         ])
+        if normalize_thumbnail_mode(mode) != THUMBNAIL_MODE_PREVIEW:
+            command.extend([
+                "-background",
+                "none",
+                "-gravity",
+                "center",
+                "-extent",
+                extent,
+            ])
+        command.append(f"png:{output_path}")
         return subprocess.run(
             command,
             stdout=subprocess.PIPE,

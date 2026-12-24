@@ -675,3 +675,182 @@ test("Photo Map reports recognized unsupported formats without issuing range req
   assert.equal(written.length, 1);
   assert.equal(written[0].entries[0].status, "unsupported");
 });
+
+test("Photo Map asks for user location only when tab is selected and open, and centers without jumping to fitBounds", async () => {
+  const host = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map.js");
+  const setViewCalls = [];
+  const fitBoundsCalls = [];
+  let geoCalls = 0;
+  let geoSuccess = null;
+  let minimized = true;
+  const docListeners = {};
+  const fixture = photoMapHostFixture("Camera Uploads", {
+    setView(...args) { setViewCalls.push(args); },
+    fitBounds(...args) { fitBoundsCalls.push(args); },
+  });
+  fixture.doc.addEventListener = (name, cb) => { docListeners[name] = cb; };
+  fixture.win.BottomPanel = {isMinimized() { return minimized; }};
+  fixture.win.navigator = {
+    geolocation: {
+      getCurrentPosition(success) {
+        geoCalls += 1;
+        geoSuccess = success;
+      },
+    },
+  };
+  const rows = [
+    photoRow("Camera Uploads/us.jpg"),
+    photoRow("Camera Uploads/jp.jpg"),
+  ];
+  const cachedEntries = [
+    {
+      path: "Camera Uploads/us.jpg",
+      size: 123,
+      modified_time: 1700000000,
+      status: "located",
+      media_kind: "photo",
+      latitude: 40.7128,
+      longitude: -74.006,
+      capture_date: "2024:01:01 12:00:00",
+      listing_date_ms: 1700000000000,
+    },
+    {
+      path: "Camera Uploads/jp.jpg",
+      size: 123,
+      modified_time: 1700000000,
+      status: "located",
+      media_kind: "photo",
+      latitude: 35.6762,
+      longitude: 139.6503,
+      capture_date: "2024:01:01 12:00:00",
+      listing_date_ms: 1700000000000,
+    },
+  ];
+  const fetchImpl = (url) => {
+    if (url.startsWith("/browse/endpoints/listing")) {
+      return Promise.resolve(jsonResponse({page: {path: "Camera Uploads"}, rows}));
+    }
+    if (url.startsWith("/photo-map/endpoints/cache?")) {
+      return Promise.resolve(jsonResponse({status: "ok", entries: cachedEntries}));
+    }
+    throw new Error(`Unexpected Photo Map request: ${url}`);
+  };
+
+  // 1. Not active on initial load (server-log default): must NOT ask for location.
+  const api = host.initPhotoMap({document: fixture.doc, window: fixture.win, fetchImpl});
+  assert.equal(geoCalls, 0);
+
+  // 2. Activated while bottom panel is minimized: must STILL not ask until opened.
+  await api.activate();
+  assert.equal(geoCalls, 0);
+
+  // 3. Bottom panel restored/opened: asks once and centers on user location.
+  minimized = false;
+  docListeners["bottom-panel-minimized-changed"]();
+  assert.equal(geoCalls, 1);
+  assert.equal(typeof geoSuccess, "function");
+
+  geoSuccess({coords: {latitude: 37.7749, longitude: -122.4194}});
+  const lastView = setViewCalls[setViewCalls.length - 1];
+  assert.deepEqual(lastView[0], [37.7749, -122.4194]);
+  assert.equal(lastView[1], 10);
+
+  // 4. Subsequent re-render (e.g. changing grouping distance) must NOT overwrite
+  //    the user-location center with fitBounds.
+  const fitCountBeforeRegroup = fitBoundsCalls.length;
+  fixture.win.DropboxBrowserPhotoMap.setGroupingDistance(0);
+  assert.equal(fitBoundsCalls.length, fitCountBeforeRegroup);
+  api.deactivate();
+});
+
+test("Photo Map asks for user location on initial page load when photo-map is already selected and open", async () => {
+  const host = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map.js");
+  const setViewCalls = [];
+  const fitBoundsCalls = [];
+  let geoCalls = 0;
+  const fixture = photoMapHostFixture("Camera Uploads", {
+    setView(...args) { setViewCalls.push(args); },
+    fitBounds(...args) { fitBoundsCalls.push(args); },
+  });
+  fixture.win.Settings = {get() { return "photo-map"; }};
+  fixture.win.BottomPanel = {isMinimized() { return false; }};
+  fixture.win.navigator = {
+    geolocation: {
+      getCurrentPosition(success) {
+        geoCalls += 1;
+        success({coords: {latitude: 47.6062, longitude: -122.3321}});
+      },
+    },
+  };
+  const fetchImpl = (url) => {
+    if (url.startsWith("/browse/endpoints/listing")) {
+      return Promise.resolve(jsonResponse({
+        page: {path: "Camera Uploads"},
+        rows: [photoRow("Camera Uploads/one.jpg")],
+      }));
+    }
+    if (url.startsWith("/photo-map/endpoints/cache?")) {
+      return Promise.resolve(jsonResponse({
+        status: "ok",
+        entries: [{
+          path: "Camera Uploads/one.jpg",
+          size: 123,
+          modified_time: 1700000000,
+          status: "located",
+          media_kind: "photo",
+          latitude: 40.5,
+          longitude: -74,
+          capture_date: "2024:01:01 12:00:00",
+          listing_date_ms: 1700000000000,
+        }],
+      }));
+    }
+    throw new Error(`Unexpected Photo Map request: ${url}`);
+  };
+
+  host.initPhotoMap({document: fixture.doc, window: fixture.win, fetchImpl});
+  await waitFor(() => setViewCalls.some((call) => Array.isArray(call[0]) && call[0][0] === 47.6062));
+  assert.equal(geoCalls, 1);
+  // Because user location resolved immediately, fitBounds must not jump away.
+  assert.equal(fitBoundsCalls.length, 0);
+});
+
+test("Photo Map ignores late geolocation callbacks after user interaction or deactivation", async () => {
+  const host = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map.js");
+  const setViewCalls = [];
+  const mapListeners = {};
+  let geoSuccess = null;
+  const fixture = photoMapHostFixture("Camera Uploads", {
+    setView(...args) { setViewCalls.push(args); },
+    on(name, cb) { mapListeners[name] = cb; },
+    off(name) { delete mapListeners[name]; },
+  });
+  fixture.win.navigator = {
+    geolocation: {
+      getCurrentPosition(success) { geoSuccess = success; },
+    },
+  };
+  const fetchImpl = (url) => {
+    if (url.startsWith("/browse/endpoints/listing")) {
+      return Promise.resolve(jsonResponse({page: {path: "Camera Uploads"}, rows: []}));
+    }
+    return Promise.resolve(jsonResponse({status: "ok", entries: []}));
+  };
+
+  const api = host.initPhotoMap({document: fixture.doc, window: fixture.win, fetchImpl});
+  await api.activate();
+  await waitFor(() => typeof mapListeners.dragstart === "function");
+  const viewsBefore = setViewCalls.length;
+  // User manually drags map before geolocation resolves.
+  mapListeners.dragstart();
+  geoSuccess({coords: {latitude: 37.7749, longitude: -122.4194}});
+  assert.equal(setViewCalls.length, viewsBefore);
+
+  // Deactivate and ensure stale callback after deactivate is also ignored.
+  await api.activate();
+  const staleCallback = geoSuccess;
+  const viewsBeforeDeactivate = setViewCalls.length;
+  api.deactivate();
+  staleCallback({coords: {latitude: 51.5074, longitude: -0.1278}});
+  assert.equal(setViewCalls.length, viewsBeforeDeactivate);
+});

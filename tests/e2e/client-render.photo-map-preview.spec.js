@@ -1,4 +1,4 @@
-const { test, expect } = require("@playwright/test");
+const { test, expect, devices } = require("@playwright/test");
 
 const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0") * 100;
 process.env.PLAYWRIGHT_PORT = String(8028 + workerPortOffset);
@@ -417,4 +417,147 @@ test("grouped Photo Map keeps the expanded member popup inside the map window", 
       popupBox.y + popupBox.height <= mapBox.y + mapBox.height + slack &&
       popupBox.x + popupBox.width <= mapBox.x + mapBox.width + slack;
   }, {timeout: 10000}).toBe(true);
+});
+
+test("mobile grouped Photo Map with many photos keeps popup and selected photo open when selecting a member", async ({browser}) => {
+  const mobileDevice = devices["iPhone 13"] || {
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1",
+    viewport: {width: 390, height: 844},
+    hasTouch: true,
+    isMobile: true,
+  };
+  const context = await browser.newContext({
+    ...mobileDevice,
+    baseURL: `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT}`,
+    viewport: {width: 390, height: 844},
+    hasTouch: true,
+    isMobile: true,
+  });
+  const page = await context.newPage();
+  const largeSvgThumb = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240"><rect width="320" height="240" fill="#3a6ea5"/></svg>',
+    "utf8",
+  );
+  const memberCount = 35;
+  const syntheticRows = Array.from({length: memberCount}, (_unused, idx) => {
+    const num = String(idx + 1).padStart(2, "0");
+    const modTimeSec = Math.floor(Date.UTC(2024, 2, 1, 12, 0, 0) / 1000) - idx * 60;
+    return {
+      kind: "file",
+      remote: true,
+      local: false,
+      readable_in_active_view: true,
+      path: `Camera Uploads/many-${num}.jpg`,
+      display_name: `many-${num}.jpg`,
+      sort_size: 4096,
+      sort_date: modTimeSec,
+    };
+  });
+  const syntheticCacheEntries = syntheticRows.map((row) => ({
+    path: row.path,
+    source_path: row.path,
+    size: row.sort_size,
+    modified_time: row.sort_date,
+    status: "located",
+    media_kind: "photo",
+    latitude: 40.5,
+    longitude: -74.0,
+    capture_date: new Date(row.sort_date * 1000).toISOString(),
+    capture_date_ms: row.sort_date * 1000,
+    listing_date_ms: row.sort_date * 1000,
+  }));
+
+  try {
+    await page.addInitScript(() => {
+      try {
+        window.localStorage.clear();
+      } catch (_error) {}
+    });
+    await page.route("**/browse/endpoints/listing?*", async (route) => {
+      const u = new URL(route.request().url());
+      if (u.searchParams.get("path") === "Camera Uploads") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            page: {path: "Camera Uploads"},
+            rows: syntheticRows,
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/photo-map/endpoints/cache?*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({status: "ok", entries: syntheticCacheEntries}),
+      });
+    });
+    await page.route("**/thumbnail?*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/svg+xml",
+        body: largeSvgThumb,
+      });
+    });
+    await page.route("**/file?*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/svg+xml",
+        body: largeSvgThumb,
+      });
+    });
+
+    await page.goto("/?path=Camera%20Uploads");
+    await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+    await ensureBottomPanelFullWindow(page);
+    await page.selectOption("#bottom-pane-mode", "photo-map");
+    await expect(page.locator("#photo-map-status")).toHaveAttribute("aria-busy", "false");
+    await openGroupedPin(page, memberCount);
+
+    const firstMember = page.locator('[data-photo-map-group-member-path="Camera Uploads/many-01.jpg"]');
+    await expect(firstMember).toBeVisible();
+    await firstMember.click();
+
+    await expect(page.locator(".leaflet-popup")).toBeVisible();
+    await expect(page.locator(".photo-map-group-selection-details")).toBeVisible();
+    await expect(firstMember).toHaveAttribute("aria-pressed", "true");
+
+    // Wait past thumbnail load and multi-frame popup layout/pan settlement.
+    await page.waitForTimeout(1000);
+
+    await expect(page.locator(".leaflet-popup")).toBeVisible();
+    await expect(page.locator(".photo-map-group-selection-details")).toBeVisible();
+    await expect(firstMember).toHaveAttribute("aria-pressed", "true");
+
+    // Both the popup and its Close preview / Open full preview link must stay reachable inside the map viewport.
+    const boxes = await page.evaluate(() => {
+      const mapEl = document.getElementById("photo-map-map");
+      const popupEl = document.querySelector(".leaflet-popup");
+      const detailsEl = document.querySelector(".photo-map-group-selection-details");
+      return {
+        map: mapEl ? mapEl.getBoundingClientRect().toJSON() : null,
+        popup: popupEl ? popupEl.getBoundingClientRect().toJSON() : null,
+        details: detailsEl ? detailsEl.getBoundingClientRect().toJSON() : null,
+      };
+    });
+    expect(boxes.popup).not.toBeNull();
+    expect(boxes.details).not.toBeNull();
+    expect(boxes.popup.top).toBeGreaterThanOrEqual(boxes.map.top - 2);
+    expect(boxes.popup.bottom).toBeLessThanOrEqual(boxes.map.bottom + 2);
+    expect(boxes.popup.left).toBeGreaterThanOrEqual(boxes.map.left - 2);
+    expect(boxes.popup.right).toBeLessThanOrEqual(boxes.map.right + 2);
+
+    // Selecting a second photo in the same group must also stay open.
+    const secondMember = page.locator('[data-photo-map-group-member-path="Camera Uploads/many-02.jpg"]');
+    await secondMember.click();
+    await page.waitForTimeout(500);
+    await expect(page.locator(".leaflet-popup")).toBeVisible();
+    await expect(page.locator(".photo-map-group-selection-details")).toBeVisible();
+    await expect(secondMember).toHaveAttribute("aria-pressed", "true");
+  } finally {
+    await context.close();
+  }
 });

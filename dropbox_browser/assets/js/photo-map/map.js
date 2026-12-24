@@ -3,6 +3,7 @@ export const PHOTO_MAP_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.pn
 export const PHOTO_MAP_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors';
 export const PHOTO_MAP_INITIAL_VIEW = [20, 0];
 export const PHOTO_MAP_INITIAL_ZOOM = 2;
+export const PHOTO_MAP_USER_LOCATION_ZOOM = 10;
 export const PHOTO_MAP_MIN_ZOOM = 1;
 export const PHOTO_MAP_MAX_ZOOM = 19;
 export const PHOTO_MAP_CLUSTER_RADIUS = 50;
@@ -391,7 +392,61 @@ export function createPhotoMap(L, element, options) {
     // markers represent.
     iconCreateFunction: function (cluster) { return clusterIcon(L, cluster); },
   });
+  // Leaflet.markercluster removes markers outside exact map bounds on mobile
+  // (zero padding vs pad(1) on desktop). A tall popup or slight pan pushes the
+  // anchor pin past the bottom edge and immediately unmounts the marker,
+  // closing the open popup and selected photo. Keep a modest half-viewport
+  // buffer on mobile while still culling far off-screen markers.
+  if (markerLayer && typeof markerLayer._getExpandedVisibleBounds === 'function') {
+    var originalGetExpandedVisibleBounds = markerLayer._getExpandedVisibleBounds;
+    markerLayer._getExpandedVisibleBounds = function () {
+      if (this.options && this.options.removeOutsideVisibleBounds &&
+          this._map && typeof this._map.getBounds === 'function' &&
+          L && L.Browser && L.Browser.mobile) {
+        var bounds = this._map.getBounds().pad(0.5);
+        return typeof this._checkBoundsMaxLat === 'function'
+          ? this._checkBoundsMaxLat(bounds)
+          : bounds;
+      }
+      return originalGetExpandedVisibleBounds.call(this);
+    };
+  }
   markerLayer.addTo(map);
+  function syncPopupViewportBudget() {
+    if (destroyed) return null;
+    var container = typeof map.getContainer === 'function' ? map.getContainer() : element;
+    if (!container || typeof container.getBoundingClientRect !== 'function') return null;
+    var rect = container.getBoundingClientRect();
+    var mapWidth = rect.right - rect.left;
+    var mapHeight = rect.bottom - rect.top;
+    if (!(mapWidth > 0) || !(mapHeight > 0)) return null;
+    // Reserve space for the tallest grouped pin anchor (108px), Leaflet popup
+    // chrome (~52px), and top/bottom viewport padding (~22px) so both the popup
+    // and its marker stay on screen. On very short split panes, keep a usable
+    // scrollable floor within the map height.
+    var maxContentHeight = Math.max(
+      Math.min(Math.floor(mapHeight - 68), 220),
+      Math.floor(mapHeight - 182),
+    );
+    maxContentHeight = Math.max(120, Math.min(Math.floor(mapHeight - 56), maxContentHeight));
+    var maxContentWidth = Math.max(180, Math.min(280, Math.floor(mapWidth - 64)));
+    var compact = maxContentHeight < 560;
+    if (container.style && typeof container.style.setProperty === 'function') {
+      container.style.setProperty('--photo-map-popup-max-height', maxContentHeight + 'px');
+      container.style.setProperty('--photo-map-popup-max-width', maxContentWidth + 'px');
+    }
+    if (container.classList && typeof container.classList.toggle === 'function') {
+      container.classList.toggle('photo-map-compact-viewport', compact);
+    }
+    return {
+      mapWidth: mapWidth,
+      mapHeight: mapHeight,
+      maxContentHeight: maxContentHeight,
+      maxContentWidth: maxContentWidth,
+      compact: compact,
+    };
+  }
+  syncPopupViewportBudget();
   debug.log('map-created', {
     minZoom: PHOTO_MAP_MIN_ZOOM,
     maxZoom: PHOTO_MAP_MAX_ZOOM,
@@ -415,12 +470,19 @@ export function createPhotoMap(L, element, options) {
     });
   }
   if (typeof map.on === 'function') {
-    ['popupopen', 'popupclose', 'zoomstart', 'zoomend', 'moveend'].forEach(function (eventName) {
+    ['popupopen', 'popupclose', 'zoomstart', 'zoomend', 'moveend', 'resize'].forEach(function (eventName) {
       map.on(eventName, function (event) {
         debug.log('map-' + eventName, {
           hasLayer: !!(event && event.layer),
           hasPopup: !!(event && event.popup),
         });
+        if (!destroyed && eventName === 'resize') {
+          syncPopupViewportBudget();
+          if (activePopupPath) {
+            var activeEntry = markerEntries.get(activePopupPath);
+            if (activeEntry && activeEntry.groupPopupElement) updateOpenPopupViewport(activeEntry);
+          }
+        }
         if (!destroyed && (eventName === 'moveend' || eventName === 'zoomend')) notifyVisibleMarkers();
       });
     });
@@ -632,6 +694,7 @@ export function createPhotoMap(L, element, options) {
       var preservedScrollTop = currentEntry.groupGrid && Number.isFinite(Number(currentEntry.groupGrid.scrollTop))
         ? Number(currentEntry.groupGrid.scrollTop) : null;
       popupDiagnostics.viewportFitPasses += 1;
+      syncPopupViewportBudget();
       updatePopupWithoutAutoPan(fitPopup, function () { fitPopup.update(); });
       if (preservedScrollTop !== null) {
         var refreshedGrid = groupGridFor(currentEntry);
@@ -679,6 +742,30 @@ export function createPhotoMap(L, element, options) {
         } else if (popupRect.top < mapRect.top + padding || popupRect.bottom > mapRect.bottom - padding) {
           offsetY = popupRect.top - mapRect.top - padding;
         }
+        // Never pan the marker itself outside the visible map viewport. Pushing
+        // a clustered marker out of map bounds causes MarkerClusterGroup to
+        // remove the marker and close its popup on moveend (especially on
+        // mobile where bounds padding is tighter).
+        if (currentEntry.marker && typeof currentEntry.marker.getLatLng === 'function' &&
+            typeof map.latLngToContainerPoint === 'function') {
+          var markerPoint = map.latLngToContainerPoint(currentEntry.marker.getLatLng());
+          if (markerPoint && Number.isFinite(markerPoint.x) && Number.isFinite(markerPoint.y)) {
+            var marginX = Math.min(14, mapWidth * 0.2);
+            var marginY = Math.min(14, mapHeight * 0.2);
+            var minOffsetX = markerPoint.x - (mapWidth - marginX);
+            var maxOffsetX = markerPoint.x - marginX;
+            var minOffsetY = markerPoint.y - (mapHeight - marginY);
+            var maxOffsetY = markerPoint.y - marginY;
+            if (minOffsetX <= maxOffsetX && offsetX !== 0) {
+              offsetX = Math.max(minOffsetX, Math.min(maxOffsetX, offsetX));
+            }
+            if (minOffsetY <= maxOffsetY && offsetY !== 0) {
+              offsetY = Math.max(minOffsetY, Math.min(maxOffsetY, offsetY));
+            }
+          }
+        }
+        if (Math.abs(offsetX) < 1) offsetX = 0;
+        if (Math.abs(offsetY) < 1) offsetY = 0;
         debug.log('group-popup-viewport-pan', {
           path: itemPath(currentEntry.item),
           selectedMemberPath: currentEntry.groupSelectedPath || '',
@@ -761,10 +848,20 @@ function renderGroupCell(cell, member) {
   return true;
 }
 
+  function groupArticleFor(entry) {
+    var root = entry && entry.groupPopupElement;
+    if (!root || typeof root.querySelector !== 'function') return null;
+    return root.querySelector('.photo-map-grouped-preview') || root.querySelector('.photo-map-preview');
+  }
+
   function renderGroupedMemberSelection(entry, path) {
     var wanted = String(path || '');
     var member = wanted ? groupMemberFor(entry, wanted) : null;
     entry.groupSelectedPath = member ? wanted : '';
+    var article = groupArticleFor(entry);
+    if (article && article.classList && typeof article.classList.toggle === 'function') {
+      article.classList.toggle('photo-map-grouped-preview-has-selection', !!member);
+    }
     var selection = groupSelectionFor(entry);
     if (selection) selection.innerHTML = groupedMemberDetails(member);
     var grid = groupGridFor(entry);
@@ -801,6 +898,14 @@ function renderGroupCell(cell, member) {
     var wanted = String(path || '');
     var member = wanted ? groupMemberFor(entry, wanted) : null;
     renderGroupedMemberSelection(entry, wanted);
+    if (member) {
+      var article = groupArticleFor(entry);
+      var selection = groupSelectionFor(entry);
+      if (article && selection && Number(article.scrollHeight) > Number(article.clientHeight)) {
+        var targetTop = Math.max(0, (Number(selection.offsetTop) || 0) - 8);
+        article.scrollTop = targetTop;
+      }
+    }
     if (typeof config.onGroupedMemberSelect === 'function') {
       config.onGroupedMemberSelect(entry.item, member);
     }
@@ -899,6 +1004,9 @@ function renderGroupCell(cell, member) {
     entry.groupPopupElementBeforeAttach = entry.groupPopupElement;
     entry.groupGrid = grid;
     if (root && typeof root.addEventListener === 'function') {
+      if (L && L.DomEvent && typeof L.DomEvent.disableScrollPropagation === 'function') {
+        L.DomEvent.disableScrollPropagation(root);
+      }
       entry.groupPopupClick = function (clickEvent) {
         handleGroupedPopupClick(entry, root, clickEvent);
       };
@@ -1021,6 +1129,7 @@ function renderGroupCell(cell, member) {
     if (typeof marker.on === 'function') {
       marker.on('popupopen', function (event) {
         activePopupPath = path;
+        syncPopupViewportBudget();
         attachGroupedPopupListeners(entry, event);
         debug.log('marker-popupopen', {
           path: path,
@@ -1282,6 +1391,17 @@ function renderGroupCell(cell, member) {
     map.fitBounds(bounds, {padding: [24, 24], maxZoom: PHOTO_MAP_FIT_MAX_ZOOM});
     return true;
   }
+  function centerOnLocation(latitude, longitude, zoom) {
+    if (destroyed || typeof map.setView !== 'function') return false;
+    var lat = Number(latitude);
+    var lng = Number(longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return false;
+    }
+    var targetZoom = Number.isFinite(Number(zoom)) ? Number(zoom) : PHOTO_MAP_USER_LOCATION_ZOOM;
+    map.setView([lat, lng], targetZoom, {animate: false});
+    return true;
+  }
   return {
     map: map,
     markerLayer: markerLayer,
@@ -1341,6 +1461,7 @@ function renderGroupCell(cell, member) {
     invalidateSize: function () {
       if (destroyed) return;
       map.invalidateSize({debounceMoveend: true});
+      syncPopupViewportBudget();
     },
     setMarkerItems: setMarkerItems,
     setMarkerThumbnail: setMarkerThumbnail,
@@ -1351,6 +1472,7 @@ function renderGroupCell(cell, member) {
     setDebugEnabled: debug.setEnabled,
     isDebugEnabled: debug.isEnabled,
     fitToItems: fitToItems,
+    centerOnLocation: centerOnLocation,
     destroy: function () {
       if (destroyed) return;
       destroyed = true;

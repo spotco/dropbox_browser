@@ -842,18 +842,19 @@ def resolve_browse_window(
         return warm
 
     effective_force_refresh = bool(force_refresh)
+    polled_all_remotes_via_delta = False
     if force_refresh:
         # Fast delta-check path: when every readable remote backend is already cursor-indexed,
-        # run incremental poll_delta first. If nothing changed on any backend or local disk,
-        # reuse the existing materialized SQLite window view in ~350ms instead of rebuilding
-        # 27k+ rows and FTS5 trigrams unnecessarily.
+        # run incremental poll_delta across all of them first.
+        # - If an existing materialized SQLite window view matches after delta + local scan,
+        #   reuse it in ~350ms instead of rebuilding 27k+ rows and FTS5 trigrams.
+        # - Even when the window view is cold/invalidated or changed, setting
+        #   `effective_force_refresh = False` lets the subsequent rebuild read BOTH active
+        #   and inactive cursor-indexed backends fresh from SQLite on the first pass, avoiding
+        #   `pending_comparison_backends` and a redundant second 27k-row FTS5 rebuild!
         existing_for_refresh = index_db.get_window_view(view_key)
         index_sync = getattr(app, "index_sync", None)
-        if (
-            existing_for_refresh is not None
-            and int(existing_for_refresh["total_count"]) > threshold
-            and index_sync is not None
-        ):
+        if index_sync is not None:
             remote_adapters = [
                 a for a in app.backend_registry.backends
                 if a.capabilities.readable and isinstance(a, RcloneBackendAdapter)
@@ -882,10 +883,12 @@ def resolve_browse_window(
                     all_polled_ok = False
                     break
             if all_polled_ok:
+                polled_all_remotes_via_delta = True
                 invalidate_local_dir_sig_cache(app, rel_path)
-                warm_after_delta = _try_warm_hit(allow_force_refresh=True)
-                if warm_after_delta is not None:
-                    return warm_after_delta
+                if existing_for_refresh is not None and int(existing_for_refresh["total_count"]) > threshold:
+                    warm_after_delta = _try_warm_hit(allow_force_refresh=True)
+                    if warm_after_delta is not None:
+                        return warm_after_delta
                 # Delta polls already refreshed every remote backend; rebuild from SQLite
                 # without repeating network delta polls or triggering redundant invalidations.
                 effective_force_refresh = False

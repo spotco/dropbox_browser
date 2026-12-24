@@ -95,6 +95,12 @@ class RcloneHttpServePoolTests(unittest.TestCase):
             expected_creds["user"] = cmd[user_idx]
             expected_creds["pass"] = cmd[pass_idx]
             self.assertIn("--read-only", cmd)
+            # dir-cache-time must exceed poll-interval (e.g. 24h vs 1m) so huge folders
+            # like Camera Uploads are not re-listed from Dropbox every 60 seconds.
+            dct_idx = cmd.index("--dir-cache-time") + 1
+            self.assertEqual(cmd[dct_idx], "24h")
+            poll_idx = cmd.index("--poll-interval") + 1
+            self.assertEqual(cmd[poll_idx], "1m")
             proc = _FakeSidecarProcess(
                 f"2026/12/22 NOTICE: HTTP Server started on [http://127.0.0.1:{port}/]\n".encode("utf-8"),
                 returncode=None,
@@ -148,6 +154,51 @@ class RcloneHttpServePoolTests(unittest.TestCase):
             self.assertIs(pool.is_supported_for_executable(), False)
         finally:
             pool.shutdown()
+
+    def test_serve_file_uses_no_traverse_cat_for_cold_full_read_in_large_remote_dir(self) -> None:
+        from dropbox_browser.handlers import RequestHandler
+        from types import SimpleNamespace
+
+        # Check helper directly: full (non-partial) read in a huge directory (>= 500 entries)
+        # should NOT open a cold rclone serve http VFS ReadDir across 27k files.
+        should_use_http = getattr(RequestHandler, "_should_use_http_serve_for_file", None)
+        self.assertIsNotNone(
+            should_use_http,
+            "RequestHandler._should_use_http_serve_for_file must exist to guard cold huge-dir full reads",
+        )
+        fake_index = SimpleNamespace(
+            count_children=lambda *a, **kw: 27536,
+        )
+        fake_app = SimpleNamespace(index_db=fake_index, listing_cache=None)
+        fake_adapter = SimpleNamespace(
+            backend_id="dropbox",
+            fingerprint="fp-1",
+            is_local=False,
+            capabilities=SimpleNamespace(case_sensitive=False),
+            target=lambda rel: f"dropbox:{rel}",
+            cache_namespace="dropbox:fp-1",
+        )
+        fake_handler = SimpleNamespace(app=fake_app)
+        # Full read (is_partial=False) in 27,536-file dir -> skip serve http, use rclone cat --no-traverse!
+        self.assertFalse(
+            should_use_http(
+                fake_handler,
+                rel_path="Camera Uploads/2024-12-25 23.08.48.jpg",
+                stream_adapter=fake_adapter,
+                is_partial=False,
+                is_tagged_video=False,
+            )
+        )
+        # Ranged read (is_partial=True) -> keep using serve http pool!
+        self.assertTrue(
+            should_use_http(
+                fake_handler,
+                rel_path="Camera Uploads/2024-12-25 23.08.48.jpg",
+                stream_adapter=fake_adapter,
+                is_partial=True,
+                is_tagged_video=False,
+            )
+        )
 
 
 if __name__ == "__main__":

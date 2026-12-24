@@ -1296,6 +1296,133 @@ class WindowedBrowseHttpTests(IsolatedPathsTestCase):
         self.assertEqual(st2, 200)
         self.assertEqual(p2["window"]["window_revision"], old_rev)
 
+    def test_shift_refresh_recursive_preserves_zero_subfolder_window_view_and_avoids_second_rebuild(self) -> None:
+        import urllib.request
+        from unittest.mock import patch
+        from dropbox_browser.index_sync import IndexSyncCoordinator
+        from dropbox_browser.rclone import BackendChangesResult
+
+        app, base_url, _local_root = self._make_server_and_app(multi_backend=True)
+        app.windowed_browse_threshold = 15
+        dropbox_adapter = app.backend_registry.get("dropbox")
+        gdrive_adapter = app.backend_registry.get("gdrive")
+        _seed_synthetic_dropbox_folder(app.index_db, dropbox_adapter, "Camera Uploads", num_files=30, num_folders=0)
+        gd_entries = [
+            {
+                "path": "Camera Uploads",
+                "name": "Camera Uploads",
+                "is_dir": True,
+                "deleted": False,
+                "id": "gd-cu-dir",
+                "parent_id": "gd-root",
+                "mod_time": "2024-01-01T00:00:00Z",
+            },
+            *[
+                {
+                    "path": f"Camera Uploads/IMG_{i:06d}.jpg",
+                    "name": f"IMG_{i:06d}.jpg",
+                    "is_dir": False,
+                    "deleted": False,
+                    "id": f"gd-f-{i}",
+                    "parent_id": "gd-cu-dir",
+                    "size": 1000 + i,
+                    "mod_time": "2024-01-02T00:00:00Z",
+                }
+                for i in range(20)
+            ],
+        ]
+        app.index_db.apply_changes_batch(
+            gdrive_adapter.backend_id,
+            gdrive_adapter.fingerprint,
+            backend_kind="drive",
+            scope="root",
+            scope_path="",
+            entries=gd_entries,
+            cursor="gd-cur-seed",
+            root_id="gd-root",
+            has_more=False,
+            status="ready",
+            reset=True,
+        )
+
+        orig_rclone = app.rclone
+
+        class ZeroDeltaDualRclone:
+            def __init__(self) -> None:
+                self.delta_calls: list[str] = []
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(orig_rclone, name)
+
+            def supports_backend_command(self, remote: str, command: str) -> bool:
+                return command == "changes"
+
+            def backend_changes(self, remote: str, *, cursor: str = "", **kwargs: Any) -> BackendChangesResult:
+                self.delta_calls.append(remote)
+                backend = "drive" if remote.startswith("gdrive:") else "dropbox"
+                return BackendChangesResult(
+                    ok=True,
+                    backend=backend,
+                    cursor=cursor or "cur-seed",
+                    has_more=False,
+                    entries=(),
+                )
+
+        zero_rc = ZeroDeltaDualRclone()
+        dropbox_adapter.rclone = zero_rc
+        gdrive_adapter.rclone = zero_rc
+        app.index_sync = IndexSyncCoordinator(app.backend_registry, app.index_db, rclone=zero_rc)
+        self.addCleanup(app.index_sync.shutdown)
+
+        # Prime materialized window view and wait for async SQLite write.
+        st1, _, _, p1 = self._get_json(
+            base_url,
+            "/browse/endpoints/listing?path=Camera+Uploads&path_schema=2&compact=0",
+        )
+        self.assertEqual(st1, 200)
+        self.assertTrue(p1["windowed"])
+        from dropbox_browser.windowed_browse import wait_for_pending_window_materializations
+        wait_for_pending_window_materializations(app, timeout=10.0)
+        old_rev = p1["window"]["window_revision"]
+
+        # 1) Shift+Refresh (`recursive=1&all_backends=1&defer_reload=1`) on a 0-subfolder cursor-indexed folder
+        #    must preserve the window view for the delta fast-path so zero-change refresh does NOT rebuild!
+        post_body = b"path=Camera+Uploads&path_schema=2&recursive=1&all_backends=1&defer_reload=1&backend=dropbox"
+        req = urllib.request.Request(
+            base_url + "/refresh-cache",
+            data=post_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 202)
+            resp.read()
+
+        with patch.object(
+            app.index_db,
+            "materialize_window_view",
+            side_effect=AssertionError("Shift+Refresh with zero delta on 0-subfolder folder should NOT rebuild"),
+        ):
+            st2, _, _, p2 = self._get_json(
+                base_url,
+                "/browse/endpoints/listing?path=Camera+Uploads&refresh=1&path_schema=2&compact=0",
+            )
+        self.assertEqual(st2, 200)
+        self.assertEqual(p2["window"]["window_revision"], old_rev)
+        self.assertEqual(p2["current_folder_info"]["pending_comparison_backends"], [])
+
+        # 2) Even when the window view IS cold/missing on force_refresh=True, polling both cursor-indexed
+        #    backends up front must include gdrive on the first pass (no pending_comparison_backends second rebuild!).
+        app.index_db.invalidate_window_views("Camera Uploads")
+        st3, _, _, p3 = self._get_json(
+            base_url,
+            "/browse/endpoints/listing?path=Camera+Uploads&refresh=1&path_schema=2&compact=0",
+        )
+        self.assertEqual(st3, 200)
+        self.assertTrue(p3["windowed"])
+        self.assertEqual(p3["current_folder_info"]["pending_comparison_backends"], [])
+        wait_for_pending_window_materializations(app, timeout=10.0)
+
     def test_invalidate_window_views_clears_fts_and_heals_orphan_rowids_without_constraint_error(self) -> None:
         import sqlite3
         import tempfile

@@ -253,10 +253,67 @@ test("50k-row windowed folder survives human-jitter scrubbing, rapid sort bursts
   expect(errors).toEqual([]);
 });
 
-test("50k-row windowed folder survives real UI refresh button (POST /refresh-cache) and stays quiet during post-action soak", async ({ page }) => {
+test("50k-row windowed folder hover preview debounces sweeps and uses preview thumbnail instead of /file", async ({ page }) => {
   test.setTimeout(35000);
   const errors = [];
-  let refreshCachePosts = 0;
+  const previewThumbRequests = [];
+  const fileRequests = [];
+
+  page.on("pageerror", (err) => errors.push(String(err)));
+  page.on("console", (msg) => {
+    if (msg.type() !== "error") return;
+    if (msg.text().includes("status of 404")) return;
+    errors.push(msg.text());
+  });
+  page.on("request", (req) => {
+    const url = req.url();
+    if (url.includes("/thumbnail") && url.includes("mode=preview")) {
+      previewThumbRequests.push(url);
+    }
+    if (url.includes("/file?")) {
+      fileRequests.push(url);
+    }
+  });
+
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await page.route("**/thumbnail*mode=preview*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "image/png",
+      body: tinyPng,
+    });
+  });
+
+  await page.goto("/?path=Camera%20Uploads");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready", { timeout: 15000 });
+  await expect(page.locator("body")).toHaveAttribute("data-browse-windowed", "1");
+
+  // Hovering a remote image filename loads #browse-image-hover-preview via /thumbnail?...&size=1024&mode=preview
+  // instead of downloading the full original via /file.
+  const imgLinks = page.locator("tbody tr[data-row-kind='file'] a.name[href*='source=remote']").filter({ hasText: /\.(jpe?g|png)$/i });
+  await expect(imgLinks.first()).toBeVisible({ timeout: 10000 });
+  const fileReqsBefore = fileRequests.length;
+  await imgLinks.first().hover();
+  const previewBox = page.locator("#browse-image-hover-preview");
+  await expect(previewBox).toHaveAttribute("data-state", "loaded", { timeout: 5000 });
+  expect(previewThumbRequests.length).toBeGreaterThanOrEqual(1);
+  expect(previewThumbRequests[0]).toContain("size=1024");
+  expect(previewThumbRequests[0]).toContain("mode=preview");
+  expect(fileRequests.length).toBe(fileReqsBefore);
+
+  // Moving pointer away hides the preview cleanly.
+  await page.mouse.move(5, 5);
+  await expect(previewBox).toHaveClass(/hidden/, { timeout: 3000 });
+  expect(errors).toEqual([]);
+});
+
+test("50k-row windowed folder survives real UI refresh button and Shift+Refresh (POST /refresh-cache) and stays quiet during post-action soak", async ({ page }) => {
+  test.setTimeout(35000);
+  const errors = [];
+  const refreshBodies = [];
   let listingReqsDuringSoak = 0;
   let inSoak = false;
 
@@ -267,7 +324,9 @@ test("50k-row windowed folder survives real UI refresh button (POST /refresh-cac
     errors.push(msg.text());
   });
   page.on("request", (req) => {
-    if (req.url().includes("/refresh-cache") && req.method() === "POST") refreshCachePosts += 1;
+    if (req.url().includes("/refresh-cache") && req.method() === "POST") {
+      refreshBodies.push(req.postData() || "");
+    }
     if (inSoak && req.url().includes("/browse/endpoints/listing")) listingReqsDuringSoak += 1;
   });
 
@@ -279,7 +338,15 @@ test("50k-row windowed folder survives real UI refresh button (POST /refresh-cac
   await page.locator("#refresh-cache").click();
   await expect(page.locator("#refresh-blocker")).toHaveClass(/hidden/, { timeout: 15000 });
   await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready", { timeout: 15000 });
-  expect(refreshCachePosts).toBe(1);
+  expect(refreshBodies.length).toBe(1);
+  expect(refreshBodies[0]).toContain("recursive=0");
+
+  // Also exercise Shift+Click Refresh (`recursive=1`) cleanly without hanging.
+  await page.locator("#refresh-cache").click({ modifiers: ["Shift"] });
+  await expect(page.locator("#refresh-blocker")).toHaveClass(/hidden/, { timeout: 15000 });
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready", { timeout: 15000 });
+  expect(refreshBodies.length).toBe(2);
+  expect(refreshBodies[1]).toContain("recursive=1");
 
   // Quiet-settle soak (3.5s): verify no runaway in-place refresh loop or listing storm.
   const refCountBeforeSoak = Number(await page.locator("body").getAttribute("data-browse-in-place-refresh-count") || "0");

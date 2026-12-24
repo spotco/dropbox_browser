@@ -209,7 +209,10 @@ async function runCameraUploadsPerfChaos(opts) {
     listingResponses: [],
     prefetchCalls: [],
     imageThumbGets: [],
+    previewThumbGets: [],
     videoThumbGets: [],
+    refreshCachePosts: [],
+    hoverFileGets: [],
     fileRangeRequests: 0,
     inflightVideoThumbs: 0,
     maxConcurrentVideoThumbs: 0,
@@ -329,7 +332,20 @@ async function runCameraUploadsPerfChaos(opts) {
           ts: Date.now(),
         });
       } else if (pathname === "/thumbnail" && req.method() === "GET") {
-        telemetry.imageThumbGets.push({ status, elapsedMs, url, ts: Date.now() });
+        if (url.includes("mode=preview")) {
+          telemetry.previewThumbGets.push({ status, elapsedMs, url, ts: Date.now() });
+        } else {
+          telemetry.imageThumbGets.push({ status, elapsedMs, url, ts: Date.now() });
+        }
+      } else if (pathname === "/refresh-cache" && req.method() === "POST") {
+        telemetry.refreshCachePosts.push({
+          status,
+          elapsedMs,
+          body: req.postData() || "",
+          ts: Date.now(),
+        });
+      } else if (pathname === "/file" && req.method() === "GET" && !(req.headers()["range"] || "").startsWith("bytes=")) {
+        telemetry.hoverFileGets.push({ status, elapsedMs, url, ts: Date.now() });
       } else if (pathname === "/video/endpoints/thumbnail" && req.method() === "GET") {
         telemetry.inflightVideoThumbs = Math.max(0, telemetry.inflightVideoThumbs - 1);
         telemetry.videoThumbGets.push({ status, elapsedMs, url, ts: Date.now() });
@@ -705,7 +721,167 @@ async function runCameraUploadsPerfChaos(opts) {
     }
 
     // =========================================================================
-    // Scenario 6: Post-Stress Quiet-Settle Soak & Global Safety/Error Audit
+    // Scenario 6: Shift+Refresh (`recursive=1`) Latency & Zero-Rebuild Check
+    // =========================================================================
+    {
+      const fails = [];
+      await page.evaluate(() => { document.querySelector("main").scrollTop = 0; });
+      await sleep(450);
+      const beforeShift = await sampleBrowseDom(page);
+      const postsBefore = telemetry.refreshCachePosts.length;
+      const tShift0 = Date.now();
+      await page.locator("#refresh-cache").click({ modifiers: ["Shift"] });
+      await page.waitForFunction(
+        () => {
+          const blocker = document.getElementById("refresh-blocker");
+          const hidden = !blocker || blocker.classList.contains("hidden");
+          return hidden && document.body.dataset.browseClient === "ready" && document.body.dataset.browseInPlaceRefresh !== "running";
+        },
+        null,
+        { timeout: 30000 }
+      );
+      const shiftRefreshMs = Date.now() - tShift0;
+      const afterShift = await sampleBrowseDom(page);
+      const shiftPosts = telemetry.refreshCachePosts.slice(postsBefore);
+      const sentRecursive = shiftPosts.some((p) => p.body.includes("recursive=1"));
+
+      if (!sentRecursive) {
+        fails.push("Shift+Click #refresh-cache did not send recursive=1 in POST /refresh-cache");
+      }
+      if (shiftRefreshMs > 8000) {
+        fails.push(`Shift+Refresh took ${shiftRefreshMs}ms (>8000ms budget; old GIL-thrash stall was 54.7s)`);
+      }
+      if (afterShift.visiblePlaceholders > 0) {
+        fails.push(`stuck placeholders after Shift+Refresh: ${afterShift.visiblePlaceholders}`);
+      }
+
+      recordScenario("6_shift_refresh_recursive_latency_and_reuse", {
+        shiftRefreshMs,
+        sentRecursive,
+        revBefore: beforeShift.windowRevision,
+        revAfter: afterShift.windowRevision,
+        revPreserved: beforeShift.windowRevision === afterShift.windowRevision,
+      }, fails);
+    }
+
+    // =========================================================================
+    // Scenario 7: Mouse-Over Filename Hover Preview Latency & Rapid Sweep Check
+    // =========================================================================
+    {
+      const fails = [];
+      // Scroll to a deep uncached region (~22%) so hover previews hit real cold Dropbox thumbnails.
+      await page.evaluate(() => {
+        const m = document.querySelector("main");
+        m.scrollTop = Math.round((m.scrollHeight - m.clientHeight) * 0.22);
+      });
+      await sleep(700);
+      await waitForVisibleThumbnails(page, { timeoutMs: opts.thumbTimeoutMs });
+
+      const visibleImgLinks = await page.evaluate(() => {
+        const m = document.querySelector("main");
+        const mr = m.getBoundingClientRect();
+        const links = Array.from(document.querySelectorAll("tbody tr[data-row-kind='file']:not([hidden]) a.name"));
+        const out = [];
+        for (const a of links) {
+          const href = a.getAttribute("href") || "";
+          if (!/\.(jpe?g|png|webp)\b/i.test(a.textContent || "")) continue;
+          if (href.includes("source=local") || href.includes("backend=local")) continue;
+          const r = a.getBoundingClientRect();
+          if (r.top >= mr.top + 48 && r.bottom <= mr.bottom - 20) {
+            out.push({
+              name: (a.textContent || "").trim(),
+              x: Math.round(r.left + Math.min(80, r.width * 0.4)),
+              y: Math.round(r.top + r.height * 0.5),
+            });
+          }
+          if (out.length >= 5) break;
+        }
+        return out;
+      });
+
+      const hoverData = { candidateCount: visibleImgLinks.length };
+      if (visibleImgLinks.length >= 2) {
+        const previewBefore = telemetry.previewThumbGets.length;
+        const fileGetsBefore = telemetry.hoverFileGets.length;
+
+        // 1) Sweep across intermediate rows faster than the 120ms hover debounce, then dwell on the target row.
+        const sweepRows = visibleImgLinks.slice(0, -1);
+        const targetRow = visibleImgLinks[visibleImgLinks.length - 1];
+        for (const pt of sweepRows) {
+          await page.mouse.move(pt.x, pt.y);
+          await sleep(45);
+        }
+        const tHover0 = Date.now();
+        await page.mouse.move(targetRow.x, targetRow.y);
+        await page.waitForFunction(
+          () => {
+            const el = document.getElementById("browse-image-hover-preview");
+            return !!el && !el.classList.contains("hidden") && el.dataset.state === "loaded";
+          },
+          null,
+          { timeout: 10000 }
+        );
+        const coldHoverMs = Date.now() - tHover0;
+
+        // Move away and verify preview hides.
+        await page.mouse.move(5, 5);
+        await page.waitForFunction(
+          () => {
+            const el = document.getElementById("browse-image-hover-preview");
+            return !el || el.classList.contains("hidden");
+          },
+          null,
+          { timeout: 3000 }
+        );
+        await sleep(250);
+
+        // 2) Re-hover the exact same row -> should hit browser LRU blob cache near-instantly!
+        const tRehover0 = Date.now();
+        await page.mouse.move(targetRow.x, targetRow.y);
+        await page.waitForFunction(
+          () => {
+            const el = document.getElementById("browse-image-hover-preview");
+            return !!el && !el.classList.contains("hidden") && el.dataset.state === "loaded";
+          },
+          null,
+          { timeout: 4000 }
+        );
+        const warmRehoverMs = Date.now() - tRehover0;
+        await page.mouse.move(5, 5);
+
+        const newPreviewGets = telemetry.previewThumbGets.slice(previewBefore);
+        const newFileGets = telemetry.hoverFileGets.slice(fileGetsBefore);
+        hoverData.targetName = targetRow.name;
+        hoverData.sweptCount = sweepRows.length;
+        hoverData.coldHoverMs = coldHoverMs;
+        hoverData.warmRehoverMs = warmRehoverMs;
+        hoverData.previewThumbGets = newPreviewGets.length;
+        hoverData.fullFileGetsDuringHover = newFileGets.length;
+
+        if (newPreviewGets.length === 0) {
+          fails.push("hover preview did not request /thumbnail?...&mode=preview");
+        }
+        if (newPreviewGets.length > 2) {
+          fails.push(`rapid sweep across ${sweepRows.length} rows fired ${newPreviewGets.length} preview requests (debounce failed)`);
+        }
+        if (newFileGets.length > 0) {
+          fails.push(`hover preview fell back to ${newFileGets.length} full-size /file downloads`);
+        }
+        if (coldHoverMs > 6000) {
+          fails.push(`cold hover preview took ${coldHoverMs}ms (>6000ms budget; old VFS dir-list stall was 16.7s)`);
+        }
+        if (warmRehoverMs > 1200) {
+          fails.push(`re-hover preview took ${warmRehoverMs}ms (>1200ms budget; expected LRU cache hit)`);
+        }
+      } else {
+        fails.push("insufficient visible remote raster image links to test hover preview");
+      }
+
+      recordScenario("7_hover_preview_latency_and_sweep_debounce", hoverData, fails);
+    }
+
+    // =========================================================================
+    // Scenario 8: Post-Stress Quiet-Settle Soak & Global Safety/Error Audit
     // =========================================================================
     {
       const fails = [];
@@ -732,7 +908,7 @@ async function runCameraUploadsPerfChaos(opts) {
       if (telemetry.http5xx.length > 0) fails.push(`HTTP 5xx observed: ${JSON.stringify(telemetry.http5xx.slice(0, 5))}`);
       if (telemetry.errors.length > 0) fails.push(`JS/console errors (${telemetry.errors.length}): ${telemetry.errors.slice(0, 5).join("; ")}`);
 
-      recordScenario("6_quiet_soak_and_global_audit", {
+      recordScenario("8_quiet_soak_and_global_audit", {
         soakMs: opts.soakMs,
         deltaRefreshes,
         deltaListings,
@@ -740,6 +916,7 @@ async function runCameraUploadsPerfChaos(opts) {
         totalListingResponses: telemetry.listingResponses.length,
         totalPrefetchCalls: telemetry.prefetchCalls.length,
         totalImageThumbGets: telemetry.imageThumbGets.length,
+        totalPreviewThumbGets: telemetry.previewThumbGets.length,
         totalVideoThumbGets: telemetry.videoThumbGets.length,
         maxConcurrentVideoThumbs: telemetry.maxConcurrentVideoThumbs,
         http5xxCount: telemetry.http5xx.length,
