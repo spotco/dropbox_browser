@@ -548,3 +548,15 @@ It follows the **Human Speed & Obvious UI Actions** principles above (hovering `
 7. WebVTT opt-out toggle and restore to forced burn-in.
 8. Debug Clear Cache, bottom-pane switch teardown, quiet-settle soak, recovery playback, and post-unload server session leak audit (`session_count === 0`).
 9. Global audit: zero JS/console errors, zero HTTP `5xx`, zero unexpected `4xx`, and zero read-only violations.
+
+## Photo Map Live Read-Only Chaos Monkey (`tools/live_chaos_photo_map.mjs`)
+
+For real-world browser verification of Photo Map on both PC (`1280×820`) and mobile (`390×844` + `390×664` touch emulation), use [`tools/live_chaos_photo_map.mjs`](../tools/live_chaos_photo_map.mjs):
+
+```bash
+node tools/live_chaos_photo_map.mjs --mode both --url http://127.0.0.1:8000 --path "Camera Uploads" --json-out Temp/photo_map_chaos_report.json
+node tools/live_chaos_photo_map.mjs --mode pc --url http://127.0.0.1:8000 --path "Camera Uploads"
+node tools/live_chaos_photo_map.mjs --mode mobile --url http://127.0.0.1:8000 --path "Camera Uploads"
+```
+
+It enforces the same read-only network safeguard and human-paced real UI interaction rules, verifying lazy load & geolocation centering, cluster drill-down and pan/zoom, large grouped pin member selection & viewport bounds (including mobile `390×664` resize), full-preview overlay open/close restore, toolbar grouping/date-range/reload controls, tab teardown & quiet soak, and global error/5xx audit.

@@ -62,9 +62,16 @@ HTTP/1.1 connection pool), and cache-miss thumbnail generation immediately
 pauses/preempts lower-priority background folder-cache workers. Hidden group
 members are not eagerly downloaded.
 
-The map fits to the initial located results once. Later progressive results do
-not repeatedly override a user's pan/zoom. Resizing the pane or entering the
-shared full-page mode calls Leaflet's size invalidation.
+The map requests the browser's current geolocation (`navigator.geolocation.getCurrentPosition`)
+only when the Photo Map tab is selected and the bottom panel is open (or when
+the page loads with Photo Map already selected and open). When geolocation is
+granted, the map centers on the user's location instead of fitting across
+worldwide markers. If geolocation is unavailable or denied, the map falls back
+to fitting the initial located results once. Later progressive results do not
+repeatedly override a user's pan/zoom. Resizing the pane or entering the shared
+full-page mode calls Leaflet's size invalidation and updates the popup viewport
+height budget so grouped popups and their anchor pins stay on screen across
+desktop and mobile viewports.
 
 ## Preview behavior
 

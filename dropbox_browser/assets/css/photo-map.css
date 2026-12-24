@@ -440,8 +440,23 @@
   to { background-position: -200% 0; }
 }
 .photo-map-preview {
-  min-width: 210px;
-  max-width: 280px;
+  box-sizing: border-box;
+  max-height: var(--photo-map-popup-max-height, none);
+  max-width: var(--photo-map-popup-max-width, 280px);
+  min-width: min(210px, var(--photo-map-popup-max-width, 280px));
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.photo-map-compact-viewport .photo-map-grouped-preview-has-selection .photo-map-group-grid {
+  max-height: 120px;
+}
+.photo-map-compact-viewport .photo-map-grouped-preview-has-selection .photo-map-preview-thumbnail {
+  max-height: 120px;
+}
+.photo-map-compact-viewport .photo-map-grouped-preview-has-selection .photo-map-preview-thumbnail-placeholder {
+  height: 120px;
 }
 .photo-map-preview-filename {
   display: block;

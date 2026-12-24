@@ -25,7 +25,7 @@ import {
 } from './photo-map/thumbnails.js';
 import {createPhotoMapThumbnailStore} from './photo-map/thumbnail-store.js';
 import {ensurePhotoMapLeaflet} from './photo-map/leaflet.js';
-import {createPhotoMap, PHOTO_MAP_MARKER_BATCH_SIZE} from './photo-map/map.js';
+import {createPhotoMap, PHOTO_MAP_MARKER_BATCH_SIZE, PHOTO_MAP_USER_LOCATION_ZOOM} from './photo-map/map.js';
 import {createPhotoMapDiagnostics} from './photo-map/diagnostics.js';
 import {groupPhotoMapItems} from './photo-map/grouping.js';
 import {
@@ -71,6 +71,10 @@ export function initPhotoMap(options) {
   var mapFittedToResults = false;
   var fittingMap = false;
   var mapInteractionHandler = null;
+  var userLocationRequested = false;
+  var userLocationCoords = null;
+  var userLocationCentered = false;
+  var geolocationGenerationId = 0;
   var thumbnailGenerationId = 0;
   var selectedThumbnailPath = '';
   var activeGroupedPopup = null;
@@ -429,7 +433,7 @@ export function initPhotoMap(options) {
         }
         refreshThumbnailDemand(undefined, 'data-generation-changed');
       }
-      if (markerItems.length > 0 && !mapFittedToResults && !mapUserInteracted &&
+      if (markerItems.length > 0 && !mapFittedToResults && !mapUserInteracted && !userLocationCentered &&
           typeof mapController.fitToItems === 'function') {
         fittingMap = true;
         mapFittedToResults = mapController.fitToItems(markerItems);
@@ -464,6 +468,65 @@ export function initPhotoMap(options) {
     mapInteractionHandler = null;
   }
 
+  function isBottomPanelOpen() {
+    var bottomPanel = win && win.BottomPanel;
+    if (bottomPanel && typeof bottomPanel.isMinimized === 'function') {
+      return !bottomPanel.isMinimized();
+    }
+    var panelEl = doc && typeof doc.getElementById === 'function' ? doc.getElementById('log-panel') : null;
+    if (panelEl && typeof panelEl.getAttribute === 'function' &&
+        panelEl.getAttribute('data-minimized') === 'true') {
+      return false;
+    }
+    return true;
+  }
+
+  function applyUserLocationCenter() {
+    if (!active || !mapController || !userLocationCoords || mapUserInteracted) return false;
+    if (typeof mapController.centerOnLocation !== 'function') return false;
+    fittingMap = true;
+    var centered = mapController.centerOnLocation(
+      userLocationCoords.latitude,
+      userLocationCoords.longitude,
+      PHOTO_MAP_USER_LOCATION_ZOOM,
+    );
+    fittingMap = false;
+    if (centered) userLocationCentered = true;
+    return centered;
+  }
+
+  function maybeRequestUserLocation() {
+    if (!active || userLocationRequested || !isBottomPanelOpen()) return false;
+    var nav = config.navigator || (win && win.navigator) || null;
+    var geo = nav && nav.geolocation;
+    if (!geo || typeof geo.getCurrentPosition !== 'function') return false;
+    userLocationRequested = true;
+    var expectedGeoGen = geolocationGenerationId;
+    try {
+      geo.getCurrentPosition(
+        function (position) {
+          if (!active || expectedGeoGen !== geolocationGenerationId) return;
+          var coords = position && position.coords;
+          var lat = coords ? Number(coords.latitude) : NaN;
+          var lng = coords ? Number(coords.longitude) : NaN;
+          if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+              lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+            return;
+          }
+          userLocationCoords = {latitude: lat, longitude: lng};
+          applyUserLocationCenter();
+        },
+        function () {
+          // Location denied or unavailable; fall back to marker-bounds fit or default view.
+        },
+        {enableHighAccuracy: false, timeout: 10000, maximumAge: 300000},
+      );
+      return true;
+    } catch (_geoError) {
+      return false;
+    }
+  }
+
   function destroyMap() {
     if (mapResizeObserver) mapResizeObserver.disconnect();
     mapResizeObserver = null;
@@ -472,6 +535,7 @@ export function initPhotoMap(options) {
     mapController = null;
     mapUserInteracted = false;
     mapFittedToResults = false;
+    userLocationCentered = false;
   }
 
   function initializeMap() {
@@ -504,6 +568,7 @@ export function initPhotoMap(options) {
         mapResizeObserver.observe(pane);
       }
       invalidateMapSize();
+      if (userLocationCoords && !mapUserInteracted) applyUserLocationCenter();
       if (candidates.length > 0 || metadataResults.size > 0) renderMapResults('progressive');
       return mapController;
     }).catch(function (error) {
@@ -815,7 +880,12 @@ export function initPhotoMap(options) {
 
   function activate() {
     active = true;
+    geolocationGenerationId += 1;
+    userLocationRequested = false;
+    userLocationCoords = null;
+    userLocationCentered = false;
     updateCustomRangeVisibility();
+    maybeRequestUserLocation();
     var loading = loadCandidates();
     initializeMap();
     return loading;
@@ -823,6 +893,10 @@ export function initPhotoMap(options) {
 
   function deactivate() {
     active = false;
+    geolocationGenerationId += 1;
+    userLocationRequested = false;
+    userLocationCoords = null;
+    userLocationCentered = false;
     destroyMap();
     cancelGeneration();
     candidates = [];
@@ -1041,7 +1115,14 @@ export function initPhotoMap(options) {
   if (refreshEl) refreshEl.addEventListener('click', refresh);
   win.addEventListener('resize', invalidateMapSize);
   win.addEventListener('beforeunload', deactivate);
-  doc.addEventListener('bottom-panel-full-window-changed', invalidateMapSize);
+  doc.addEventListener('bottom-panel-full-window-changed', function () {
+    invalidateMapSize();
+    maybeRequestUserLocation();
+  });
+  doc.addEventListener('bottom-panel-minimized-changed', function () {
+    invalidateMapSize();
+    maybeRequestUserLocation();
+  });
   win.addEventListener('bottom-pane-mode-changed', function (event) {
     var mode = event && event.detail ? event.detail.mode : '';
     if (mode === 'photo-map') activate();

@@ -64,11 +64,17 @@
   }
 
   function setMinimized(next, persist) {
+    var previous = minimized;
     minimized = Boolean(next);
     if (panel && typeof panel.setAttribute === 'function') {
       panel.setAttribute('data-minimized', minimized ? 'true' : 'false');
     }
     if (persist !== false) Settings.set(minimizedSettingKey, minimized);
+    if (previous !== minimized && typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('bottom-panel-minimized-changed', {
+        detail: {minimized: minimized},
+      }));
+    }
   }
 
   function applyHeight(height, persist) {
