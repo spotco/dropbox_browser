@@ -45,10 +45,42 @@
 }
 .photo-map-date-control,
 .photo-map-custom-range,
-.photo-map-grouping-control {
+.photo-map-grouping-control,
+.photo-map-view-controls {
   align-items: center;
   display: flex;
   gap: 6px;
+}
+.photo-map-fullscreen-toggle,
+.photo-map-dark-mode-toggle,
+.photo-map-screensaver-toggle {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+  transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, color 180ms ease;
+}
+.photo-map-dark-mode-indicator,
+.photo-map-screensaver-indicator {
+  background: #6c8299;
+  border-radius: 50%;
+  display: inline-block;
+  flex: 0 0 auto;
+  height: 7px;
+  transition: background-color 200ms ease, box-shadow 200ms ease;
+  width: 7px;
+}
+.photo-map-fullscreen-toggle.is-active,
+.photo-map-dark-mode-toggle.is-active,
+.photo-map-screensaver-toggle.is-active {
+  background: #17324d;
+  border-color: #5cc8ff;
+  box-shadow: 0 0 0 1px rgb(92 200 255 / 35%), 0 0 12px rgb(92 200 255 / 22%);
+  color: #f0f8ff;
+}
+.photo-map-dark-mode-toggle.is-active .photo-map-dark-mode-indicator,
+.photo-map-screensaver-toggle.is-active .photo-map-screensaver-indicator {
+  background: #5cc8ff;
+  box-shadow: 0 0 8px #5cc8ff;
 }
 .photo-map-custom-range[hidden] {
   display: none !important;
@@ -533,5 +565,666 @@
     flex: 1 1 110px;
     max-width: none;
     min-width: 0;
+  }
+}
+
+/* --- Photo Map Dark Mode, Full Screen & Screen Saver Mode --- */
+#photo-map-pane.photo-map-pane-dark-mode {
+  background: #080d16;
+  color: #e6eef8;
+}
+#photo-map-pane.photo-map-pane-dark-mode .photo-map-status {
+  background: #0d1522;
+  border-bottom-color: #1c2a3d;
+  color: #8ba3be;
+}
+.photo-map-map:fullscreen {
+  height: 100vh !important;
+  width: 100vw !important;
+}
+.photo-map-map.photo-map-map-fullscreen-fallback {
+  height: 100vh !important;
+  inset: 0 !important;
+  position: fixed !important;
+  width: 100vw !important;
+  z-index: 9500 !important;
+}
+.photo-map-exit-fullscreen-floating {
+  background: rgb(15 23 36 / 86%);
+  border: 1px solid rgb(164 204 244 / 38%);
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+  color: #eef6ff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 7px 14px;
+  position: absolute;
+  right: 14px;
+  top: 14px;
+  z-index: 1000;
+}
+.photo-map-exit-fullscreen-floating:hover {
+  background: rgb(28 46 72 / 94%);
+  border-color: #79ccff;
+}
+.photo-map-exit-fullscreen-floating[hidden] {
+  display: none !important;
+}
+.photo-map-map.photo-map-dark-mode {
+  background: #090f19;
+}
+.photo-map-map.photo-map-dark-filter-fallback .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(94%) saturate(85%);
+}
+.photo-map-map.photo-map-dark-mode .leaflet-bar a {
+  background: rgb(16 24 38 / 86%);
+  border-color: rgb(118 156 196 / 28%);
+  color: #d6e4f2;
+}
+.photo-map-map.photo-map-dark-mode .leaflet-bar a:hover {
+  background: rgb(28 44 68 / 94%);
+  color: #ffffff;
+}
+.photo-map-map.photo-map-dark-mode .leaflet-control-attribution {
+  background: rgb(8 13 22 / 72%);
+  color: rgb(176 198 220 / 70%);
+}
+.photo-map-map.photo-map-dark-mode .leaflet-control-attribution a {
+  color: #84c5f4;
+}
+.photo-map-map.photo-map-dark-mode .photo-map-marker-thumbnail,
+.photo-map-map.photo-map-dark-mode .photo-map-group-marker-card {
+  border-color: rgb(180 218 255 / 72%);
+  box-shadow: 0 3px 12px rgb(0 0 0 / 65%), 0 0 10px rgb(92 200 255 / 18%);
+}
+.photo-map-map.photo-map-dark-mode .marker-cluster-small {
+  background: rgb(42 126 196 / 45%);
+}
+.photo-map-map.photo-map-dark-mode .marker-cluster-small div {
+  background: rgb(25 89 148 / 88%);
+  color: #e8f4ff;
+}
+.photo-map-map.photo-map-dark-mode .marker-cluster-medium {
+  background: rgb(74 114 214 / 45%);
+}
+.photo-map-map.photo-map-dark-mode .marker-cluster-medium div {
+  background: rgb(52 78 168 / 90%);
+  color: #eef3ff;
+}
+.photo-map-map.photo-map-dark-mode .marker-cluster-large {
+  background: rgb(176 98 54 / 48%);
+}
+.photo-map-map.photo-map-dark-mode .marker-cluster-large div {
+  background: rgb(156 76 36 / 90%);
+  color: #fff3ea;
+}
+
+/* Pulsing radar beacon + directional next-hop arrow on the focused pin */
+.photo-map-screensaver-beacon-icon {
+  background: transparent;
+  border: 0;
+  pointer-events: none;
+  z-index: 900 !important;
+}
+.photo-map-screensaver-beacon {
+  display: block;
+  height: 164px;
+  pointer-events: none;
+  position: relative;
+  width: 164px;
+}
+.photo-map-screensaver-beacon-core {
+  background: #1b74e4;
+  border: 3px solid #ffffff;
+  border-radius: 50%;
+  box-shadow: 0 0 14px rgb(27 116 228 / 90%), 0 2px 8px rgb(0 0 0 / 50%);
+  height: 16px;
+  left: 50%;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 16px;
+  z-index: 4;
+}
+.photo-map-dark-mode .photo-map-screensaver-beacon-core {
+  background: #7ad7ff;
+  box-shadow: 0 0 18px rgb(92 200 255 / 95%), 0 0 34px rgb(92 200 255 / 60%);
+}
+.photo-map-screensaver-beacon-ring {
+  border: 2.5px solid rgb(27 116 228 / 82%);
+  border-radius: 50%;
+  box-sizing: border-box;
+  height: 76px;
+  left: 44px;
+  opacity: 0;
+  position: absolute;
+  top: 44px;
+  transform: scale(0.25);
+  width: 76px;
+  will-change: transform, opacity;
+  z-index: 1;
+}
+.photo-map-dark-mode .photo-map-screensaver-beacon-ring {
+  border-color: rgb(106 208 255 / 88%);
+}
+.photo-map-screensaver-beacon-ring-1 {
+  animation: photo-map-ss-beacon-pulse 2.8s cubic-bezier(0.16, 0.72, 0.36, 1) infinite;
+}
+.photo-map-screensaver-beacon-ring-2 {
+  animation: photo-map-ss-beacon-pulse 2.8s cubic-bezier(0.16, 0.72, 0.36, 1) 1.4s infinite;
+}
+.photo-map-screensaver-beacon-arrow-wrap {
+  height: 164px;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  transform-origin: 82px 82px;
+  transition: transform 650ms cubic-bezier(0.22, 1, 0.36, 1), opacity 380ms ease;
+  width: 164px;
+  will-change: transform, opacity;
+  z-index: 3;
+}
+.photo-map-screensaver-beacon-arrow-wrap.is-visible {
+  opacity: 1;
+}
+.photo-map-screensaver-beacon-arrow-svg {
+  animation: photo-map-ss-arrow-nudge 2.2s ease-in-out infinite;
+  display: block;
+  filter: drop-shadow(0 3px 8px rgb(0 0 0 / 55%));
+  left: 58px;
+  position: absolute;
+  top: 4px;
+  will-change: transform;
+}
+.photo-map-screensaver-beacon-arrow-halo {
+  fill: rgb(255 255 255 / 95%);
+}
+.photo-map-screensaver-beacon-arrow-fill {
+  fill: #1565d8;
+}
+.photo-map-dark-mode .photo-map-screensaver-beacon-arrow-svg {
+  filter: drop-shadow(0 0 10px rgb(92 200 255 / 90%)) drop-shadow(0 2px 6px rgb(0 0 0 / 70%));
+}
+.photo-map-dark-mode .photo-map-screensaver-beacon-arrow-halo {
+  fill: rgb(6 14 26 / 92%);
+}
+.photo-map-dark-mode .photo-map-screensaver-beacon-arrow-fill {
+  fill: #5fd2ff;
+}
+@keyframes photo-map-ss-arrow-nudge {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -5px, 0); }
+}
+@keyframes photo-map-ss-beacon-pulse {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.22);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+}
+
+.photo-map-screensaver-flight-arc {
+  filter: drop-shadow(0 0 3px rgb(21 101 216 / 45%));
+}
+.photo-map-dark-mode .photo-map-screensaver-flight-arc {
+  filter: drop-shadow(0 0 5px rgb(92 200 255 / 60%));
+}
+
+/* Screensaver cinematic overlay */
+.photo-map-screensaver-overlay {
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: absolute;
+  z-index: 650;
+}
+.photo-map-screensaver-vignette {
+  background: radial-gradient(ellipse at 34% 50%, transparent 48%, rgb(15 23 38 / 24%) 100%);
+  inset: 0;
+  pointer-events: none;
+  position: absolute;
+}
+.photo-map-dark-mode .photo-map-screensaver-vignette {
+  background: radial-gradient(ellipse at 34% 50%, transparent 40%, rgb(4 9 17 / 62%) 100%);
+}
+.photo-map-screensaver-flight-banner {
+  align-items: center;
+  background: rgb(10 17 29 / 86%);
+  border: 1px solid rgb(120 194 245 / 34%);
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgb(0 0 0 / 50%);
+  color: #e4f2ff;
+  display: inline-flex;
+  font-size: clamp(15px, 1.3vw, 20px);
+  font-weight: 500;
+  gap: 10px;
+  left: 56px;
+  letter-spacing: 0.01em;
+  max-width: calc(100% - 140px);
+  opacity: 0;
+  padding: 8px 18px;
+  position: absolute;
+  top: 16px;
+  transform: translate3d(0, -8px, 0);
+  transition: opacity 420ms ease, transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.photo-map-screensaver-flight-banner.is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.photo-map-screensaver-flight-icon {
+  color: #6fd0ff;
+  font-size: 13px;
+}
+.photo-map-screensaver-flight-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Auto-hiding HUD controls */
+.photo-map-screensaver-hud {
+  align-items: center;
+  background: rgb(9 15 26 / 82%);
+  border: 1px solid rgb(148 186 220 / 26%);
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgb(0 0 0 / 50%);
+  display: inline-flex;
+  gap: 6px;
+  opacity: 0;
+  padding: 5px 8px;
+  pointer-events: auto;
+  position: absolute;
+  right: 16px;
+  top: 14px;
+  transform: translate3d(0, -4px, 0);
+  transition: opacity 360ms ease, transform 360ms ease;
+  z-index: 4;
+}
+.photo-map-screensaver-hud.is-visible,
+.photo-map-screensaver-hud:hover,
+.photo-map-screensaver-hud:focus-within {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.photo-map-screensaver-paused-pill {
+  background: rgb(240 162 56 / 20%);
+  border: 1px solid rgb(245 182 88 / 45%);
+  border-radius: 999px;
+  color: #ffd38c;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  text-transform: uppercase;
+}
+.photo-map-screensaver-hud-btn {
+  background: rgb(255 255 255 / 7%);
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 999px;
+  color: #e4eef9;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.photo-map-screensaver-hud-btn:hover:not(:disabled) {
+  background: rgb(92 200 255 / 22%);
+  border-color: rgb(118 212 255 / 50%);
+}
+.photo-map-screensaver-hud-btn:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+.photo-map-screensaver-hud-exit {
+  background: rgb(216 74 74 / 20%);
+  border-color: rgb(238 112 112 / 38%);
+  color: #ffd8d8;
+}
+.photo-map-screensaver-hud-exit:hover:not(:disabled) {
+  background: rgb(220 74 74 / 38%);
+  border-color: rgb(248 134 134 / 68%);
+}
+
+/* Floating cinematic photo showcase (photo-first proportions for desktop & TV) */
+.photo-map-screensaver-stage {
+  align-items: center;
+  bottom: 20px;
+  display: flex;
+  justify-content: flex-end;
+  left: 20px;
+  pointer-events: none;
+  position: absolute;
+  right: 22px;
+  top: 50px;
+}
+.photo-map-screensaver-card {
+  background: rgb(10 15 26 / 86%);
+  border: 1px solid rgb(210 232 255 / 18%);
+  border-radius: 16px;
+  box-shadow: 0 28px 72px rgb(0 0 0 / 68%), 0 0 1px rgb(138 212 255 / 38%);
+  display: flex;
+  flex-direction: column;
+  height: min(100%, 860px);
+  max-height: 100%;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: relative;
+  transform: translate3d(0, 12px, 0) scale(0.975);
+  transition: opacity 820ms cubic-bezier(0.22, 1, 0.36, 1), transform 820ms cubic-bezier(0.22, 1, 0.36, 1);
+  width: min(62%, 1040px);
+  will-change: opacity, transform;
+}
+.photo-map-screensaver-card.is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+.photo-map-screensaver-media {
+  background: #060910;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  width: 100%;
+}
+.photo-map-screensaver-slide-layer {
+  align-items: center;
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  opacity: 0;
+  padding: 10px;
+  position: absolute;
+  transition: opacity 1150ms cubic-bezier(0.25, 0.1, 0.25, 1);
+  will-change: opacity;
+}
+.photo-map-screensaver-slide-layer.is-active {
+  opacity: 1;
+  z-index: 1;
+}
+.photo-map-screensaver-slide-img {
+  border-radius: 6px;
+  box-shadow: 0 10px 34px rgb(0 0 0 / 55%);
+  display: block;
+  max-height: 100%;
+  max-width: 100%;
+  object-fit: contain;
+  will-change: transform;
+}
+.photo-map-screensaver-slide-layer.is-active.photo-map-screensaver-kb-1 .photo-map-screensaver-slide-img {
+  animation: photo-map-ss-kb-1 32s ease-out forwards;
+}
+.photo-map-screensaver-slide-layer.is-active.photo-map-screensaver-kb-2 .photo-map-screensaver-slide-img {
+  animation: photo-map-ss-kb-2 32s ease-out forwards;
+}
+.photo-map-screensaver-slide-layer.is-active.photo-map-screensaver-kb-3 .photo-map-screensaver-slide-img {
+  animation: photo-map-ss-kb-3 32s ease-out forwards;
+}
+.photo-map-screensaver-slide-layer.is-active.photo-map-screensaver-kb-4 .photo-map-screensaver-slide-img {
+  animation: photo-map-ss-kb-4 32s ease-out forwards;
+}
+@keyframes photo-map-ss-kb-1 {
+  from { transform: scale(1) translate3d(0, 0, 0); }
+  to { transform: scale(1.045) translate3d(-0.8%, -0.6%, 0); }
+}
+@keyframes photo-map-ss-kb-2 {
+  from { transform: scale(1.045) translate3d(0.6%, -0.4%, 0); }
+  to { transform: scale(1) translate3d(-0.4%, 0.4%, 0); }
+}
+@keyframes photo-map-ss-kb-3 {
+  from { transform: scale(1) translate3d(-0.6%, 0.5%, 0); }
+  to { transform: scale(1.045) translate3d(0.6%, -0.5%, 0); }
+}
+@keyframes photo-map-ss-kb-4 {
+  from { transform: scale(1.04) translate3d(0, 0.5%, 0); }
+  to { transform: scale(1) translate3d(0, -0.5%, 0); }
+}
+
+.photo-map-screensaver-video-badge {
+  background: rgb(10 17 29 / 80%);
+  border: 1px solid rgb(255 255 255 / 24%);
+  border-radius: 999px;
+  color: #e6f2ff;
+  font-size: 11px;
+  font-weight: 600;
+  left: 14px;
+  letter-spacing: 0.02em;
+  padding: 3px 10px;
+  position: absolute;
+  top: 14px;
+  z-index: 3;
+}
+
+/* Smooth editorial caption bar for area name and date (TV-readable) */
+.photo-map-screensaver-caption {
+  align-items: flex-end;
+  background: linear-gradient(180deg, rgb(11 18 31 / 94%) 0%, rgb(7 12 22 / 99%) 100%);
+  border-top: 1px solid rgb(164 204 244 / 16%);
+  display: flex;
+  flex: 0 0 auto;
+  gap: 16px;
+  justify-content: space-between;
+  opacity: 0;
+  padding: 14px 22px 15px;
+  transform: translate3d(0, 7px, 0);
+  transition: opacity 680ms cubic-bezier(0.22, 1, 0.36, 1), transform 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.photo-map-screensaver-caption.is-revealed {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.photo-map-screensaver-caption-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.photo-map-screensaver-location {
+  align-items: center;
+  color: #f8fbff;
+  display: flex;
+  font-size: clamp(22px, 2.25vw, 34px);
+  font-weight: 600;
+  gap: 10px;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  min-width: 0;
+  text-shadow: 0 2px 10px rgb(0 0 0 / 50%);
+}
+.photo-map-screensaver-location-pin {
+  color: #64ceff;
+  flex: 0 0 auto;
+  font-size: clamp(10px, 0.9vw, 13px);
+  text-shadow: 0 0 10px rgb(100 206 255 / 85%);
+}
+.photo-map-screensaver-location-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.photo-map-screensaver-date {
+  color: #c8dcef;
+  font-size: clamp(17px, 1.6vw, 24px);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+  padding-left: 22px;
+}
+.photo-map-screensaver-caption-meta {
+  align-items: flex-end;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 8px;
+}
+.photo-map-screensaver-coords {
+  color: rgb(162 188 214 / 74%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: clamp(12px, 0.95vw, 15px);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.photo-map-screensaver-dots {
+  align-items: center;
+  display: flex;
+  gap: 7px;
+}
+.photo-map-screensaver-dot-pill {
+  background: rgb(186 212 238 / 32%);
+  border-radius: 999px;
+  display: inline-block;
+  height: 7px;
+  transition: background-color 300ms ease, transform 300ms ease;
+  width: 7px;
+}
+.photo-map-screensaver-dot-pill.is-active {
+  background: #6fd0ff;
+  box-shadow: 0 0 8px rgb(111 208 255 / 75%);
+  transform: scale(1.3);
+}
+.photo-map-screensaver-progress-track {
+  background: rgb(255 255 255 / 7%);
+  flex: 0 0 auto;
+  height: 2px;
+  overflow: hidden;
+  width: 100%;
+}
+.photo-map-screensaver-progress-bar {
+  background: linear-gradient(90deg, #4cb8ff 0%, #98dfff 100%);
+  height: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
+  width: 100%;
+  will-change: transform;
+}
+.photo-map-screensaver-empty {
+  background: rgb(9 15 26 / 86%);
+  border: 1px solid rgb(156 196 232 / 24%);
+  border-radius: 10px;
+  color: #c8d9eb;
+  font-size: 14px;
+  left: 50%;
+  padding: 12px 18px;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+
+@media (max-width: 720px) {
+  .photo-map-screensaver-stage {
+    align-items: flex-end;
+    bottom: 12px;
+    justify-content: center;
+    left: 10px;
+    right: 10px;
+    top: 48px;
+  }
+  .photo-map-screensaver-card {
+    height: min(62%, 440px);
+    width: 100%;
+  }
+  .photo-map-screensaver-caption {
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+  }
+  .photo-map-screensaver-location {
+    font-size: 16px;
+  }
+  .photo-map-screensaver-date {
+    font-size: 13px;
+    padding-left: 18px;
+  }
+  .photo-map-screensaver-coords {
+    display: none;
+  }
+  .photo-map-screensaver-hud {
+    border-radius: 14px;
+    flex-wrap: wrap;
+    gap: 4px;
+    justify-content: flex-end;
+    left: 52px;
+    max-width: calc(100% - 62px);
+    padding: 4px 6px;
+    right: 10px;
+    top: 10px;
+  }
+  .photo-map-screensaver-hud-btn {
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+  .photo-map-screensaver-flight-banner {
+    font-size: 13px;
+    left: 52px;
+    max-width: calc(100% - 64px);
+    padding: 5px 12px;
+    top: 10px;
+  }
+}
+
+@media (max-height: 520px) and (min-width: 721px) {
+  .photo-map-screensaver-stage {
+    bottom: 10px;
+    left: 12px;
+    right: 12px;
+    top: 10px;
+  }
+  .photo-map-screensaver-card {
+    border-radius: 12px;
+    height: 100%;
+    width: min(58%, 680px);
+  }
+  .photo-map-screensaver-slide-layer {
+    padding: 6px;
+  }
+  .photo-map-screensaver-caption {
+    gap: 10px;
+    padding: 6px 12px 7px;
+  }
+  .photo-map-screensaver-location {
+    font-size: 15px;
+  }
+  .photo-map-screensaver-date {
+    font-size: 12px;
+    padding-left: 16px;
+  }
+  .photo-map-screensaver-coords {
+    font-size: 11px;
+  }
+  .photo-map-screensaver-hud {
+    gap: 4px;
+    padding: 3px 6px;
+    right: 10px;
+    top: 8px;
+  }
+  .photo-map-screensaver-hud-btn {
+    font-size: 11px;
+    padding: 3px 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .photo-map-screensaver-beacon-ring-1,
+  .photo-map-screensaver-beacon-ring-2,
+  .photo-map-screensaver-beacon-arrow-svg,
+  .photo-map-screensaver-slide-layer.is-active .photo-map-screensaver-slide-img {
+    animation: none !important;
+  }
+  .photo-map-screensaver-card,
+  .photo-map-screensaver-slide-layer,
+  .photo-map-screensaver-caption,
+  .photo-map-screensaver-flight-banner,
+  .photo-map-screensaver-hud {
+    transition-duration: 120ms !important;
   }
 }

@@ -300,8 +300,13 @@ async function runModeSuite(browser, mode, opts, sharedReport) {
       if (msg.type() !== "error") return;
       const text = msg.text();
       if (text.includes("hls.light.mjs.map")) return;
-      // Ignore third-party OSM tile transient network issues if offline.
-      if (text.includes("tile.openstreetmap.org")) return;
+      // Ignore third-party map tile / geocoder transient network issues if offline.
+      if (
+        text.includes("tile.openstreetmap.org") ||
+        text.includes("server.arcgisonline.com") ||
+        text.includes("nominatim.openstreetmap.org") ||
+        text.includes("api.bigdatacloud.net")
+      ) return;
       telemetry.errors.push(`console.error: ${text}`);
     });
     page.on("request", (req) => {
@@ -595,7 +600,137 @@ async function runModeSuite(browser, mode, opts, sharedReport) {
     }
 
     // =========================================================================
-    // Scenario 5: Tab Teardown, Quiet Soak & Fast Cache Reopen
+    // Scenario 5: Full Screen, Dark Mode & Screen Saver Mode
+    // =========================================================================
+    {
+      const fails = [];
+      const fsBtn = page.locator("#photo-map-fullscreen-toggle");
+      const darkBtn = page.locator("#photo-map-dark-mode-toggle");
+      const ssBtn = page.locator("#photo-map-screensaver-toggle");
+
+      if (!(await fsBtn.isVisible())) fails.push("#photo-map-fullscreen-toggle not visible");
+      if (!(await darkBtn.isVisible())) fails.push("#photo-map-dark-mode-toggle not visible");
+      if (!(await ssBtn.isVisible())) fails.push("#photo-map-screensaver-toggle not visible");
+
+      let ssPin1 = null;
+      let ssPin2 = null;
+      let fsCheck = null;
+
+      if (fails.length === 0) {
+        // 1. Start Screen saver in current (light) mode; dark mode must stay OFF.
+        await ssBtn.click();
+        await page.waitForFunction(() => {
+          const s = window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.getScreensaverState();
+          return Boolean(s && s.active && s.phase === "showing");
+        }, null, { timeout: 25000 }).catch(() => {});
+        await sleep(1100);
+
+        ssPin1 = await page.evaluate((mobile) => {
+          const pm = window.DropboxBrowserPhotoMap;
+          const s = pm && pm.getScreensaverState();
+          const activeImg = document.querySelector(".photo-map-screensaver-slide-layer.is-active img");
+          const arrow = document.querySelector("[data-ss-beacon-arrow]");
+          const card = document.querySelector(".photo-map-screensaver-card");
+          const beacon = document.querySelector(".photo-map-screensaver-beacon");
+          const cr = card ? card.getBoundingClientRect() : null;
+          const br = beacon ? beacon.getBoundingClientRect() : null;
+          const beaconCy = br ? br.top + br.height / 2 : null;
+          const beaconCovered = Boolean(mobile && cr && beaconCy !== null && beaconCy >= cr.top && beaconCy <= cr.bottom);
+          return {
+            active: Boolean(s && s.active),
+            phase: s ? s.phase : "",
+            isDarkMode: Boolean(pm && pm.isDarkMode()),
+            pinPath: s ? s.currentPinPath : "",
+            locationText: document.querySelector("[data-ss-location-text]")?.textContent || "",
+            dateText: document.querySelector("[data-ss-date]")?.textContent || "",
+            imgLoaded: Boolean(activeImg && activeImg.complete && activeImg.naturalWidth > 0),
+            hasArrow: Boolean(arrow && arrow.classList.contains("is-visible")),
+            beaconCovered,
+          };
+        }, isMobile);
+
+        if (!ssPin1.active || ssPin1.phase !== "showing") {
+          fails.push(`screensaver did not reach showing phase: ${JSON.stringify(ssPin1)}`);
+        }
+        if (ssPin1.isDarkMode) fails.push("screensaver unexpectedly enabled dark mode");
+        if (!ssPin1.imgLoaded) fails.push("screensaver first photo did not load cleanly");
+        if (!ssPin1.hasArrow) fails.push("screensaver directional arrow not visible on map");
+        if (ssPin1.beaconCovered) fails.push("mobile portrait screensaver beacon was covered by photo card");
+
+        // 2. Enable Dark mode independently and hop to the next place.
+        await darkBtn.click();
+        await sleep(400);
+        const nextPinBtn = page.locator('[data-ss-action="next-pin"]');
+        if (await nextPinBtn.count()) {
+          await nextPinBtn.click({ force: true });
+          await page.waitForFunction((prev) => {
+            const s = window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.getScreensaverState();
+            return Boolean(s && s.active && s.phase === "showing" && s.currentPinPath && s.currentPinPath !== prev);
+          }, ssPin1.pinPath, { timeout: 25000 }).catch(() => {});
+          await sleep(1100);
+        }
+
+        ssPin2 = await page.evaluate(() => {
+          const pm = window.DropboxBrowserPhotoMap;
+          const s = pm && pm.getScreensaverState();
+          const activeImg = document.querySelector(".photo-map-screensaver-slide-layer.is-active img");
+          return {
+            isDarkMode: Boolean(pm && pm.isDarkMode()),
+            pinPath: s ? s.currentPinPath : "",
+            imgLoaded: Boolean(activeImg && activeImg.complete && activeImg.naturalWidth > 0),
+            arcCount: document.querySelectorAll(".photo-map-screensaver-flight-arc").length,
+          };
+        });
+        if (!ssPin2.isDarkMode) fails.push("dark mode toggle did not enable dark mode during screensaver");
+        if (ssPin1.pinPath && ssPin2.pinPath === ssPin1.pinPath) {
+          fails.push("screensaver Next place did not advance to a different pin");
+        }
+        if (!ssPin2.imgLoaded) fails.push("screensaver second pin photo did not load cleanly");
+
+        // 3. Exit Screen saver -> dark mode must remain ON.
+        await ssBtn.click();
+        await sleep(500);
+        const afterExitDark = await page.evaluate(() => ({
+          ssActive: Boolean(window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.getScreensaverState().active),
+          isDarkMode: Boolean(window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.isDarkMode()),
+        }));
+        if (afterExitDark.ssActive) fails.push("screensaver did not stop after clicking toggle");
+        if (!afterExitDark.isDarkMode) fails.push("exiting screensaver unexpectedly turned off dark mode");
+
+        // 4. Exercise Full screen button (without screensaver) and exit cleanly via floating button.
+        await fsBtn.click();
+        await sleep(450);
+        const floatingExit = page.locator("#photo-map-map [data-photo-map-exit-fullscreen]");
+        fsCheck = {
+          entered: await page.evaluate(() => Boolean(window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.isFullscreen())),
+          floatingExitVisible: await floatingExit.isVisible(),
+        };
+        if (!fsCheck.entered) fails.push("clicking Full screen button did not enter map fullscreen");
+        if (!fsCheck.floatingExitVisible) fails.push("floating Exit full screen button not visible in fullscreen");
+        if (fsCheck.floatingExitVisible) {
+          await floatingExit.click();
+          await sleep(400);
+        } else {
+          await page.keyboard.press("Escape");
+          await sleep(400);
+        }
+        fsCheck.exited = !(await page.evaluate(() => Boolean(window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.isFullscreen())));
+        if (!fsCheck.exited) fails.push("exiting fullscreen did not restore normal map view");
+
+        // Restore light mode for teardown scenario.
+        await darkBtn.click();
+        await sleep(300);
+      }
+
+      recordScenario("5_fullscreen_darkmode_and_screensaver", {
+        ssPin1,
+        ssPin2,
+        fsCheck,
+      }, fails);
+    }
+
+    // =========================================================================
+    // Scenario 6: Tab Teardown, Quiet Soak & Fast Cache Reopen
     // =========================================================================
     {
       const fails = [];
@@ -624,7 +759,7 @@ async function runModeSuite(browser, mode, opts, sharedReport) {
       ));
       if (!mapAfterReopen) fails.push("Leaflet map did not reinitialize on Photo Map reopen");
 
-      recordScenario("5_teardown_soak_and_reopen", {
+      recordScenario("6_teardown_soak_and_reopen", {
         mapAfterSwitch,
         cacheDelta,
         rangeDelta,
@@ -633,14 +768,14 @@ async function runModeSuite(browser, mode, opts, sharedReport) {
     }
 
     // =========================================================================
-    // Scenario 6: Mode Global Audit
+    // Scenario 7: Mode Global Audit
     // =========================================================================
     {
       const fails = [];
       if (telemetry.errors.length > 0) fails.push(`JS/console errors: ${telemetry.errors.slice(0, 5).join("; ")}`);
       if (telemetry.http5xx.length > 0) fails.push(`HTTP 5xx responses: ${JSON.stringify(telemetry.http5xx.slice(0, 5))}`);
       if (telemetry.readOnlyViolations.length > 0) fails.push(`read-only violations: ${telemetry.readOnlyViolations.join("; ")}`);
-      recordScenario("6_global_audit", {
+      recordScenario("7_global_audit", {
         thumb200: telemetry.thumb200,
         thumbErrors: telemetry.thumbErrors,
         errorCount: telemetry.errors.length,

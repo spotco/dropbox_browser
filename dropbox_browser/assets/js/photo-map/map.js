@@ -1,6 +1,9 @@
 
 export const PHOTO_MAP_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 export const PHOTO_MAP_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors';
+export const PHOTO_MAP_DARK_TILE_URL = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+export const PHOTO_MAP_DARK_LABELS_TILE_URL = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
+export const PHOTO_MAP_DARK_TILE_ATTRIBUTION = 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ';
 export const PHOTO_MAP_INITIAL_VIEW = [20, 0];
 export const PHOTO_MAP_INITIAL_ZOOM = 2;
 export const PHOTO_MAP_USER_LOCATION_ZOOM = 10;
@@ -380,6 +383,185 @@ export function createPhotoMap(L, element, options) {
     maxZoom: PHOTO_MAP_MAX_ZOOM,
   });
   tiles.addTo(map);
+  var darkTiles = null;
+  var darkLabelTiles = null;
+  var darkModeActive = false;
+  var darkTileLoadedCount = 0;
+  var darkTileErrorCount = 0;
+  var darkFilterFallbackActive = false;
+
+  function applyDarkContainerClasses() {
+    var container = typeof map.getContainer === 'function' ? map.getContainer() : element;
+    if (!container || !container.classList || typeof container.classList.toggle !== 'function') return;
+    container.classList.toggle('photo-map-dark-mode', darkModeActive);
+    container.classList.toggle('photo-map-dark-filter-fallback', darkModeActive && darkFilterFallbackActive);
+  }
+
+  function ensureDarkTiles() {
+    if (darkTiles || typeof L.tileLayer !== 'function') return darkTiles;
+    darkTiles = L.tileLayer(PHOTO_MAP_DARK_TILE_URL, {
+      attribution: PHOTO_MAP_DARK_TILE_ATTRIBUTION,
+      minZoom: PHOTO_MAP_MIN_ZOOM,
+      maxZoom: PHOTO_MAP_MAX_ZOOM,
+      maxNativeZoom: 16,
+      updateWhenZooming: false,
+      keepBuffer: 2,
+    });
+    darkLabelTiles = L.tileLayer(PHOTO_MAP_DARK_LABELS_TILE_URL, {
+      minZoom: PHOTO_MAP_MIN_ZOOM,
+      maxZoom: PHOTO_MAP_MAX_ZOOM,
+      maxNativeZoom: 16,
+      updateWhenZooming: false,
+      keepBuffer: 2,
+      opacity: 0.9,
+    });
+    if (darkTiles && typeof darkTiles.on === 'function') {
+      darkTiles.on('tileload', function () {
+        darkTileLoadedCount += 1;
+        if (darkFilterFallbackActive) {
+          darkFilterFallbackActive = false;
+          applyDarkContainerClasses();
+        }
+      });
+      darkTiles.on('tileerror', function () {
+        darkTileErrorCount += 1;
+        if (darkModeActive && darkTileLoadedCount === 0 && darkTileErrorCount >= 3 && !darkFilterFallbackActive) {
+          darkFilterFallbackActive = true;
+          [darkTiles, darkLabelTiles].forEach(function (layer) {
+            if (layer && typeof map.removeLayer === 'function' &&
+                (typeof map.hasLayer !== 'function' || map.hasLayer(layer))) {
+              try { map.removeLayer(layer); } catch (_err) {}
+            }
+          });
+          if (tiles && typeof tiles.addTo === 'function' &&
+              (typeof map.hasLayer !== 'function' || !map.hasLayer(tiles))) {
+            tiles.addTo(map);
+          }
+          applyDarkContainerClasses();
+        }
+      });
+    }
+    return darkTiles;
+  }
+
+  function isLayerLoading(layer) {
+    if (!layer) return false;
+    if (typeof layer.isLoading === 'function') {
+      try { return Boolean(layer.isLoading()); } catch (_e) {}
+    }
+    return Boolean(layer._loading);
+  }
+
+  function activeTileLayers() {
+    if (darkModeActive && !darkFilterFallbackActive) {
+      return [darkTiles, darkLabelTiles].filter(function (layer) {
+        return layer && (typeof map.hasLayer !== 'function' || map.hasLayer(layer));
+      });
+    }
+    return tiles ? [tiles] : [];
+  }
+
+  function waitForTilesIdle(signal, timeoutMs) {
+    var maxWait = Number.isFinite(Number(timeoutMs)) ? Math.max(200, Number(timeoutMs)) : 10000;
+    var setTimer = windowImpl && typeof windowImpl.setTimeout === 'function'
+      ? windowImpl.setTimeout.bind(windowImpl) : setTimeout;
+    var clearTimer = windowImpl && typeof windowImpl.clearTimeout === 'function'
+      ? windowImpl.clearTimeout.bind(windowImpl) : clearTimeout;
+    if (destroyed || (signal && signal.aborted)) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      var settled = false;
+      var checkTimer = null;
+      var maxTimer = null;
+      var bound = [];
+      var onAbort = null;
+
+      function cleanup() {
+        if (checkTimer !== null) { clearTimer(checkTimer); checkTimer = null; }
+        if (maxTimer !== null) { clearTimer(maxTimer); maxTimer = null; }
+        bound.forEach(function (entry) {
+          if (entry.layer && typeof entry.layer.off === 'function') {
+            entry.layer.off('load', entry.fn);
+          }
+        });
+        bound = [];
+        if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      }
+
+      function finish(loaded) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(Boolean(loaded));
+      }
+
+      function evaluate() {
+        if (destroyed || (signal && signal.aborted)) return finish(false);
+        var layers = activeTileLayers();
+        var stillLoading = layers.some(isLayerLoading);
+        if (!stillLoading) return finish(true);
+        return false;
+      }
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = function () { finish(false); };
+        signal.addEventListener('abort', onAbort, {once: true});
+      }
+
+      // Let Leaflet queue tiles for the newly landed viewport before checking.
+      checkTimer = setTimer(function () {
+        checkTimer = null;
+        if (evaluate()) return;
+        var layers = activeTileLayers();
+        layers.forEach(function (layer) {
+          if (layer && typeof layer.on === 'function') {
+            var fn = function () { evaluate(); };
+            layer.on('load', fn);
+            bound.push({layer: layer, fn: fn});
+          }
+        });
+        maxTimer = setTimer(function () { finish(true); }, maxWait);
+      }, 60);
+    });
+  }
+
+  function setDarkMode(enabled) {
+    if (destroyed) return false;
+    var next = Boolean(enabled);
+    if (darkModeActive === next) return darkModeActive;
+    darkModeActive = next;
+    if (darkModeActive) {
+      var darkLayer = ensureDarkTiles();
+      if (darkLayer && !darkFilterFallbackActive && typeof darkLayer.addTo === 'function') {
+        if (typeof map.hasLayer !== 'function' || !map.hasLayer(darkLayer)) {
+          darkLayer.addTo(map);
+        }
+        if (darkLabelTiles && typeof darkLabelTiles.addTo === 'function' &&
+            (typeof map.hasLayer !== 'function' || !map.hasLayer(darkLabelTiles))) {
+          darkLabelTiles.addTo(map);
+        }
+        if (tiles && typeof map.removeLayer === 'function' &&
+            (typeof map.hasLayer !== 'function' || map.hasLayer(tiles))) {
+          try { map.removeLayer(tiles); } catch (_err) {}
+        }
+      }
+    } else {
+      if (tiles && typeof tiles.addTo === 'function' &&
+          (typeof map.hasLayer !== 'function' || !map.hasLayer(tiles))) {
+        tiles.addTo(map);
+      }
+      [darkTiles, darkLabelTiles].forEach(function (layer) {
+        if (layer && typeof map.removeLayer === 'function' &&
+            (typeof map.hasLayer !== 'function' || map.hasLayer(layer))) {
+          try { map.removeLayer(layer); } catch (_err) {}
+        }
+      });
+    }
+    applyDarkContainerClasses();
+    debug.log('map-dark-mode', {enabled: darkModeActive, fallback: darkFilterFallbackActive});
+    return darkModeActive;
+  }
   var markerLayer = L.markerClusterGroup({
     maxClusterRadius: PHOTO_MAP_CLUSTER_RADIUS,
     // At the highest map zoom a cluster cannot zoom any farther. Keep the
@@ -1405,11 +1587,18 @@ function renderGroupCell(cell, member) {
   return {
     map: map,
     markerLayer: markerLayer,
+    getLeaflet: function () { return L; },
     getActivePopupPath: function () { return activePopupPath; },
     getMarkerItem: function (path) {
       var entry = markerEntries.get(String(path || ''));
       return entry ? entry.item : null;
     },
+    getMarkerItems: function () {
+      return Array.from(markerEntries.values()).map(function (entry) { return entry.item; });
+    },
+    setDarkMode: setDarkMode,
+    isDarkMode: function () { return darkModeActive; },
+    waitForTilesIdle: waitForTilesIdle,
     getDebugState: function () {
       var entry = activePopupPath ? markerEntries.get(activePopupPath) : null;
       var popup = entry && (entry.groupPopup || (entry.marker && typeof entry.marker.getPopup === 'function'

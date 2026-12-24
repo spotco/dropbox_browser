@@ -28,6 +28,7 @@ import {ensurePhotoMapLeaflet} from './photo-map/leaflet.js';
 import {createPhotoMap, PHOTO_MAP_MARKER_BATCH_SIZE, PHOTO_MAP_USER_LOCATION_ZOOM} from './photo-map/map.js';
 import {createPhotoMapDiagnostics} from './photo-map/diagnostics.js';
 import {groupPhotoMapItems} from './photo-map/grouping.js';
+import {createPhotoMapScreensaver} from './photo-map/screensaver.js';
 import {
   photoMapStatusForSummary,
   summarizePhotoMapResults,
@@ -49,6 +50,9 @@ export function initPhotoMap(options) {
   var dateFromEl = doc.getElementById('photo-map-date-from');
   var dateToEl = doc.getElementById('photo-map-date-to');
   var groupingDistanceEl = doc.getElementById('photo-map-grouping-distance');
+  var fullscreenToggleEl = doc.getElementById('photo-map-fullscreen-toggle');
+  var darkModeToggleEl = doc.getElementById('photo-map-dark-mode-toggle');
+  var screensaverToggleEl = doc.getElementById('photo-map-screensaver-toggle');
   var refreshEl = doc.getElementById('photo-map-refresh');
   var statusEl = doc.getElementById('photo-map-status');
   var active = false;
@@ -80,6 +84,211 @@ export function initPhotoMap(options) {
   var activeGroupedPopup = null;
   var groupedDemandPaths = new Set();
   var dateInputDefaultsInitialized = false;
+  var darkModeEnabled = false;
+  var fallbackFullscreenActive = false;
+  var mapExitFullscreenBtn = null;
+  var screensaver = null;
+
+  function mapContainerEl() {
+    return doc.getElementById('photo-map-map');
+  }
+
+  function ensureMapExitFullscreenButton() {
+    var mapEl = mapContainerEl();
+    if (!mapEl || !doc || typeof doc.createElement !== 'function') return null;
+    if (mapExitFullscreenBtn && mapExitFullscreenBtn.parentNode === mapEl) return mapExitFullscreenBtn;
+    if (mapExitFullscreenBtn && mapExitFullscreenBtn.parentNode) {
+      mapExitFullscreenBtn.parentNode.removeChild(mapExitFullscreenBtn);
+    }
+    var btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'photo-map-exit-fullscreen-floating';
+    btn.setAttribute('data-photo-map-exit-fullscreen', 'true');
+    btn.setAttribute('aria-label', 'Exit full screen');
+    btn.textContent = 'Exit full screen';
+    btn.hidden = true;
+    btn.addEventListener('click', function (event) {
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      exitMapFullscreen();
+    });
+    mapEl.appendChild(btn);
+    mapExitFullscreenBtn = btn;
+    return mapExitFullscreenBtn;
+  }
+
+  function syncMapExitFullscreenButton() {
+    var showFloating = isMapFullscreen() && !isScreensaverActive();
+    if (!showFloating) {
+      if (mapExitFullscreenBtn) mapExitFullscreenBtn.hidden = true;
+      return;
+    }
+    var btn = ensureMapExitFullscreenButton();
+    if (btn) btn.hidden = false;
+  }
+
+  function isMapFullscreen() {
+    var mapEl = mapContainerEl();
+    if (!mapEl) return false;
+    var fsEl = doc && (doc.fullscreenElement || doc.webkitFullscreenElement) || null;
+    if (fsEl && fsEl === mapEl) return true;
+    return fallbackFullscreenActive;
+  }
+
+  function syncFullscreenToggleButton() {
+    var on = isMapFullscreen();
+    if (fullscreenToggleEl) {
+      if (typeof fullscreenToggleEl.setAttribute === 'function') {
+        fullscreenToggleEl.setAttribute('aria-pressed', on ? 'true' : 'false');
+        fullscreenToggleEl.setAttribute('title', on ? 'Exit full screen (Esc)' : 'View map full screen (Esc to exit)');
+      }
+      if (fullscreenToggleEl.classList && typeof fullscreenToggleEl.classList.toggle === 'function') {
+        fullscreenToggleEl.classList.toggle('is-active', on);
+      }
+      var labelEl = typeof fullscreenToggleEl.querySelector === 'function'
+        ? fullscreenToggleEl.querySelector('.photo-map-fullscreen-toggle-label') : null;
+      if (labelEl) labelEl.textContent = on ? 'Exit full screen' : 'Full screen';
+    }
+    if (screensaver && typeof screensaver.syncFullscreenUi === 'function') {
+      screensaver.syncFullscreenUi();
+    }
+    syncMapExitFullscreenButton();
+  }
+
+  function setFallbackFullscreen(enabled) {
+    var mapEl = mapContainerEl();
+    fallbackFullscreenActive = Boolean(enabled);
+    if (mapEl && mapEl.classList && typeof mapEl.classList.toggle === 'function') {
+      mapEl.classList.toggle('photo-map-map-fullscreen-fallback', fallbackFullscreenActive);
+    }
+    if (body && body.classList && typeof body.classList.toggle === 'function') {
+      body.classList.toggle('photo-map-fullscreen-fallback-open', fallbackFullscreenActive);
+    }
+    syncFullscreenToggleButton();
+    invalidateMapSize();
+  }
+
+  function exitMapFullscreen() {
+    var mapEl = mapContainerEl();
+    var fsEl = doc && (doc.fullscreenElement || doc.webkitFullscreenElement) || null;
+    if (fsEl && (!mapEl || fsEl === mapEl)) {
+      try {
+        if (typeof doc.exitFullscreen === 'function') void doc.exitFullscreen();
+        else if (typeof doc.webkitExitFullscreen === 'function') void doc.webkitExitFullscreen();
+      } catch (_err) {}
+    }
+    if (fallbackFullscreenActive) setFallbackFullscreen(false);
+    return false;
+  }
+
+  function toggleMapFullscreen() {
+    if (!active) return false;
+    var mapEl = mapContainerEl();
+    if (!mapEl) return false;
+    if (isMapFullscreen()) return exitMapFullscreen();
+    try {
+      if (typeof mapEl.requestFullscreen === 'function') {
+        var req = mapEl.requestFullscreen();
+        if (req && typeof req.catch === 'function') {
+          req.catch(function () { setFallbackFullscreen(true); });
+        }
+        return true;
+      }
+      if (typeof mapEl.webkitRequestFullscreen === 'function') {
+        mapEl.webkitRequestFullscreen();
+        return true;
+      }
+    } catch (_err) {}
+    setFallbackFullscreen(true);
+    return true;
+  }
+
+  function syncDarkModeToggleButton() {
+    if (pane && pane.classList && typeof pane.classList.toggle === 'function') {
+      pane.classList.toggle('photo-map-pane-dark-mode', darkModeEnabled);
+    }
+    if (!darkModeToggleEl) return;
+    if (typeof darkModeToggleEl.setAttribute === 'function') {
+      darkModeToggleEl.setAttribute('aria-pressed', darkModeEnabled ? 'true' : 'false');
+      darkModeToggleEl.setAttribute(
+        'title',
+        darkModeEnabled ? 'Switch Photo Map to light mode' : 'Toggle Photo Map dark mode',
+      );
+    }
+    if (darkModeToggleEl.classList && typeof darkModeToggleEl.classList.toggle === 'function') {
+      darkModeToggleEl.classList.toggle('is-active', darkModeEnabled);
+    }
+  }
+
+  function setDarkMode(enabled) {
+    darkModeEnabled = Boolean(enabled);
+    if (mapController && typeof mapController.setDarkMode === 'function') {
+      mapController.setDarkMode(darkModeEnabled);
+    }
+    syncDarkModeToggleButton();
+    return darkModeEnabled;
+  }
+
+  function toggleDarkMode() {
+    return setDarkMode(!darkModeEnabled);
+  }
+
+  function isScreensaverActive() {
+    return Boolean(screensaver && screensaver.isActive());
+  }
+
+  function syncScreensaverToggleButton() {
+    if (!screensaverToggleEl) return;
+    var on = isScreensaverActive();
+    if (typeof screensaverToggleEl.setAttribute === 'function') {
+      screensaverToggleEl.setAttribute('aria-pressed', on ? 'true' : 'false');
+      screensaverToggleEl.setAttribute(
+        'title',
+        on ? 'Exit Photo Map screen saver mode' : 'Start Photo Map screen saver mode',
+      );
+    }
+    if (screensaverToggleEl.classList && typeof screensaverToggleEl.classList.toggle === 'function') {
+      screensaverToggleEl.classList.toggle('is-active', on);
+    }
+    var labelEl = typeof screensaverToggleEl.querySelector === 'function'
+      ? screensaverToggleEl.querySelector('.photo-map-screensaver-toggle-label') : null;
+    if (labelEl) labelEl.textContent = on ? 'Exit screen saver' : 'Screen saver';
+  }
+
+  function ensureScreensaver() {
+    if (screensaver) return screensaver;
+    screensaver = createPhotoMapScreensaver({
+      document: doc,
+      window: win,
+      fetchImpl: fetchImpl,
+      getMapController: function () { return mapController; },
+      getPaneElement: function () { return pane; },
+      getMapElement: mapContainerEl,
+      isFullscreen: isMapFullscreen,
+      toggleFullscreen: toggleMapFullscreen,
+      onProgrammaticMove: function (moving) { fittingMap = Boolean(moving); },
+      onStateChange: function () {
+        syncScreensaverToggleButton();
+        syncMapExitFullscreenButton();
+      },
+    });
+    return screensaver;
+  }
+
+  function toggleScreensaver() {
+    if (!active) return false;
+    var controller = ensureScreensaver();
+    if (controller.isActive()) {
+      controller.stop();
+      return false;
+    }
+    if (!mapController) {
+      initializeMap().then(function (ready) {
+        if (active && ready) controller.start();
+      });
+      return true;
+    }
+    return controller.start();
+  }
 
   function newAbortController() {
     if (typeof AbortController === 'function') return new AbortController();
@@ -434,11 +643,12 @@ export function initPhotoMap(options) {
         refreshThumbnailDemand(undefined, 'data-generation-changed');
       }
       if (markerItems.length > 0 && !mapFittedToResults && !mapUserInteracted && !userLocationCentered &&
-          typeof mapController.fitToItems === 'function') {
+          !isScreensaverActive() && typeof mapController.fitToItems === 'function') {
         fittingMap = true;
         mapFittedToResults = mapController.fitToItems(markerItems);
         fittingMap = false;
       }
+      if (screensaver && screensaver.isActive()) screensaver.onPinsUpdated();
     }
     if (!mapController || markerItems.length === 0) {
       var status = photoMapStatusForSummary(summary, phase);
@@ -448,7 +658,7 @@ export function initPhotoMap(options) {
   }
 
   function markMapUserInteracted() {
-    if (!fittingMap) mapUserInteracted = true;
+    if (!fittingMap && !isScreensaverActive()) mapUserInteracted = true;
   }
 
   function attachMapInteractionGuards() {
@@ -528,6 +738,12 @@ export function initPhotoMap(options) {
   }
 
   function destroyMap() {
+    if (screensaver && screensaver.isActive()) screensaver.stop();
+    if (isMapFullscreen()) exitMapFullscreen();
+    if (mapExitFullscreenBtn && mapExitFullscreenBtn.parentNode) {
+      mapExitFullscreenBtn.parentNode.removeChild(mapExitFullscreenBtn);
+    }
+    mapExitFullscreenBtn = null;
     if (mapResizeObserver) mapResizeObserver.disconnect();
     mapResizeObserver = null;
     detachMapInteractionGuards();
@@ -566,6 +782,9 @@ export function initPhotoMap(options) {
       if (typeof win.ResizeObserver === 'function') {
         mapResizeObserver = new win.ResizeObserver(function () { invalidateMapSize(); });
         mapResizeObserver.observe(pane);
+      }
+      if (darkModeEnabled && typeof mapController.setDarkMode === 'function') {
+        mapController.setDarkMode(true);
       }
       invalidateMapSize();
       if (userLocationCoords && !mapUserInteracted) applyUserLocationCenter();
@@ -1112,7 +1331,21 @@ export function initPhotoMap(options) {
   if (dateFromEl) dateFromEl.addEventListener('change', applyDateRange);
   if (dateToEl) dateToEl.addEventListener('change', applyDateRange);
   if (groupingDistanceEl) groupingDistanceEl.addEventListener('change', applyGroupingDistance);
+  if (fullscreenToggleEl) fullscreenToggleEl.addEventListener('click', toggleMapFullscreen);
+  if (darkModeToggleEl) darkModeToggleEl.addEventListener('click', toggleDarkMode);
+  if (screensaverToggleEl) screensaverToggleEl.addEventListener('click', toggleScreensaver);
   if (refreshEl) refreshEl.addEventListener('click', refresh);
+  doc.addEventListener('fullscreenchange', function () {
+    syncFullscreenToggleButton();
+    invalidateMapSize();
+    if (win && typeof win.setTimeout === 'function') win.setTimeout(invalidateMapSize, 120);
+  });
+  doc.addEventListener('keydown', function (event) {
+    if (event && event.key === 'Escape' && isMapFullscreen()) {
+      event.preventDefault();
+      exitMapFullscreen();
+    }
+  });
   win.addEventListener('resize', invalidateMapSize);
   win.addEventListener('beforeunload', deactivate);
   doc.addEventListener('bottom-panel-full-window-changed', function () {
@@ -1129,9 +1362,11 @@ export function initPhotoMap(options) {
     else deactivate();
   });
   win.addEventListener('browse-folder-changed', function () {
+    if (screensaver && screensaver.isActive()) screensaver.stop();
     if (active) loadCandidates();
   });
   win.addEventListener('browse-backend-changed', function () {
+    if (screensaver && screensaver.isActive()) screensaver.stop();
     if (active) loadCandidates();
   });
 
@@ -1180,6 +1415,19 @@ export function initPhotoMap(options) {
   win.DropboxBrowserPhotoMap.setDebugEnabled = setDebugEnabled;
   win.DropboxBrowserPhotoMap.isDebugEnabled = function () { return debugEnabled; };
   win.DropboxBrowserPhotoMap.getMap = function () { return mapController ? mapController.map : null; };
+  win.DropboxBrowserPhotoMap.isDarkMode = function () {
+    return Boolean(mapController && typeof mapController.isDarkMode === 'function'
+      ? mapController.isDarkMode() : darkModeEnabled);
+  };
+  win.DropboxBrowserPhotoMap.setDarkMode = setDarkMode;
+  win.DropboxBrowserPhotoMap.toggleDarkMode = toggleDarkMode;
+  win.DropboxBrowserPhotoMap.isFullscreen = isMapFullscreen;
+  win.DropboxBrowserPhotoMap.toggleFullscreen = toggleMapFullscreen;
+  win.DropboxBrowserPhotoMap.toggleScreensaver = toggleScreensaver;
+  win.DropboxBrowserPhotoMap.getScreensaverState = function () {
+    return screensaver ? screensaver.getState() : {active: false, paused: false, phase: 'idle'};
+  };
+  win.DropboxBrowserPhotoMap.getScreensaver = function () { return ensureScreensaver(); };
   win.DropboxBrowserPhotoMap.capturePreviewContext = capturePreviewContext;
   win.DropboxBrowserPhotoMap.restorePreviewContext = restorePreviewContext;
   win.DropboxBrowserPhotoMap.invalidateSize = invalidateMapSize;
