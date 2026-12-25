@@ -84,7 +84,33 @@ export function initPhotoMap(options) {
   var activeGroupedPopup = null;
   var groupedDemandPaths = new Set();
   var dateInputDefaultsInitialized = false;
-  var darkModeEnabled = false;
+  var darkModeSettingKey = 'photo-map-dark-mode';
+
+  function loadPersistedDarkMode() {
+    if (win.Settings && typeof win.Settings.get === 'function') {
+      return win.Settings.get(darkModeSettingKey, false) === true;
+    }
+    try {
+      if (win.localStorage && typeof win.localStorage.getItem === 'function') {
+        return win.localStorage.getItem('dropbox-browser.' + darkModeSettingKey) === 'true';
+      }
+    } catch (_err) {}
+    return false;
+  }
+
+  function savePersistedDarkMode(enabled) {
+    if (win.Settings && typeof win.Settings.set === 'function') {
+      win.Settings.set(darkModeSettingKey, Boolean(enabled));
+      return;
+    }
+    try {
+      if (win.localStorage && typeof win.localStorage.setItem === 'function') {
+        win.localStorage.setItem('dropbox-browser.' + darkModeSettingKey, Boolean(enabled) ? 'true' : 'false');
+      }
+    } catch (_err) {}
+  }
+
+  var darkModeEnabled = loadPersistedDarkMode();
   var fallbackFullscreenActive = false;
   var mapExitFullscreenBtn = null;
   var screensaver = null;
@@ -221,6 +247,7 @@ export function initPhotoMap(options) {
 
   function setDarkMode(enabled) {
     darkModeEnabled = Boolean(enabled);
+    savePersistedDarkMode(darkModeEnabled);
     if (mapController && typeof mapController.setDarkMode === 'function') {
       mapController.setDarkMode(darkModeEnabled);
     }
@@ -1371,6 +1398,7 @@ export function initPhotoMap(options) {
   });
 
   updateCustomRangeVisibility();
+  syncDarkModeToggleButton();
   if (typeof win.DropboxBrowserPhotoMap === 'undefined') win.DropboxBrowserPhotoMap = {};
   win.DropboxBrowserPhotoMap.getCandidates = function () { return candidates.slice(); };
   win.DropboxBrowserPhotoMap.getGroupingDistance = currentGroupingDistance;

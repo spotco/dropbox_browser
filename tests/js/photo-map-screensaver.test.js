@@ -433,8 +433,11 @@ test("screensaver controller leaves dark mode untouched, shows directional arrow
   const beaconLayer = addedLayers.find((l) => l.kind === "beacon");
   assert.ok(beaconLayer && beaconLayer.opts.icon.html.includes("photo-map-screensaver-beacon-arrow-svg"));
 
-  // Wait for it to fly to the second pin and add a flight arc
+  // Wait for it to fly to the second pin and add an unclipped flight arc
   assert.equal(await waitFor(() => flyCalls.length >= 2 && addedLayers.some((l) => l.kind === "arc")), true);
+  const arcLayer = addedLayers.find((l) => l.kind === "arc");
+  assert.equal(arcLayer.opts.noClip, true);
+  assert.equal(arcLayer.opts.smoothFactor, 0);
 
   // Pause and resume
   assert.equal(screensaver.pause(), true);
@@ -799,4 +802,202 @@ test("screensaver clears slots to empty black zone on hard image failure and nev
   assert.equal(slot0.classList.contains("is-active"), false);
   assert.equal(slot1.classList.contains("is-active"), false);
   ss.stop();
+});
+
+test("computeBeaconArrowState always points at current pin from previous location (or random fallback)", async () => {
+  const {computeBeaconArrowState, sampleFlightArcPoint} = await importModuleFromWorkspace(
+    "dropbox_browser/assets/js/photo-map/screensaver.js",
+  );
+
+  const current = {lat: 37.78, lng: -122.42};
+  const prevSouth = {lat: 37.75, lng: -122.42}; // due South (~180 deg from current)
+  const nextEast = {lat: 37.78, lng: -122.38};  // due East (~90 deg from current)
+
+  // No previous pin -> arrive mode using random fallback direction
+  const first = computeBeaconArrowState({
+    currentCoords: current,
+    previousDifferentCoords: null,
+    nextPinCoords: nextEast,
+    remainingMs: 30000,
+    fallbackAngleDeg: 135,
+  });
+  assert.equal(first.mode, "arrive");
+  assert.equal(first.angleDeg, 135);
+
+  // Previous pin to the South -> arrive mode from South (~180 deg, pointing North AT current pin)
+  const midDwell = computeBeaconArrowState({
+    currentCoords: current,
+    previousDifferentCoords: prevSouth,
+    nextPinCoords: nextEast,
+    remainingMs: 15000,
+    fallbackAngleDeg: 45,
+  });
+  assert.equal(midDwell.mode, "arrive");
+  assert.ok(Math.abs(midDwell.angleDeg - 180) < 1);
+
+  // Even under 5s remaining -> STILL stays in arrive mode pointing AT current pin (no flip)
+  const nearEnd = computeBeaconArrowState({
+    currentCoords: current,
+    previousDifferentCoords: prevSouth,
+    nextPinCoords: nextEast,
+    remainingMs: 2000,
+    fallbackAngleDeg: 45,
+  });
+  assert.equal(nearEnd.mode, "arrive");
+  assert.ok(Math.abs(nearEnd.angleDeg - 180) < 1);
+
+  // Flight arc sampling starts at origin, curves smoothly mid-flight, and ends at exact destination
+  const p0 = sampleFlightArcPoint(prevSouth, nextEast, 0);
+  const pMid = sampleFlightArcPoint(prevSouth, nextEast, 0.5);
+  const p1 = sampleFlightArcPoint(prevSouth, nextEast, 1);
+  assert.ok(Math.abs(p0[0] - prevSouth.lat) < 1e-6 && Math.abs(p0[1] - prevSouth.lng) < 1e-6);
+  assert.ok(Number.isFinite(pMid[0]) && Number.isFinite(pMid[1]));
+  assert.ok(Math.abs(p1[0] - nextEast.lat) < 1e-6 && Math.abs(p1[1] - nextEast.lng) < 1e-6);
+});
+
+test("screensaver arrow always stays in arrive mode and smoothly moves beacon along arc when transitioning pins", async () => {
+  const {createPhotoMapScreensaver} = await importModuleFromWorkspace(
+    "dropbox_browser/assets/js/photo-map/screensaver.js",
+  );
+
+  const pane = makeFakeElement("div");
+  const mapEl = makeFakeElement("div");
+  const doc = {
+    hidden: false,
+    fullscreenElement: null,
+    createElement: makeFakeElement,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const mapListeners = new Map();
+  const fakeMap = {
+    getCenter() { return {lat: 37.78, lng: -122.42}; },
+    getZoom() { return 14; },
+    getSize() { return {x: 1200, y: 800}; },
+    project([lat, lng]) { return {x: lng * 10, y: lat * 10}; },
+    unproject([x, y]) { return {lat: y / 10, lng: x / 10}; },
+    closePopup() {},
+    stop() {},
+    on(ev, fn) {
+      if (!mapListeners.has(ev)) mapListeners.set(ev, []);
+      mapListeners.get(ev).push(fn);
+    },
+    off(ev, fn) {
+      const list = mapListeners.get(ev);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    flyTo() {
+      setTimeout(() => {
+        (mapListeners.get("moveend") || []).slice().forEach((fn) => fn());
+      }, 45);
+    },
+    setView() {},
+    removeLayer() {},
+  };
+  const setLatLngPositions = [];
+  let markerCreateCount = 0;
+  const fakeL = {
+    divIcon(o) { return o; },
+    marker(latLng) {
+      markerCreateCount += 1;
+      return {
+        latLng,
+        addTo() { return this; },
+        getElement() { return null; },
+        setLatLng(pos) { setLatLngPositions.push(pos); this.latLng = pos; },
+      };
+    },
+    polyline() { return {setStyle() {}, addTo() { return this; }}; },
+  };
+  const pins = [
+    {
+      path: "Camera Uploads/P1.jpg",
+      mediaKind: "photo",
+      latitude: 37.78,
+      longitude: -122.42,
+      captureDate: "2025:01:01 10:00:00",
+    },
+    {
+      path: "Camera Uploads/P2.jpg",
+      mediaKind: "photo",
+      latitude: 37.78,
+      longitude: -122.38,
+      captureDate: "2025:01:02 10:00:00",
+    },
+  ];
+  const fakeMapController = {
+    map: fakeMap,
+    getLeaflet() { return fakeL; },
+    getMarkerItems() { return pins; },
+    isDarkMode() { return true; },
+    invalidateSize() {},
+    waitForTilesIdle() { return Promise.resolve(true); },
+  };
+  let rafId = 0;
+  const rafTimers = new Map();
+  const win = {
+    L: fakeL,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame(cb) {
+      const id = ++rafId;
+      rafTimers.set(id, setTimeout(() => { rafTimers.delete(id); cb(); }, 8));
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const t = rafTimers.get(id);
+      if (t) { clearTimeout(t); rafTimers.delete(id); }
+    },
+    Image: function () {
+      const img = this;
+      Object.defineProperty(img, "src", {
+        get() { return img._src || ""; },
+        set(v) {
+          img._src = v;
+          if (v) setTimeout(() => { if (img.onload) img.onload(); }, 5);
+        },
+      });
+    },
+  };
+
+  const ss = createPhotoMapScreensaver({
+    document: doc,
+    window: win,
+    getMapController: () => fakeMapController,
+    getPaneElement: () => pane,
+    getMapElement: () => mapEl,
+    rng: () => 0,
+    timing: {
+      slideDurationMs: 120,
+      fadeOutBeforeFlightMs: 10,
+      flightMinDurationSec: 0.04,
+      flightMaxDurationSec: 0.04,
+    },
+    geocoder: {
+      getCachedAreaName: () => "San Francisco",
+      resolveAreaName: async () => ({label: "San Francisco", coordinates: "37.78° N, 122.42° W", cached: true, fallback: false}),
+    },
+  });
+
+  try {
+    ss.start();
+    // Pin 1 showing -> arrive mode
+    assert.equal(await waitFor(() => ss.getState().phase === "showing" && ss.getState().currentPinPath === "Camera Uploads/P1.jpg"), true);
+    assert.equal(ss.getState().beaconArrowMode, "arrive");
+    assert.equal(markerCreateCount, 1);
+
+    // Wait for smooth transition to Pin 2 -> reuses the SAME beacon marker and animates setLatLng along the arc!
+    assert.equal(await waitFor(() => ss.getState().phase === "showing" && ss.getState().currentPinPath === "Camera Uploads/P2.jpg"), true);
+    assert.equal(markerCreateCount, 1);
+    assert.ok(setLatLngPositions.length >= 2);
+    const finalPos = setLatLngPositions[setLatLngPositions.length - 1];
+    assert.ok(Math.abs(finalPos[0] - 37.78) < 1e-6 && Math.abs(finalPos[1] - (-122.38)) < 1e-6);
+    // Still arrive mode pointing AT Pin 2 from Pin 1 (due West ~270 deg)
+    assert.equal(ss.getState().beaconArrowMode, "arrive");
+    assert.ok(Math.abs(ss.getState().nextDirectionDeg - 270) < 2);
+  } finally {
+    ss.stop();
+  }
 });

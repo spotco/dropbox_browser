@@ -278,7 +278,17 @@ test("Photo Map Full screen, Dark mode, and Screen saver toggles work independen
   await expect(page.locator(".photo-map-screensaver-overlay")).toHaveCount(0);
   expect(await page.evaluate(() => window.DropboxBrowserPhotoMap.isDarkMode())).toBe(true);
 
-  // Turn Dark mode back OFF.
+  // Reload page -> Dark mode setting persists across reloads!
+  await page.reload();
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+  await expect(page.locator("#photo-map-pane")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => Boolean(
+    window.DropboxBrowserPhotoMap && window.DropboxBrowserPhotoMap.getMap() && window.DropboxBrowserPhotoMap.isDarkMode()
+  ))).toBe(true);
+  await expect(page.locator("#photo-map-dark-mode-toggle")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#photo-map-map")).toHaveClass(/photo-map-dark-mode/);
+
+  // Turn Dark mode back OFF and verify persistence clears.
   await page.click("#photo-map-dark-mode-toggle");
   expect(await page.evaluate(() => window.DropboxBrowserPhotoMap.isDarkMode())).toBe(false);
 });

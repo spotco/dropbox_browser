@@ -3,6 +3,7 @@ import {buildPhotoMapThumbnailUrl} from './thumbnails.js';
 
 export const SCREENSAVER_DEFAULTS = Object.freeze({
   slideDurationMs: 30000,
+  nextDirectionLeadMs: 10000,
   fadeOutBeforeFlightMs: 750,
   flightMinDurationSec: 1.8,
   flightMaxDurationSec: 3.4,
@@ -22,6 +23,7 @@ export const SCREENSAVER_DEFAULTS = Object.freeze({
 });
 
 const EARTH_RADIUS_KM = 6371;
+const DIFFERENT_LOCATION_THRESHOLD_KM = 0.015;
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
@@ -91,43 +93,66 @@ export function formatFlightDistance(km) {
   return Math.round(value).toLocaleString('en-US') + ' km';
 }
 
-export function buildFlightArcPoints(from, to, steps) {
-  if (!from || !to) return [];
-  var count = Math.max(8, Number(steps) || 28);
+function flightArcControlPoint(from, to) {
   var lat1 = Number(from.lat);
   var lng1 = Number(from.lng);
   var lat2 = Number(to.lat);
   var lng2 = Number(to.lng);
   if (!Number.isFinite(lat1) || !Number.isFinite(lng1) || !Number.isFinite(lat2) || !Number.isFinite(lng2)) {
-    return [];
+    return null;
   }
   var dLat = lat2 - lat1;
   var dLng = lng2 - lng1;
-  // Take shortest longitudinal span across the antimeridian when needed.
   if (dLng > 180) dLng -= 360;
   else if (dLng < -180) dLng += 360;
   var span = Math.hypot(dLat, dLng);
-  if (span < 1e-6) return [[lat1, lng1], [lat2, lng2]];
-
-  var curveFactor = Math.min(0.22, Math.max(0.10, 0.16));
+  var curveFactor = 0.16;
   var midLat = lat1 + dLat * 0.5;
   var midLng = lng1 + dLng * 0.5;
-  // Perpendicular bulge upward/northward when moving mostly east-west.
   var perpLat = -dLng * curveFactor;
   var perpLng = dLat * curveFactor;
   if (perpLat < 0 && Math.abs(dLng) > Math.abs(dLat)) {
     perpLat = -perpLat;
     perpLng = -perpLng;
   }
-  var ctrlLat = Math.max(-84, Math.min(84, midLat + perpLat));
-  var ctrlLng = midLng + perpLng;
+  return {
+    lat1: lat1,
+    lng1: lng1,
+    lat2: lat2,
+    lng2End: lng1 + dLng,
+    ctrlLat: Math.max(-84, Math.min(84, midLat + perpLat)),
+    ctrlLng: midLng + perpLng,
+    degenerate: span < 1e-6,
+  };
+}
+
+export function sampleFlightArcPoint(from, to, progress) {
+  if (!from || !to) return null;
+  var arc = flightArcControlPoint(from, to);
+  if (!arc) return null;
+  var t = Math.max(0, Math.min(1, Number(progress) || 0));
+  if (arc.degenerate) {
+    return [arc.lat1 + (arc.lat2 - arc.lat1) * t, arc.lng1 + (arc.lng2End - arc.lng1) * t];
+  }
+  var inv = 1 - t;
+  var lat = inv * inv * arc.lat1 + 2 * inv * t * arc.ctrlLat + t * t * arc.lat2;
+  var lng = inv * inv * arc.lng1 + 2 * inv * t * arc.ctrlLng + t * t * arc.lng2End;
+  return [lat, lng];
+}
+
+export function buildFlightArcPoints(from, to, steps) {
+  if (!from || !to) return [];
+  var count = Math.max(8, Number(steps) || 28);
+  var arc = flightArcControlPoint(from, to);
+  if (!arc) return [];
+  if (arc.degenerate) return [[arc.lat1, arc.lng1], [arc.lat2, arc.lng2End]];
 
   var points = [];
   for (var i = 0; i <= count; i += 1) {
     var t = i / count;
     var inv = 1 - t;
-    var lat = inv * inv * lat1 + 2 * inv * t * ctrlLat + t * t * lat2;
-    var lng = inv * inv * lng1 + 2 * inv * t * ctrlLng + t * t * (lng1 + dLng);
+    var lat = inv * inv * arc.lat1 + 2 * inv * t * arc.ctrlLat + t * t * arc.lat2;
+    var lng = inv * inv * arc.lng1 + 2 * inv * t * arc.ctrlLng + t * t * arc.lng2End;
     points.push([lat, lng]);
   }
   return points;
@@ -488,18 +513,43 @@ function computeOffsetTargetLatLng(map, coords, targetZoom) {
   return [shifted.lat, shifted.lng];
 }
 
-function createBeaconHtml(directionDeg) {
+export function computeBeaconArrowState(options) {
+  var opts = options || {};
+  var currentCoords = opts.currentCoords || null;
+  var previousDifferentCoords = opts.previousDifferentCoords || null;
+  var fallbackAngleDeg = Number.isFinite(Number(opts.fallbackAngleDeg))
+    ? ((Number(opts.fallbackAngleDeg) % 360) + 360) % 360 : 0;
+
+  // Always point inward AT the current pin, coming from the direction of the
+  // previous pin (of a different location), or a random fallback direction if
+  // there was no previous pin yet.
+  var fromPrevAngle = (
+    currentCoords && previousDifferentCoords &&
+    haversineDistanceKm(currentCoords, previousDifferentCoords) > DIFFERENT_LOCATION_THRESHOLD_KM
+  ) ? initialBearingDeg(currentCoords, previousDifferentCoords) : fallbackAngleDeg;
+  return {
+    mode: 'arrive',
+    angleDeg: fromPrevAngle,
+  };
+}
+
+function createBeaconHtml(directionDeg, mode) {
   var hasDir = Number.isFinite(Number(directionDeg));
   var angle = hasDir ? Math.round(Number(directionDeg) * 10) / 10 : 0;
+  var arrowMode = mode === 'depart' ? 'depart' : 'arrive';
   return '<span class="photo-map-screensaver-beacon">' +
     '<span class="photo-map-screensaver-beacon-ring photo-map-screensaver-beacon-ring-1"></span>' +
     '<span class="photo-map-screensaver-beacon-ring photo-map-screensaver-beacon-ring-2"></span>' +
-    '<span class="photo-map-screensaver-beacon-arrow-wrap' + (hasDir ? ' is-visible' : '') +
-      '" data-ss-beacon-arrow="true" style="transform: rotate(' + angle + 'deg)">' +
-      '<svg class="photo-map-screensaver-beacon-arrow-svg" viewBox="0 0 48 64" width="48" height="64" aria-hidden="true">' +
-        '<path class="photo-map-screensaver-beacon-arrow-halo" d="M24 2 L41 30 L30 26.5 L30 58 L18 58 L18 26.5 L7 30 Z"/>' +
-        '<path class="photo-map-screensaver-beacon-arrow-fill" d="M24 6 L37 27.5 L27.5 24.5 L27.5 54 L20.5 54 L20.5 24.5 L11 27.5 Z"/>' +
-      '</svg>' +
+    '<span class="photo-map-screensaver-beacon-arrow-wrap photo-map-screensaver-beacon-mode-' + arrowMode +
+      (hasDir ? ' is-visible' : '') +
+      '" data-ss-beacon-arrow="true" data-ss-beacon-mode="' + arrowMode +
+      '" style="transform: rotate(' + angle + 'deg)">' +
+      '<span class="photo-map-screensaver-beacon-arrow-rotator">' +
+        '<svg class="photo-map-screensaver-beacon-arrow-svg" viewBox="0 0 48 64" width="48" height="64" aria-hidden="true">' +
+          '<path class="photo-map-screensaver-beacon-arrow-halo" d="M24 2 L41 30 L30 26.5 L30 58 L18 58 L18 26.5 L7 30 Z"/>' +
+          '<path class="photo-map-screensaver-beacon-arrow-fill" d="M24 6 L37 27.5 L27.5 24.5 L27.5 54 L20.5 54 L20.5 24.5 L11 27.5 Z"/>' +
+        '</svg>' +
+      '</span>' +
     '</span>' +
     '<span class="photo-map-screensaver-beacon-core"></span>' +
     '</span>';
@@ -533,12 +583,19 @@ export function createPhotoMapScreensaver(options) {
   var stepTimer = null;
   var hudTimer = null;
   var outgoingCleanupTimer = null;
+  var beaconAnimFrame = null;
+  var beaconAnimGeneration = 0;
   var abortController = null;
 
   var recentPinOrder = [];
   var recentPinSet = new Set();
   var travelHeadingDeg = null;
   var nextDirectionDeg = null;
+  var beaconArrowMode = 'arrive';
+  var initialRandomArriveAngleDeg = null;
+  var previousDifferentCoords = null;
+  var slideStartedAtMs = 0;
+  var slideRemainingMs = 0;
   var currentPin = null;
   var currentPinCoords = null;
   var currentSlides = [];
@@ -569,6 +626,16 @@ export function createPhotoMapScreensaver(options) {
     if (stepTimer !== null) {
       clearTimer(stepTimer);
       stepTimer = null;
+    }
+  }
+
+  function cancelBeaconAnimation() {
+    beaconAnimGeneration += 1;
+    if (beaconAnimFrame !== null) {
+      if (win && typeof win.cancelAnimationFrame === 'function') {
+        win.cancelAnimationFrame(beaconAnimFrame);
+      }
+      beaconAnimFrame = null;
     }
   }
 
@@ -855,6 +922,7 @@ export function createPhotoMapScreensaver(options) {
   }
 
   function clearMapDecorations() {
+    cancelBeaconAnimation();
     var ctrl = getMapController();
     var map = ctrl && ctrl.map;
     if (beaconMarker && map && typeof map.removeLayer === 'function') {
@@ -869,24 +937,33 @@ export function createPhotoMapScreensaver(options) {
     trailArcs = [];
   }
 
-  function updateBeaconDirection(directionDeg) {
+  function updateBeaconDirection(directionDeg, mode) {
     nextDirectionDeg = Number.isFinite(Number(directionDeg))
       ? ((Number(directionDeg) % 360) + 360) % 360 : null;
+    beaconArrowMode = mode === 'depart' ? 'depart' : 'arrive';
     if (!beaconMarker) return;
     var markerEl = typeof beaconMarker.getElement === 'function' ? beaconMarker.getElement() : null;
     var arrowWrap = markerEl && typeof markerEl.querySelector === 'function'
       ? markerEl.querySelector('[data-ss-beacon-arrow]') : null;
     if (arrowWrap) {
+      if (typeof arrowWrap.setAttribute === 'function') {
+        arrowWrap.setAttribute('data-ss-beacon-mode', beaconArrowMode);
+      }
+      if (arrowWrap.classList) {
+        arrowWrap.classList.toggle('photo-map-screensaver-beacon-mode-arrive', beaconArrowMode === 'arrive');
+        arrowWrap.classList.toggle('photo-map-screensaver-beacon-mode-depart', beaconArrowMode === 'depart');
+      }
       if (nextDirectionDeg !== null) {
         arrowWrap.style.transform = 'rotate(' + (Math.round(nextDirectionDeg * 10) / 10) + 'deg)';
-        arrowWrap.classList.add('is-visible');
-      } else {
+        if (arrowWrap.classList) arrowWrap.classList.add('is-visible');
+      } else if (arrowWrap.classList) {
         arrowWrap.classList.remove('is-visible');
       }
     }
   }
 
-  function updateBeacon(coords, directionDeg) {
+  function updateBeacon(coords, directionDeg, mode) {
+    cancelBeaconAnimation();
     var ctrl = getMapController();
     var map = ctrl && ctrl.map;
     var L = ctrl && typeof ctrl.getLeaflet === 'function' ? ctrl.getLeaflet() : (win && win.L);
@@ -899,18 +976,97 @@ export function createPhotoMapScreensaver(options) {
     var angle = Number.isFinite(Number(directionDeg))
       ? ((Number(directionDeg) % 360) + 360) % 360 : nextDirectionDeg;
     nextDirectionDeg = Number.isFinite(Number(angle)) ? Number(angle) : null;
+    beaconArrowMode = mode === 'depart' ? 'depart' : 'arrive';
     beaconMarker = L.marker([coords.lat, coords.lng], {
       interactive: false,
       keyboard: false,
       zIndexOffset: 5000,
       icon: L.divIcon({
         className: 'photo-map-screensaver-beacon-icon',
-        html: createBeaconHtml(nextDirectionDeg),
+        html: createBeaconHtml(nextDirectionDeg, beaconArrowMode),
         iconSize: [164, 164],
         iconAnchor: [82, 82],
       }),
     });
     if (typeof beaconMarker.addTo === 'function') beaconMarker.addTo(map);
+  }
+
+  function animateBeaconTo(fromCoords, toCoords, durationMs, arriveAngleDeg, token) {
+    if (!toCoords) return;
+    if (!beaconMarker || !fromCoords || typeof beaconMarker.setLatLng !== 'function') {
+      updateBeacon(toCoords, arriveAngleDeg, 'arrive');
+      return;
+    }
+    cancelBeaconAnimation();
+    updateBeaconDirection(arriveAngleDeg, 'arrive');
+    var totalMs = Math.max(0, Number(durationMs) || 0);
+    if (totalMs <= 0 || !win || typeof win.requestAnimationFrame !== 'function') {
+      beaconMarker.setLatLng([toCoords.lat, toCoords.lng]);
+      return;
+    }
+    var animGen = beaconAnimGeneration;
+    var nowFn = win.performance && typeof win.performance.now === 'function'
+      ? function () { return win.performance.now(); }
+      : function () { return Date.now(); };
+    var startTime = nowFn();
+
+    function step() {
+      if (!active || token !== runToken || animGen !== beaconAnimGeneration || !beaconMarker) {
+        beaconAnimFrame = null;
+        return;
+      }
+      var elapsed = nowFn() - startTime;
+      var rawT = Math.max(0, Math.min(1, elapsed / totalMs));
+      // Smooth cubic ease-in-out matching Leaflet flyTo feel.
+      var easedT = rawT < 0.5
+        ? 4 * rawT * rawT * rawT
+        : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+      var pos = sampleFlightArcPoint(fromCoords, toCoords, easedT);
+      if (pos) {
+        beaconMarker.setLatLng(pos);
+      }
+      if (rawT < 1) {
+        beaconAnimFrame = win.requestAnimationFrame(step);
+      } else {
+        beaconAnimFrame = null;
+        beaconMarker.setLatLng([toCoords.lat, toCoords.lng]);
+      }
+    }
+    beaconAnimFrame = win.requestAnimationFrame(step);
+  }
+
+  function resolveFallbackArriveAngle() {
+    if (!Number.isFinite(initialRandomArriveAngleDeg)) {
+      initialRandomArriveAngleDeg = Math.floor(rng() * 360);
+    }
+    return initialRandomArriveAngleDeg;
+  }
+
+  function applyBeaconArrowForSlide() {
+    var arrowState = computeBeaconArrowState({
+      currentCoords: currentPinCoords,
+      previousDifferentCoords: previousDifferentCoords,
+      fallbackAngleDeg: resolveFallbackArriveAngle(),
+    });
+    updateBeaconDirection(arrowState.angleDeg, arrowState.mode);
+    return arrowState;
+  }
+
+  function armSlideDwellTimers(dwellMs) {
+    clearStepTimer();
+    var duration = Math.max(0, Number(dwellMs) || 0);
+    slideStartedAtMs = Date.now();
+    slideRemainingMs = duration;
+
+    applyBeaconArrowForSlide();
+
+    scheduleStep(function () {
+      if (currentSlideIndex + 1 < currentSlides.length) {
+        void showSlideAtIndex(currentSlideIndex + 1, runToken);
+      } else {
+        void visitNextPin(0);
+      }
+    }, duration);
   }
 
   function addFlightArc(fromCoords, toCoords) {
@@ -934,6 +1090,8 @@ export function createPhotoMapScreensaver(options) {
       opacity: isDark ? 0.78 : 0.85,
       dashArray: '6 8',
       interactive: false,
+      noClip: true,
+      smoothFactor: 0,
       className: 'photo-map-screensaver-flight-arc',
     });
     if (typeof arc.addTo === 'function') arc.addTo(map);
@@ -1342,9 +1500,15 @@ export function createPhotoMapScreensaver(options) {
       setFlightBanner('Exploring Photo Map\u2026');
     }
 
+    if (prevCoords && haversineDistanceKm(prevCoords, nextCoords) > DIFFERENT_LOCATION_THRESHOLD_KM) {
+      previousDifferentCoords = prevCoords;
+    }
     if (prevCoords) addFlightArc(prevCoords, nextCoords);
-    var flightDirection = prevCoords ? initialBearingDeg(prevCoords, nextCoords) : travelHeadingDeg;
-    updateBeacon(nextCoords, flightDirection);
+    var arriveAngle = (
+      previousDifferentCoords &&
+      haversineDistanceKm(nextCoords, previousDifferentCoords) > DIFFERENT_LOCATION_THRESHOLD_KM
+    ) ? initialBearingDeg(nextCoords, previousDifferentCoords) : resolveFallbackArriveAngle();
+    animateBeaconTo(prevCoords, nextCoords, Math.round(motion.durationSec * 1000), arriveAngle, token);
 
     var ctrl = getMapController();
     var map = ctrl && ctrl.map;
@@ -1352,6 +1516,11 @@ export function createPhotoMapScreensaver(options) {
 
     await waitForMapFlight(map, offsetTarget, targetZoom, motion.durationSec, motion.easeLinearity, token);
     if (!active || paused || hiddenPaused || token !== runToken) return;
+    // Ensure beacon settles cleanly on exact destination coordinates once flight finishes.
+    if (beaconMarker && typeof beaconMarker.setLatLng === 'function') {
+      cancelBeaconAnimation();
+      beaconMarker.setLatLng([nextCoords.lat, nextCoords.lng]);
+    }
 
     currentPin = prepared.pin;
     currentPinCoords = nextCoords;
@@ -1429,7 +1598,8 @@ export function createPhotoMapScreensaver(options) {
     var slideCoords = itemCoordinates(item);
     if (slideCoords && currentPinCoords) {
       var intraDistKm = haversineDistanceKm(currentPinCoords, slideCoords);
-      if (intraDistKm > 0.015) {
+      if (intraDistKm > DIFFERENT_LOCATION_THRESHOLD_KM) {
+        previousDifferentCoords = currentPinCoords;
         var ctrl = getMapController();
         var map = ctrl && ctrl.map;
         var intraZoom = computeTargetZoomForPin(currentPin, {
@@ -1439,10 +1609,14 @@ export function createPhotoMapScreensaver(options) {
           pinFocusZoomMax: timing.pinFocusZoomMax,
         });
         currentZoomLevel = Math.max(currentZoomLevel, intraZoom);
-        updateBeacon(slideCoords);
+        animateBeaconTo(currentPinCoords, slideCoords, 1400, initialBearingDeg(slideCoords, previousDifferentCoords), token);
         var intraTarget = computeOffsetTargetLatLng(map, slideCoords, currentZoomLevel);
         await waitForMapFlight(map, intraTarget, currentZoomLevel, 1.4, 0.5, token);
         if (!active || paused || hiddenPaused || token !== runToken) return;
+        if (beaconMarker && typeof beaconMarker.setLatLng === 'function') {
+          cancelBeaconAnimation();
+          beaconMarker.setLatLng([slideCoords.lat, slideCoords.lng]);
+        }
         currentPinCoords = slideCoords;
       }
     }
@@ -1459,22 +1633,13 @@ export function createPhotoMapScreensaver(options) {
     setCardVisible(true);
     restartProgressBar(timing.slideDurationMs);
 
-    // Pick and warm up the next pin immediately on arrival so the directional
-    // arrow on the map points straight toward where we are hopping next, AND
-    // the next pin's photo & area name are already loaded before we move.
+    // Pick and warm up the next pin immediately on arrival so we already know
+    // the upcoming destination and its photo/area name are preloaded before we move.
     if (!nextPinPrefetch) {
       var upcomingPin = chooseNextPin();
       if (upcomingPin) {
         nextPinPrefetch = preparePinPrefetch(upcomingPin, signal);
-        var upcomingCoords = itemCoordinates(upcomingPin);
-        if (currentPinCoords && upcomingCoords) {
-          updateBeaconDirection(initialBearingDeg(currentPinCoords, upcomingCoords));
-        }
-      } else if (Number.isFinite(travelHeadingDeg)) {
-        updateBeaconDirection(travelHeadingDeg);
       }
-    } else if (currentPinCoords && nextPinPrefetch.coords) {
-      updateBeaconDirection(initialBearingDeg(currentPinCoords, nextPinPrefetch.coords));
     }
 
     // Also warm up the next slide within the current grouped pin.
@@ -1488,15 +1653,8 @@ export function createPhotoMapScreensaver(options) {
       });
     }
 
+    armSlideDwellTimers(timing.slideDurationMs);
     notifyState();
-
-    scheduleStep(function () {
-      if (currentSlideIndex + 1 < currentSlides.length) {
-        void showSlideAtIndex(currentSlideIndex + 1, runToken);
-      } else {
-        void visitNextPin(0);
-      }
-    }, timing.slideDurationMs);
   }
 
   function transitionToNextPin() {
@@ -1531,6 +1689,9 @@ export function createPhotoMapScreensaver(options) {
     if (paused === nextPaused) return paused;
     paused = nextPaused;
     if (paused) {
+      if (slideStartedAtMs > 0) {
+        slideRemainingMs = Math.max(0, slideRemainingMs - (Date.now() - slideStartedAtMs));
+      }
       clearStepTimer();
       pauseProgressBar();
       phase = 'paused';
@@ -1539,14 +1700,9 @@ export function createPhotoMapScreensaver(options) {
       showHudBriefly();
       if (currentSlides.length && currentSlideIndex >= 0) {
         phase = 'showing';
-        restartProgressBar(timing.slideDurationMs);
-        scheduleStep(function () {
-          if (currentSlideIndex + 1 < currentSlides.length) {
-            void showSlideAtIndex(currentSlideIndex + 1, runToken);
-          } else {
-            transitionToNextPin();
-          }
-        }, timing.slideDurationMs);
+        var resumeMs = slideRemainingMs > 0 ? slideRemainingMs : timing.slideDurationMs;
+        restartProgressBar(resumeMs);
+        armSlideDwellTimers(resumeMs);
       } else {
         void visitNextPin();
       }
@@ -1595,20 +1751,18 @@ export function createPhotoMapScreensaver(options) {
         if (!active) return;
         if (doc.hidden) {
           hiddenPaused = true;
+          if (slideStartedAtMs > 0) {
+            slideRemainingMs = Math.max(0, slideRemainingMs - (Date.now() - slideStartedAtMs));
+          }
           clearStepTimer();
           pauseProgressBar();
         } else if (hiddenPaused) {
           hiddenPaused = false;
           if (!paused) {
             if (currentSlides.length && currentSlideIndex >= 0) {
-              restartProgressBar(timing.slideDurationMs);
-              scheduleStep(function () {
-                if (currentSlideIndex + 1 < currentSlides.length) {
-                  void showSlideAtIndex(currentSlideIndex + 1, runToken);
-                } else {
-                  transitionToNextPin();
-                }
-              }, timing.slideDurationMs);
+              var resumeMs = slideRemainingMs > 0 ? slideRemainingMs : timing.slideDurationMs;
+              restartProgressBar(resumeMs);
+              armSlideDwellTimers(resumeMs);
             } else {
               void visitNextPin();
             }
@@ -1638,6 +1792,11 @@ export function createPhotoMapScreensaver(options) {
     recentPinSet.clear();
     travelHeadingDeg = null;
     nextDirectionDeg = null;
+    beaconArrowMode = 'arrive';
+    initialRandomArriveAngleDeg = null;
+    previousDifferentCoords = null;
+    slideStartedAtMs = 0;
+    slideRemainingMs = 0;
     currentPin = null;
     currentPinCoords = null;
     currentSlides = [];
@@ -1714,6 +1873,11 @@ export function createPhotoMapScreensaver(options) {
     recentPinSet.clear();
     travelHeadingDeg = null;
     nextDirectionDeg = null;
+    beaconArrowMode = 'arrive';
+    initialRandomArriveAngleDeg = null;
+    previousDifferentCoords = null;
+    slideStartedAtMs = 0;
+    slideRemainingMs = 0;
     currentPin = null;
     currentPinCoords = null;
     currentSlides = [];
@@ -1744,6 +1908,7 @@ export function createPhotoMapScreensaver(options) {
       pinCount: readCurrentPins().length,
       travelHeadingDeg: travelHeadingDeg,
       nextDirectionDeg: nextDirectionDeg,
+      beaconArrowMode: beaconArrowMode,
       visitedCount: recentPinSet.size,
       currentPinPath: currentPin ? itemSourcePath(currentPin) : '',
       currentSlidePath: currentSlide ? itemSourcePath(currentSlide) : '',
