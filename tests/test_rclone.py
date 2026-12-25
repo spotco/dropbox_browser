@@ -649,6 +649,100 @@ class RcloneLoggingTests(unittest.TestCase):
             client.finish_cat(proc)
             self.assertFalse(files_from_path.exists())
 
+    def test_lsjson_entry_uses_files_from_raw_and_handles_edge_cases(self) -> None:
+        observed_paths: list[Path] = []
+        observed_contents: list[str] = []
+
+        def _fake_run(cmd, **_kwargs):
+            idx = cmd.index("--files-from-raw") + 1
+            p = Path(cmd[idx])
+            observed_paths.append(p)
+            text = p.read_text(encoding="utf-8")
+            observed_contents.append(text)
+            if text == "dup.jpg":
+                return subprocess.CompletedProcess(
+                    cmd, 0, b"[]", b"NOTICE: dup.jpg: Duplicate object found in source - ignoring"
+                )
+            if text == "dir_conflict":
+                return subprocess.CompletedProcess(
+                    cmd, 1, b"", b"ERROR : dir_conflict: --files-from failed to read file: is a directory not a file"
+                )
+            if text == "is a directory not a file.png":
+                return subprocess.CompletedProcess(
+                    cmd, 1, b"", b"ERROR : is a directory not a file.png: network timeout"
+                )
+            if text == "missing_parent.jpg":
+                return subprocess.CompletedProcess(cmd, 3, b"", b"ERROR : directory not found")
+            if text == "empty_ok.jpg":
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if text == "bad_json.jpg":
+                return subprocess.CompletedProcess(cmd, 0, b"{not json", b"")
+            if text == "non_list.jpg":
+                return subprocess.CompletedProcess(cmd, 0, b'{"Name":"non_list.jpg"}', b"")
+            if text == "generic_err.jpg":
+                return subprocess.CompletedProcess(cmd, 1, b"", b"ERROR : permission denied")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                b'[{"Name":"shot.jpg","Path":"shot.jpg","IsDir":false,"Size":123,"ID":"id-1"}]',
+                b"",
+            )
+
+        with (
+            patch("dropbox_browser.rclone.subprocess.run", side_effect=_fake_run) as run_mock,
+            patch("dropbox_browser.rclone.logstore.append", return_value=11),
+            patch("dropbox_browser.rclone.logstore.update"),
+            patch("dropbox_browser.rclone.logoutput.log_start", return_value=22),
+            patch("dropbox_browser.rclone.logoutput.log_complete"),
+        ):
+            client = RcloneClient("rclone.exe", None)
+            items = client.lsjson_entry(
+                "gdrive:Camera Uploads",
+                "shot.jpg",
+                extra_args=("--hash", "--timeout=12s", "--contimeout=6s"),
+            )
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["ID"], "id-1")
+            cmd_args = run_mock.call_args[0][0]
+            self.assertIn("--files-from-raw", cmd_args)
+            self.assertIn("--no-traverse", cmd_args)
+            self.assertIn("--hash", cmd_args)
+            self.assertNotIn("--timeout", cmd_args)
+            self.assertNotIn("--contimeout", cmd_args)
+            self.assertEqual(cmd_args[-2:], ["--", "gdrive:Camera Uploads"])
+
+            # Special characters preserved verbatim under --files-from-raw.
+            special_name = "-flag [1] 'q' #; café.jpg"
+            client.lsjson_entry("gdrive:Camera Uploads", special_name)
+            self.assertEqual(observed_contents[-1], special_name)
+
+            dir_items = client.lsjson_entry("gdrive:Camera Uploads", "dir_conflict")
+            self.assertEqual(dir_items, [{"Name": "dir_conflict", "Path": "dir_conflict", "IsDir": True, "Size": 0}])
+
+            # Filename containing error phrase must not spoof IsDir: True on transient error.
+            with self.assertRaises(BrowserError) as spoof_ctx:
+                client.lsjson_entry("gdrive:Camera Uploads", "is a directory not a file.png")
+            self.assertEqual(spoof_ctx.exception.status, 502)
+
+            self.assertEqual(client.lsjson_entry("gdrive:Missing", "missing_parent.jpg"), [])
+            self.assertEqual(client.lsjson_entry("gdrive:Camera Uploads", "empty_ok.jpg"), [])
+
+            for bad_name in ("bad_json.jpg", "non_list.jpg", "generic_err.jpg"):
+                with self.assertRaises(BrowserError) as err_ctx:
+                    client.lsjson_entry("gdrive:Camera Uploads", bad_name)
+                self.assertEqual(err_ctx.exception.status, 502)
+
+            with self.assertRaises(BrowserError) as ctx:
+                client.lsjson_entry("gdrive:Camera Uploads", "dup.jpg")
+            self.assertEqual(ctx.exception.status, 409)
+
+            for invalid in ("", ".", "..", "a/b.jpg", "a\nb.jpg", "a\rb.jpg", "a\x00b.jpg"):
+                with self.assertRaises(BrowserError) as inv_ctx:
+                    client.lsjson_entry("gdrive:Camera Uploads", invalid)
+                self.assertEqual(inv_ctx.exception.status, 400)
+
+        self.assertTrue(all(not p.exists() for p in observed_paths))
+
     def test_stat_uses_lsjson_stat_flags(self) -> None:
         completed = subprocess.CompletedProcess(
             ["rclone"],

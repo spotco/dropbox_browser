@@ -82,7 +82,8 @@ class PhotoMapWebTests(AppTestCase):
         app = self._build_app(rclone, local_root=None, workers=1)
         with TestServer(app) as server:
             html = server.get_text("/preview?path=1350/clip.MOV&source=remote")
-            request = Request(server.base_url + "/preview?path=1350/clip.MOV&source=remote", method="HEAD")
+            # Include path_schema=2 on HEAD so urllib does not downgrade a canonical 302 redirect to GET.
+            request = Request(server.base_url + "/preview?path=1350/clip.MOV&source=remote&path_schema=2", method="HEAD")
             with urlopen(request, timeout=5) as response:
                 head = (response.status, response.headers, response.read())
             photo_html = server.get_text("/preview?path=1350/photo.jpg&source=remote&kind=photo")

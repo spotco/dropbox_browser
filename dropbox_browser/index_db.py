@@ -1375,6 +1375,17 @@ class IndexDB:
             rel_key = path_compare_key(rel_path) if rel_path else ""
             parent_key = path_compare_key(parent_path) if parent_path else ""
 
+            if remote_id and rel_path:
+                # Reconcile any synthetic post-sync placeholder (empty remote_id)
+                # inserted by patch_entry before the provider delta assigned an ID.
+                self._delete_synthetic_placeholder_in_tx(
+                    conn,
+                    backend_id,
+                    backend_fingerprint,
+                    rel_path,
+                    is_dir=is_dir,
+                )
+
             conn.execute(
                 """
                 INSERT OR REPLACE INTO entries (
@@ -1433,6 +1444,24 @@ class IndexDB:
             )
 
         return upserts, deletes, touched_parents
+
+    @staticmethod
+    def _delete_synthetic_placeholder_in_tx(
+        conn: sqlite3.Connection,
+        backend_id: str,
+        backend_fingerprint: str,
+        rel_path: str,
+        *,
+        is_dir: int,
+    ) -> None:
+        conn.execute(
+            """
+            DELETE FROM entries
+            WHERE backend_id = ? AND backend_fingerprint = ?
+              AND entry_key = ? AND remote_id = '' AND is_dir = ?
+            """,
+            (backend_id, backend_fingerprint, f"exact:{rel_path}", is_dir),
+        )
 
     def _resolve_drive_paths_in_tx(
         self,
@@ -1494,6 +1523,14 @@ class IndexDB:
                             new_parent = str(prow["rel_path"])
                     if new_parent is not None:
                         new_rel = child_canonical_path(new_parent, name) if new_parent else child_canonical_path("", name)
+                        if row["remote_id"]:
+                            self._delete_synthetic_placeholder_in_tx(
+                                conn,
+                                backend_id,
+                                backend_fingerprint,
+                                new_rel,
+                                is_dir=int(row["is_dir"]),
+                            )
                         conn.execute(
                             """
                             UPDATE entries
@@ -1830,6 +1867,14 @@ class IndexDB:
                 backend_kind=kind,
                 case_sensitive=case_sensitive,
             )
+            if effective_id and entry_key == f"id:{effective_id}":
+                self._delete_synthetic_placeholder_in_tx(
+                    conn,
+                    backend_id,
+                    backend_fingerprint,
+                    norm_rel,
+                    is_dir=is_dir,
+                )
             conn.execute(
                 """
                 INSERT INTO entries (

@@ -268,7 +268,9 @@ class SyncService:
         remotes = remote_siblings(remote_items)
         remote_names = [name for name, items in remotes.items() for _ in items]
         locals_by_name = {
-            child.name: child for child in folder.local_path.iterdir() if not is_ignored_name(child.name)
+            child.name: child
+            for child in sorted(folder.local_path.iterdir(), key=lambda c: (c.name.casefold(), c.name))
+            if not is_ignored_name(child.name)
         } if folder.local_exists else {}
         pairing = match_sibling_names(remote_names, locals_by_name)
         matches = pairing.matched_names()

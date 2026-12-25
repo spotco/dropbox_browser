@@ -1333,6 +1333,294 @@ class Phase4GeneralizedSyncTests(IsolatedPathsTestCase):
                 bg_all_release.set()
                 app.folder_cache.shutdown()
 
+    def test_large_flat_folder_guard_uses_lsjson_entry_and_preserves_safety_checks(self) -> None:
+        """Per-file guards in batch execution must use targeted O(1) lsjson_entry
+        lookups instead of re-listing the entire leaf directory (e.g. Camera Uploads),
+        while still refusing externally appearing destinations, propagating cancel_token,
+        and falling back to full lsjson for names containing newlines."""
+
+        class _EntryAwareRclone(StatefulMultiRemoteRclone):
+            supports_lsjson_entry = True
+
+            def __init__(self, initial: dict[str, dict[str, Any]]) -> None:
+                super().__init__(initial)
+                self.entry_calls: list[dict[str, Any]] = []
+
+            def lsjson_entry(
+                self,
+                parent_target: str,
+                name: str,
+                *,
+                extra_args: tuple[str, ...] | list[str] = (),
+                cancel_token: RcloneCancelToken | None = None,
+                timeout_seconds: float | None = None,
+            ) -> list[dict[str, Any]]:
+                del timeout_seconds
+                with self._lock:
+                    self.entry_calls.append({
+                        "parent": parent_target,
+                        "name": name,
+                        "extra_args": tuple(extra_args),
+                        "has_cancel_token": cancel_token is not None,
+                    })
+                    rk, rel_dir = self._split(parent_target)
+                    bucket = self.remotes.get(rk, {})
+                    full_rel = f"{rel_dir}/{name}" if rel_dir else name
+                    rec = bucket.get(full_rel)
+                    if rec is None:
+                        return []
+                    is_dir = rec.get("type") == "dir"
+                    return [{
+                        "Name": name,
+                        "Path": name,
+                        "IsDir": is_dir,
+                        "Size": 0 if is_dir else rec.get("size", len(rec.get("content", b""))),
+                        "ModTime": rec.get("mod_time", "2024-01-01T12:00:00Z"),
+                        **({"ID": rec["id"]} if rec.get("id") else {}),
+                    }]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone = _EntryAwareRclone({
+                "dropbox:": {
+                    "Camera Uploads/a.jpg": {"type": "file", "content": b"photo-a"},
+                    "Camera Uploads/b.jpg": {"type": "file", "content": b"photo-b"},
+                    "Camera Uploads/line\nbreak.jpg": {"type": "file", "content": b"photo-nl"},
+                },
+                "gdrive:": {
+                    "Camera Uploads": {"type": "dir"},
+                },
+            })
+            rclone.copy_started = threading.Event()
+            rclone.copy_gate = threading.Event()
+            _, _, server = self._make_three_backend_server(tmpdir, rclone, workers=1)
+            with server:
+                pf = {
+                    "path": "Camera Uploads",
+                    "path_schema": "2",
+                    "action": "copy_all",
+                    "recursive": "1",
+                    "source_backend": "dropbox",
+                    "dest_backend": "gdrive",
+                    "enable_write_gdrive": "1",
+                }
+                st, ps = _post_form(server.base_url, "/sync-batch-plan", pf)
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server, ps["id"])
+                self.assertEqual(pres["status"], "complete")
+
+                rclone.calls.clear()
+                rclone.entry_calls.clear()
+                st2, rs = _post_form(server.base_url, "/sync-batch", {**pf, "plan_token": pres["plan_token"]})
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                self.assertTrue(rclone.copy_started.wait(timeout=5.0))
+                # Externally appear on gdrive before b.jpg runs -> must still be refused!
+                rclone.set_file("gdrive:Camera Uploads/b.jpg", b"external-do-not-overwrite")
+                rclone.copy_gate.set()
+                bres = _wait_sync_done(server, rs["id"])
+                self.assertEqual(bres["status"], "complete")
+
+                self.assertEqual(rclone.get_file("gdrive:Camera Uploads/a.jpg"), b"photo-a")
+                self.assertEqual(rclone.get_file("gdrive:Camera Uploads/b.jpg"), b"external-do-not-overwrite")
+                self.assertEqual(rclone.get_file("gdrive:Camera Uploads/line\nbreak.jpg"), b"photo-nl")
+                self.assertEqual(bres["targets"]["gdrive"]["succeeded"], 2)
+                self.assertEqual(bres["targets"]["gdrive"]["failed"], 1)
+
+                # Confirm a.jpg and b.jpg used lsjson_entry (with cancel_token), not full leaf lsjson!
+                entry_names = {(c["parent"], c["name"]) for c in rclone.entry_calls}
+                self.assertIn(("dropbox:Camera Uploads", "a.jpg"), entry_names)
+                self.assertIn(("gdrive:Camera Uploads", "a.jpg"), entry_names)
+                self.assertIn(("dropbox:Camera Uploads", "b.jpg"), entry_names)
+                self.assertIn(("gdrive:Camera Uploads", "b.jpg"), entry_names)
+                self.assertTrue(all(c["has_cancel_token"] for c in rclone.entry_calls))
+                # Newline filename must fall back cleanly to full lsjson instead of lsjson_entry.
+                self.assertNotIn(("dropbox:Camera Uploads", "line\nbreak.jpg"), entry_names)
+                self.assertNotIn(("gdrive:Camera Uploads", "line\nbreak.jpg"), entry_names)
+                # Execution-phase leaf lsjson calls: 1 each from revalidate + 1 each for newline fallback
+                # (+ 1 post-sync gdrive re-warm because b.jpg failed and marked the parent uncertain).
+                exec_ls = [c["target"] for c in rclone.calls if c["cmd"] == "lsjson"]
+                self.assertEqual(exec_ls.count("dropbox:Camera Uploads"), 2, exec_ls)
+                self.assertLessEqual(exec_ls.count("gdrive:Camera Uploads"), 3, exec_ls)
+
+    def test_entry_lookup_skips_case_insensitive_dest_local_source_and_bucket_remotes(self) -> None:
+        """lsjson_entry must NOT be used on:
+        - case-insensitive destinations (e.g. Dropbox echoes queried casing / misses NFKC),
+        - local -> remote destinations (avoids extra wasted RPC before full sibling reservation),
+        - arbitrary/bucket remotes without verified ErrorIsDir semantics."""
+
+        class _EchoEntryRclone(StatefulMultiRemoteRclone):
+            supports_lsjson_entry = True
+
+            def __init__(self, initial: dict[str, dict[str, Any]]) -> None:
+                super().__init__(initial)
+                self.entry_calls: list[tuple[str, str]] = []
+
+            def lsjson_entry(
+                self,
+                parent_target: str,
+                name: str,
+                *,
+                extra_args: tuple[str, ...] | list[str] = (),
+                cancel_token: RcloneCancelToken | None = None,
+                timeout_seconds: float | None = None,
+            ) -> list[dict[str, Any]]:
+                del extra_args, cancel_token, timeout_seconds
+                with self._lock:
+                    self.entry_calls.append((parent_target, name))
+                    rk, rel_dir = self._split(parent_target)
+                    bucket = self.remotes.get(rk, {})
+                    full_rel = f"{rel_dir}/{name}" if rel_dir else name
+                    rec = bucket.get(full_rel)
+                    if rec is None and rk == "dropbox:":
+                        # Model live Dropbox case-insensitive echo of queried casing.
+                        for path, candidate in bucket.items():
+                            if path.casefold() == full_rel.casefold():
+                                rec = candidate
+                                break
+                    if rec is None:
+                        return []
+                    is_dir = rec.get("type") == "dir"
+                    return [{
+                        "Name": name,
+                        "Path": name,
+                        "IsDir": is_dir,
+                        "Size": 0 if is_dir else rec.get("size", len(rec.get("content", b""))),
+                        "ModTime": rec.get("mod_time", "2024-01-01T12:00:00Z"),
+                    }]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. gdrive -> dropbox case-mismatch overwrite must preserve canonical Dropbox target
+            #    and skip lsjson_entry on the case-insensitive Dropbox destination.
+            rclone = _EchoEntryRclone({
+                "gdrive:": {"Photos/IMG_0001.JPG": {"type": "file", "content": b"new-bigger-photo"}},
+                "dropbox:": {"Photos/img_0001.jpg": {"type": "file", "content": b"old"}},
+            })
+            local_root, _, server = self._make_three_backend_server(tmpdir, rclone, workers=1)
+            with server:
+                pf = {
+                    "path": "Photos",
+                    "path_schema": "2",
+                    "action": "copy_all",
+                    "recursive": "1",
+                    "source_backend": "gdrive",
+                    "dest_backend": "dropbox",
+                    "enable_write_dropbox": "1",
+                }
+                st, ps = _post_form(server.base_url, "/sync-batch-plan", pf)
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server, ps["id"])
+                self.assertEqual(pres["status"], "complete")
+                self.assertEqual(pres["plan"]["overwrite_count"], 1)
+
+                rclone.entry_calls.clear()
+                st2, rs = _post_form(server.base_url, "/sync-batch", {**pf, "plan_token": pres["plan_token"]})
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                bres = _wait_sync_done(server, rs["id"])
+                self.assertEqual(bres["status"], "complete")
+                self.assertEqual(bres["targets"]["dropbox"]["succeeded"], 1)
+                self.assertEqual(rclone.get_file("dropbox:Photos/img_0001.jpg"), b"new-bigger-photo")
+                # gdrive source used lsjson_entry; dropbox dest did NOT.
+                self.assertIn(("gdrive:Photos", "IMG_0001.JPG"), rclone.entry_calls)
+                self.assertFalse(any(p.startswith("dropbox:") for p, _ in rclone.entry_calls), rclone.entry_calls)
+
+                # 2. local -> gdrive new file must skip lsjson_entry on destination.
+                (local_root / "Photos").mkdir(parents=True, exist_ok=True)
+                (local_root / "Photos" / "local_only.jpg").write_bytes(b"local-bytes")
+                pf_loc = {
+                    "path": "Photos",
+                    "path_schema": "2",
+                    "action": "copy_all",
+                    "recursive": "1",
+                    "source_backend": "local",
+                    "dest_backend": "gdrive",
+                    "enable_write_gdrive": "1",
+                }
+                st3, ps3 = _post_form(server.base_url, "/sync-batch-plan", pf_loc)
+                self.assertEqual(st3, HTTPStatus.ACCEPTED)
+                pres3 = _wait_sync_done(server, ps3["id"])
+                self.assertEqual(pres3["status"], "complete")
+                rclone.entry_calls.clear()
+                st4, rs4 = _post_form(server.base_url, "/sync-batch", {**pf_loc, "plan_token": pres3["plan_token"]})
+                self.assertEqual(st4, HTTPStatus.ACCEPTED)
+                bres4 = _wait_sync_done(server, rs4["id"])
+                self.assertEqual(bres4["status"], "complete")
+                self.assertEqual(rclone.entry_calls, [])
+
+        # 3. Bucket-like/arbitrary rclone remote must skip lsjson_entry on both source and dest.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone_s3 = _EchoEntryRclone({
+                "s3a:": {"bucket/file.jpg": {"type": "file", "content": b"s3-data"}},
+                "s3b:": {},
+            })
+            config_s3 = {
+                "DefaultBackend": "s3a",
+                "Backends": {
+                    "s3a": {"Type": "rclone", "Label": "S3A", "Root": "s3a:", "Capabilities": {"CaseSensitive": True}},
+                    "s3b": {"Type": "rclone", "Label": "S3B", "Root": "s3b:", "Capabilities": {"CaseSensitive": True}},
+                },
+            }
+            reg_s3 = build_backend_registry_from_config(config_s3, rclone=rclone_s3)
+            app_s3 = DropboxBrowser(rclone_s3, "s3a:", None, backend_registry=reg_s3)  # type: ignore[arg-type]
+            app_s3.sync_jobs = SyncJobManager(app_s3, workers=1)
+            with TestServer(app_s3) as server_s3:
+                pf_s3 = {
+                    "path": "bucket",
+                    "path_schema": "2",
+                    "action": "copy_all",
+                    "recursive": "1",
+                    "source_backend": "s3a",
+                    "dest_backend": "s3b",
+                    "enable_write_s3b": "1",
+                }
+                st, ps = _post_form(server_s3.base_url, "/sync-batch-plan", pf_s3)
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server_s3, ps["id"])
+                self.assertEqual(pres["status"], "complete")
+                rclone_s3.entry_calls.clear()
+                st2, rs = _post_form(server_s3.base_url, "/sync-batch", {**pf_s3, "plan_token": pres["plan_token"]})
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                bres = _wait_sync_done(server_s3, rs["id"])
+                self.assertEqual(bres["status"], "complete")
+                self.assertEqual(rclone_s3.get_file("s3b:bucket/file.jpg"), b"s3-data")
+                self.assertEqual(rclone_s3.entry_calls, [])
+
+        # 4. File-vs-directory conflict via lsjson_entry IsDir: True fails closed during guard!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rclone_dc = _EchoEntryRclone({
+                "dropbox:": {
+                    "Folder/a_first.jpg": {"type": "file", "content": b"first-bytes"},
+                    "Folder/b_clash.jpg": {"type": "file", "content": b"file-bytes"},
+                },
+                "gdrive:": {"Folder": {"type": "dir"}},
+            })
+            rclone_dc.copy_started = threading.Event()
+            rclone_dc.copy_gate = threading.Event()
+            _, _, server_dc = self._make_three_backend_server(tmpdir, rclone_dc, workers=1)
+            with server_dc:
+                pf_dc = {
+                    "path": "Folder",
+                    "path_schema": "2",
+                    "action": "copy_all",
+                    "recursive": "1",
+                    "source_backend": "dropbox",
+                    "dest_backend": "gdrive",
+                    "enable_write_gdrive": "1",
+                }
+                st, ps = _post_form(server_dc.base_url, "/sync-batch-plan", pf_dc)
+                self.assertEqual(st, HTTPStatus.ACCEPTED)
+                pres = _wait_sync_done(server_dc, ps["id"])
+                self.assertEqual(pres["status"], "complete")
+                st2, rs = _post_form(server_dc.base_url, "/sync-batch", {**pf_dc, "plan_token": pres["plan_token"]})
+                self.assertEqual(st2, HTTPStatus.ACCEPTED)
+                self.assertTrue(rclone_dc.copy_started.wait(timeout=5.0))
+                # Externally turn gdrive:Folder/b_clash.jpg into a directory after confirm!
+                rclone_dc.remotes["gdrive:"]["Folder/b_clash.jpg"] = {"type": "dir"}
+                rclone_dc.copy_gate.set()
+                bres = _wait_sync_done(server_dc, rs["id"])
+                self.assertEqual(bres["status"], "complete")
+                self.assertEqual(bres["targets"]["gdrive"]["succeeded"], 1)
+                self.assertEqual(bres["targets"]["gdrive"]["failed"], 1)
+                self.assertIn(("gdrive:Folder", "b_clash.jpg"), rclone_dc.entry_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

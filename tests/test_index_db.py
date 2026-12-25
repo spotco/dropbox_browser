@@ -1110,6 +1110,111 @@ class RcloneBackendChangesAndSyncIntegrationTests(IsolatedPathsTestCase):
         self.assertIn("nested_new.txt", {e["name"] for e in snap.entries})
         self.assertEqual((snap.backend_states or {}).get("dropbox", {}).get("presence"), "present")
 
+    def test_drive_delta_and_patch_reconcile_synthetic_exact_placeholder(self) -> None:
+        """Post-sync patch_entry without remote_id inserts exact:<rel_path>.
+        When the Drive delta poll (or a subsequent patch_entry with remote_id)
+        delivers the authoritative id:<remote_id> row, the empty-remote_id
+        placeholder must be removed so the file is not treated as ambiguous."""
+        db = IndexDB()
+        bid = "gdrive"
+        fp = "fp-gd"
+        db.apply_changes_batch(
+            bid,
+            fp,
+            backend_kind="drive",
+            scope="root",
+            root_id="root-1",
+            entries=[
+                {"op": "upsert", "id": "dir-1", "parent_id": "root-1", "path": "", "name": "Camera Uploads", "is_dir": True, "size": 0},
+            ],
+            cursor="1",
+            status="ready",
+        )
+        # 1. Batch sync writes synthetic placeholder (no remote_id) for two files.
+        for fname in ("photo_a.jpg", "photo_b.jpg"):
+            db.patch_entry(
+                bid,
+                fp,
+                f"Camera Uploads/{fname}",
+                {"Name": fname, "Path": fname, "IsDir": False, "Size": 100},
+                case_sensitive=True,
+                backend_kind="drive",
+            )
+        # 2. Drive delta arrives out-of-order (parent_id only, resolved in _resolve_drive_paths_in_tx)
+        #    for photo_a.jpg, and with explicit path for photo_b.jpg.
+        db.apply_changes_batch(
+            bid,
+            fp,
+            backend_kind="drive",
+            scope="root",
+            root_id="root-1",
+            entries=[
+                {
+                    "op": "upsert",
+                    "id": "file-a",
+                    "parent_id": "dir-1",
+                    "path": "",
+                    "name": "photo_a.jpg",
+                    "is_dir": False,
+                    "size": 100,
+                },
+                {
+                    "op": "upsert",
+                    "id": "file-b",
+                    "parent_id": "dir-1",
+                    "path": "Camera Uploads/photo_b.jpg",
+                    "name": "photo_b.jpg",
+                    "is_dir": False,
+                    "size": 100,
+                },
+            ],
+            cursor="2",
+            status="ready",
+        )
+        # 3. Also test patch_entry with remote_id replacing an existing exact: placeholder.
+        db.patch_entry(
+            bid,
+            fp,
+            "Camera Uploads/photo_c.jpg",
+            {"Name": "photo_c.jpg", "Path": "photo_c.jpg", "IsDir": False, "Size": 200},
+            case_sensitive=True,
+            backend_kind="drive",
+        )
+        db.patch_entry(
+            bid,
+            fp,
+            "Camera Uploads/photo_c.jpg",
+            {"ID": "file-c", "Name": "photo_c.jpg", "Path": "photo_c.jpg", "IsDir": False, "Size": 200},
+            case_sensitive=True,
+            backend_kind="drive",
+        )
+        # 4. Real duplicate (two distinct non-empty remote_ids) must STILL be preserved!
+        db.apply_changes_batch(
+            bid,
+            fp,
+            backend_kind="drive",
+            scope="root",
+            root_id="root-1",
+            entries=[
+                {"op": "upsert", "id": "dup-1", "parent_id": "dir-1", "path": "", "name": "real_dup.jpg", "is_dir": False, "size": 50},
+                {"op": "upsert", "id": "dup-2", "parent_id": "dir-1", "path": "", "name": "real_dup.jpg", "is_dir": False, "size": 50},
+            ],
+            cursor="3",
+            status="ready",
+        )
+
+        items = db.list_children(bid, fp, "Camera Uploads", case_sensitive=True, backend_kind="drive")
+        by_name: dict[str, list[dict[str, object]]] = {}
+        for it in items:
+            by_name.setdefault(str(it["Name"]), []).append(it)
+        self.assertEqual(len(by_name["photo_a.jpg"]), 1, by_name["photo_a.jpg"])
+        self.assertEqual(by_name["photo_a.jpg"][0]["ID"], "file-a")
+        self.assertEqual(len(by_name["photo_b.jpg"]), 1, by_name["photo_b.jpg"])
+        self.assertEqual(by_name["photo_b.jpg"][0]["ID"], "file-b")
+        self.assertEqual(len(by_name["photo_c.jpg"]), 1, by_name["photo_c.jpg"])
+        self.assertEqual(by_name["photo_c.jpg"][0]["ID"], "file-c")
+        self.assertEqual(len(by_name["real_dup.jpg"]), 2, by_name["real_dup.jpg"])
+
 
 if __name__ == "__main__":
     unittest.main()

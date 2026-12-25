@@ -294,6 +294,13 @@ def _dest_is_case_sensitive(adapter: BaseBackendAdapter) -> bool:
     return adapter.capabilities.case_sensitive is True
 
 
+def _adapter_supports_entry_lookup(adapter: RcloneBackendAdapter) -> bool:
+    """Return True only for remote providers whose ``NewObject`` returns ``ErrorIsDir``
+    for directory targets (so file-vs-folder type conflicts fail closed rather than
+    returning empty results like bucket-based object stores)."""
+    return (adapter.provider_kind or "") in {"dropbox", "gdrive"}
+
+
 def _is_unsupported_remote_item(item: dict[str, Any]) -> tuple[bool, str]:
     mime = str(item.get("MimeType") or "").strip().casefold()
     if mime == _GOOGLE_SHORTCUT_MIME:
@@ -514,6 +521,39 @@ class GeneralizedSyncEngine:
             return True
         lsjson_fn = getattr(rclone, "lsjson", None)
         return callable(lsjson_fn) and _accepts_kwarg(lsjson_fn, "recursive")
+
+    def _supports_lsjson_entry(self) -> bool:
+        rclone = self.app.rclone
+        if isinstance(rclone, RcloneClient):
+            return True
+        return bool(getattr(rclone, "supports_lsjson_entry", False)) and callable(
+            getattr(rclone, "lsjson_entry", None)
+        )
+
+    def _probe_remote_file_entry(
+        self,
+        adapter: RcloneBackendAdapter,
+        parent_rel: str,
+        name: str,
+        *,
+        cancel_token: RcloneCancelToken | None = None,
+    ) -> dict[str, BackendEntry]:
+        """Run a live O(1) lookup for a single direct child file on ``adapter``."""
+        target = remote_target(adapter.root, parent_rel)
+        extra_args = rclone_lsjson_flags_for_adapter(adapter)
+        lsjson_entry_fn = self.app.rclone.lsjson_entry
+        kwargs: dict[str, Any] = {}
+        if extra_args and _accepts_kwarg(lsjson_entry_fn, "extra_args"):
+            kwargs["extra_args"] = extra_args
+        if cancel_token is not None and _accepts_kwarg(lsjson_entry_fn, "cancel_token"):
+            kwargs["cancel_token"] = cancel_token
+        items = lsjson_entry_fn(target, name, **kwargs)
+        if not isinstance(items, list):
+            raise BrowserError(
+                HTTPStatus.BAD_GATEWAY,
+                f"Backend {adapter.label} file lookup returned unexpected data.",
+            )
+        return self._parse_remote_entries(items)
 
     def _prefetch_remote_tree_recursive(
         self,
@@ -855,6 +895,8 @@ class GeneralizedSyncEngine:
         ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
         cache_leaf: bool = False,
         allow_singleflight: bool = False,
+        prefer_entry_lookup: bool = False,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> tuple[str, BackendEntry | None, Path | None]:
         """Resolve an existing canonical path on the source backend live.
 
@@ -908,16 +950,35 @@ class GeneralizedSyncEngine:
             if is_ignored_name(seg):
                 raise MissingPathError(f"Source path {rel_path!r} not found.")
             is_leaf = idx == len(segments) - 1
-            entries, exists = self._list_remote_dir_for_binding(
-                adapter,
-                parent_rel,
-                is_leaf=is_leaf,
-                remote_cache=remote_cache,
-                ancestor_cache=ancestor_cache,
-                allow_missing=False if parent_rel else True,
-                cache_leaf=cache_leaf,
-                allow_singleflight=allow_singleflight,
-            )
+            if (
+                is_leaf
+                and prefer_entry_lookup
+                and expect_dir is False
+                and not cache_leaf
+                and self._supports_lsjson_entry()
+                and _adapter_supports_entry_lookup(adapter)
+                and not any(ch in seg for ch in ("\n", "\r", "\x00"))
+            ):
+                entries = self._probe_remote_file_entry(
+                    adapter,
+                    parent_rel,
+                    seg,
+                    cancel_token=cancel_token,
+                )
+                exists = True
+            else:
+                # Note: RcloneClient.lsjson does not accept cancel_token so singleflight
+                # cancellation semantics remain unchanged for ancestor/fallback listings.
+                entries, exists = self._list_remote_dir_for_binding(
+                    adapter,
+                    parent_rel,
+                    is_leaf=is_leaf,
+                    remote_cache=remote_cache,
+                    ancestor_cache=ancestor_cache,
+                    allow_missing=False if parent_rel else True,
+                    cache_leaf=cache_leaf,
+                    allow_singleflight=allow_singleflight,
+                )
             if not exists:
                 raise MissingPathError(f"Source path {rel_path!r} not found on {adapter.label}.")
             matched_entry = self._match_remote_segment(adapter, seg, entries)
@@ -986,6 +1047,8 @@ class GeneralizedSyncEngine:
         ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
         cache_leaf: bool = False,
         allow_singleflight: bool = False,
+        prefer_entry_lookup: bool = False,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> tuple[str, BackendEntry | None, bool, tuple[str, ...]]:
         """Resolve destination target for ``rel_path`` live using complete sibling reservation.
 
@@ -1137,16 +1200,45 @@ class GeneralizedSyncEngine:
                 if is_leaf:
                     return remote_target(dest_adapter.root, parent_rel), None, False, tuple(missing_prefixes)
                 continue
-            entries, exists = self._list_remote_dir_for_binding(
-                dest_adapter,
-                parent_rel,
-                is_leaf=is_leaf,
-                remote_cache=remote_cache,
-                ancestor_cache=ancestor_cache,
-                allow_missing=True,
-                cache_leaf=cache_leaf,
-                allow_singleflight=allow_singleflight,
-            )
+            if (
+                is_leaf
+                and prefer_entry_lookup
+                and not is_dir
+                and not cache_leaf
+                and not isinstance(source_adapter, LocalBackendAdapter)
+                and _dest_is_case_sensitive(dest_adapter)
+                and self._supports_lsjson_entry()
+                and _adapter_supports_entry_lookup(dest_adapter)
+                and not any(ch in seg for ch in ("\n", "\r", "\x00"))
+            ):
+                # Only use targeted entry lookup on case-sensitive, ErrorIsDir-verified
+                # remote destinations for non-local sources:
+                # - Case-insensitive destinations (e.g. Dropbox) echo queried casing and
+                #   cannot detect NFKC-equivalent siblings server-side.
+                # - Local -> remote requires complete sibling reservation when missing, so
+                #   skipping entry lookup avoids an extra wasted RPC per new file.
+                # - Bucket stores without ErrorIsDir must keep full directory listings to
+                #   detect file-vs-folder type conflicts.
+                entries = self._probe_remote_file_entry(
+                    dest_adapter,
+                    parent_rel,
+                    seg,
+                    cancel_token=cancel_token,
+                )
+                exists = True
+            else:
+                # Note: RcloneClient.lsjson does not accept cancel_token so singleflight
+                # cancellation semantics remain unchanged for ancestor/fallback listings.
+                entries, exists = self._list_remote_dir_for_binding(
+                    dest_adapter,
+                    parent_rel,
+                    is_leaf=is_leaf,
+                    remote_cache=remote_cache,
+                    ancestor_cache=ancestor_cache,
+                    allow_missing=True,
+                    cache_leaf=cache_leaf,
+                    allow_singleflight=allow_singleflight,
+                )
             if not exists:
                 parent_exists = False
                 parent_rel = child_canonical_path(parent_rel, seg)
@@ -1825,6 +1917,8 @@ class GeneralizedSyncEngine:
         is_dir: bool,
         ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
         cache_leaf: bool = False,
+        prefer_entry_lookup: bool = False,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> tuple[str, BackendEntry | None, Path | None, str, BackendEntry | None, tuple[str, ...]]:
         remote_cache_src: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
         remote_cache_dst: dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]] = {}
@@ -1841,6 +1935,8 @@ class GeneralizedSyncEngine:
                 ancestor_cache=ancestor_cache,
                 cache_leaf=cache_leaf,
                 allow_singleflight=True,
+                prefer_entry_lookup=prefer_entry_lookup,
+                cancel_token=cancel_token,
             )
 
         def _dst() -> tuple[str, BackendEntry | None, Path | None, tuple[str, ...]]:
@@ -1854,6 +1950,8 @@ class GeneralizedSyncEngine:
                 ancestor_cache=ancestor_cache,
                 cache_leaf=cache_leaf,
                 allow_singleflight=True,
+                prefer_entry_lookup=prefer_entry_lookup,
+                cancel_token=cancel_token,
             )
 
         if isinstance(source_adapter, RcloneBackendAdapter) and isinstance(dest_adapter, RcloneBackendAdapter):
@@ -1934,6 +2032,7 @@ class GeneralizedSyncEngine:
         *,
         attempt_num: int,
         ancestor_cache: tuple[dict[tuple[str, str], tuple[dict[str, BackendEntry], bool]], Any] | None = None,
+        cancel_token: RcloneCancelToken | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         """Re-verify exact bound source and destination identity on EVERY attempt.
 
@@ -1964,6 +2063,8 @@ class GeneralizedSyncEngine:
                 rel_path,
                 is_dir=False,
                 ancestor_cache=effective_ancestor_cache,
+                prefer_entry_lookup=True,
+                cancel_token=cancel_token,
             )
         )
         if src_entry is None:
@@ -2169,6 +2270,7 @@ class GeneralizedSyncEngine:
             item,
             attempt_num=attempt,
             ancestor_cache=effective_ancestor_cache,
+            cancel_token=cancel_token,
         )
 
         # 2. Create only validated missing ancestors (serialized & guarded on remote;
@@ -2189,6 +2291,7 @@ class GeneralizedSyncEngine:
                         item,
                         attempt_num=max(2, attempt),
                         ancestor_cache=None,
+                        cancel_token=cancel_token,
                     )
 
                 self._call_remote_mkdir(
@@ -2222,6 +2325,7 @@ class GeneralizedSyncEngine:
                 item,
                 attempt_num=current_attempt,
                 ancestor_cache=effective_ancestor_cache if current_attempt == 1 else None,
+                cancel_token=cancel_token,
             )
             if isinstance(dest_adapter, LocalBackendAdapter):
                 dst_p = Path(str(item["dest_target"]))

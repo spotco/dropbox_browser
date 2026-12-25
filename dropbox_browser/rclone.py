@@ -1060,6 +1060,104 @@ class RcloneClient:
                     if parsed_key is not None and self._lsjson_parsed_inflight.get(parsed_key) is parsed_inflight:
                         self._lsjson_parsed_inflight.pop(parsed_key, None)
 
+    def lsjson_entry(
+        self,
+        parent_target: str,
+        name: str,
+        *,
+        extra_args: tuple[str, ...] | list[str] = (),
+        cancel_token: RcloneCancelToken | None = None,
+        timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Perform a targeted O(1) live lookup for one direct child file using
+        ``rclone lsjson --files-from-raw <tmp> --no-traverse`` so per-file sync
+        guards never re-list huge flat folders like ``Camera Uploads``.
+
+        Note: on ``allows_duplicate_names=True`` providers such as Google Drive,
+        rclone's ``NewObject`` stops at the first matching file under
+        ``--files-from-raw --no-traverse`` and does not enumerate duplicate
+        siblings. Full duplicate-sibling detection is enforced during plan and
+        revalidation full listings.
+        """
+        if not name or name in (".", "..") or any(ch in name for ch in ("\n", "\r", "\x00", "/")):
+            raise BrowserError(
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid single-entry lookup name: {name!r}.",
+            )
+        args_list = list(extra_args)
+
+        def _has_flag(flag: str) -> bool:
+            prefix = f"{flag}="
+            return any(a == flag or a.startswith(prefix) for a in args_list)
+
+        if self.LSJSON_IO_TIMEOUT_SECONDS > 0 and not _has_flag("--timeout"):
+            args_list.extend(["--timeout", f"{self.LSJSON_IO_TIMEOUT_SECONDS:g}s"])
+        if self.LSJSON_CONNECT_TIMEOUT_SECONDS > 0 and not _has_flag("--contimeout"):
+            args_list.extend(["--contimeout", f"{self.LSJSON_CONNECT_TIMEOUT_SECONDS:g}s"])
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        temp_list_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=TEMP_DIR,
+                prefix="rclone-lsjson-entry-",
+                suffix=".txt",
+                delete=False,
+                newline="\n",
+            ) as handle:
+                temp_list_path = Path(handle.name)
+                handle.write(name)
+            effective_timeout = timeout_seconds if timeout_seconds is not None else self.STAT_TIMEOUT_SECONDS
+            proc = self.run(
+                "lsjson",
+                "--files-from-raw",
+                str(temp_list_path),
+                "--no-traverse",
+                *args_list,
+                "--",
+                parent_target,
+                bypass_singleflight=True,
+                cancel_token=cancel_token,
+                timeout=effective_timeout,
+            )
+            stderr_text = proc.stderr.decode("utf-8", "replace").strip()
+            stderr_lines = [line.rstrip().casefold() for line in stderr_text.splitlines()]
+            if any(
+                line.endswith(": duplicate object found in source - ignoring")
+                or line.endswith(": duplicate directory found in source - ignoring")
+                for line in stderr_lines
+            ):
+                raise BrowserError(
+                    HTTPStatus.CONFLICT,
+                    f"Duplicate sibling {name!r} detected on remote.",
+                )
+            if proc.returncode != 0:
+                if any(line.endswith(": is a directory not a file") for line in stderr_lines):
+                    return [{"Name": name, "Path": name, "IsDir": True, "Size": 0}]
+                if any(line.endswith(": directory not found") for line in stderr_lines):
+                    return []
+                message = stderr_text or "Could not inspect remote file."
+                raise BrowserError(HTTPStatus.BAD_GATEWAY, message)
+            if not proc.stdout.strip():
+                return []
+            try:
+                parsed = json.loads(proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BrowserError(
+                    HTTPStatus.BAD_GATEWAY,
+                    "Remote file lookup returned invalid JSON.",
+                ) from exc
+            if not isinstance(parsed, list):
+                raise BrowserError(HTTPStatus.BAD_GATEWAY, "Remote file lookup returned unexpected data.")
+            return parsed
+        finally:
+            if temp_list_path is not None:
+                try:
+                    temp_list_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def stat(
         self,
         target: str,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -82,7 +83,9 @@ class PureBoundaryTests(unittest.TestCase):
         self.assertEqual(cand_local, set())
 
     def test_sync_service_pure_helpers_and_facade_state_ownership(self) -> None:
-        self.assertEqual(sync_service.batch_literal(Path(r"C:\tmp\100% file.txt")), '"\\\\?\\C:\\tmp\\100%% file.txt"')
+        sample = Path(r"C:\tmp\100% file.txt")
+        expected = '"\\\\?\\C:\\tmp\\100%% file.txt"' if os.name == "nt" else '"\\\\?\\' + str(sample.resolve()).replace("%", "%%") + '"'
+        self.assertEqual(sync_service.batch_literal(sample), expected)
         progress = sync_service.BatchPlanProgress()
         progress.dispatch(3)
         progress.start()
