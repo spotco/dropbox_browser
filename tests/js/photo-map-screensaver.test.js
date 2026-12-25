@@ -1001,3 +1001,118 @@ test("screensaver arrow always stays in arrive mode and smoothly moves beacon al
     ss.stop();
   }
 });
+
+test("temporal de-bursting treats same-time trail photos as one stop while still visiting same spot at different times", async () => {
+  const {
+    pickNextDirectionalPin,
+    selectSlidesForPin,
+    itemTimestampMs,
+    SCREENSAVER_DEFAULTS,
+  } = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/screensaver.js");
+
+  assert.equal(SCREENSAVER_DEFAULTS.temporalBurstWindowMs, 45 * 60 * 1000);
+
+  // Airplane trail: 5 consecutive pins spaced 400m apart East, all taken within 10 minutes
+  const plane1 = {path: "plane1.jpg", mediaKind: "photo", latitude: 35.55, longitude: 139.80, captureDate: "2024:12:30 03:15:00"};
+  const plane2 = {path: "plane2.jpg", mediaKind: "photo", latitude: 35.55, longitude: 139.804, captureDate: "2024:12:30 03:15:30"};
+  const plane3 = {path: "plane3.jpg", mediaKind: "photo", latitude: 35.55, longitude: 139.808, captureDate: "2024:12:30 03:16:00"};
+  const plane4 = {path: "plane4.jpg", mediaKind: "photo", latitude: 35.55, longitude: 139.812, captureDate: "2024:12:30 03:18:00"};
+  // Different-time pin in the EXACT SAME neighborhood (~1.2km East, taken on a different year)
+  const sameSpotOtherYear = {path: "tokyo2019.jpg", mediaKind: "photo", latitude: 35.55, longitude: 139.814, captureDate: "2019:05:10 14:00:00"};
+  // Another different-time pin right beside sameSpotOtherYear (same spot, different day!)
+  const sameSpotOtherDay = {path: "tokyo2023.jpg", mediaKind: "photo", latitude: 35.5502, longitude: 139.8142, captureDate: "2023:11:02 18:30:00"};
+
+  const allPins = [plane1, plane2, plane3, plane4, sameSpotOtherYear, sameSpotOtherDay];
+  const recentPaths = new Set(["plane1.jpg"]);
+  const recentBursts = [itemTimestampMs(plane1)];
+
+  // After visiting plane1, pickNextDirectionalPin skips plane2/3/4 (same 45m burst) and picks sameSpotOtherYear!
+  const hop1 = pickNextDirectionalPin(allPins, {
+    currentCoords: {lat: plane1.latitude, lng: plane1.longitude},
+    currentPinPath: "plane1.jpg",
+    headingDeg: 90,
+    recentPaths,
+    recentBurstTimestamps: recentBursts,
+    rng: () => 0,
+  });
+  assert.equal(hop1.pin.path, "tokyo2019.jpg");
+
+  // Same spot on a different date (tokyo2023.jpg, only ~30m away!) is STILL visited (no spatial de-bursting!)
+  recentPaths.add("tokyo2019.jpg");
+  recentBursts.push(itemTimestampMs(sameSpotOtherYear));
+  const hop2 = pickNextDirectionalPin(allPins, {
+    currentCoords: {lat: sameSpotOtherYear.latitude, lng: sameSpotOtherYear.longitude},
+    currentPinPath: "tokyo2019.jpg",
+    headingDeg: hop1.headingDeg,
+    recentPaths,
+    recentBurstTimestamps: recentBursts,
+    rng: () => 0,
+  });
+  assert.equal(hop2.pin.path, "tokyo2023.jpg");
+
+  // Inside a single grouped pin: 4 burst shots from one outing collapse to 1 slide,
+  // while 2 photos from a different year are preserved as distinct slides!
+  const groupedPin = {
+    path: "photo-map-group:m1.jpg",
+    photoMapGrouped: true,
+    photoMapGroupCount: 6,
+    latitude: 35.55,
+    longitude: 139.81,
+    photoMapGroupMembers: [
+      {path: "m1.jpg", mediaKind: "photo", captureDate: "2024:12:30 03:15:05"},
+      {path: "m2.jpg", mediaKind: "photo", captureDate: "2024:12:30 03:15:10"},
+      {path: "m3.jpg", mediaKind: "photo", captureDate: "2024:12:30 03:15:20"},
+      {path: "m4.jpg", mediaKind: "photo", captureDate: "2024:12:30 03:15:40"},
+      {path: "m5.jpg", mediaKind: "photo", captureDate: "2022:07:04 11:00:00"},
+      {path: "m6.jpg", mediaKind: "photo", captureDate: "2020:03:15 09:00:00"},
+    ],
+  };
+  const slidesNoHistory = selectSlidesForPin(groupedPin, 4, () => 0);
+  assert.deepEqual(slidesNoHistory.map((m) => m.path), ["m1.jpg", "m5.jpg", "m6.jpg"]);
+
+  // If the 2024-12-30 03:15 burst was already seen recently, selectSlidesForPin skips m1..m4 and shows m5, m6!
+  const slidesAfterPlane = selectSlidesForPin(groupedPin, 4, () => 0, {
+    recentBurstTimestamps: [itemTimestampMs(plane1)],
+  });
+  assert.deepEqual(slidesAfterPlane.map((m) => m.path), ["m5.jpg", "m6.jpg"]);
+
+  // Mid-flight timezone switch: EXIF local clock jumps 14h (EST -> JST) while UTC listingDateMs is 3s apart -> same burst!
+  const tzBefore = {
+    path: "tz-est.jpg",
+    mediaKind: "photo",
+    captureDate: "2024:12:30 03:23:33",
+    captureDateMs: Date.UTC(2024, 11, 30, 3, 23, 33),
+    listingDateMs: Date.UTC(2024, 11, 30, 8, 23, 34), // UTC-5
+  };
+  const tzAfter = {
+    path: "tz-jst.jpg",
+    mediaKind: "photo",
+    captureDate: "2024:12:30 17:23:37",
+    captureDateMs: Date.UTC(2024, 11, 30, 17, 23, 37),
+    listingDateMs: Date.UTC(2024, 11, 30, 8, 23, 37), // UTC+9, 3s later!
+  };
+  assert.equal(Math.abs(itemTimestampMs(tzAfter) - itemTimestampMs(tzBefore)), 3000);
+
+  // Bulk-copied old photo (2018 EXIF, 2024 file mtime) still trusts EXIF captureDateMs
+  const oldCopied = {
+    path: "old-copied.jpg",
+    mediaKind: "photo",
+    captureDate: "2018:06:15 12:00:00",
+    captureDateMs: Date.UTC(2018, 5, 15, 12, 0, 0),
+    listingDateMs: Date.UTC(2024, 11, 30, 8, 23, 40),
+  };
+  assert.equal(itemTimestampMs(oldCopied), Date.UTC(2018, 5, 15, 12, 0, 0));
+
+  // Mixed photo+video grouped pin where only the video is outside the burst counts as in-burst
+  // (since screensaver prefers photos over videos for that pin).
+  const {pinHasNonBurstMedia} = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/screensaver.js");
+  const mixedPin = {
+    path: "photo-map-group:mixed.jpg",
+    photoMapGrouped: true,
+    photoMapGroupMembers: [
+      {path: "mixed-photo.jpg", mediaKind: "photo", captureDate: "2024:12:30 03:16:00"},
+      {path: "old-video.mov", mediaKind: "video", captureDate: "2019:01:01 10:00:00"},
+    ],
+  };
+  assert.equal(pinHasNonBurstMedia(mixedPin, [itemTimestampMs(plane1)]), false);
+});

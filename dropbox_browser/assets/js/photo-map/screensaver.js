@@ -20,6 +20,7 @@ export const SCREENSAVER_DEFAULTS = Object.freeze({
   localFallbackKm: 50,
   forwardConeHalfDeg: 75,
   recentHistoryLimit: 250,
+  temporalBurstWindowMs: 45 * 60 * 1000,
 });
 
 const EARTH_RADIUS_KM = 6371;
@@ -216,9 +217,117 @@ export function buildScreensaverSlideUrls(item) {
   };
 }
 
-export function selectSlidesForPin(pin, maxSlides, rng) {
+export function itemTimestampMs(item) {
+  if (!item) return null;
+  var captureMs = null;
+  var direct = Number(item.captureDateMs);
+  if (Number.isFinite(direct) && direct > 0) {
+    captureMs = direct;
+  } else {
+    direct = Number(item.capture_date_ms);
+    if (Number.isFinite(direct) && direct > 0) captureMs = direct;
+  }
+  if (captureMs === null) {
+    var rawCapture = String(item.captureDate || item.capture_date || '').trim();
+    var match = /^(\d{4})[:\-](\d{2})[:\-](\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(rawCapture);
+    if (match) {
+      var parsed = Date.UTC(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3]),
+        match[4] ? Number(match[4]) : 0,
+        match[5] ? Number(match[5]) : 0,
+        match[6] ? Number(match[6]) : 0,
+      );
+      if (Number.isFinite(parsed) && parsed > 0) captureMs = parsed;
+    }
+  }
+  var listingMs = Number(item.listingDateMs);
+  if (!Number.isFinite(listingMs) || listingMs <= 0) listingMs = Number(item.photoMapListingDateMs);
+  if (!Number.isFinite(listingMs) || listingMs <= 0) listingMs = Number(item.listing_date_ms);
+  if (!Number.isFinite(listingMs) || listingMs <= 0) {
+    var sortDate = Number(item.sort_date);
+    if (Number.isFinite(sortDate) && sortDate > 0) listingMs = sortDate * 1000;
+  }
+  if (!Number.isFinite(listingMs) || listingMs <= 0) listingMs = null;
+
+  // EXIF capture dates are local wall-clock times without timezone offsets, so
+  // a phone crossing timezones mid-flight can jump by 14h between consecutive
+  // shots. When the file's UTC listing timestamp agrees with EXIF up to a
+  // standard timezone offset (<= 15h and within 2m of a 15m increment), prefer
+  // the UTC listing timestamp; otherwise trust EXIF (e.g. bulk-copied old photos).
+  if (captureMs !== null && listingMs !== null) {
+    var diffMs = Math.abs(captureMs - listingMs);
+    var quarterHourMs = 15 * 60 * 1000;
+    var rem = diffMs % quarterHourMs;
+    if (diffMs <= 15 * 60 * 60 * 1000 && (rem <= 120000 || rem >= quarterHourMs - 120000)) {
+      return listingMs;
+    }
+  }
+  return captureMs !== null ? captureMs : listingMs;
+}
+
+export function isTimestampInTemporalBurst(timestampMs, recentTimestamps, windowMs) {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return false;
+  var windowSpan = Number.isFinite(Number(windowMs))
+    ? Math.max(0, Number(windowMs)) : SCREENSAVER_DEFAULTS.temporalBurstWindowMs;
+  if (windowSpan <= 0 || !Array.isArray(recentTimestamps) || !recentTimestamps.length) return false;
+  for (var i = 0; i < recentTimestamps.length; i += 1) {
+    var recent = Number(recentTimestamps[i]);
+    if (Number.isFinite(recent) && Math.abs(timestampMs - recent) <= windowSpan) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function pinHasNonBurstMedia(pin, recentTimestamps, windowMs) {
+  if (!pin) return false;
+  if (!Array.isArray(recentTimestamps) || !recentTimestamps.length) return true;
+  var members = pin.photoMapGrouped && Array.isArray(pin.photoMapGroupMembers) && pin.photoMapGroupMembers.length
+    ? pin.photoMapGroupMembers
+    : [pin];
+  var photos = members.filter(function (m) { return itemMediaKind(m) === 'photo'; });
+  var videos = members.filter(function (m) { return itemMediaKind(m) === 'video'; });
+  var pool = photos.length > 0 ? photos : videos;
+  if (!pool.length) return false;
+  for (var i = 0; i < pool.length; i += 1) {
+    var ts = itemTimestampMs(pool[i]);
+    if (ts === null || !isTimestampInTemporalBurst(ts, recentTimestamps, windowMs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collapseTemporalBurstsInPool(pool, windowMs) {
+  var windowSpan = Number.isFinite(Number(windowMs))
+    ? Math.max(0, Number(windowMs)) : SCREENSAVER_DEFAULTS.temporalBurstWindowMs;
+  if (windowSpan <= 0 || pool.length <= 1) return pool.slice();
+  var distinct = [];
+  var keptTimestamps = [];
+  for (var i = 0; i < pool.length; i += 1) {
+    var item = pool[i];
+    var ts = itemTimestampMs(item);
+    if (ts === null) {
+      distinct.push(item);
+      continue;
+    }
+    if (!isTimestampInTemporalBurst(ts, keptTimestamps, windowSpan)) {
+      distinct.push(item);
+      keptTimestamps.push(ts);
+    }
+  }
+  return distinct.length ? distinct : [pool[0]];
+}
+
+export function selectSlidesForPin(pin, maxSlides, rng, options) {
   if (!pin) return [];
+  var opts = options || {};
   var limit = Math.max(1, Number(maxSlides) || SCREENSAVER_DEFAULTS.maxSlidesPerPin);
+  var burstWindowMs = Number.isFinite(Number(opts.temporalBurstWindowMs))
+    ? Math.max(0, Number(opts.temporalBurstWindowMs)) : SCREENSAVER_DEFAULTS.temporalBurstWindowMs;
+  var recentTimestamps = Array.isArray(opts.recentBurstTimestamps) ? opts.recentBurstTimestamps : [];
   var members = pin.photoMapGrouped && Array.isArray(pin.photoMapGroupMembers) && pin.photoMapGroupMembers.length
     ? pin.photoMapGroupMembers.slice()
     : [pin];
@@ -226,11 +335,23 @@ export function selectSlidesForPin(pin, maxSlides, rng) {
   var videos = members.filter(function (m) { return itemMediaKind(m) === 'video'; });
   var pool = photos.length > 0 ? photos : videos;
   if (!pool.length) return [];
+
+  // Prefer photos outside recently viewed temporal bursts so multi-visit pins
+  // showcase different outings/years instead of repeating a just-seen burst.
+  if (recentTimestamps.length && burstWindowMs > 0) {
+    var freshPool = pool.filter(function (item) {
+      var ts = itemTimestampMs(item);
+      return ts === null || !isTimestampInTemporalBurst(ts, recentTimestamps, burstWindowMs);
+    });
+    if (freshPool.length) pool = freshPool;
+  }
+
+  // Collapse same-time bursts within the pin so a cluster of photos taken
+  // together counts as one moment while different times at the same spot stay distinct.
+  pool = collapseTemporalBurstsInPool(pool, burstWindowMs);
   if (pool.length <= limit) return pool.slice();
 
-  // Sample evenly spaced strata across the pin's timeline with slight random
-  // jitter inside each stratum so large groups showcase diverse moments rather
-  // than consecutive burst shots.
+  // Sample evenly spaced strata across the pin's distinct temporal visits.
   var random = typeof rng === 'function' ? rng : Math.random;
   var selected = [];
   var used = new Set();
@@ -275,6 +396,9 @@ export function pickNextDirectionalPin(pins, options) {
   var currentCoords = opts.currentCoords || null;
   var currentPinPath = String(opts.currentPinPath || '');
   var recentPaths = opts.recentPaths instanceof Set ? opts.recentPaths : new Set();
+  var recentBurstTimestamps = Array.isArray(opts.recentBurstTimestamps) ? opts.recentBurstTimestamps : [];
+  var burstWindowMs = Number.isFinite(Number(opts.temporalBurstWindowMs))
+    ? Math.max(0, Number(opts.temporalBurstWindowMs)) : SCREENSAVER_DEFAULTS.temporalBurstWindowMs;
 
   var eligible = (Array.isArray(pins) ? pins : []).filter(function (pin) {
     return !!itemCoordinates(pin) && !!itemSourcePath(pin);
@@ -297,6 +421,17 @@ export function pickNextDirectionalPin(pins, options) {
       return itemSourcePath(pin) !== currentPinPath;
     });
     if (!unvisited.length) unvisited = eligible.slice();
+  }
+
+  // Temporal de-bursting: treat a cluster of photos taken around the same time
+  // (e.g. a 30-minute airplane takeoff trail) as one stop. Never suppress spots
+  // that have photos from different times; fall back only if every remaining
+  // unvisited pin belongs to a recently seen temporal burst.
+  if (recentBurstTimestamps.length && burstWindowMs > 0) {
+    var nonBurst = unvisited.filter(function (pin) {
+      return pinHasNonBurstMedia(pin, recentBurstTimestamps, burstWindowMs);
+    });
+    if (nonBurst.length) unvisited = nonBurst;
   }
 
   // Starting pin: choose randomly (preferring photo pins) and establish a random heading.
@@ -589,6 +724,7 @@ export function createPhotoMapScreensaver(options) {
 
   var recentPinOrder = [];
   var recentPinSet = new Set();
+  var recentBurstTimestamps = [];
   var travelHeadingDeg = null;
   var nextDirectionDeg = null;
   var beaconArrowMode = 'arrive';
@@ -1282,6 +1418,17 @@ export function createPhotoMapScreensaver(options) {
     }
   }
 
+  function recordBurstTimestamp(item) {
+    var ts = itemTimestampMs(item);
+    if (ts === null) return;
+    var burstWindowMs = Number.isFinite(Number(timing.temporalBurstWindowMs))
+      ? Math.max(0, Number(timing.temporalBurstWindowMs)) : SCREENSAVER_DEFAULTS.temporalBurstWindowMs;
+    if (isTimestampInTemporalBurst(ts, recentBurstTimestamps, burstWindowMs)) return;
+    recentBurstTimestamps.push(ts);
+    var limit = Math.max(1, Number(timing.recentHistoryLimit) || SCREENSAVER_DEFAULTS.recentHistoryLimit);
+    while (recentBurstTimestamps.length > limit) recentBurstTimestamps.shift();
+  }
+
   function chooseNextPin() {
     var pins = readCurrentPins();
     if (!pins.length) return null;
@@ -1290,6 +1437,8 @@ export function createPhotoMapScreensaver(options) {
       currentPinPath: currentPin ? itemSourcePath(currentPin) : '',
       headingDeg: travelHeadingDeg,
       recentPaths: recentPinSet,
+      recentBurstTimestamps: recentBurstTimestamps,
+      temporalBurstWindowMs: timing.temporalBurstWindowMs,
       rng: rng,
       nearbyForwardKm: timing.nearbyForwardKm,
       regionalForwardKm: timing.regionalForwardKm,
@@ -1300,6 +1449,7 @@ export function createPhotoMapScreensaver(options) {
     if (pick.resetRecent) {
       recentPinOrder = [];
       recentPinSet.clear();
+      recentBurstTimestamps = [];
       if (currentPin) recordVisitedPin(currentPin);
     }
     travelHeadingDeg = pick.headingDeg;
@@ -1330,7 +1480,10 @@ export function createPhotoMapScreensaver(options) {
   function preparePinPrefetch(pin, signal) {
     if (!pin) return null;
     var coords = itemCoordinates(pin);
-    var slides = selectSlidesForPin(pin, timing.maxSlidesPerPin, rng);
+    var slides = selectSlidesForPin(pin, timing.maxSlidesPerPin, rng, {
+      recentBurstTimestamps: recentBurstTimestamps,
+      temporalBurstWindowMs: timing.temporalBurstWindowMs,
+    });
     var firstSlide = slides[0] || null;
     var areaPromise = coords
       ? geocoder.resolveAreaName(coords.lat, coords.lng, signal)
@@ -1627,6 +1780,7 @@ export function createPhotoMapScreensaver(options) {
 
     currentSlideIndex = index;
     phase = 'showing';
+    recordBurstTimestamp(item);
     updateHudButtons();
     swapSlideImage(loaded.img, loaded.url, item.display_name || item.name || 'Photo Map memory');
     updateCaption(item, currentAreaLabel, index, currentSlides.length);
@@ -1790,6 +1944,7 @@ export function createPhotoMapScreensaver(options) {
     abortController = newAbort();
     recentPinOrder = [];
     recentPinSet.clear();
+    recentBurstTimestamps = [];
     travelHeadingDeg = null;
     nextDirectionDeg = null;
     beaconArrowMode = 'arrive';
@@ -1871,6 +2026,7 @@ export function createPhotoMapScreensaver(options) {
     currentZoomLevel = SCREENSAVER_DEFAULTS.pinFocusZoomMin;
     recentPinOrder = [];
     recentPinSet.clear();
+    recentBurstTimestamps = [];
     travelHeadingDeg = null;
     nextDirectionDeg = null;
     beaconArrowMode = 'arrive';
