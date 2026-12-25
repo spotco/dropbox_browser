@@ -1,4 +1,4 @@
-import {fitColumnWidthsToTotal, normalizeStoredColumnWidths, resizeColumnPair} from '../browse/columns.js';
+import {normalizeStoredColumnWidths} from '../browse/columns.js';
 
 export function initLayout(ctx) {
   var els = ctx.els;
@@ -6,16 +6,90 @@ export function initLayout(ctx) {
   var PLAYLIST_COLUMN_KEYS = ['index', 'filename', 'path', 'reorder'];
   // Same 16px drag floor as the file browser (BROWSE_COLUMN_MIN_WIDTHS): the
   // 14px column resizer stays inside the column and can still be grabbed.
-  // Default and saved widths are unchanged; this only lowers the floor.
   var PLAYLIST_COLUMN_MIN_WIDTHS = {
     index: 16,
     filename: 16,
     path: 16,
     reorder: 16
   };
-  var PLAYLIST_COLUMN_GAP_PX = 16;
+  var PLAYLIST_COLUMN_MAX_WIDTH_PX = 2000;
+  var PLAYLIST_COLUMN_AUTO_FIT_MAX_WIDTH_PX = 1200;
+  // 4 columns have 3 gaps of 8px each (24px), plus 8px left + 8px right padding (16px).
+  var PLAYLIST_COLUMN_GAP_PX = 24;
   var PLAYLIST_COLUMN_HORIZONTAL_PADDING_PX = 16;
+  var PLAYLIST_RESIZABLE_COLUMN_KEYS = ['index', 'filename', 'path'];
+  var PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX = 64;
   var playlistColumnWidths = completePlaylistColumnWidths(state.defaultPlaylistColumnWidths);
+  var playlistColumnWidthsSeeded = false;
+  var playlistMeasureCanvas = null;
+
+  function hasSavedPlaylistColumnWidths(value) {
+    if (!value || typeof value !== 'object') return false;
+    return PLAYLIST_COLUMN_KEYS.some(function (key) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) return false;
+      var parsed = Number(value[key]);
+      return Number.isFinite(parsed) && parsed >= 0;
+    });
+  }
+
+  function playlistColumnAvailableWidth() {
+    var listWidth;
+    var tableWidth;
+    if (!els.playlistTableEl) return 0;
+    listWidth = els.playlistListEl ? Math.round(Number(els.playlistListEl.clientWidth) || 0) : 0;
+    if (listWidth > 0) {
+      return Math.max(0, listWidth - PLAYLIST_COLUMN_GAP_PX - PLAYLIST_COLUMN_HORIZONTAL_PADDING_PX);
+    }
+    tableWidth = typeof els.playlistTableEl.getBoundingClientRect === 'function'
+      ? Math.round(Number(els.playlistTableEl.getBoundingClientRect().width) || 0)
+      : 0;
+    if (tableWidth <= 0) return 0;
+    return Math.max(0, tableWidth - PLAYLIST_COLUMN_GAP_PX - PLAYLIST_COLUMN_HORIZONTAL_PADDING_PX);
+  }
+
+  function seedInitialPlaylistColumnWidths() {
+    var availableWidth = playlistColumnAvailableWidth();
+    var defaults;
+    var remaining;
+    var textTotal;
+    var filenameWidth;
+    var pathWidth;
+    if (playlistColumnWidthsSeeded || availableWidth <= 0) return false;
+    defaults = completePlaylistColumnWidths(state.defaultPlaylistColumnWidths);
+    remaining = availableWidth - defaults.index - defaults.reorder;
+    textTotal = defaults.filename + defaults.path;
+    if (remaining >= PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX * 2 && textTotal > 0) {
+      filenameWidth = Math.max(
+        PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX,
+        Math.round(remaining * (defaults.filename / textTotal))
+      );
+      pathWidth = Math.max(
+        PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX,
+        remaining - filenameWidth
+      );
+      if (filenameWidth + pathWidth > remaining) {
+        filenameWidth = Math.max(PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX, remaining - pathWidth);
+      }
+    } else {
+      filenameWidth = Math.max(PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX, Math.min(defaults.filename, Math.round(availableWidth * 0.4)));
+      pathWidth = Math.max(PLAYLIST_INITIAL_TEXT_COLUMN_FLOOR_PX, Math.min(defaults.path, Math.round(availableWidth * 0.6)));
+    }
+    playlistColumnWidths = completePlaylistColumnWidths({
+      index: defaults.index,
+      filename: filenameWidth,
+      path: pathWidth,
+      reorder: defaults.reorder
+    });
+    playlistColumnWidthsSeeded = true;
+    return true;
+  }
+
+  function clampPlaylistColumnWidth(key, value) {
+    var minWidth = PLAYLIST_COLUMN_MIN_WIDTHS[key] || 16;
+    var parsed = Number(value);
+    if (!Number.isFinite(parsed)) return minWidth;
+    return Math.min(PLAYLIST_COLUMN_MAX_WIDTH_PX, Math.max(minWidth, Math.round(parsed)));
+  }
 
   function completePlaylistColumnWidths(widths) {
     // Merge saved widths with defaults so upgrades (e.g. new "index" column) keep
@@ -29,15 +103,15 @@ export function initLayout(ctx) {
     var completed = {};
     PLAYLIST_COLUMN_KEYS.forEach(function (key) {
       if (typeof normalized[key] === 'number') {
-        completed[key] = normalized[key];
+        completed[key] = clampPlaylistColumnWidth(key, normalized[key]);
         return;
       }
       var fallback = Number(defaults[key]);
       if (Number.isFinite(fallback) && fallback > 0) {
-        completed[key] = Math.max(PLAYLIST_COLUMN_MIN_WIDTHS[key] || 0, Math.round(fallback));
+        completed[key] = clampPlaylistColumnWidth(key, fallback);
         return;
       }
-      completed[key] = PLAYLIST_COLUMN_MIN_WIDTHS[key] || 48;
+      completed[key] = clampPlaylistColumnWidth(key, PLAYLIST_COLUMN_MIN_WIDTHS[key] || 48);
     });
     return completed;
   }
@@ -46,6 +120,7 @@ export function initLayout(ctx) {
   var musicPaneRestoreFrame = null;
   var musicPaneRestorePending = false;
   var musicPaneRestoreObserver = null;
+  var playlistScrollSyncObserver = null;
 
   function isVisible() {
     return !ctx.pane.hidden && !ctx.pane.classList.contains('hidden');
@@ -408,41 +483,34 @@ export function initLayout(ctx) {
     ];
   }
 
-  function playlistColumnAvailableWidth() {
-    var tableWidth;
-    var listWidth;
-    if (!els.playlistTableEl) return 0;
-    listWidth = els.playlistListEl ? Math.round(els.playlistListEl.clientWidth) : 0;
-    if (listWidth > 0) {
-      return Math.max(0, listWidth - PLAYLIST_COLUMN_GAP_PX - PLAYLIST_COLUMN_HORIZONTAL_PADDING_PX);
-    }
-    tableWidth = Math.round(els.playlistTableEl.getBoundingClientRect().width);
-    return Math.max(0, tableWidth - PLAYLIST_COLUMN_GAP_PX - PLAYLIST_COLUMN_HORIZONTAL_PADDING_PX);
+  function playlistHeadingEl() {
+    if (!els.playlistTableEl || typeof els.playlistTableEl.querySelector !== 'function') return null;
+    return els.playlistTableEl.querySelector('.music-playlist-heading');
+  }
+
+  function syncPlaylistHeadingScroll() {
+    var headingEl = playlistHeadingEl();
+    var scrollLeft;
+    if (!headingEl || !headingEl.style) return;
+    scrollLeft = els.playlistListEl ? Math.round(Number(els.playlistListEl.scrollLeft) || 0) : 0;
+    headingEl.style.transform = scrollLeft > 0 ? 'translateX(' + String(-scrollLeft) + 'px)' : '';
   }
 
   function applyPlaylistColumnWidths(widths, persist) {
-    var completed = completePlaylistColumnWidths(
+    // Keep exact user-selected (or default) pixel widths independent of pane
+    // width so window/panel resizes and hidden panes never jump or overwrite
+    // saved proportions. Narrow panes scroll horizontally with synced headers.
+    var isExplicitWidths = !!(widths && widths !== playlistColumnWidths && hasSavedPlaylistColumnWidths(widths));
+    var normalized = completePlaylistColumnWidths(
       Object.assign({}, playlistColumnWidths, widths || {})
     );
-    // The reorder column holds a fixed-size drag button. Fit the other
-    // columns into the space that remains so that button never scales.
-    var reorderWidth = completed.reorder;
-    var fittedFlexible = fitColumnWidthsToTotal(
-      ['index', 'filename', 'path'],
-      completed,
-      Math.max(0, playlistColumnAvailableWidth() - reorderWidth),
-      PLAYLIST_COLUMN_MIN_WIDTHS
-    );
-    var normalized = {
-      index: fittedFlexible.index,
-      filename: fittedFlexible.filename,
-      path: fittedFlexible.path,
-      reorder: reorderWidth
-    };
     var totalWidth = PLAYLIST_COLUMN_KEYS.reduce(function (sum, key) {
       return sum + normalized[key];
     }, 0);
     playlistColumnWidths = normalized;
+    if (isExplicitWidths) {
+      playlistColumnWidthsSeeded = true;
+    }
     if (els.playlistTableEl) {
       els.playlistTableEl.style.setProperty(
         '--music-playlist-grid-columns',
@@ -456,13 +524,140 @@ export function initLayout(ctx) {
         String(totalWidth + PLAYLIST_COLUMN_GAP_PX + PLAYLIST_COLUMN_HORIZONTAL_PADDING_PX) + 'px'
       );
     }
-    if (persist !== false) Settings.set(state.playlistColumnWidthSettingKey, normalized);
+    syncPlaylistHeadingScroll();
+    if (persist !== false) {
+      playlistColumnWidthsSeeded = true;
+      Settings.set(state.playlistColumnWidthSettingKey, Object.assign({}, normalized));
+    }
     return Object.assign({}, normalized);
   }
 
   function refreshPlaylistColumnWidths(persist) {
     if (!els.playlistTableEl) return {};
+    if (!playlistColumnWidthsSeeded) seedInitialPlaylistColumnWidths();
     return applyPlaylistColumnWidths(playlistColumnWidths, persist);
+  }
+
+  function measureTextPixels(text, font) {
+    var value = String(text || '');
+    var context;
+    if (!value) return 0;
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      if (!playlistMeasureCanvas) {
+        try {
+          playlistMeasureCanvas = document.createElement('canvas');
+        } catch (_error) {
+          playlistMeasureCanvas = null;
+        }
+      }
+      if (playlistMeasureCanvas && typeof playlistMeasureCanvas.getContext === 'function') {
+        try {
+          context = playlistMeasureCanvas.getContext('2d');
+          if (context && typeof context.measureText === 'function') {
+            if (font) context.font = font;
+            return Math.ceil(context.measureText(value).width);
+          }
+        } catch (_error) {}
+      }
+    }
+    return Math.ceil(value.length * 7);
+  }
+
+  function computedFontSpec(el, fallback) {
+    var style;
+    if (!el || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+      return fallback;
+    }
+    try {
+      style = window.getComputedStyle(el);
+      if (style && style.font && style.font.trim()) return style.font;
+      if (style && style.fontSize && style.fontFamily) {
+        return (style.fontWeight || '400') + ' ' + style.fontSize + ' ' + style.fontFamily;
+      }
+    } catch (_error) {}
+    return fallback;
+  }
+
+  function formatAutoFitPath(song) {
+    var raw = song && typeof song.remote_path === 'string' ? song.remote_path.trim() : '';
+    if (!raw) return '';
+    return raw.charAt(0) === '/' ? raw : '/' + raw;
+  }
+
+  function measurePlaylistColumnAutoFitWidth(columnKey) {
+    var headingEl = playlistHeadingEl();
+    var headerCell = null;
+    var headerSpan = null;
+    var headerFont = computedFontSpec(headingEl, '700 11px Arial, Helvetica, sans-serif');
+    var bodyFont = computedFontSpec(els.playlistListEl, '400 12px Arial, Helvetica, sans-serif');
+    var boldBodyFont = bodyFont.replace(/^\s*(?:normal|\d+)\s+/, '700 ');
+    var headerText = '';
+    var maxWidth = 0;
+    var cellSelector;
+    var items;
+    if (PLAYLIST_RESIZABLE_COLUMN_KEYS.indexOf(columnKey) < 0) {
+      return playlistColumnWidths[columnKey] || PLAYLIST_COLUMN_MIN_WIDTHS[columnKey] || 56;
+    }
+    if (els.playlistTableEl && typeof els.playlistTableEl.querySelector === 'function') {
+      var resizer = els.playlistTableEl.querySelector(
+        '.music-playlist-column-resizer[data-music-playlist-column-resizer="' + columnKey + '"]'
+      );
+      headerCell = resizer && typeof resizer.closest === 'function'
+        ? resizer.closest('.music-playlist-column-heading')
+        : null;
+      headerSpan = headerCell && typeof headerCell.querySelector === 'function'
+        ? headerCell.querySelector('span')
+        : null;
+      if (headerSpan && headerSpan.textContent) {
+        headerText = String(headerSpan.textContent).trim().toUpperCase();
+      }
+    }
+    if (headerText) {
+      // Reserve space for the 14px resizer handle/padding on the right of the heading.
+      maxWidth = Math.max(maxWidth, measureTextPixels(headerText, headerFont) + 20);
+    }
+    items = Array.isArray(state.playlist) ? state.playlist : [];
+    if (items.length > 0) {
+      if (columnKey === 'index') {
+        maxWidth = Math.max(maxWidth, measureTextPixels(String(items.length), bodyFont) + 12);
+      } else {
+        var playingPrefixWidth = columnKey === 'filename'
+          ? measureTextPixels('Playing: ', boldBodyFont)
+          : 0;
+        for (var i = 0; i < items.length; i += 1) {
+          var item = items[i];
+          var text = columnKey === 'filename'
+            ? String((item && item.display_name) || '')
+            : formatAutoFitPath(item);
+          var width = measureTextPixels(text, bodyFont)
+            + (columnKey === 'filename' && i === state.currentPlaylistIndex ? playingPrefixWidth : 0)
+            + 12;
+          if (width > maxWidth) maxWidth = width;
+        }
+      }
+    } else if (els.playlistListEl && typeof els.playlistListEl.querySelectorAll === 'function') {
+      cellSelector = '.music-playlist-' + columnKey + '-cell';
+      Array.prototype.forEach.call(els.playlistListEl.querySelectorAll(cellSelector), function (cell) {
+        var cellText = cell && cell.textContent ? String(cell.textContent) : '';
+        var measured = cellText ? measureTextPixels(cellText, bodyFont) + 12 : 0;
+        var scrollW = cell && Number.isFinite(Number(cell.scrollWidth)) ? Math.ceil(Number(cell.scrollWidth)) + 4 : 0;
+        maxWidth = Math.max(maxWidth, measured, scrollW);
+      });
+    }
+    if (maxWidth <= 0) {
+      maxWidth = (state.defaultPlaylistColumnWidths && state.defaultPlaylistColumnWidths[columnKey])
+        || PLAYLIST_COLUMN_MIN_WIDTHS[columnKey]
+        || 48;
+    }
+    return Math.min(PLAYLIST_COLUMN_AUTO_FIT_MAX_WIDTH_PX, clampPlaylistColumnWidth(columnKey, maxWidth));
+  }
+
+  function autoFitPlaylistColumn(columnKey) {
+    var nextWidths;
+    if (PLAYLIST_RESIZABLE_COLUMN_KEYS.indexOf(columnKey) < 0) return Object.assign({}, playlistColumnWidths);
+    nextWidths = Object.assign({}, playlistColumnWidths);
+    nextWidths[columnKey] = measurePlaylistColumnAutoFitWidth(columnKey);
+    return applyPlaylistColumnWidths(nextWidths, true);
   }
 
   function beginPointerDrag(handle, ev, options) {
@@ -492,34 +687,31 @@ export function initLayout(ctx) {
     if (activePlaylistColumnDrag) activePlaylistColumnDrag();
   }
 
-  function startPlaylistColumnResize(leftKey, ev) {
-    var columnIndex = PLAYLIST_COLUMN_KEYS.indexOf(leftKey);
-    var rightKey = columnIndex >= 0 ? PLAYLIST_COLUMN_KEYS[columnIndex + 1] : '';
+  function startPlaylistColumnResize(columnKey, ev) {
     var handle = ev.currentTarget;
     var startX = ev.clientX;
-    var startWidths;
-    if (!leftKey || !rightKey || !handle) return;
+    var startWidth;
+    var moved = false;
+    if (PLAYLIST_RESIZABLE_COLUMN_KEYS.indexOf(columnKey) < 0 || !handle) return;
     ev.preventDefault();
     ev.stopPropagation();
-    startWidths = Object.assign({}, playlistColumnWidths);
+    startWidth = playlistColumnWidths[columnKey];
     stopPlaylistColumnResize();
     if (document.body) document.body.classList.add('music-playlist-column-resizing');
     activePlaylistColumnDrag = beginPointerDrag(handle, ev, {
       onMove: function (moveEv) {
-        playlistColumnWidths = resizeColumnPair(
-          startWidths,
-          leftKey,
-          rightKey,
-          moveEv.clientX - startX,
-          PLAYLIST_COLUMN_KEYS,
-          PLAYLIST_COLUMN_MIN_WIDTHS
-        );
-        applyPlaylistColumnWidths(playlistColumnWidths, false);
+        var delta = Math.round(moveEv.clientX - startX);
+        var nextWidths = Object.assign({}, playlistColumnWidths);
+        moved = true;
+        nextWidths[columnKey] = clampPlaylistColumnWidth(columnKey, startWidth + delta);
+        applyPlaylistColumnWidths(nextWidths, false);
       },
       onEnd: function () {
         if (document.body) document.body.classList.remove('music-playlist-column-resizing');
         activePlaylistColumnDrag = null;
-        Settings.set(state.playlistColumnWidthSettingKey, playlistColumnWidths);
+        if (moved) {
+          Settings.set(state.playlistColumnWidthSettingKey, Object.assign({}, playlistColumnWidths));
+        }
       }
     });
   }
@@ -560,6 +752,7 @@ export function initLayout(ctx) {
         } else {
           applyNarrowMusicPaneSizes(state.currentNarrowMusicPaneWidthPercents, values, false);
         }
+        syncPlaylistHeadingScroll();
       },
       onEnd: function () {
         activeNarrowMusicPaneDrag = null;
@@ -595,6 +788,7 @@ export function initLayout(ctx) {
         widths[pairStartIndex] = nextWidth;
         widths[pairStartIndex + 1] = totalPairWidth - nextWidth;
         applyMusicPanePercents(widths, false);
+        syncPlaylistHeadingScroll();
       },
       onEnd: function () {
         persistMusicPanePercents(state.currentMusicPanePercents);
@@ -653,6 +847,7 @@ export function initLayout(ctx) {
     applyMusicPanePercents: applyMusicPanePercents,
     applyNarrowMusicPaneSizes: applyNarrowMusicPaneSizes,
     applyPlaylistColumnWidths: applyPlaylistColumnWidths,
+    autoFitPlaylistColumn: autoFitPlaylistColumn,
     clearPlaybackUiPaintTimer: clearPlaybackUiPaintTimer,
     currentMusicPanePixels: currentMusicPanePixels,
     currentNarrowMusicPaneHeights: currentNarrowMusicPaneHeights,
@@ -672,7 +867,8 @@ export function initLayout(ctx) {
     restoreMusicPanePercents: restoreMusicPanePercents,
     resumeLibraryUpdates: resumeLibraryUpdates,
     schedulePlaybackDisplayPaint: schedulePlaybackDisplayPaint,
-    startMusicPaneResize: startMusicPaneResize
+    startMusicPaneResize: startMusicPaneResize,
+    syncPlaylistHeadingScroll: syncPlaylistHeadingScroll
   };
 
   if (els.libraryPlaylistResizer) {
@@ -690,25 +886,48 @@ export function initLayout(ctx) {
   });
   // Only this pane's own playlist header: a document-wide query bound the
   // hidden other player's layout to these handles too, so a music column drag
-  // also refit (at width 0, i.e. every column at its floor) and persisted the
-  // video playlist widths, and vice versa.
+  // also persisted the video playlist widths, and vice versa.
   Array.prototype.forEach.call(
     els.playlistTableEl && typeof els.playlistTableEl.querySelectorAll === 'function'
       ? els.playlistTableEl.querySelectorAll('.music-playlist-column-resizer[data-music-playlist-column-resizer]')
       : [],
     function (handle) {
+      var columnKey = handle.getAttribute('data-music-playlist-column-resizer') || '';
       handle.addEventListener('pointerdown', function (ev) {
-        startPlaylistColumnResize(handle.getAttribute('data-music-playlist-column-resizer') || '', ev);
+        startPlaylistColumnResize(columnKey, ev);
+      });
+      handle.addEventListener('dblclick', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        autoFitPlaylistColumn(columnKey);
       });
     }
   );
+  if (els.playlistListEl && typeof els.playlistListEl.addEventListener === 'function') {
+    els.playlistListEl.addEventListener('scroll', syncPlaylistHeadingScroll, {passive: true});
+  }
+  if (
+    els.playlistListEl
+    && typeof window !== 'undefined'
+    && typeof window.ResizeObserver === 'function'
+  ) {
+    playlistScrollSyncObserver = new window.ResizeObserver(function () {
+      syncPlaylistHeadingScroll();
+    });
+    if (typeof playlistScrollSyncObserver.observe === 'function') {
+      playlistScrollSyncObserver.observe(els.playlistListEl);
+    }
+  }
+  var storedPlaylistColumnWidths = Settings.get(state.playlistColumnWidthSettingKey, null);
+  playlistColumnWidthsSeeded = hasSavedPlaylistColumnWidths(storedPlaylistColumnWidths);
   playlistColumnWidths = completePlaylistColumnWidths(
-    Settings.get(state.playlistColumnWidthSettingKey, state.defaultPlaylistColumnWidths)
+    playlistColumnWidthsSeeded ? storedPlaylistColumnWidths : state.defaultPlaylistColumnWidths
   );
+  if (!playlistColumnWidthsSeeded) seedInitialPlaylistColumnWidths();
   applyPlaylistColumnWidths(playlistColumnWidths, false);
   window.addEventListener('resize', function () {
     restoreMusicPanePercents();
-    refreshPlaylistColumnWidths(false);
+    syncPlaylistHeadingScroll();
   });
   syncMusicPaneResizerOrientation();
 }

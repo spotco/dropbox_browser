@@ -1315,9 +1315,7 @@ test("json import and music settings survive reload", async ({ page }) => {
     .poll(async () => readSettingsKey(page, "music-loop-playlist"), { timeout: 3000 })
     .toBe(true);
 
-  // Column widths applied to CSS custom property on playlist table.
-  // Layout fits saved proportions into the live list width, so absolute px values
-  // may scale; still require a four-column grid with index < filename < path.
+  // Exact saved column widths are applied verbatim without proportional scaling.
   await expect
     .poll(async () => {
       return page.evaluate(() => {
@@ -1325,19 +1323,13 @@ test("json import and music settings survive reload", async ({ page }) => {
         return table ? getComputedStyle(table).getPropertyValue("--music-playlist-grid-columns").trim() : "";
       });
     }, { timeout: 5000 })
-    .toMatch(/^\d+(\.\d+)?px \d+(\.\d+)?px \d+(\.\d+)?px \d+(\.\d+)?px$/);
+    .toBe("52px 180px 300px 56px");
   const appliedColumns = await page.evaluate(() => {
     const table = document.getElementById("music-playlist-table");
     const value = table ? getComputedStyle(table).getPropertyValue("--music-playlist-grid-columns").trim() : "";
     return value.split(/\s+/).map((part) => Number.parseFloat(part));
   });
-  expect(appliedColumns).toHaveLength(4);
-  // Filename and path still fit into the pane. The reorder column keeps its
-  // saved width so the drag buttons do not scale.
-  expect(appliedColumns[0]).toBeGreaterThanOrEqual(16);
-  expect(appliedColumns[1]).toBeGreaterThan(appliedColumns[0]);
-  expect(appliedColumns[2]).toBeGreaterThan(appliedColumns[1]);
-  expect(appliedColumns[3]).toBe(56);
+  expect(appliedColumns).toEqual([52, 180, 300, 56]);
 
   // Load-dialog filter restored; sort UI still reflects last clicked last_modified
   await page.locator("#music-playlist-load").click();

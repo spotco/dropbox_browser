@@ -280,43 +280,104 @@ function expectHandlesUsable(state, label) {
   }
 }
 
-// Drag every playlist divider until it stops: each column stops at 16px with
-// its 14px handle fully inside and clickable, and the narrow widths survive a
-// reload (separate settings keys for music and video).
+// Drag every resizable playlist divider to its 16px floor, verify independent
+// resizing (neighbours and reorder never get crushed), verify zero jumping on
+// panel/window resize, verify synced horizontal header scroll, and verify exact
+// widths survive a reload (separate settings keys for music and video).
 async function checkPlaylistColumnFloors(page, { prefix, reopen, settingKey }) {
   const table = page.locator(`#${prefix}-playlist-table`);
   await expect(table).toBeVisible();
   await expect.poll(async () => (await playlistColumnState(page, prefix)).widths.length).toBe(4);
 
+  const initial = await playlistColumnState(page, prefix);
+  expectHandlesUsable(initial, `${prefix} initial`);
+
   let state = await dragPlaylistColumn(page, prefix, "index", -2000);
   expect(state.widths[0], "index stops at the 16px floor").toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
+  expect(state.widths[1], "filename untouched when shrinking index").toBeCloseTo(initial.widths[1], 0);
+  expect(state.widths[2], "path untouched when shrinking index").toBeCloseTo(initial.widths[2], 0);
+  expect(state.widths[3], "reorder untouched when shrinking index").toBeCloseTo(initial.widths[3], 0);
+
   state = await dragPlaylistColumn(page, prefix, "filename", -2000);
   expect(state.widths[1], "filename stops at the 16px floor").toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
-  state = await dragPlaylistColumn(page, prefix, "path", 4000);
-  expect(state.widths[3], "reorder stops at the 16px floor").toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
-  expect(state.widths[2]).toBeGreaterThan(PLAYLIST_COLUMN_FLOOR_PX);
+  expect(state.widths[2], "path untouched when shrinking filename").toBeCloseTo(initial.widths[2], 0);
+  expect(state.widths[3], "reorder untouched when shrinking filename").toBeCloseTo(initial.widths[3], 0);
+
+  state = await dragPlaylistColumn(page, prefix, "path", -2000);
+  expect(state.widths[2], "path stops at the 16px floor").toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
+  expect(state.widths[3], "reorder keeps fixed width when resizing path").toBeCloseTo(initial.widths[3], 0);
+
   // The rendered header cells match the floors (no stylesheet minmax floor).
   expect(state.headings[0]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
   expect(state.headings[1]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
-  expect(state.headings[3]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
+  expect(state.headings[2]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
+  expect(state.headings[3]).toBeCloseTo(initial.widths[3], 0);
   expectHandlesUsable(state, prefix);
 
-  // A 16px column's handle can still be grabbed and dragged back out (the
-  // neighbour gives up the width), then pushed back down to the floor.
+  // A 16px column's handle can still be grabbed and dragged back out
+  // independently without shrinking its neighbour.
   state = await dragPlaylistColumn(page, prefix, "index", 40);
-  expect(state.widths[0]).toBeGreaterThan(PLAYLIST_COLUMN_FLOOR_PX + 30);
-  state = await dragPlaylistColumn(page, prefix, "index", -2000);
-  expect(state.widths[0]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
-  state = await dragPlaylistColumn(page, prefix, "filename", -2000);
+  expect(state.widths[0]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX + 40, 1);
   expect(state.widths[1]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
 
+  state = await dragPlaylistColumn(page, prefix, "filename", 220);
+  expect(state.widths[1]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX + 220, 1);
+  expect(state.widths[2]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX, 0);
+
+  state = await dragPlaylistColumn(page, prefix, "path", 300);
+  expect(state.widths[2]).toBeCloseTo(PLAYLIST_COLUMN_FLOOR_PX + 300, 1);
+  expect(state.widths[3]).toBeCloseTo(initial.widths[3], 0);
+
+  const customWidths = state.widths.slice();
+
+  // Resizing the outer panel divider and the browser window must NOT jump or
+  // rescale active playlist columns.
+  const divider = `#${prefix}-resizer-library-playlist`;
+  await dragResizer(page, divider, 80, 0);
+  expect((await playlistColumnState(page, prefix)).widths).toEqual(customWidths);
+  await dragResizer(page, divider, -80, 0);
+  expect((await playlistColumnState(page, prefix)).widths).toEqual(customWidths);
+
+  await page.setViewportSize({ width: 960, height: 720 });
+  expect((await playlistColumnState(page, prefix)).widths).toEqual(customWidths);
+
+  // When columns exceed the pane width, horizontal scroll translates the header
+  // in lockstep with the list.
+  const scrollSync = await page.evaluate((p) => {
+    const list = document.getElementById(`${p}-playlist-list`);
+    const heading = document.querySelector(`#${p}-playlist-table .music-playlist-heading`);
+    if (!list || !heading) return null;
+    list.scrollLeft = 0;
+    const beforeLeft = heading.getBoundingClientRect().left;
+    const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth);
+    const target = Math.min(80, maxScroll);
+    list.scrollLeft = target;
+    list.dispatchEvent(new Event("scroll"));
+    const afterLeft = heading.getBoundingClientRect().left;
+    return {
+      maxScroll,
+      target,
+      scrollLeft: list.scrollLeft,
+      delta: Math.round(beforeLeft - afterLeft),
+    };
+  }, prefix);
+  expect(scrollSync).not.toBeNull();
+  if (scrollSync.maxScroll > 0) {
+    expect(scrollSync.delta).toBeCloseTo(scrollSync.scrollLeft, 1);
+  }
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  expect((await playlistColumnState(page, prefix)).widths).toEqual(customWidths);
+
   const saved = await page.evaluate((key) => Settings.get(key, null), settingKey);
-  expect(saved).toMatchObject({ index: 16, filename: 16, reorder: 16 });
   const savedWidths = PLAYLIST_COLUMN_KEYS.map((key) => saved[key]);
+  expect(savedWidths).toEqual(customWidths);
 
   await reopen(page);
   await expect.poll(async () => (await playlistColumnState(page, prefix)).widths).toEqual(savedWidths);
-  expectHandlesUsable(await playlistColumnState(page, prefix), `${prefix} after reload`);
+  const reopened = await playlistColumnState(page, prefix);
+  expect(reopened.handles.index.hit).toBe(true);
+  expect(reopened.handles.filename.hit).toBe(true);
 }
 
 module.exports = {

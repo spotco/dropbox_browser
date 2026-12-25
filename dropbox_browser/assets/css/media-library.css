@@ -387,6 +387,10 @@
   padding: 10px 8px;
 }
 
+.music-playlist-list > .music-empty-state {
+  min-width: var(--music-playlist-grid-min-width);
+}
+
 .music-playlist-toolbar {
   align-items: center;
   border-bottom: 1px solid #26374b;
@@ -497,10 +501,10 @@
 }
 
 .music-playlist-table {
-  /* Pre-init template only; layout.js writes pixel widths with 16px floors.
-     Min width = 4 x 16px floors + 16px gap + 16px horizontal padding. */
-  --music-playlist-grid-columns: 52px minmax(16px, 0.9fr) minmax(16px, 1.1fr) 56px;
-  --music-playlist-grid-min-width: 96px;
+  /* Pre-init template only; layout.js writes exact pixel widths with 16px floors.
+     Min width = 4 x 16px floors + 24px gaps (3 x 8px) + 16px horizontal padding. */
+  --music-playlist-grid-columns: 52px 220px 340px 56px;
+  --music-playlist-grid-min-width: 104px;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -829,6 +833,12 @@
   text-transform: uppercase;
 }
 
+/* Extend the active playlist header backdrop past the list's vertical scrollbar
+   gutter so translating it with scrollLeft never exposes an unstyled corner. */
+.music-playlist-table > .music-playlist-heading {
+  min-width: calc(var(--music-playlist-grid-min-width) + 20px);
+}
+
 .music-playlist-entry {
   border-bottom: 1px solid #223247;
   color: #d7e0ea;
@@ -931,6 +941,7 @@
 
 .music-playlist-reorder-heading {
   justify-content: center;
+  padding-right: 0;
   text-align: center;
 }
 
