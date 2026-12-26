@@ -637,6 +637,83 @@ class VideoCorruptRecoveryTests(AppTestCase):
         self.assertGreater(float(resume_at), 26.0, f"Expected resume_at past ~30s zeroed mdat, got {resume_at}")
         self.assertLess(float(resume_at), 44.0)
 
+    def test_healthy_mpeg4_bframe_avi_next_playable_never_reports_false_premature_eof(self) -> None:
+        """Repro for Conan S07E29/S07E30 SDTV AVI: MPEG-4 packed B-frames emit pts_time=N/A on keyframes.
+
+        Previously:
+        1. _find_next_decodable_keyframe_timestamp read only frame=pts_time -> last_kf stayed None -> premature_eof=True.
+        2. find_next_playable_timestamp near EOF required max_v_pts >= after + 1.0 even when after > dur - 1.0.
+        Both caused any stall watchdog probe on a healthy AVI to pause playback and block playlist autoplay.
+        """
+        avi_path = self.temp_dir / "healthy_bframe.avi"
+        avi_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(self.ffmpeg_exe),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=15:duration=18",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=18",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "mp2",
+            "-b:a",
+            "64k",
+            str(avi_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        server, _app, _rclone, _versions = self._make_server({"healthy_bframe.avi": avi_path})
+        base = server.base_url
+
+        for after_sec in (6.0, 14.0, 17.5):
+            q = urlencode(
+                {
+                    "path": "healthy_bframe.avi",
+                    "path_schema": "2",
+                    "source": "remote",
+                    "after_seconds": f"{after_sec:.3f}",
+                    "duration_seconds": "18.0",
+                }
+            )
+            st, payload = self._http_json(f"{base}/video/endpoints/next-playable?{q}")
+            self.assertEqual(st, HTTPStatus.OK, payload)
+            self.assertFalse(
+                bool(payload.get("premature_eof")),
+                f"Healthy MPEG-4 B-frame AVI at after_seconds={after_sec} falsely reported premature_eof: {payload}",
+            )
+            self.assertIsNone(payload.get("resume_at_seconds"), payload)
+            self.assertEqual(payload.get("reason"), "no_media_error_found", payload)
+
+    def test_near_eof_clean_mkv_does_not_report_false_premature_eof(self) -> None:
+        """Stalling in the final <1s of a healthy video must not falsely report premature_eof."""
+        clean_path = self.temp_dir / "clean_near_eof.mkv"
+        _generate_synthetic_clean_mkv(self.ffmpeg_exe, clean_path, duration_seconds=18)
+        res = find_next_playable_timestamp(
+            self.ffprobe_exe,
+            f"file:{clean_path}",
+            after_seconds=17.5,
+            duration_seconds=18.0,
+        )
+        self.assertFalse(bool(res.get("premature_eof")), res)
+        self.assertEqual(res.get("reason"), "no_media_error_found", res)
+        self.assertIsNone(res.get("resume_at_seconds"), res)
+
 
 if __name__ == "__main__":
     unittest.main()

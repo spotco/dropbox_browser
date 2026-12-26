@@ -2207,7 +2207,7 @@ def _probe_media_packets(
         "-read_intervals",
         read_interval,
         "-show_entries",
-        "packet=codec_type,pts_time,flags",
+        "packet=codec_type,pts_time,dts_time,flags",
         "-of",
         "json",
         input_url,
@@ -2236,14 +2236,19 @@ def _probe_media_packets(
     v_pts: list[float] = []
     a_pts: list[float] = []
     for pkt in packets:
-        raw_pts = pkt.get("pts_time")
-        if raw_pts is None:
-            continue
-        try:
-            pts_val = float(raw_pts)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(pts_val):
+        pts_val: float | None = None
+        for key in ("pts_time", "dts_time"):
+            raw_pts = pkt.get(key)
+            if raw_pts is None:
+                continue
+            try:
+                candidate = float(raw_pts)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(candidate):
+                pts_val = candidate
+                break
+        if pts_val is None:
             continue
         ctype = str(pkt.get("codec_type") or "").casefold()
         if ctype == "video":
@@ -2256,9 +2261,11 @@ def _probe_media_packets(
 
 
 def _parse_compact_packet_line(line: str) -> tuple[str, float | None, str]:
-    """Parse one `ffprobe -of compact=p=0` packet line (`codec_type=...|pts_time=...|flags=...`)."""
+    """Parse one `ffprobe -of compact=p=0` packet/frame line (`codec_type=...|pts_time=...|dts_time=...|best_effort_timestamp_time=...|flags=...`)."""
     ctype = ""
     pts_val: float | None = None
+    best_effort_val: float | None = None
+    dts_val: float | None = None
     flags = ""
     for part in line.strip().split("|"):
         key, sep, val = part.partition("=")
@@ -2273,9 +2280,24 @@ def _parse_compact_packet_line(line: str) -> tuple[str, float | None, str]:
                     pts_val = parsed
             except (TypeError, ValueError):
                 pts_val = None
+        elif key == "best_effort_timestamp_time":
+            try:
+                parsed = float(val.strip())
+                if math.isfinite(parsed):
+                    best_effort_val = parsed
+            except (TypeError, ValueError):
+                best_effort_val = None
+        elif key == "dts_time":
+            try:
+                parsed = float(val.strip())
+                if math.isfinite(parsed):
+                    dts_val = parsed
+            except (TypeError, ValueError):
+                dts_val = None
         elif key == "flags":
             flags = val.strip()
-    return ctype, pts_val, flags
+    effective_ts = pts_val if pts_val is not None else (best_effort_val if best_effort_val is not None else dts_val)
+    return ctype, effective_ts, flags
 
 
 def find_next_playable_timestamp(
@@ -2313,7 +2335,7 @@ def find_next_playable_timestamp(
         "-read_intervals",
         f"{scan_start:.3f}%",
         "-show_entries",
-        "packet=codec_type,pts_time,flags",
+        "packet=codec_type,pts_time,dts_time,flags",
         "-of",
         "compact=p=0",
         input_url,
@@ -2530,13 +2552,19 @@ def find_next_playable_timestamp(
             "message": stderr_message,
         }
 
+    clean_end_floor = (
+        max(min(after + 1.0, max(0.0, dur - 0.5)), dur - 3.0)
+        if dur is not None
+        else None
+    )
     reached_clean_end = (
         not killed_by_us
         and not timed_out.is_set()
         and stderr_reason != "premature_eof"
         and dur is not None
+        and clean_end_floor is not None
         and max_v_pts is not None
-        and max_v_pts >= max(after + 1.0, dur - 3.0)
+        and max_v_pts >= clean_end_floor
     )
     if stopped_clean_early or reached_clean_end:
         return {
@@ -2635,7 +2663,10 @@ def _find_next_decodable_keyframe_timestamp(
     if dur is not None:
         stop_clean_after = min(stop_clean_after, max(after + 10.0, dur - 1.0))
 
+    gap_threshold = max(4.0, float(max_normal_keyframe_gap_seconds))
     scan_start = max(0.0, after - 4.0)
+    if dur is not None and after >= max(0.0, dur - gap_threshold):
+        scan_start = max(0.0, min(scan_start, dur - gap_threshold - 2.0))
     command = [
         str(ffprobe_exe),
         "-hide_banner",
@@ -2649,7 +2680,7 @@ def _find_next_decodable_keyframe_timestamp(
         "-read_intervals",
         f"{scan_start:.3f}%",
         "-show_entries",
-        "frame=pts_time",
+        "frame=pts_time,best_effort_timestamp_time",
         "-of",
         "compact=p=0",
         input_url,
@@ -2694,7 +2725,6 @@ def _find_next_decodable_keyframe_timestamp(
     confirmed = False
     stopped_clean_early = False
     killed_by_us = False
-    gap_threshold = max(4.0, float(max_normal_keyframe_gap_seconds))
 
     try:
         out_stream = proc.stdout

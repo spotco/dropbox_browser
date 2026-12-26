@@ -38,6 +38,7 @@ function resetPlaybackSurface(preservePendingProgress) {
   ctx.state.compatibilitySessionAudioModeReason = '';
   ctx.state.requestedSeekSeconds = null;
   ctx.state.seekRestartInProgress = false;
+  ctx.state.itemTransitionInProgress = false;
   if (!preservePendingProgress) ctx.state.pendingProgressPercent = null;
   ctx.state.pendingSubtitleTrackChange = false;
   ctx.state.compatibilitySessionProgressPendingImmediate = false;
@@ -127,15 +128,23 @@ async function syncPlaybackForActiveItem(options) {
   resetPlaybackSurface();
   ctx.resetSubtitlesForActiveItemChange(active);
   if (previousSessionPath !== activePath) {
+    ctx.state.itemTransitionInProgress = true;
     ctx.showLoadingOverlay(ctx.loadingOverlayCopy(
       active,
       'Preparing compatibility playback.',
       0.1
     ));
-    await ctx.stopCompatibilitySession(previousSessionId, {
-      clearLocalFirst: true,
-      transitionToken: syncToken,
-    });
+    try {
+      await ctx.stopCompatibilitySession(previousSessionId, {
+        clearLocalFirst: true,
+        transitionToken: syncToken,
+      });
+    }
+    finally {
+      if (syncToken === ctx.state.playbackSyncToken) {
+        ctx.state.itemTransitionInProgress = false;
+      }
+    }
     if (syncToken !== ctx.state.playbackSyncToken) return;
   }
 
@@ -303,14 +312,22 @@ async function syncPlaybackForActiveItem(options) {
     ctx.state.compatibilityEncodedRanges = Array.isArray(session.encoded_ranges)
       ? session.encoded_ranges
       : [];
-    ctx.attachCompatibilityVideo(
-      session.playlist_url,
-      ctx.activeItemTitle(active),
-      'Playing through a local HLS compatibility session.',
-      Number(session.start_time_seconds) || 0,
-      syncToken,
-      {virtualVod: Boolean(session.virtual_vod)}
-    );
+    ctx.state.itemTransitionInProgress = true;
+    try {
+      ctx.attachCompatibilityVideo(
+        session.playlist_url,
+        ctx.activeItemTitle(active),
+        'Playing through a local HLS compatibility session.',
+        Number(session.start_time_seconds) || 0,
+        syncToken,
+        {virtualVod: Boolean(session.virtual_vod)}
+      );
+    }
+    finally {
+      if (syncToken === ctx.state.playbackSyncToken) {
+        ctx.state.itemTransitionInProgress = false;
+      }
+    }
     ctx.state.compatibilitySubtitleStreamIndex = ctx.normalizeSubtitleStreamIndex(session.subtitle_stream_index);
     if (waitingForSelectedSubtitles) ctx.showCompatibilitySubtitleWaitStage(active);
     ctx.scheduleSubtitlesAfterPlaybackReady(

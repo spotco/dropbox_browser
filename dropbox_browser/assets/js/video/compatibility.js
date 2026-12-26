@@ -106,6 +106,7 @@ async function pollCompatibilitySessionStatus() {
 
 var COMPATIBILITY_STALL_WATCHDOG_INTERVAL_MS = 1000;
 var COMPATIBILITY_STALL_THRESHOLD_MS = 4500;
+var COMPATIBILITY_SEEK_STALL_THRESHOLD_MS = 20000;
 var COMPATIBILITY_SERVER_PROBE_GRACE_MS = 25000;
 var COMPATIBILITY_MAX_MEDIA_ERROR_SKIPS = 25;
 var COMPATIBILITY_FRAGMENT_LOOP_REPEAT_THRESHOLD = 4;
@@ -224,7 +225,10 @@ function checkCompatibilityPlaybackStall() {
     scheduleCompatibilityStallWatchdog();
     return;
   }
-  if ((nowMs - (ctx.state.compatibilityStallLastAdvanceMs || nowMs)) >= COMPATIBILITY_STALL_THRESHOLD_MS) {
+  var stallThresholdMs = videoEl.seeking
+    ? COMPATIBILITY_SEEK_STALL_THRESHOLD_MS
+    : COMPATIBILITY_STALL_THRESHOLD_MS;
+  if ((nowMs - (ctx.state.compatibilityStallLastAdvanceMs || nowMs)) >= stallThresholdMs) {
     ctx.state.compatibilityStallLastAdvanceMs = nowMs;
     if (maybeHandlePendingMediaError('stall-watchdog')) {
       return;
@@ -429,6 +433,17 @@ async function probeAndRecoverFromCorruptSection(trigger, afterSeconds) {
     var payload = await response.json();
     if (syncToken !== ctx.state.playbackSyncToken) return false;
     if (sessionId && String(ctx.state.compatibilitySessionId || '') !== sessionId) return false;
+    var videoEl = ctx.els && ctx.els.videoEl;
+    if (
+      trigger === 'stall-watchdog'
+      && videoEl
+      && !videoEl.paused
+      && !videoEl.ended
+      && Number(videoEl.readyState) >= 3
+      && Math.abs(ctx.currentGlobalPlaybackSeconds() - globalAt) > 0.5
+    ) {
+      return false;
+    }
     var resumeAt = payload && payload.resume_at_seconds != null ? Number(payload.resume_at_seconds) : null;
     var prematureEof = Boolean(payload && payload.premature_eof);
     if (prematureEof || (Number.isFinite(resumeAt) && resumeAt > globalAt + 0.5)) {
@@ -1734,6 +1749,7 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
       });
     }
     ctx.setStatus('Compatibility playback session is loading.');
+    ctx.els.videoEl.preload = 'auto';
     ctx.els.videoEl.src = playlistUrl;
     ctx.els.videoEl.load();
     ctx.els.videoEl.addEventListener('loadedmetadata', function onLoadedMetadata() {
@@ -1748,6 +1764,13 @@ function attachCompatibilityVideo(playlistUrl, title, meta, startSeconds, surfac
         }
       }
       ctx.setStatus('Buffering compatibility playback before starting.');
+      if (ctx.state.pendingAutoplay && !ctx.state.compatibilityPlaybackRevealed) {
+        ctx.state.compatibilityBufferedFragmentCount = Math.max(
+          ctx.state.compatibilityBufferedFragmentCount,
+          COMPATIBILITY_START_BUFFER_FRAGMENTS
+        );
+        maybeRevealCompatibilityPlayback(title, surfaceSyncToken, 'native-loadedmetadata');
+      }
     });
   }
   else {

@@ -618,3 +618,94 @@ test("seeking backward into a corrupt hole skips directly using 422 resolved res
   assert.match(ctx._toasts[0], /2:48/);
   assert.match(ctx._toasts[0], /9:13/);
 });
+
+test("stall watchdog skips next-playable while videoEl.seeking is true and ignores stale probe after playback resumes", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = { path: "anime/Season 7/Detective Conan - S07E29.avi" };
+  const ctx = createCtx(item);
+  ctx.state.compatibilityStartSeconds = 0;
+  ctx.state.compatibilityVirtualVod = true;
+  ctx.els.videoEl.currentTime = 1435.3;
+  ctx.els.videoEl.seeking = true;
+  ctx.els.videoEl.readyState = 1;
+
+  const nextPlayableCalls = [];
+  let resolveSlowProbe = null;
+  let watchdogCallback = null;
+  global.window = {
+    setTimeout(fn) {
+      if (typeof fn === "function" && String(fn).includes("checkCompatibilityPlaybackStall")) {
+        watchdogCallback = fn;
+      }
+      return 1;
+    },
+    clearTimeout() {},
+    performance: { now: () => Date.now() },
+  };
+  global.fetch = function (url) {
+    const urlStr = String(url);
+    if (urlStr.startsWith("/video/endpoints/next-playable")) {
+      nextPlayableCalls.push(urlStr);
+      return new Promise((resolve) => {
+        resolveSlowProbe = () => resolve({
+          ok: true,
+          async json() {
+            return {
+              status: "ok",
+              error_at_seconds: 1435.3,
+              resume_at_seconds: null,
+              premature_eof: true,
+              reason: "premature_eof",
+              message: "No decodable video remaining.",
+            };
+          },
+        });
+      });
+    }
+    return Promise.resolve({ ok: true, async json() { return {}; } });
+  };
+
+  initCompatibility(ctx);
+  ctx.els.videoEl.canPlayType = () => "maybe";
+  ctx.attachCompatibilityVideo(
+    "/video/endpoints/session/file?id=session-corrupt-1&name=stream.m3u8",
+    item.path,
+    "",
+    0,
+    ctx.state.playbackSyncToken,
+    { virtualVod: true }
+  );
+  ctx.state.compatibilityPlaybackRevealed = true;
+  ctx.els.videoEl.currentTime = 1435.3;
+  ctx.els.videoEl.seeking = true;
+  ctx.els.videoEl.paused = false;
+
+  // 1. While seeking for 6s (< seek grace), stall watchdog must NOT call /next-playable.
+  ctx.state.compatibilityStallLastMediaTime = 1435.3;
+  ctx.state.compatibilityStallLastAdvanceMs = Date.now() - 6000;
+  assert.ok(watchdogCallback);
+  watchdogCallback();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(nextPlayableCalls.length, 0, "Stall watchdog must not fire /next-playable during a normal Virtual VOD seek");
+
+  // 2. If a stall-watchdog probe IS launched (not seeking), and playback recovers and advances before
+  //    the probe resolves, the stale premature_eof result must NOT pause the actively playing video.
+  ctx.els.videoEl.seeking = false;
+  ctx.els.videoEl.readyState = 2;
+  ctx.state.compatibilityStallLastMediaTime = 1435.3;
+  ctx.state.compatibilityStallLastAdvanceMs = Date.now() - 5000;
+  watchdogCallback();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(nextPlayableCalls.length, 1, "Expected watchdog probe when genuinely stalled while not seeking");
+
+  // Playback resumes and advances cleanly to 1448.4s while probe is still in flight
+  ctx.els.videoEl.currentTime = 1448.4;
+  ctx.els.videoEl.readyState = 4;
+  ctx.els.videoEl.paused = false;
+  resolveSlowProbe();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(ctx.els.videoEl.paused, false, "Stale watchdog probe must NOT pause healthy playing video");
+  assert.equal(ctx.state.transportWantsPlay, true, "Stale watchdog probe must NOT clear transportWantsPlay");
+  assert.equal(ctx._toasts.length, 0, "Stale watchdog probe must NOT show corrupt video toast");
+});

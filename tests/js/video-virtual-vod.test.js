@@ -317,6 +317,59 @@ test("createCompatibilitySession sends virtual_vod=1 on iOS and virtual VOD seek
   }
 });
 
+test("iOS native HLS sets preload=auto and autoplays on loadedmetadata when pendingAutoplay is true", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = { path: "anime/ep02.avi", display_name: "ep02.avi" };
+  const ctx = createCompatibilityCtx(item);
+  const prevNav = Object.getOwnPropertyDescriptor(global, "navigator");
+  const prevWin = global.window;
+  let playRequestedCount = 0;
+  ctx.state.pendingAutoplay = true;
+  ctx.state.transportWantsPlay = true;
+  ctx.els.videoEl.preload = "metadata";
+  ctx.requestVideoPlay = () => { playRequestedCount += 1; };
+  ctx.ensureSubtitlesAfterPlaybackReady = () => {};
+
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    },
+  });
+  global.window = {
+    setTimeout,
+    clearTimeout,
+    matchMedia: () => ({ matches: true }),
+    Hls: { isSupported: () => true },
+  };
+  try {
+    initCompatibility(ctx);
+    ctx.state.compatibilitySessionId = "vod-sess-ios-autoplay";
+    ctx.state.compatibilitySessionPath = item.path;
+    ctx.attachCompatibilityVideo(
+      "/video/endpoints/session/file?id=vod-sess-ios-autoplay&name=stream.m3u8",
+      "ep02.avi",
+      "",
+      0,
+      ctx.state.playbackSyncToken,
+      { virtualVod: true }
+    );
+    assert.equal(ctx.els.videoEl.preload, "auto", "Native HLS path must override preload='metadata' to 'auto'");
+    ctx.els.videoEl.dispatchEvent({ type: "loadedmetadata" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(playRequestedCount, 1, "Native HLS path must trigger requestVideoPlay on loadedmetadata when pendingAutoplay is true");
+  } finally {
+    if (typeof ctx.clearCompatibilitySessionStatusPoll === "function") ctx.clearCompatibilitySessionStatusPoll();
+    if (typeof ctx.clearCompatibilitySessionProgressReport === "function") ctx.clearCompatibilitySessionProgressReport();
+    if (typeof ctx.clearCompatibilityStallWatchdog === "function") ctx.clearCompatibilityStallWatchdog();
+    global.window = prevWin;
+    if (prevNav) Object.defineProperty(global, "navigator", prevNav);
+    else delete global.navigator;
+  }
+});
+
 test("iPhone Safari fullscreen button falls back to videoEl.webkitEnterFullscreen when requestFullscreen is unavailable", async () => {
   const {initControls} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/controls.js");
   const videoEl = makeEl();

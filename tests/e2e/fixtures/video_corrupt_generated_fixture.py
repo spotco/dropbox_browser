@@ -57,6 +57,54 @@ def _generate_clean_mkv(ffmpeg_exe: Path, output_path: Path, *, duration_seconds
         raise SystemExit(proc.stderr.strip() or "Failed to generate synthetic clean MKV")
 
 
+def _generate_clean_mpeg4_bframe_avi(
+    ffmpeg_exe: Path,
+    output_path: Path,
+    *,
+    duration_seconds: int = 18,
+    tone_hz: int = 440,
+) -> None:
+    """Generate a clean MPEG-4 B-frame AVI whose keyframes have pts_time=N/A (like Conan SDTV AVI)."""
+    proc = subprocess.run(
+        [
+            str(ffmpeg_exe),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size=320x240:rate=15:duration={duration_seconds}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency={tone_hz}:sample_rate=48000:duration={duration_seconds}",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "mp2",
+            "-b:a",
+            "64k",
+            str(output_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        cwd=str(REPO_ROOT),
+        env=dict(os.environ),
+    )
+    if proc.returncode != 0 or not output_path.is_file():
+        raise SystemExit(proc.stderr.strip() or "Failed to generate synthetic MPEG-4 AVI")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", required=True)
@@ -83,6 +131,12 @@ def main() -> int:
     trunc_path = videos_dir / "corrupt-truncated.mkv"
     trunc_path.write_bytes(raw[: int(len(raw) * 0.60)])
 
+    # Two clean MPEG-4 B-frame AVI episodes for playlist autoplay transition regression tests
+    avi_ep1_path = videos_dir / "avi-ep1.avi"
+    avi_ep2_path = videos_dir / "avi-ep2.avi"
+    _generate_clean_mpeg4_bframe_avi(ffmpeg_exe, avi_ep1_path, duration_seconds=18, tone_hz=440)
+    _generate_clean_mpeg4_bframe_avi(ffmpeg_exe, avi_ep2_path, duration_seconds=12, tone_hz=550)
+
     fixture = {
         "scenario": "video-corrupt-recovery-generated-media",
         "entries": [
@@ -102,6 +156,18 @@ def main() -> int:
                 "type": "file",
                 "file_path": str(trunc_path.resolve()),
                 "mod_time": "2026-12-20T12:00:02Z",
+            },
+            {
+                "path": "Videos/avi-ep1.avi",
+                "type": "file",
+                "file_path": str(avi_ep1_path.resolve()),
+                "mod_time": "2026-12-20T12:00:03Z",
+            },
+            {
+                "path": "Videos/avi-ep2.avi",
+                "type": "file",
+                "file_path": str(avi_ep2_path.resolve()),
+                "mod_time": "2026-12-20T12:00:04Z",
             },
         ],
         "video": {
