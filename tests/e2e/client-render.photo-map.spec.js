@@ -292,3 +292,210 @@ test("Photo Map Full screen, Dark mode, and Screen saver toggles work independen
   await page.click("#photo-map-dark-mode-toggle");
   expect(await page.evaluate(() => window.DropboxBrowserPhotoMap.isDarkMode())).toBe(false);
 });
+
+test("Photo Map batches sequential cache writes instead of posting once per file", async ({page}) => {
+  const cachePosts = [];
+  const fileReads = [];
+  // Isolate from prior tests in this file that already cached Camera Uploads entries.
+  await page.route("**/photo-map/endpoints/cache?*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({status: "ok", path: "Camera Uploads", entries: []}),
+    });
+  });
+  // Stagger the second /file response by 350ms so the first completes well before
+  // the second finishes (reproducing live sequential HTTP 206 completion timing).
+  let fileIndex = 0;
+  await page.route("**/file?*", async (route) => {
+    const idx = fileIndex++;
+    if (idx > 0) await new Promise((resolve) => setTimeout(resolve, 350));
+    await route.continue();
+  });
+  page.on("request", (request) => {
+    const url = request.url();
+    if (request.method() === "POST" && url.includes("/photo-map/endpoints/cache")) {
+      let entriesCount = 0;
+      try {
+        const body = JSON.parse(request.postData() || "{}");
+        entriesCount = Array.isArray(body.entries) ? body.entries.length : 0;
+      } catch (_err) {
+        entriesCount = -1;
+      }
+      cachePosts.push({url, entriesCount});
+    }
+    if (request.method() === "GET" && url.includes("/file?")) {
+      fileReads.push(url);
+    }
+  });
+
+  await page.goto("/?path=Camera%20Uploads");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+  await page.selectOption("#bottom-pane-mode", "photo-map");
+  await expect(page.locator("#photo-map-pane")).toBeVisible();
+  await expect.poll(() => fileReads.length).toBe(2);
+  await expect(page.locator("#photo-map-status")).toHaveAttribute("aria-busy", "false", {timeout: 15000});
+
+  await expect.poll(
+    () => cachePosts.reduce((sum, p) => sum + Math.max(0, p.entriesCount), 0),
+    {timeout: 10000},
+  ).toBe(2);
+  // Both staggered file completions must coalesce into a single batched POST, not 1 POST per file.
+  expect(cachePosts.length).toBe(1);
+});
+
+test("Photo Map status bar is closeable and reappears when the message changes", async ({page}) => {
+  await page.goto("/?path=Camera%20Uploads");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+  await page.selectOption("#bottom-pane-mode", "photo-map");
+  await expect(page.locator("#photo-map-pane")).toBeVisible();
+
+  const statusBar = page.locator("#photo-map-status");
+  const statusText = page.locator("#photo-map-status-text");
+  const closeBtn = page.locator("#photo-map-status-close");
+  await expect(statusBar).toHaveAttribute("aria-busy", "false", {timeout: 15000});
+  await expect(statusBar).toBeVisible();
+  await expect(closeBtn).toBeVisible();
+  const initialMessage = (await statusText.textContent()) || "";
+  expect(initialMessage.trim().length).toBeGreaterThan(0);
+  expect(initialMessage).not.toMatch(/Select a date range/i);
+
+  const mapHeightBeforeClose = (await page.locator("#photo-map-map").boundingBox()).height;
+  await closeBtn.click();
+  await expect(statusBar).toBeHidden();
+  await expect.poll(async () => (await page.locator("#photo-map-map").boundingBox()).height).toBeGreaterThan(mapHeightBeforeClose);
+
+  // Triggering a reload changes the message (to loading and/or updated summary), so the bar reappears.
+  await page.locator("#photo-map-refresh").click();
+  await expect(statusBar).toBeVisible({timeout: 15000});
+  await expect(statusBar).toHaveAttribute("aria-busy", "false", {timeout: 15000});
+});
+
+test("Photo Map retries cached transient range-or-parser-failure errors and does not cache new transient read failures", async ({page}) => {
+  await page.goto("/?path=Camera%20Uploads");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+
+  // Fetch real listing metadata so the poisoned cache record matches exact identity.
+  const listingResp = await page.request.get("/browse/endpoints/listing?path=Camera%20Uploads&path_schema=2");
+  expect(listingResp.ok()).toBe(true);
+  const listingPayload = await listingResp.json();
+  const rows = listingPayload.rows || [];
+  const row01 = rows.find((r) => String(r.path || "").endsWith("lifecycle-01.jpg"));
+  const row02 = rows.find((r) => String(r.path || "").endsWith("lifecycle-02.jpg"));
+  expect(row01).toBeTruthy();
+  expect(row02).toBeTruthy();
+  const mtime01 = Number.isFinite(Number(row01.sort_date)) ? Number(row01.sort_date) : null;
+  const mtime02 = Number.isFinite(Number(row02.sort_date)) ? Number(row02.sort_date) : null;
+  const size01 = Number.isFinite(Number(row01.sort_size)) ? Number(row01.sort_size) : (Number.isFinite(Number(row01.size)) ? Number(row01.size) : null);
+  const size02 = Number.isFinite(Number(row02.sort_size)) ? Number(row02.sort_size) : (Number.isFinite(Number(row02.size)) ? Number(row02.size) : null);
+
+  const fileReads = [];
+  const postedEntries = [];
+  await page.route("**/photo-map/endpoints/cache?*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "ok",
+        path: "Camera Uploads",
+        entries: [
+          {
+            path: row01.path,
+            source_path: row01.path,
+            size: size01,
+            modified_time: mtime01,
+            media_kind: "photo",
+            status: "error",
+            reason: "range-or-parser-failure",
+          },
+          {
+            path: row02.path,
+            source_path: row02.path,
+            size: size02,
+            modified_time: mtime02,
+            media_kind: "photo",
+            status: "error",
+            reason: "not-jpeg",
+          },
+        ],
+      }),
+    });
+  });
+  await page.route("**/photo-map/endpoints/cache", async (route) => {
+    if (route.request().method() === "POST") {
+      const body = JSON.parse(route.request().postData() || "{}");
+      for (const e of (body.entries || [])) postedEntries.push(e);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({status: "ok", path: "Camera Uploads", written: (body.entries || []).length}),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route("**/file?*", async (route) => {
+    const url = route.request().url();
+    fileReads.push(url);
+    if (url.includes("lifecycle-01.jpg")) {
+      await route.fulfill({status: 500, contentType: "text/plain", body: "transient server restart"});
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.selectOption("#bottom-pane-mode", "photo-map");
+  await expect(page.locator("#photo-map-pane")).toBeVisible();
+  await expect(page.locator("#photo-map-status")).toHaveAttribute("aria-busy", "false", {timeout: 15000});
+
+  // Transient cached error MUST be retried; deterministic cached error (not-jpeg) MUST NOT be retried.
+  expect(fileReads.filter((u) => u.includes("lifecycle-01.jpg")).length).toBeGreaterThanOrEqual(1);
+  expect(fileReads.filter((u) => u.includes("lifecycle-02.jpg")).length).toBe(0);
+
+  // Allow any pending debounced cache flush to settle before asserting nothing transient was posted.
+  await page.waitForTimeout(1700);
+  // New transient failure from HTTP 500 MUST NOT be persisted to the folder cache.
+  const transientPosted = postedEntries.filter(
+    (e) => e.path === row01.path && e.status === "error" && e.reason === "range-or-parser-failure",
+  );
+  expect(transientPosted).toEqual([]);
+});
+
+test("Photo Map status bar tracks monotonic 0-100% progress and reaches 100% when loaded", async ({page}) => {
+  await page.goto("/?path=Camera%20Uploads");
+  await expect(page.locator("body")).toHaveAttribute("data-browse-client", "ready");
+
+  await page.evaluate(() => {
+    const status = document.getElementById("photo-map-status");
+    window.__pmProgressSamples = [];
+    if (!status) return;
+    const obs = new MutationObserver(() => {
+      const raw = status.dataset.progress;
+      if (raw !== undefined && raw !== "") {
+        window.__pmProgressSamples.push({
+          progress: Number(raw),
+          state: status.dataset.state || "",
+          busy: status.getAttribute("aria-busy") || "",
+        });
+      }
+    });
+    obs.observe(status, {attributes: true, attributeFilter: ["data-progress", "data-state", "aria-busy"]});
+  });
+
+  await page.selectOption("#bottom-pane-mode", "photo-map");
+  await expect(page.locator("#photo-map-pane")).toBeVisible();
+  await expect(page.locator("#photo-map-status")).toHaveAttribute("aria-busy", "false", {timeout: 15000});
+  await expect(page.locator("#photo-map-status")).toHaveAttribute("data-progress", "100");
+
+  const recorded = await page.evaluate(() => window.__pmProgressSamples || []);
+  expect(recorded.length).toBeGreaterThanOrEqual(2);
+  let prev = -1;
+  for (const s of recorded) {
+    expect(s.progress).toBeGreaterThanOrEqual(0);
+    expect(s.progress).toBeLessThanOrEqual(100);
+    expect(s.progress).toBeGreaterThanOrEqual(prev);
+    if (s.busy === "true") expect(s.progress).toBeLessThan(100);
+    prev = s.progress;
+  }
+  expect(recorded[recorded.length - 1].progress).toBe(100);
+});

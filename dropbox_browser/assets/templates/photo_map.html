@@ -4,7 +4,7 @@
       <div class="photo-map-toolbar-controls">
         <div class="photo-map-date-control">
           <label for="photo-map-date-range">Date range</label>
-          <select id="photo-map-date-range" aria-describedby="photo-map-status">
+          <select id="photo-map-date-range" aria-describedby="photo-map-status-text">
             <option value="all">All time</option>
             <option value="90-days">Last 90 days</option>
             <option value="1-year">Last year</option>
@@ -48,7 +48,11 @@
       </div>
     </div>
     <div id="photo-map-status" class="photo-map-status" data-state="idle" aria-busy="false" role="status" aria-live="polite">
-      Select a date range to load geotagged media from this folder.
+      <span id="photo-map-status-text" class="photo-map-status-text">Select a date range to load geotagged media from this folder.</span>
+      <button type="button" id="photo-map-status-close" class="photo-map-status-close" aria-label="Close status message" title="Close">×</button>
+      <div class="photo-map-status-progress" aria-hidden="true">
+        <div id="photo-map-status-progress-bar" class="photo-map-status-progress-bar"></div>
+      </div>
     </div>
     <div id="photo-map-map" class="photo-map-map" role="application" aria-label="Photo Map canvas" tabindex="0"></div>
   </div>

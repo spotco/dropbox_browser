@@ -7,6 +7,7 @@ import {
 } from './photo-map/listing.js';
 import {readPhotoMapItemMetadata} from './photo-map/parsers.js';
 import {
+  isTransientPhotoMapError,
   mergePhotoMapCacheCandidates,
   photoMapCacheRecordForResult,
   readPhotoMapCache,
@@ -14,6 +15,7 @@ import {
 } from './photo-map/cache.js';
 import {
   PHOTO_MAP_CACHE_BATCH_LIMIT,
+  PHOTO_MAP_CACHE_FLUSH_DELAY_MS,
   PHOTO_MAP_DEFAULT_FROM_DATE,
   PHOTO_MAP_GROUPING_DISTANCE_DEFAULT_METERS,
   PHOTO_MAP_METADATA_CONCURRENCY,
@@ -30,6 +32,7 @@ import {createPhotoMapDiagnostics} from './photo-map/diagnostics.js';
 import {groupPhotoMapItems} from './photo-map/grouping.js';
 import {createPhotoMapScreensaver} from './photo-map/screensaver.js';
 import {
+  createPhotoMapProgressTracker,
   photoMapStatusForSummary,
   summarizePhotoMapResults,
 } from './photo-map/states.js';
@@ -55,6 +58,15 @@ export function initPhotoMap(options) {
   var screensaverToggleEl = doc.getElementById('photo-map-screensaver-toggle');
   var refreshEl = doc.getElementById('photo-map-refresh');
   var statusEl = doc.getElementById('photo-map-status');
+  var statusTextEl = doc.getElementById('photo-map-status-text');
+  var statusCloseEl = doc.getElementById('photo-map-status-close');
+  var statusProgressBarEl = doc.getElementById('photo-map-status-progress-bar');
+  var progressTracker = createPhotoMapProgressTracker();
+  var activePendingTotal = 0;
+  var lastStatusMessage = statusTextEl
+    ? String(statusTextEl.textContent || '').trim()
+    : (statusEl ? String(statusEl.textContent || '').trim() : '');
+  var dismissedStatusMessage = null;
   var active = false;
   var runId = 0;
   var candidates = [];
@@ -367,7 +379,7 @@ export function initPhotoMap(options) {
       flushTimer = setTimer(function () {
         flushTimer = null;
         appendBatch();
-      }, 0);
+      }, PHOTO_MAP_CACHE_FLUSH_DELAY_MS);
     }
 
     function flushNow() {
@@ -378,6 +390,7 @@ export function initPhotoMap(options) {
 
     function enqueue(item, result) {
       if (!accepting || !generationIsCurrent(generation)) return false;
+      if (isTransientPhotoMapError(result)) return false;
       pending.push(photoMapCacheRecordForResult(item, result));
       if (pending.length >= PHOTO_MAP_CACHE_BATCH_LIMIT) flushNow();
       else scheduleFlush();
@@ -642,11 +655,38 @@ export function initPhotoMap(options) {
       });
       var status = photoMapStatusForSummary(summary, phase);
       var progressiveMarkerRendering = markerItems.length > PHOTO_MAP_MARKER_BATCH_SIZE;
-      if (progressiveMarkerRendering) setStatus(status.message, 'progressive');
+      var pctForRender = summary.pendingCount > 0 && activePendingTotal > 0
+        ? progressTracker.setMetadataProgress(activePendingTotal - summary.pendingCount, activePendingTotal)
+        : progressTracker.getPercent();
+      if (progressiveMarkerRendering) {
+        setStatus(
+          summary.pendingCount > 0
+            ? status.message + ' (' + String(pctForRender) + '%)'
+            : 'Placing pins... ' + String(pctForRender) + '%',
+          'progressive',
+          pctForRender,
+        );
+      }
       mapController.setMarkerItems(markerItems, {
         progressive: progressiveMarkerRendering,
+        onProgressiveProgress: function (mounted, total) {
+          var mountPct = progressTracker.setMountProgress(mounted, total, summary.pendingCount);
+          setStatus('Placing pins... ' + String(mountPct) + '%', 'progressive', mountPct);
+        },
         onProgressiveComplete: function () {
-          setStatus(status.message, status.state);
+          if (summary.pendingCount === 0 && (phase === 'complete' || phase === 'cached')) {
+            progressTracker.complete();
+            setStatus(status.message, status.state, 100);
+            return;
+          }
+          if (summary.pendingCount > 0) {
+            var curPct = activePendingTotal > 0
+              ? progressTracker.setMetadataProgress(activePendingTotal - summary.pendingCount, activePendingTotal)
+              : progressTracker.getPercent();
+            setStatus(status.message + ' (' + String(curPct) + '%)', 'progressive', curPct);
+            return;
+          }
+          setStatus(status.message, status.state, progressTracker.getPercent());
         },
       });
       if (activeGroupedPopup) {
@@ -679,7 +719,15 @@ export function initPhotoMap(options) {
     }
     if (!mapController || markerItems.length === 0) {
       var status = photoMapStatusForSummary(summary, phase);
-      setStatus(status.message, status.state);
+      if (summary.pendingCount === 0 && (phase === 'complete' || phase === 'cached')) {
+        progressTracker.complete();
+        setStatus(status.message, status.state, 100);
+      } else if (summary.pendingCount > 0 && activePendingTotal > 0) {
+        var curPct = progressTracker.setMetadataProgress(activePendingTotal - summary.pendingCount, activePendingTotal);
+        setStatus(status.message + ' (' + String(curPct) + '%)', status.state, curPct);
+      } else {
+        setStatus(status.message, status.state);
+      }
     }
     return summary;
   }
@@ -868,11 +916,49 @@ export function initPhotoMap(options) {
     }
   }
 
-  function setStatus(message, state) {
+  function setStatusVisible(visible) {
     if (!statusEl) return;
-    statusEl.textContent = message;
+    var wasHidden = Boolean(statusEl.hidden);
+    statusEl.hidden = !visible;
+    if (statusEl.classList && typeof statusEl.classList.toggle === 'function') {
+      statusEl.classList.toggle('hidden', !visible);
+    }
+    if (wasHidden === visible && mapController && typeof mapController.invalidateSize === 'function') {
+      mapController.invalidateSize();
+    }
+  }
+
+  function setStatus(message, state, progressPct) {
+    if (!statusEl) return;
+    var nextMessage = String(message == null ? '' : message);
+    if (statusTextEl) statusTextEl.textContent = nextMessage;
+    else statusEl.textContent = nextMessage;
     if (state) statusEl.dataset.state = state;
+    if (typeof progressPct === 'number' && Number.isFinite(progressPct)) {
+      var clamped = Math.max(0, Math.min(100, Math.round(progressPct)));
+      statusEl.dataset.progress = String(clamped);
+      if (statusProgressBarEl && statusProgressBarEl.style) {
+        statusProgressBarEl.style.width = String(clamped) + '%';
+      }
+    } else if (state !== 'loading' && state !== 'progressive') {
+      delete statusEl.dataset.progress;
+      if (statusProgressBarEl && statusProgressBarEl.style) {
+        statusProgressBarEl.style.width = '0%';
+      }
+    }
     statusEl.setAttribute('aria-busy', state === 'loading' || state === 'progressive' ? 'true' : 'false');
+    if (dismissedStatusMessage !== null && nextMessage !== dismissedStatusMessage) {
+      dismissedStatusMessage = null;
+    }
+    lastStatusMessage = nextMessage;
+    setStatusVisible(dismissedStatusMessage === null);
+  }
+
+  if (statusCloseEl && typeof statusCloseEl.addEventListener === 'function') {
+    statusCloseEl.addEventListener('click', function () {
+      dismissedStatusMessage = lastStatusMessage;
+      setStatusVisible(false);
+    });
   }
 
   function waitForBrowseClient(signal) {
@@ -900,7 +986,7 @@ export function initPhotoMap(options) {
     });
   }
 
-  function readCurrentListing(signal, allowBrowseBootstrapWait) {
+  function readCurrentListing(signal, allowBrowseBootstrapWait, onProgress) {
     var browseClient = win.DropboxBrowseClient;
     var expectedPath = currentFolderPath();
     if (!browseClient && allowBrowseBootstrapWait !== false && body.dataset.clientRender === '1') {
@@ -970,6 +1056,9 @@ export function initPhotoMap(options) {
             }
             for (var i = 0; i < batch.length; i += 1) allRows.push(batch[i]);
             nextOffset += batch.length;
+            if (typeof onProgress === 'function' && total > 0) {
+              onProgress(Math.min(nextOffset, total), total);
+            }
             if (reachedDateCutoff(batch)) {
               return {path: resolvedPath, rows: allRows, loading: false, error: null};
             }
@@ -1028,15 +1117,27 @@ export function initPhotoMap(options) {
     candidates = [];
     metadataResults.clear();
     mapFittedToResults = false;
+    activePendingTotal = 0;
+    progressTracker.reset();
     clearMapMarkers();
-    setStatus('Loading Photo Map media...', 'loading');
+    setStatus('Loading folder listing... 0%', 'loading', 0);
     try {
-      var snapshot = await readCurrentListing(generation.signal);
+      var lastListingPct = 0;
+      var snapshot = await readCurrentListing(generation.signal, undefined, function (done, total) {
+        if (!generationIsCurrent(generation)) return;
+        var pct = progressTracker.setListingProgress(done, total);
+        if (pct !== lastListingPct) {
+          lastListingPct = pct;
+          setStatus('Loading folder listing... ' + String(pct) + '%', 'loading', pct);
+        }
+      });
       if (!generationIsCurrent(generation)) return [];
       paintCandidates(snapshot);
       if (capturedBackend) {
         candidates.forEach(function (item) { item.photoMapBackend = capturedBackend; });
       }
+      var afterListingPct = progressTracker.finishListing();
+      setStatus('Loading cached map data... ' + String(afterListingPct) + '%', 'loading', afterListingPct);
 
       var cachedEntries = [];
       try {
@@ -1046,7 +1147,23 @@ export function initPhotoMap(options) {
         await cacheWriteTail;
         if (!generationIsCurrent(generation)) return [];
         diagnostics.increment('cacheReads');
-        cachedEntries = await readPhotoMapCache(fetchImpl, snapshot.path, generation.signal, capturedBackend);
+        var lastCachePct = afterListingPct;
+        cachedEntries = await readPhotoMapCache(
+          fetchImpl,
+          snapshot.path,
+          generation.signal,
+          capturedBackend,
+          {
+            onProgress: function (received, total) {
+              if (!generationIsCurrent(generation)) return;
+              var pct = progressTracker.setCacheProgress(received, total);
+              if (pct !== lastCachePct) {
+                lastCachePct = pct;
+                setStatus('Loading cached map data... ' + String(pct) + '%', 'loading', pct);
+              }
+            },
+          },
+        );
         if (!generationIsCurrent(generation)) return [];
         diagnostics.increment('cacheEntries', cachedEntries.length);
       } catch (cacheError) {
@@ -1055,6 +1172,8 @@ export function initPhotoMap(options) {
       }
       if (!generationIsCurrent(generation)) return [];
       var merged = mergePhotoMapCacheCandidates(candidates, cachedEntries);
+      activePendingTotal = merged.pending.length;
+      progressTracker.finishCache(activePendingTotal);
       diagnostics.increment('cacheHits', merged.cached.length);
       diagnostics.increment('cacheMisses', merged.pending.length);
       diagnostics.logSummary('Photo Map cache summary', {

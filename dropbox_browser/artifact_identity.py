@@ -181,7 +181,7 @@ class ArtifactIdentityStore:
     @classmethod
     def default_store(cls, cache_dir: Path | None = None) -> "ArtifactIdentityStore":
         root = CACHE_DIR if cache_dir is None else cache_dir
-        return cls(persist_path=root / DEFAULT_ARTIFACT_IDENTITY_FILENAME)
+        return cls(persist_path=root / DEFAULT_ARTIFACT_IDENTITY_FILENAME, flush_delay_seconds=5.0)
 
     def resolve_content_id(
         self,
@@ -385,6 +385,10 @@ class ArtifactIdentityStore:
             self.flush()
         return len(to_delete)
 
+    def schedule_flush(self) -> None:
+        """Schedule a debounced background flush of dirty alias state."""
+        self._schedule_flush()
+
     def _schedule_flush(self) -> None:
         """Coalesce high-frequency read-path alias updates into one debounced background disk write."""
         if self._persist_path is None:
@@ -514,3 +518,7 @@ class ArtifactIdentityStore:
             for hkey, cid in hash_map.items():
                 if isinstance(hkey, str) and isinstance(cid, str) and hkey.startswith("hash:") and cid:
                     self._hash_to_content_id[hkey] = cid
+        while len(self._aliases) > self._max_entries:
+            self._aliases.popitem(last=False)
+        while len(self._hash_to_content_id) > self._max_entries * 2:
+            self._hash_to_content_id.popitem(last=False)

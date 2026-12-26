@@ -58,3 +58,33 @@ test("Photo Map status messages cover loading, cached, empty, and partial states
   assert.equal(states.photoMapStatusForSummary({candidateCount: 2, locatedCount: 1, errorCount: 1}, "complete").state, "partial-errors");
   assert.equal(states.photoMapStatusForSummary({candidateCount: 2, locatedCount: 2}, "complete").state, "ready");
 });
+
+test("createPhotoMapProgressTracker is strictly monotonic across warm and cold 3-phase loads", async () => {
+  const states = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/states.js");
+
+  // Warm load (pending === 0): listing -> cache bytes -> pin mount -> complete (100%).
+  const warm = states.createPhotoMapProgressTracker();
+  assert.equal(warm.getPercent(), 0);
+  assert.equal(warm.setListingProgress(1, 2), 8);
+  assert.equal(warm.finishListing(), 15);
+  assert.equal(warm.setCacheProgress(50, 100), 35);
+  assert.equal(warm.setCacheProgress(10, 100), 35); // never regresses
+  assert.equal(warm.setCacheProgress(100, 100), 55);
+  assert.equal(warm.finishCache(0), 55);
+  assert.equal(warm.setMountProgress(1, 2, 0), 77);
+  assert.equal(warm.setMountProgress(2, 2, 0), 99); // never 100% before complete()
+  assert.equal(warm.complete(), 100);
+
+  // Cold/partial load (pending > 0): listing -> cache -> metadata -> mount -> complete (100%).
+  const cold = states.createPhotoMapProgressTracker();
+  assert.equal(cold.finishListing(), 15);
+  assert.equal(cold.finishCache(10), 15);
+  assert.equal(cold.setMetadataProgress(5, 10), 55);
+  assert.equal(cold.setMetadataProgress(10, 10), 95);
+  assert.equal(cold.setMountProgress(1, 2, 0), 97);
+  assert.equal(cold.setMountProgress(2, 2, 0), 99);
+  assert.equal(cold.complete(), 100);
+
+  cold.reset();
+  assert.equal(cold.getPercent(), 0);
+});

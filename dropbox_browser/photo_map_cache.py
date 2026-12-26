@@ -28,9 +28,11 @@ CACHE_DIR = PHOTO_MAP_CACHE_DIR
 CACHE_SCHEMA_VERSION = PATH_SCHEMA_CANONICAL
 MAX_BATCH_ENTRIES = PHOTO_MAP_CACHE_BATCH_LIMIT
 MAX_CACHED_ENTRIES = 50_000
-MAX_CONTENT_CACHE_ENTRIES = 10_000
+MAX_CONTENT_CACHE_ENTRIES = 50_000
 MAX_CAPTURE_DATE_LENGTH = 128
 _CACHE_LOCK = threading.RLock()
+_CONTENT_CACHE_COUNT_ROOT: Path | None = None
+_CONTENT_CACHE_COUNT: int | None = None
 
 
 def _bad(message: str) -> BrowserError:
@@ -403,20 +405,40 @@ class PhotoMapCache:
             "metadata": metadata,
         }
         with _CACHE_LOCK:
-            _write_payload(self._content_cache_path(cid), payload)
+            global _CONTENT_CACHE_COUNT_ROOT, _CONTENT_CACHE_COUNT
+            root = CACHE_DIR / "by_content"
+            target_path = self._content_cache_path(cid)
+            existed = target_path.is_file()
+            _write_payload(target_path, payload)
+            if _CONTENT_CACHE_COUNT_ROOT == root and _CONTENT_CACHE_COUNT is not None:
+                if not existed:
+                    _CONTENT_CACHE_COUNT += 1
+            else:
+                _CONTENT_CACHE_COUNT_ROOT = root
+                _CONTENT_CACHE_COUNT = None
             if prune:
                 self._prune_content_cache_locked()
         return True
 
-    def prune_content_cache(self) -> int:
+    def prune_content_cache(self, *, force: bool = False) -> int:
         """Evict oldest shared content-cache entries above ``MAX_CONTENT_CACHE_ENTRIES``."""
         with _CACHE_LOCK:
-            return self._prune_content_cache_locked()
+            return self._prune_content_cache_locked(force=force)
 
-    def _prune_content_cache_locked(self) -> int:
+    def _prune_content_cache_locked(self, *, force: bool = False) -> int:
+        global _CONTENT_CACHE_COUNT_ROOT, _CONTENT_CACHE_COUNT
         max_entries = max(1, int(MAX_CONTENT_CACHE_ENTRIES))
         root = CACHE_DIR / "by_content"
         if not root.is_dir():
+            _CONTENT_CACHE_COUNT_ROOT = root
+            _CONTENT_CACHE_COUNT = 0
+            return 0
+        if (
+            not force
+            and _CONTENT_CACHE_COUNT_ROOT == root
+            and _CONTENT_CACHE_COUNT is not None
+            and _CONTENT_CACHE_COUNT <= max_entries
+        ):
             return 0
         files: list[tuple[int, str, Path]] = []
         for item in root.rglob("*.json"):
@@ -425,7 +447,9 @@ class PhotoMapCache:
                 files.append((int(st.st_mtime_ns), item.name, item))
             except OSError:
                 continue
+        _CONTENT_CACHE_COUNT_ROOT = root
         if len(files) <= max_entries:
+            _CONTENT_CACHE_COUNT = len(files)
             return 0
         files.sort(key=lambda row: (row[0], row[1]))
         evict_count = len(files) - max_entries
@@ -436,4 +460,5 @@ class PhotoMapCache:
                 removed += 1
             except OSError:
                 pass
+        _CONTENT_CACHE_COUNT = max(0, len(files) - removed)
         return removed

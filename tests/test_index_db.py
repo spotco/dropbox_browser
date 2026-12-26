@@ -1215,6 +1215,61 @@ class RcloneBackendChangesAndSyncIntegrationTests(IsolatedPathsTestCase):
         self.assertEqual(by_name["photo_c.jpg"][0]["ID"], "file-c")
         self.assertEqual(len(by_name["real_dup.jpg"]), 2, by_name["real_dup.jpg"])
 
+    def test_reader_connections_do_not_leak_across_exited_threads(self) -> None:
+        db_path = self.root / "Cache" / "fd_leak_test.sqlite3"
+        db = IndexDB(db_path)
+        self.addCleanup(db.close)
+        db.set_cursor("dropbox", "fp1", "root", "", cursor="c1", status="ready")
+
+        errors: list[BaseException] = []
+
+        def _read_once() -> None:
+            try:
+                res = db.get_cursor("dropbox", "fp1", "root", "")
+                if (res or {}).get("cursor") != "c1":
+                    raise AssertionError(f"unexpected cursor payload: {res!r}")
+            except BaseException as exc:
+                errors.append(exc)
+
+        for _ in range(40):
+            t = threading.Thread(target=_read_once)
+            t.start()
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        # Today _connections retains every exited thread's reader (41 total).
+        # With bounded idle pooling it must stay well below the thread count.
+        self.assertLessEqual(len(db._connections), 17, f"leaked sqlite connections: {len(db._connections)}")
+
+        # Concurrent reads after recovery / close must not return stale closed connections.
+        db._recover_corrupt_db()
+        db.set_cursor("dropbox", "fp1", "root", "", cursor="c2", status="ready")
+        barrier = threading.Barrier(8)
+        concurrent_errors: list[BaseException] = []
+
+        def _concurrent_reads() -> None:
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(10):
+                    row = db.get_cursor("dropbox", "fp1", "root", "")
+                    if (row or {}).get("cursor") != "c2":
+                        raise AssertionError(f"unexpected cursor after recovery: {row!r}")
+            except BaseException as exc:
+                concurrent_errors.append(exc)
+
+        threads = [threading.Thread(target=_concurrent_reads) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(concurrent_errors, [])
+        self.assertLessEqual(len(db._connections), 17)
+        db.close()
+        self.assertEqual(len(db._connections), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

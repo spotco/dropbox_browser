@@ -1383,6 +1383,9 @@ function renderGroupCell(cell, member) {
           markerLayer.addLayer(entry.marker);
           layerEntries.set(itemPath(entry.item), entry);
         }
+        if (typeof settings.onProgressiveProgress === 'function') {
+          settings.onProgressiveProgress(nextIndex, addedEntries.length);
+        }
         if (nextIndex < addedEntries.length) {
           scheduleLayerSync(addBatch);
           return;

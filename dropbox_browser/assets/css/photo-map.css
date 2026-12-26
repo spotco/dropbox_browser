@@ -126,14 +126,74 @@
   opacity: 0.6;
 }
 .photo-map-status {
+  align-items: center;
   background: #f5f7f9;
   border-bottom: 1px solid #cfd7df;
   color: #536273;
+  display: flex;
   flex: 0 0 auto;
   font-size: 12px;
+  gap: 8px;
+  justify-content: space-between;
   line-height: 1.35;
   min-height: 16px;
   padding: 5px 10px;
+  position: relative;
+}
+.photo-map-status-progress {
+  background: rgb(56 90 120 / 12%);
+  bottom: 0;
+  display: none;
+  height: 2px;
+  left: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: absolute;
+  right: 0;
+}
+.photo-map-status[data-state="loading"] .photo-map-status-progress,
+.photo-map-status[data-state="progressive"] .photo-map-status-progress {
+  display: block;
+}
+.photo-map-status-progress-bar {
+  background: #2f7ec4;
+  height: 100%;
+  transition: width 120ms linear;
+  width: 0%;
+}
+.photo-map-status.hidden,
+.photo-map-status[hidden] {
+  display: none;
+}
+.photo-map-status-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.photo-map-status-close {
+  align-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  flex: 0 0 auto;
+  font: inherit;
+  font-size: 14px;
+  height: 18px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0;
+  width: 18px;
+}
+.photo-map-status-close:hover {
+  background: rgb(0 0 0 / 8%);
+  border-color: rgb(0 0 0 / 15%);
+}
+.photo-map-status-close:focus-visible {
+  border-color: #8bb8e8;
+  outline: 2px solid #8bb8e8;
+  outline-offset: 1px;
 }
 .photo-map-status[data-state="loading"],
 .photo-map-status[data-state="progressive"] {
@@ -577,6 +637,16 @@
   background: #0d1522;
   border-bottom-color: #1c2a3d;
   color: #8ba3be;
+}
+#photo-map-pane.photo-map-pane-dark-mode .photo-map-status-close:hover {
+  background: rgb(255 255 255 / 12%);
+  border-color: rgb(255 255 255 / 22%);
+}
+#photo-map-pane.photo-map-pane-dark-mode .photo-map-status-progress {
+  background: rgb(92 200 255 / 14%);
+}
+#photo-map-pane.photo-map-pane-dark-mode .photo-map-status-progress-bar {
+  background: #5cc8ff;
 }
 .photo-map-map:fullscreen {
   height: 100vh !important;

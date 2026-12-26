@@ -1,3 +1,5 @@
+const fs = require("node:fs");
+const http = require("node:http");
 const { test, expect } = require("@playwright/test");
 
 const workerPortOffset = Number(process.env.DROPBOX_BROWSER_E2E_LANE_INDEX || "0") * 100;
@@ -360,4 +362,59 @@ test("50k-row windowed folder survives real UI refresh button and Shift+Refresh 
   expect(listingReqsDuringSoak).toBeLessThanOrEqual(1);
   expect(visiblePh).toBe(0);
   expect(errors).toEqual([]);
+});
+
+function countIndexDbFds(pid) {
+  const fdDir = `/proc/${pid}/fd`;
+  let count = 0;
+  for (const name of fs.readdirSync(fdDir)) {
+    try {
+      const target = fs.readlinkSync(`${fdDir}/${name}`);
+      if (target.includes("index_v1.sqlite3")) count += 1;
+    } catch (_err) {
+      // FD may close concurrently between readdir and readlink.
+    }
+  }
+  return count;
+}
+
+function getWithNewConnection(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { agent: false, headers: { Connection: "close" } }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, bytes: Buffer.concat(chunks).length }));
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+  });
+}
+
+test("windowed SQLite-backed browse requests do not leak index_v1.sqlite3 file descriptors across closed HTTP connections", async () => {
+  test.setTimeout(30000);
+  test.skip(process.platform !== "linux" || !server || !server.child || !fs.existsSync(`/proc/${server.child.pid}/fd`), "Requires Linux /proc/<pid>/fd");
+
+  const pid = server.child.pid;
+  const makeUrl = (offset) =>
+    `${baseURL}/browse/endpoints/listing?path=Camera%20Uploads&path_schema=2&offset=${offset}&limit=10&format=compact-v2`;
+
+  // Warm up so index_v1.sqlite3 and its WAL are initialized and at least one reader exists.
+  const warm = await getWithNewConnection(makeUrl(0));
+  expect(warm.status).toBe(200);
+  await new Promise((r) => setTimeout(r, 150));
+
+  const fdsBefore = countIndexDbFds(pid);
+  expect(fdsBefore).toBeGreaterThanOrEqual(2);
+
+  // Each closed HTTP connection spawns and exits a ThreadingHTTPServer handler thread.
+  for (let i = 1; i <= 40; i += 1) {
+    const res = await getWithNewConnection(makeUrl(i * 10));
+    expect(res.status).toBe(200);
+  }
+  await new Promise((r) => setTimeout(r, 200));
+
+  const fdsAfter = countIndexDbFds(pid);
+  // Bounded pool allows a small handful of concurrent WAL readers (2-3 FDs each);
+  // pre-fix leak opened 80 FDs across 40 closed connections.
+  expect(fdsAfter - fdsBefore).toBeLessThanOrEqual(12);
 });

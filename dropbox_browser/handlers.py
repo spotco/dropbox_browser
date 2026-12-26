@@ -43,6 +43,7 @@ from .paths import (
     canonical_basename,
     canonical_path,
     child_canonical_path,
+    clean_rel_path,
     PATH_SCHEMA_CANONICAL,
     http_path_param,
     http_path_schema,
@@ -3912,7 +3913,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 return results
             finally:
-                identity_store.flush()
+                identity_store.schedule_flush()
             return results
 
         raw_items: list[dict[str, Any]] | None = None
@@ -3936,8 +3937,57 @@ class RequestHandler(BaseHTTPRequestHandler):
                         raw_items = [item for item in direct if isinstance(item, dict)]
                 except Exception:
                     raw_items = None
+        if raw_items is None:
+            index_db = getattr(self.app, "index_db", None)
+            if index_db is not None and not getattr(active_adapter, "is_local", False):
+                from .index_sync import adapter_changes_kind
+                _, backend_kind = adapter_changes_kind(active_adapter)
+                case_sensitive = bool(active_adapter.capabilities.case_sensitive)
+                fallback_items: list[dict[str, Any]] = []
+                if target_paths is not None:
+                    for tpath in target_paths:
+                        try:
+                            lstatus, item = index_db.lookup_entry(
+                                active_adapter.backend_id,
+                                active_adapter.fingerprint,
+                                tpath,
+                                case_sensitive=case_sensitive,
+                                backend_kind=backend_kind,
+                            )
+                        except Exception:
+                            continue
+                        if lstatus == "ok" and isinstance(item, dict):
+                            fallback_items.append(item)
+                elif self.app.photo_map_cache.has_content_entries():
+                    try:
+                        listed = index_db.list_children(
+                            active_adapter.backend_id,
+                            active_adapter.fingerprint,
+                            folder_path,
+                            case_sensitive=case_sensitive,
+                            backend_kind=backend_kind,
+                        )
+                        if isinstance(listed, list):
+                            fallback_items = [item for item in listed if isinstance(item, dict)]
+                    except Exception:
+                        fallback_items = []
+                if fallback_items:
+                    raw_items = fallback_items
         if not raw_items:
+            identity_store.schedule_flush()
             return results
+        rel_counts: dict[str, int] = {}
+        for raw_item in raw_items:
+            if raw_item.get("IsDir"):
+                continue
+            name = str(raw_item.get("Name") or "")
+            if not name:
+                continue
+            try:
+                crel = child_canonical_path(folder_path, name)
+                rel_counts[crel] = rel_counts.get(crel, 0) + 1
+            except Exception:
+                continue
         for raw_item in raw_items:
             if raw_item.get("IsDir"):
                 continue
@@ -3947,6 +3997,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 continue
             try:
                 child_rel = child_canonical_path(folder_path, name)
+                if rel_counts.get(child_rel, 0) > 1:
+                    continue
+                if target_paths is not None and child_rel not in target_paths:
+                    continue
                 mod_time = str(raw_item.get("ModTime") or "")
                 item_id = str(raw_item.get("ID") or "")
                 ver = _compute_source_version(
@@ -3962,7 +4016,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     results[child_rel] = (cid, int(size_val), _parse_mod_time_seconds(mod_time))
             except Exception:
                 continue
-        identity_store.flush()
+        identity_store.schedule_flush()
         return results
 
     def serve_photo_map_endpoint(self, path: str, query: str) -> None:
@@ -4031,17 +4085,26 @@ class RequestHandler(BaseHTTPRequestHandler):
         folder_path = parse_http_path(raw_path, schema, remote=path_remote)
         backend_ns = self._photo_map_cache_namespace(active_adapter)
         written = self.app.photo_map_cache.write_batch(folder_path, entries, backend_namespace=backend_ns)
-        written_paths = {
-            str(entry.get("path") or entry.get("source_path") or "")
-            for entry in (entries if isinstance(entries, list) else [])
-            if isinstance(entry, dict) and str(entry.get("path") or entry.get("source_path") or "")
-        }
+        written_paths: set[str] = set()
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("status") or "").strip() == "error":
+                    continue
+                raw_entry_path = str(entry.get("path") or entry.get("source_path") or "")
+                if not raw_entry_path:
+                    continue
+                try:
+                    written_paths.add(clean_rel_path(raw_entry_path))
+                except CanonicalPathError:
+                    continue
         folder_cids = self._resolve_photo_map_folder_content_ids(
             active_adapter,
             folder_path,
             compute_local_hash=bool(written_paths),
             target_paths=written_paths or None,
-        )
+        ) if written_paths else {}
         if isinstance(entries, list):
             wrote_any_content = False
             for entry in entries:
@@ -4049,7 +4112,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                     continue
                 if str(entry.get("status") or "").strip() == "error":
                     continue
-                entry_path = str(entry.get("path") or entry.get("source_path") or "")
+                raw_entry_path = str(entry.get("path") or entry.get("source_path") or "")
+                if not raw_entry_path:
+                    continue
+                try:
+                    entry_path = clean_rel_path(raw_entry_path)
+                except CanonicalPathError:
+                    continue
                 # Trust ONLY server-resolved content_id; never accept untrusted client-supplied content_id.
                 cid = folder_cids[entry_path][0] if entry_path in folder_cids else ""
                 if cid:

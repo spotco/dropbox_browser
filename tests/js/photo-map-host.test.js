@@ -515,7 +515,7 @@ test("Photo Map persists completed metadata before the metadata queue finishes",
 
   const api = host.initPhotoMap({document: fixture.doc, window: fixture.win, fetchImpl});
   const loading = api.activate();
-  await waitFor(() => posted.length >= 1);
+  await waitFor(() => posted.length >= 1, 3000);
   assert.equal(posted[0].entries.length, 1);
   assert.equal(posted[0].entries[0].path, "Camera Uploads/one.jpg");
   assert.equal(typeof releaseSecond, "function");
@@ -558,7 +558,7 @@ test("Photo Map cancellation retains completed records and suppresses late resul
 
   const api = host.initPhotoMap({document: fixture.doc, window: fixture.win, fetchImpl});
   const loading = api.activate();
-  await waitFor(() => posted.length >= 1);
+  await waitFor(() => posted.length >= 1, 3000);
   api.deactivate();
   await loading;
 
@@ -674,6 +674,77 @@ test("Photo Map reports recognized unsupported formats without issuing range req
   assert.match(fixture.elements["photo-map-status"].textContent, /unsupported formats/);
   assert.equal(written.length, 1);
   assert.equal(written[0].entries[0].status, "unsupported");
+});
+
+test("Photo Map status bar closes on click, stays hidden for identical message, and reappears when message changes", async () => {
+  const host = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map.js");
+  let invalidateSizeCalls = 0;
+  const fixture = photoMapHostFixture("Camera Uploads", {
+    invalidateSize() { invalidateSizeCalls += 1; },
+  });
+  const statusClasses = new Set();
+  const statusText = element({textContent: "Select a date range to load geotagged media from this folder."});
+  const closeListeners = {};
+  const statusClose = element({
+    addEventListener(name, cb) { closeListeners[name] = cb; },
+  });
+  fixture.elements["photo-map-status"] = element({
+    classList: {
+      toggle(cls, force) {
+        if (force) statusClasses.add(cls);
+        else statusClasses.delete(cls);
+      },
+    },
+  });
+  fixture.elements["photo-map-status-text"] = statusText;
+  fixture.elements["photo-map-status-close"] = statusClose;
+  let currentRows = [photoRow("Camera Uploads/photo.heic")];
+  let cachedEntries = [];
+  const fetchImpl = (url) => {
+    if (String(url).startsWith("/browse/endpoints/listing")) {
+      return Promise.resolve(jsonResponse({page: {path: "Camera Uploads"}, rows: currentRows}));
+    }
+    if (String(url).startsWith("/photo-map/endpoints/cache?")) {
+      return Promise.resolve(jsonResponse({status: "ok", entries: cachedEntries}));
+    }
+    if (url === "/photo-map/endpoints/cache") {
+      return Promise.resolve(jsonResponse({status: "ok", written: 1}));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  const api = host.initPhotoMap({document: fixture.doc, window: fixture.win, fetchImpl});
+  await api.activate();
+  const firstMessage = statusText.textContent;
+  assert.match(firstMessage, /unsupported formats/);
+  assert.equal(fixture.elements["photo-map-status"].hidden, false);
+
+  // Dismiss current message -> bar hides and map invalidates size once.
+  const invalidateBeforeClose = invalidateSizeCalls;
+  assert.equal(typeof closeListeners.click, "function");
+  closeListeners.click();
+  assert.equal(fixture.elements["photo-map-status"].hidden, true);
+  assert.equal(statusClasses.has("hidden"), true);
+  assert.equal(invalidateSizeCalls, invalidateBeforeClose + 1);
+
+  // Re-rendering with the exact same status message keeps the bar hidden and does not invalidate again.
+  const invalidateWhileHidden = invalidateSizeCalls;
+  fixture.win.DropboxBrowserPhotoMap.setGroupingDistance(50);
+  assert.equal(statusText.textContent, firstMessage);
+  assert.equal(fixture.elements["photo-map-status"].hidden, true);
+  assert.equal(invalidateSizeCalls, invalidateWhileHidden);
+
+  // Changing the message (e.g. different folder counts) makes the bar reappear and invalidates size once.
+  currentRows = [photoRow("Camera Uploads/a.heic"), photoRow("Camera Uploads/b.heic")];
+  cachedEntries = [
+    {path: "Camera Uploads/a.heic", size: 123, modified_time: 1700000000, status: "unsupported", reason: "format-not-supported"},
+    {path: "Camera Uploads/b.heic", size: 123, modified_time: 1700000000, status: "unsupported", reason: "format-not-supported"},
+  ];
+  await api.activate();
+  assert.notEqual(statusText.textContent, firstMessage);
+  assert.equal(fixture.elements["photo-map-status"].hidden, false);
+  assert.equal(statusClasses.has("hidden"), false);
+  assert.equal(invalidateSizeCalls, invalidateWhileHidden + 1);
 });
 
 test("Photo Map asks for user location only when tab is selected and open, and centers without jumping to fitBounds", async () => {

@@ -115,3 +115,85 @@ export function photoMapStatusForSummary(summary, phase) {
     message: String(locatedCount) + ' geotagged media on the map.',
   };
 }
+
+export function createPhotoMapProgressTracker() {
+  var percent = 0;
+  var metadataStartPct = null;
+  var mountStartPct = null;
+  var phase = 'listing';
+
+  function clampFraction(value) {
+    var num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    if (num >= 1) return 1;
+    return num;
+  }
+
+  function advanceTo(rawPct) {
+    var rounded = Math.round(Number(rawPct));
+    if (!Number.isFinite(rounded)) return percent;
+    if (rounded > 99) rounded = 99;
+    if (rounded < 0) rounded = 0;
+    if (rounded > percent) percent = rounded;
+    return percent;
+  }
+
+  return {
+    getPercent: function () { return percent; },
+    getPhase: function () { return phase; },
+    reset: function () {
+      percent = 0;
+      metadataStartPct = null;
+      mountStartPct = null;
+      phase = 'listing';
+      return percent;
+    },
+    setListingProgress: function (done, total) {
+      phase = 'listing';
+      var frac = total > 0 ? clampFraction(done / total) : 0;
+      return advanceTo(frac * 15);
+    },
+    finishListing: function () {
+      phase = 'cache';
+      return advanceTo(15);
+    },
+    setCacheProgress: function (receivedBytes, totalBytes) {
+      phase = 'cache';
+      if (totalBytes > 0) {
+        return advanceTo(15 + clampFraction(receivedBytes / totalBytes) * 40);
+      }
+      return percent;
+    },
+    finishCache: function (pendingCount) {
+      if (pendingCount > 0) {
+        phase = 'metadata';
+        metadataStartPct = Math.max(percent, 15);
+        mountStartPct = null;
+        return percent;
+      }
+      phase = 'mounting';
+      mountStartPct = Math.max(percent, 55);
+      return advanceTo(mountStartPct);
+    },
+    setMetadataProgress: function (completedPending, totalPending) {
+      if (!(totalPending > 0)) return percent;
+      phase = 'metadata';
+      if (metadataStartPct === null) metadataStartPct = Math.max(percent, 15);
+      var span = Math.max(0, 95 - metadataStartPct);
+      return advanceTo(metadataStartPct + clampFraction(completedPending / totalPending) * span);
+    },
+    setMountProgress: function (mounted, total, pendingCount) {
+      if (!(total > 0)) return percent;
+      phase = 'mounting';
+      var base = pendingCount > 0 ? Math.max(percent, 95) : Math.max(percent, mountStartPct === null ? 55 : mountStartPct);
+      if (mountStartPct === null) mountStartPct = base;
+      var span = Math.max(0, 99 - mountStartPct);
+      return advanceTo(mountStartPct + clampFraction(mounted / total) * span);
+    },
+    complete: function () {
+      phase = 'complete';
+      percent = 100;
+      return percent;
+    },
+  };
+}

@@ -11,16 +11,55 @@ export function buildPhotoMapCacheEndpoint(folderPath, backend) {
   return '/photo-map/endpoints/cache?' + params.toString();
 }
 
-async function readJsonResponse(response, fallbackMessage) {
+async function readJsonResponse(response, fallbackMessage, options) {
   if (!response || !response.ok) throw new Error(fallbackMessage);
-  var payload = await response.json();
+  var onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
+  var contentEncoding = '';
+  if (response.headers && typeof response.headers.get === 'function') {
+    contentEncoding = String(response.headers.get('content-encoding') || '').trim().toLowerCase();
+  }
+  var totalBytes = 0;
+  if (response.headers && typeof response.headers.get === 'function') {
+    var rawLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(rawLength) && rawLength > 0) totalBytes = rawLength;
+  }
+  var canStream = Boolean(
+    onProgress
+    && totalBytes > 0
+    && (!contentEncoding || contentEncoding === 'identity')
+    && response.body
+    && typeof response.body.getReader === 'function'
+    && typeof TextDecoder !== 'undefined'
+  );
+  var payload;
+  if (canStream) {
+    var reader = response.body.getReader();
+    var decoder = new TextDecoder('utf-8');
+    var received = 0;
+    var text = '';
+    while (true) {
+      var chunk = await reader.read();
+      if (!chunk || chunk.done) break;
+      var value = chunk.value;
+      if (value && value.byteLength) {
+        received += value.byteLength;
+        text += decoder.decode(value, {stream: true});
+        onProgress(received, totalBytes);
+      }
+    }
+    text += decoder.decode();
+    payload = JSON.parse(text);
+  } else {
+    payload = await response.json();
+    if (onProgress && totalBytes > 0) onProgress(totalBytes, totalBytes);
+  }
   if (!payload || payload.status !== 'ok') throw new Error(fallbackMessage);
   return payload;
 }
 
-export async function readPhotoMapCache(fetchImpl, folderPath, signal, backend) {
+export async function readPhotoMapCache(fetchImpl, folderPath, signal, backend, options) {
   var response = await fetchImpl(buildPhotoMapCacheEndpoint(folderPath, backend), {signal: signal});
-  var payload = await readJsonResponse(response, 'Could not read Photo Map cache.');
+  var payload = await readJsonResponse(response, 'Could not read Photo Map cache.', options);
   if (!Array.isArray(payload.entries)) throw new Error('Photo Map cache response is invalid.');
   return payload.entries.slice();
 }
@@ -122,10 +161,21 @@ function cachedResultForItem(item, record) {
   };
 }
 
+export function isTransientPhotoMapError(record) {
+  if (!record || String(record.status || '') !== 'error') return false;
+  var reason = String(record.reason || '');
+  return (
+    reason === 'range-or-parser-failure'
+    || reason === 'aborted'
+    || reason === 'queue-worker-failure'
+  );
+}
+
 export function mergePhotoMapCacheCandidates(candidates, entries) {
   var records = Array.isArray(entries) ? entries : [];
   var recordsByIdentity = new Map();
   records.forEach(function (record) {
+    if (isTransientPhotoMapError(record)) return;
     var key = identityKeyForRecord(record);
     var matches = recordsByIdentity.get(key);
     if (matches) matches.push(record);

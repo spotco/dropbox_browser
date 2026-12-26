@@ -44,6 +44,7 @@ CACHE_DIR = config.PROJECT_ROOT / "Cache"
 INDEX_SCHEMA_VERSION = 1
 DEFAULT_DB_FILENAME = "index_v1.sqlite3"
 _BUSY_TIMEOUT_MS = 5000
+_MAX_IDLE_READERS = 16
 
 _ACTIVE_INSTANCES_LOCK = threading.Lock()
 _ACTIVE_INSTANCES: weakref.WeakSet["IndexDB"] = weakref.WeakSet()
@@ -102,7 +103,7 @@ def _decode_hashes_dict(stored_hash: str, *, backend_kind: str = "") -> dict[str
         return {"dropbox": text}
     if kind == "drive":
         return {"md5": text}
-    return {"hash": text}
+    return None
 
 
 def _row_to_lsjson_item(row: sqlite3.Row, *, backend_kind: str = "") -> dict[str, Any]:
@@ -216,8 +217,9 @@ class IndexDB:
         self._write_lock = threading.Lock()
         self._conn_lock = threading.Lock()
         self._connections: set[sqlite3.Connection] = set()
+        self._idle_readers: list[sqlite3.Connection] = []
+        self._db_epoch = 0
         self._writer_conn: sqlite3.Connection | None = None
-        self._local = threading.local()
         self._initialized = False
         self._closed = False
         self._revision = 0
@@ -357,22 +359,21 @@ class IndexDB:
 
     def _close_all_connections(self) -> None:
         with self._conn_lock:
+            self._db_epoch += 1
             conns = list(self._connections)
             self._connections.clear()
+            self._idle_readers.clear()
             self._writer_conn = None
         for conn in conns:
             try:
                 conn.close()
             except Exception:
                 pass
-        # Reset thread-local handle on calling thread; other threads detect closed/replaced conn.
-        if hasattr(self._local, "conn"):
-            self._local.conn = None
-            self._local.db_epoch = -1
 
     def close(self) -> None:
         with self._write_lock:
-            self._closed = True
+            with self._conn_lock:
+                self._closed = True
             self._initialized = False
             self._close_all_connections()
 
@@ -558,8 +559,9 @@ class IndexDB:
             self._has_fts5 = False
 
     def _init_writer_locked(self) -> sqlite3.Connection:
-        if self._closed:
-            self._closed = False
+        with self._conn_lock:
+            if self._closed:
+                self._closed = False
         if self._initialized and self._writer_conn is not None:
             return self._writer_conn
         for attempt in range(2):
@@ -624,7 +626,9 @@ class IndexDB:
                         pval = int(prow["rev"] or 0)
                         if pval > self._parent_revisions.get(pkey, 0):
                             self._parent_revisions[pkey] = pval
-                self._writer_conn = conn
+                with self._conn_lock:
+                    self._writer_conn = conn
+                    self._db_epoch += 1
                 self._initialized = True
                 return conn
             except sqlite3.DatabaseError as exc:
@@ -652,33 +656,89 @@ class IndexDB:
         with self._write_lock:
             self._init_writer_locked()
 
-    def _reader_conn(self) -> sqlite3.Connection:
-        self._ensure_ready()
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None:
+    def _borrow_reader(self) -> tuple[sqlite3.Connection, int]:
+        for _ in range(3):
+            self._ensure_ready()
             with self._conn_lock:
-                alive = conn in self._connections
-            if alive:
-                return conn
-        conn = self._open_connection(read_only=True)
-        self._local.conn = conn
-        return conn
+                if self._closed:
+                    raise sqlite3.ProgrammingError("IndexDB is closed")
+                if self._writer_conn is None:
+                    continue
+                epoch = self._db_epoch
+                while self._idle_readers:
+                    conn = self._idle_readers.pop()
+                    if conn in self._connections:
+                        return conn, epoch
+            conn = self._open_connection(read_only=True)
+            with self._conn_lock:
+                if (
+                    not self._closed
+                    and self._writer_conn is not None
+                    and self._db_epoch == epoch
+                    and conn in self._connections
+                ):
+                    return conn, epoch
+                self._connections.discard(conn)
+                closed = self._closed
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if closed:
+                raise sqlite3.ProgrammingError("IndexDB is closed")
+        raise sqlite3.OperationalError("IndexDB rotated during reader open")
+
+    def _release_reader(self, conn: sqlite3.Connection, epoch: int, *, discard: bool = False) -> None:
+        close_now = False
+        with self._conn_lock:
+            if (
+                discard
+                or self._closed
+                or epoch != self._db_epoch
+                or conn not in self._connections
+                or len(self._idle_readers) >= _MAX_IDLE_READERS
+            ):
+                self._connections.discard(conn)
+                close_now = True
+            else:
+                self._idle_readers.append(conn)
+        if close_now:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _run_read(self, fn, *, default: Any = None):
         if not self._initialized and not self.db_path.exists():
             return default
         for attempt in range(3):
+            conn: sqlite3.Connection | None = None
+            epoch = -1
+            discard = False
             try:
-                conn = self._reader_conn()
+                conn, epoch = self._borrow_reader()
                 return fn(conn)
             except sqlite3.DatabaseError as exc:
                 if _is_corruption_error(exc) and attempt == 0:
+                    if conn is not None:
+                        self._release_reader(conn, epoch, discard=True)
+                        conn = None
                     self._recover_corrupt_db()
                     continue
+                if isinstance(exc, sqlite3.ProgrammingError) and attempt < 2:
+                    with self._conn_lock:
+                        rotated = not self._closed and self._db_epoch != epoch
+                    if rotated:
+                        discard = True
+                        continue
                 if _is_transient_lock_error(exc) and attempt < 2:
                     time.sleep(0.02 * (attempt + 1))
                     continue
+                discard = True
                 raise
+            finally:
+                if conn is not None:
+                    self._release_reader(conn, epoch, discard=discard)
         return default
 
     def _run_write(self, fn, *, bump_revision: bool = True):

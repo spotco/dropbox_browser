@@ -179,3 +179,69 @@ test("Photo Map cache client rejects oversized writes and bad responses", async 
     /cache response is invalid/,
   );
 });
+
+test("Photo Map cache treats transient errors as retryable while keeping permanent errors cached", async () => {
+  const cache = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/cache.js");
+  assert.equal(cache.isTransientPhotoMapError({status: "error", reason: "range-or-parser-failure"}), true);
+  assert.equal(cache.isTransientPhotoMapError({status: "error", reason: "aborted"}), true);
+  assert.equal(cache.isTransientPhotoMapError({status: "error", reason: "queue-worker-failure"}), true);
+  assert.equal(cache.isTransientPhotoMapError({status: "error", reason: "not-jpeg"}), false);
+  assert.equal(cache.isTransientPhotoMapError({status: "error", reason: "truncated-jpeg-segment"}), false);
+  assert.equal(cache.isTransientPhotoMapError({status: "located", reason: null}), false);
+
+  const candidates = [
+    {path: "Camera Uploads/a.jpg", photoMapSourcePath: "Camera Uploads/a.jpg", photoMapListingSize: 10, photoMapListingModifiedTime: 100, photoMapMediaKind: "photo"},
+    {path: "Camera Uploads/b.jpg", photoMapSourcePath: "Camera Uploads/b.jpg", photoMapListingSize: 20, photoMapListingModifiedTime: 200, photoMapMediaKind: "photo"},
+    {path: "Camera Uploads/c.jpg", photoMapSourcePath: "Camera Uploads/c.jpg", photoMapListingSize: 30, photoMapListingModifiedTime: 300, photoMapMediaKind: "photo"},
+  ];
+  const merged = cache.mergePhotoMapCacheCandidates(candidates, [
+    {path: "Camera Uploads/a.jpg", size: 10, modified_time: 100, status: "error", reason: "range-or-parser-failure"},
+    {path: "Camera Uploads/b.jpg", size: 20, modified_time: 200, status: "error", reason: "queue-worker-failure"},
+    {path: "Camera Uploads/c.jpg", size: 30, modified_time: 300, status: "error", reason: "not-jpeg"},
+  ]);
+  assert.deepEqual(merged.cached.map((e) => e.item.path), ["Camera Uploads/c.jpg"]);
+  assert.deepEqual(merged.pending.map((i) => i.path), ["Camera Uploads/a.jpg", "Camera Uploads/b.jpg"]);
+});
+
+test("readPhotoMapCache streams byte progress with Content-Length and falls back when compressed", async () => {
+  const cache = await importModuleFromWorkspace("dropbox_browser/assets/js/photo-map/cache.js");
+  const encoded = new TextEncoder().encode(JSON.stringify({status: "ok", entries: [{path: "a.jpg"}]}));
+  const mid = Math.floor(encoded.byteLength / 2);
+  const events = [];
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoded.slice(0, mid));
+      controller.enqueue(encoded.slice(mid));
+      controller.close();
+    },
+  });
+  const entries = await cache.readPhotoMapCache(
+    async () => ({
+      ok: true,
+      headers: new Headers({"content-length": String(encoded.byteLength)}),
+      body: stream,
+      async json() { throw new Error("should stream instead of calling json()"); },
+    }),
+    "Camera Uploads",
+    undefined,
+    "gdrive",
+    {onProgress: (done, total) => events.push([done, total])},
+  );
+  assert.deepEqual(entries, [{path: "a.jpg"}]);
+  assert.deepEqual(events, [[mid, encoded.byteLength], [encoded.byteLength, encoded.byteLength]]);
+
+  // Gzip-encoded response falls back cleanly to response.json().
+  const gzEntries = await cache.readPhotoMapCache(
+    async () => ({
+      ok: true,
+      headers: new Headers({"content-length": "12", "content-encoding": "gzip"}),
+      body: null,
+      async json() { return {status: "ok", entries: [{path: "b.jpg"}]}; },
+    }),
+    "Camera Uploads",
+    undefined,
+    "gdrive",
+    {onProgress: () => {}},
+  );
+  assert.deepEqual(gzEntries, [{path: "b.jpg"}]);
+});
