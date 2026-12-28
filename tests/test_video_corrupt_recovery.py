@@ -714,6 +714,224 @@ class VideoCorruptRecoveryTests(AppTestCase):
         self.assertEqual(res.get("reason"), "no_media_error_found", res)
         self.assertIsNone(res.get("resume_at_seconds"), res)
 
+    def test_session_file_retries_transient_permission_error_on_m3u8_read(self) -> None:
+        """Repro for Windows PermissionError -> HTTP 500 when ffmpeg replaces stream.m3u8.
+
+        During fast stream-copy HLS, ffmpeg atomically replaces stream.m3u8 via
+        -hls_flags temp_file. On Windows, concurrent Path.read_bytes() can raise
+        PermissionError (Errno 13) or transient FileNotFoundError during rename,
+        which previously bubbled up as HTTP 500 and triggered fatal manifestLoadError.
+        """
+        from unittest.mock import patch
+
+        clean_path = self.temp_dir / "clean_perm.mkv"
+        _generate_synthetic_clean_mkv(self.ffmpeg_exe, clean_path, duration_seconds=12)
+        server, _app, _rclone, _versions = self._make_server({"clean_perm.mkv": clean_path})
+        base = server.base_url
+
+        body = urlencode(
+            {
+                "path": "clean_perm.mkv",
+                "path_schema": "2",
+                "source": "remote",
+                "start_time_seconds": "0",
+            }
+        ).encode("utf-8")
+        status, created = self._http_json(f"{base}/video/endpoints/session", data=body)
+        self.assertEqual(status, HTTPStatus.OK, created)
+        playlist_url = f"{base}{created['playlist_url']}"
+
+        orig_read_bytes = Path.read_bytes
+        perm_attempts = {"count": 0}
+
+        def flaky_read_bytes(self_path: Path) -> bytes:
+            if self_path.name == "stream.m3u8" and perm_attempts["count"] < 2:
+                perm_attempts["count"] += 1
+                raise PermissionError(13, "Permission denied", str(self_path))
+            return orig_read_bytes(self_path)
+
+        with patch.object(Path, "read_bytes", flaky_read_bytes):
+            with urlopen(playlist_url, timeout=10) as resp:
+                self.assertEqual(resp.status, HTTPStatus.OK)
+                text = resp.read().decode("utf-8")
+                self.assertIn("#EXTM3U", text)
+        self.assertEqual(perm_attempts["count"], 2)
+
+        def always_missing_read_bytes(self_path: Path) -> bytes:
+            if self_path.name == "stream.m3u8":
+                raise FileNotFoundError(2, "No such file", str(self_path))
+            return orig_read_bytes(self_path)
+
+        with patch.object(Path, "read_bytes", always_missing_read_bytes):
+            with self.assertRaises(HTTPError) as ctx_err:
+                urlopen(playlist_url, timeout=10)
+            self.assertEqual(ctx_err.exception.code, HTTPStatus.NOT_FOUND)
+            ctx_err.exception.close()
+
+    def test_find_next_playable_does_not_skip_25_percent_on_transient_ffprobe_failure(self) -> None:
+        """Repro for Conan S09E18 false skip from 90.551s to 432.599s.
+
+        When the streaming ffprobe pass exits non-zero with 0 packets and a
+        non-media-error stderr (e.g. transient HTTP 5xx / transport drop),
+        find_next_playable_timestamp must NOT fall into the 25%/50%/75%
+        container-fallback loop and fabricate a corrupt section at `after_seconds`.
+        """
+        import io
+        from unittest.mock import patch
+
+        class _FailingTransportPopen:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(b"http://127.0.0.1:8000/file: Server returned 5XX Server Error reply\n")
+                self.returncode = 1
+
+            def poll(self) -> int:
+                return 1
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 1
+
+        fallback_calls: list[str] = []
+
+        def _fake_fallback_probe(*_args: object, **_kwargs: object):
+            fallback_calls.append("called")
+            return ([432.599, 433.0, 434.0, 435.0, 436.0, 437.5], [432.6, 434.0], "", 0)
+
+        with (
+            patch("dropbox_browser.video.subprocess.Popen", _FailingTransportPopen),
+            patch("dropbox_browser.video._probe_media_packets", side_effect=_fake_fallback_probe),
+        ):
+            res = find_next_playable_timestamp(
+                self.ffprobe_exe,
+                "http://127.0.0.1:8000/file?path=conan.mkv",
+                after_seconds=90.551,
+                duration_seconds=1482.282,
+                has_audio=True,
+                max_search_ahead_seconds=1300.0,
+            )
+
+        self.assertIsNone(
+            res.get("resume_at_seconds"),
+            f"Transient ffprobe failure must NOT fabricate a 25% skip: {res}",
+        )
+        self.assertFalse(bool(res.get("premature_eof")), res)
+        self.assertEqual(res.get("reason"), "probe_error", res)
+        self.assertEqual(fallback_calls, [], "Fallback 25%/50%/75% probe must not run on transport failure")
+
+    def test_ffprobe_read_intervals_always_includes_explicit_end_bound(self) -> None:
+        """Guard against FFmpeg 8.x silent 0-packet exits when `-read_intervals START%` omits end."""
+        import io
+        from unittest.mock import patch
+        from dropbox_browser.video import _find_next_decodable_keyframe_timestamp
+
+        seen_intervals: list[str] = []
+
+        class _RecordingPopen:
+            def __init__(self, cmd: list[str], *_args: object, **_kwargs: object) -> None:
+                if "-read_intervals" in cmd:
+                    seen_intervals.append(str(cmd[cmd.index("-read_intervals") + 1]))
+                self.stdout = io.BytesIO(
+                    b"codec_type=video|pts_time=90.500000|dts_time=90.500000|flags=K__\n"
+                    b"codec_type=video|pts_time=91.500000|dts_time=91.500000|flags=K__\n"
+                )
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 0
+
+        with patch("dropbox_browser.video.subprocess.Popen", _RecordingPopen):
+            find_next_playable_timestamp(
+                self.ffprobe_exe,
+                "file:/tmp/sample.mkv",
+                after_seconds=90.551,
+                duration_seconds=92.0,
+            )
+            _find_next_decodable_keyframe_timestamp(
+                self.ffprobe_exe,
+                "file:/tmp/sample.mkv",
+                after_seconds=90.551,
+                duration_seconds=92.0,
+            )
+
+        self.assertEqual(len(seen_intervals), 2)
+        for interval in seen_intervals:
+            self.assertIn("%", interval)
+            _start, _sep, end_part = interval.partition("%")
+            self.assertTrue(
+                bool(end_part.strip()),
+                f"Expected explicit end bound after '%' in -read_intervals, got {interval!r}",
+            )
+
+    def test_late_corrupt_hole_far_ahead_of_playback_resolves_actual_hole(self) -> None:
+        """Corrupt hole near the end of an MKV while playback is near 0s resolves the real hole timestamp."""
+        clean_path = self.temp_dir / "clean_late_hole.mkv"
+        hole_path = self.temp_dir / "late_hole.mkv"
+        _generate_synthetic_clean_mkv(self.ffmpeg_exe, clean_path, duration_seconds=60)
+        # Clean for first ~40s, zeroed hole at ~40s..52s, clean tail at ~52s..60s.
+        _zero_byte_range(clean_path, hole_path, start_frac=0.67, end_frac=0.87)
+
+        server, _app, _rclone, _versions = self._make_server({"late_hole.mkv": hole_path})
+        base = server.base_url
+
+        body = urlencode(
+            {
+                "path": "late_hole.mkv",
+                "path_schema": "2",
+                "source": "remote",
+                "start_time_seconds": "0",
+            }
+        ).encode("utf-8")
+        status, created = self._http_json(f"{base}/video/endpoints/session", data=body)
+        self.assertEqual(status, HTTPStatus.OK, created)
+        session_id = str(created["session_id"])
+
+        # Report user playback near the start (2.0s) while stream-copy ffmpeg reads ahead to ~40s.
+        self._http_json(
+            f"{base}/video/endpoints/session/progress",
+            data=urlencode(
+                {
+                    "id": session_id,
+                    "playback_seconds": "2.0",
+                    "playback_media_seconds": "2.0",
+                    "playback_state": "playing",
+                }
+            ).encode("utf-8"),
+        )
+
+        observed_error: dict[str, object] = {}
+
+        def _has_resolved_media_error() -> bool:
+            st, payload = self._http_json(f"{base}/video/endpoints/status?id={session_id}")
+            if st != HTTPStatus.OK:
+                return False
+            sessions = payload.get("active_sessions") or []
+            if not sessions:
+                return False
+            me = sessions[0].get("media_error")
+            if isinstance(me, dict) and me.get("detected") and me.get("resolved"):
+                observed_error.clear()
+                observed_error.update(me)
+                return True
+            return False
+
+        self.assertTrue(
+            wait_until(_has_resolved_media_error, timeout=15.0, interval=0.2),
+            "Expected resolved media_error for late corrupt MKV hole",
+        )
+        error_at = float(observed_error["error_at_seconds"])
+        resume_at = float(observed_error["resume_at_seconds"])
+        self.assertGreater(error_at, 30.0, f"Expected real hole near ~40s, not playback pos: {observed_error}")
+        self.assertLess(error_at, 46.0, observed_error)
+        self.assertGreater(resume_at, 47.0, observed_error)
+        self.assertLess(resume_at, 59.0, observed_error)
+        self.assertFalse(bool(observed_error.get("premature_eof")), observed_error)
+
 
 if __name__ == "__main__":
     unittest.main()

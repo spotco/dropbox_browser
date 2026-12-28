@@ -96,6 +96,7 @@ from .video import (
     parse_video_transition_token,
     probe_next_playable_remote_media,
     probe_remote_media,
+    read_hls_asset_bytes,
     log_video_debug,
     video_session_manager,
 )
@@ -3590,7 +3591,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 content_type = "application/vnd.apple.mpegurl"
             else:
                 asset_path, content_type = manager.session_asset(session_id, name)
-                body = asset_path.read_bytes()
+                body = read_hls_asset_bytes(asset_path)
                 if asset_path.suffix.casefold() == ".m3u8":
                     init_url = "/video/endpoints/session/file?" + urlencode({
                         "id": session_id,

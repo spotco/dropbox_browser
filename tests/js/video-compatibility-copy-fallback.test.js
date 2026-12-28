@@ -1581,3 +1581,108 @@ test("switching playlists, switching episodes, and hiding video pane tear down l
   assert.equal(lastCall.sessionId, "sess-ep02");
   assert.equal(lastCall.options && lastCall.options.clearLocalFirst, true);
 });
+
+test("fatal manifestLoadError HTTP 500 schedules compatibility recovery instead of hanging on startLoad", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = {path: "Videos/conan_s09e18.mkv"};
+  const ctx = createCtx(item);
+  ctx.state.compatibilityStartSeconds = 432.599;
+  ctx.state.compatibilityPlaybackRevealed = false;
+  let startLoadCalls = 0;
+  ctx.state.hlsController = {
+    startLoad() {
+      startLoadCalls += 1;
+    },
+    destroy() {},
+  };
+  const requests = [];
+  const scheduled = [];
+  global.fetch = async function (url) {
+    requests.push(String(url || ""));
+    return {
+      ok: true,
+      async json() {
+        return {
+          active_session: null,
+          active_sessions: [{
+            session_id: "session-1",
+            path: "Videos/conan_s09e18.mkv",
+            encoded_media_end_seconds: 32.115,
+          }],
+        };
+      },
+    };
+  };
+  global.window = {
+    setTimeout(callback, delay) {
+      scheduled.push({callback, delay});
+      return scheduled.length;
+    },
+    clearTimeout() {},
+  };
+  initCompatibility(ctx);
+
+  await ctx.handleCompatibilityHlsError({
+    type: "networkError",
+    details: "manifestLoadError",
+    fatal: true,
+    reason: "A network error (status 500) occurred while loading manifest",
+    context: { url: "/video/endpoints/session/file?id=session-1&name=stream.m3u8" },
+  });
+
+  assert.deepEqual(requests, ["/video/endpoints/status?id=session-1"]);
+  assert.equal(startLoadCalls, 0, "hls.startLoad() is a no-op before manifest parse and must not be relied on");
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, true, "Fatal manifestLoadError must schedule recovery");
+  assert.equal(scheduled.length, 1);
+});
+
+test("fatal manifestLoadError HTTP 500 stops playback cleanly when session is missing", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = {path: "Videos/conan_s09e18.mkv"};
+  const ctx = createCtx(item);
+  let destroyCalls = 0;
+  ctx.state.hlsController = {
+    startLoad() {
+      throw new Error("startLoad should not be called when manifestLoadError occurs on missing session");
+    },
+    destroy() {
+      destroyCalls += 1;
+    },
+  };
+  const requests = [];
+  global.fetch = async function (url) {
+    requests.push(String(url || ""));
+    return {
+      ok: true,
+      async json() {
+        return {
+          active_session: null,
+          active_sessions: [],
+          session_state: "stopped",
+          session_state_message: "Video session was stopped.",
+        };
+      },
+    };
+  };
+  global.window = {
+    setTimeout() {
+      throw new Error("Recovery timer should not be scheduled when the session is missing.");
+    },
+    clearTimeout() {},
+  };
+  initCompatibility(ctx);
+
+  await ctx.handleCompatibilityHlsError({
+    type: "networkError",
+    details: "manifestLoadError",
+    fatal: true,
+    reason: "A network error (status 500) occurred while loading manifest",
+    context: { url: "/video/endpoints/session/file?id=session-1&name=stream.m3u8" },
+  });
+
+  assert.deepEqual(requests, ["/video/endpoints/status?id=session-1"]);
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, false);
+  assert.equal(ctx.state.compatibilitySessionId, "");
+  assert.equal(destroyCalls, 1);
+  assert.match(ctx._lastStatus, /compatibility playback stopped/i);
+});

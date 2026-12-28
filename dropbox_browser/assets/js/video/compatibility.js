@@ -792,7 +792,17 @@ function compatibilityRecoveryDelayMs() {
 
 function isStaleOrMissingSegmentHlsError(data) {
   if (!data) return false;
-  if (data.details === 'fragLoadError' || data.details === 'levelLoadError') return true;
+  if (
+    data.details === 'fragLoadError'
+    || data.details === 'fragLoadTimeOut'
+    || data.details === 'levelLoadError'
+    || data.details === 'levelLoadTimeOut'
+    || data.details === 'manifestLoadError'
+    || data.details === 'manifestLoadTimeOut'
+    || data.details === 'manifestParsingError'
+  ) {
+    return true;
+  }
   var reason = String(data.reason || (data.error && data.error.message) || '');
   return reason.indexOf('404') >= 0 || reason.indexOf('Not Found') >= 0;
 }
@@ -1051,7 +1061,14 @@ async function handleCompatibilityHlsError(data) {
         handleMissingCompatibilitySession(localSessionId, missingStatus.payload, data);
         return;
       }
-      scheduleCompatibilityRecovery('hls-missing-segment', ctx.currentGlobalPlaybackSeconds(), data);
+      var recoveryReason = (
+        data.details === 'manifestLoadError'
+        || data.details === 'manifestLoadTimeOut'
+        || data.details === 'manifestParsingError'
+      )
+        ? 'hls-manifest-load-error'
+        : 'hls-missing-segment';
+      scheduleCompatibilityRecovery(recoveryReason, ctx.currentGlobalPlaybackSeconds(), data);
       return;
     }
     ctx.setStatus('Compatibility playback hit a network error; retrying the stream.');

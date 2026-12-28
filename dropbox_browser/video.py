@@ -2326,6 +2326,10 @@ def find_next_playable_timestamp(
         stop_clean_after = min(stop_clean_after, max(after + 10.0, dur - 1.0))
 
     scan_start = max(0.0, after - 4.0)
+    # Always pass an explicit interval span after `%` instead of open-ended `START%`.
+    # FFmpeg 8.x `ffprobe -read_intervals START%` intermittently exits 0 with 0 packets
+    # (~5-10% of runs) when the end field is omitted.
+    scan_span = max(86400.0, ((dur - scan_start) + 60.0) if dur is not None else 86400.0)
     command = [
         str(ffprobe_exe),
         "-hide_banner",
@@ -2333,7 +2337,7 @@ def find_next_playable_timestamp(
         "error",
         *_local_protocol_args(input_url),
         "-read_intervals",
-        f"{scan_start:.3f}%",
+        f"{scan_start:.3f}%+{scan_span:.1f}",
         "-show_entries",
         "packet=codec_type,pts_time,dts_time,flags",
         "-of",
@@ -2588,6 +2592,24 @@ def find_next_playable_timestamp(
             "message": stderr_message or "File ended prematurely",
         }
 
+    # If the streaming pass exited non-zero without reading any packets and without
+    # a media-corruption/EOF stderr signal (e.g. transient HTTP 5xx or transport drop),
+    # do NOT fall into the 25%/50%/75% container fallback and fabricate a false skip.
+    if (
+        not killed_by_us
+        and max_v_pts is None
+        and not saw_audio_before_gap
+        and stderr_reason is None
+        and (proc.returncode is None or proc.returncode != 0)
+    ):
+        return {
+            "error_at_seconds": round(after, 3),
+            "resume_at_seconds": None,
+            "premature_eof": False,
+            "reason": "probe_error",
+            "message": stderr_message or f"ffprobe exited with code {proc.returncode}",
+        }
+
     # If the streaming pass exited before EOF on a container that does not auto-resync
     # (e.g. a non-MKV container with mid-file corruption), run a small bounded seek fallback.
     min_forward = max(error_at, after) + 0.75
@@ -2667,6 +2689,7 @@ def _find_next_decodable_keyframe_timestamp(
     scan_start = max(0.0, after - 4.0)
     if dur is not None and after >= max(0.0, dur - gap_threshold):
         scan_start = max(0.0, min(scan_start, dur - gap_threshold - 2.0))
+    scan_span = max(86400.0, ((dur - scan_start) + 60.0) if dur is not None else 86400.0)
     command = [
         str(ffprobe_exe),
         "-hide_banner",
@@ -2678,7 +2701,7 @@ def _find_next_decodable_keyframe_timestamp(
         "-select_streams",
         "v:0",
         "-read_intervals",
-        f"{scan_start:.3f}%",
+        f"{scan_start:.3f}%+{scan_span:.1f}",
         "-show_entries",
         "frame=pts_time,best_effort_timestamp_time",
         "-of",
@@ -3455,8 +3478,8 @@ class VideoSessionManager:
         parsed_phases: list[dict[str, Any]] = []
         for path in phase_paths:
             try:
-                text = path.read_text(encoding="utf-8")
-            except OSError:
+                text = read_hls_asset_bytes(path, timeout_seconds=0.3).decode("utf-8", "replace")
+            except (OSError, BrowserError):
                 continue
             parsed_phases.append(parse_hls_phase_playlist(text))
         return stitch_hls_phase_playlists(
@@ -4292,12 +4315,16 @@ class VideoSessionManager:
         content_type = _session_asset_content_type(asset_path.name)
         if asset_path.suffix.casefold() == ".m3u8" or not existed_initially or wait_ms >= 1:
             playlist_info = _playlist_info(asset_path) if asset_path.suffix.casefold() == ".m3u8" else {}
+            try:
+                asset_bytes = asset_path.stat().st_size
+            except OSError:
+                asset_bytes = None
             log_video_debug(
                 self.app,
                 "asset_served",
                 session_id=session_id,
                 name=asset_path.name,
-                bytes=asset_path.stat().st_size if asset_path.exists() else None,
+                bytes=asset_bytes,
                 content_type=content_type,
                 existed_initially=existed_initially,
                 wait_ms=wait_ms,
@@ -4959,7 +4986,11 @@ class VideoSessionManager:
                                 session._media_error_probe_started = True
                                 should_probe = True
                         if should_probe:
-                            self._start_media_error_recovery_probe(session)
+                            encoded_edge_at_error = session.start_time_seconds + self._encoded_media_end_seconds(session)
+                            self._start_media_error_recovery_probe(
+                                session,
+                                encoded_edge_hint=encoded_edge_at_error,
+                            )
             except Exception:
                 return
 
@@ -4970,7 +5001,12 @@ class VideoSessionManager:
         )
         thread.start()
 
-    def _start_media_error_recovery_probe(self, session: VideoHlsSession) -> None:
+    def _start_media_error_recovery_probe(
+        self,
+        session: VideoHlsSession,
+        *,
+        encoded_edge_hint: float | None = None,
+    ) -> None:
         video_config = getattr(self.app, "video_tools_config", None)
         ffprobe_exe = getattr(video_config, "ffprobe_exe", None)
         probe_input_url = session.tagged_input_url or session.untagged_input_url
@@ -4996,17 +5032,49 @@ class VideoSessionManager:
                     hint_seconds = float(session.reported_playback_seconds)
                 else:
                     hint_seconds = float(session.start_time_seconds)
-                encoded_edge_global = session.start_time_seconds + self._encoded_media_end_seconds(session)
-                search_ahead = max(45.0, (encoded_edge_global - hint_seconds) + 30.0)
-                result = find_next_playable_timestamp(
-                    ffprobe_exe,
-                    probe_input_url,
-                    after_seconds=hint_seconds,
-                    duration_seconds=session.duration_seconds,
-                    has_audio=session.has_audio,
-                    max_search_ahead_seconds=search_ahead,
-                    on_process=_set_probe_proc,
+                current_encoded_edge = session.start_time_seconds + self._encoded_media_end_seconds(session)
+                encoded_edge_global = (
+                    float(encoded_edge_hint)
+                    if (encoded_edge_hint is not None and encoded_edge_hint > session.start_time_seconds)
+                    else current_encoded_edge
                 )
+
+                def _run_probe(after_sec: float, search_ahead_sec: float) -> dict[str, object]:
+                    res = find_next_playable_timestamp(
+                        ffprobe_exe,
+                        probe_input_url,
+                        after_seconds=after_sec,
+                        duration_seconds=session.duration_seconds,
+                        has_audio=session.has_audio,
+                        max_search_ahead_seconds=search_ahead_sec,
+                        on_process=_set_probe_proc,
+                    )
+                    if res.get("reason") == "probe_error" and not session.stop_event.is_set():
+                        # One brief retry on transient transport/HTTP failure.
+                        time.sleep(0.2)
+                        res = find_next_playable_timestamp(
+                            ffprobe_exe,
+                            probe_input_url,
+                            after_seconds=after_sec,
+                            duration_seconds=session.duration_seconds,
+                            has_audio=session.has_audio,
+                            max_search_ahead_seconds=search_ahead_sec,
+                            on_process=_set_probe_proc,
+                        )
+                    return res
+
+                # When stream-copy/fast encoding hit a corrupt cluster far ahead of
+                # playback, probe near the encoded edge first so we avoid streaming
+                # tens of minutes of clean media over the remote link.
+                result: dict[str, object] | None = None
+                if encoded_edge_global > (hint_seconds + 35.0):
+                    edge_start = max(hint_seconds, encoded_edge_global - 35.0)
+                    edge_result = _run_probe(edge_start, 75.0)
+                    if edge_result.get("reason") != "no_media_error_found":
+                        result = edge_result
+                if result is None:
+                    search_ahead = max(45.0, (max(encoded_edge_global, current_encoded_edge) - hint_seconds) + 30.0)
+                    result = _run_probe(hint_seconds, search_ahead)
                 if (
                     result.get("reason") == "no_media_error_found"
                     and not result.get("premature_eof")
@@ -5023,7 +5091,7 @@ class VideoSessionManager:
                     if kf_result.get("resume_at_seconds") is not None or kf_result.get("premature_eof"):
                         result = kf_result
                 if (
-                    result.get("reason") == "no_media_error_found"
+                    result.get("reason") in {"no_media_error_found", "probe_error"}
                     and not result.get("premature_eof")
                     and result.get("resume_at_seconds") is None
                 ):
@@ -5042,6 +5110,7 @@ class VideoSessionManager:
                         session_id=session.session_id,
                         path=session.rel_path,
                         after_seconds=hint_seconds,
+                        probe_reason=str(result.get("reason") or ""),
                     )
                     return
                 with session._stderr_lock:
@@ -5436,6 +5505,40 @@ def _session_asset_content_type(name: str) -> str:
 
 def _hls_asset_temp_path(asset_path: Path) -> Path:
     return asset_path.with_name(asset_path.name + ".tmp")
+
+
+def read_hls_asset_bytes(
+    asset_path: Path,
+    *,
+    timeout_seconds: float = 1.5,
+    retry_interval_seconds: float = 0.02,
+) -> bytes:
+    """Read an HLS playlist or segment with brief retries for Windows atomic-replace contention."""
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+    is_playlist = asset_path.suffix.casefold() == ".m3u8"
+    last_error: OSError | None = None
+    while True:
+        try:
+            data = asset_path.read_bytes()
+            if data or not is_playlist or time.monotonic() >= deadline:
+                return data
+        except FileNotFoundError as exc:
+            last_error = exc
+        except PermissionError as exc:
+            last_error = exc
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in {5, 32, 33}:
+                raise
+            last_error = exc
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(float(retry_interval_seconds), max(0.005, deadline - time.monotonic())))
+    if isinstance(last_error, FileNotFoundError):
+        raise BrowserError(HTTPStatus.NOT_FOUND, "Video session asset not found.") from last_error
+    if last_error is not None:
+        raise BrowserError(HTTPStatus.SERVICE_UNAVAILABLE, "Video session asset is temporarily busy.") from last_error
+    return b""
 
 
 def _playlist_segment_names(playlist_path: Path) -> list[str]:
