@@ -36,6 +36,13 @@ from .listing_response_cache import get_listing_response_cache
 from .music import MUSIC_ENDPOINT_PREFIX, handle_music_get
 from .namekeys import filename_compare_key
 from .read_resolver import ReadRequestContext, ResolvedReadSource
+from .remote_range_cache import (
+    LazyCachedRangeReader,
+    RangeCacheCaptureReader,
+    RangeCacheKey,
+    RemoteRangeCache,
+    stream_supports_bounded_drain,
+)
 from .paths import (
     AmbiguousPathError,
     CanonicalPathError,
@@ -143,6 +150,20 @@ _RESOLVED_ASSET_DIR = ASSET_DIR.resolve()
 
 
 _EPHEMERAL_READ_PINS_LOCK = threading.Lock()
+_REMOTE_RANGE_CACHE_LOCK = threading.Lock()
+
+
+def get_remote_range_cache(app: Any) -> RemoteRangeCache:
+    cache = getattr(app, "remote_range_cache", None)
+    if isinstance(cache, RemoteRangeCache):
+        return cache
+    with _REMOTE_RANGE_CACHE_LOCK:
+        cache = getattr(app, "remote_range_cache", None)
+        if isinstance(cache, RemoteRangeCache):
+            return cache
+        cache = RemoteRangeCache()
+        setattr(app, "remote_range_cache", cache)
+        return cache
 
 
 def _register_ephemeral_read_pin(app: Any, resolved: ResolvedReadSource) -> str:
@@ -1095,6 +1116,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         tagged_video_session_manager = video_session_manager(self.app)
         resolved: ResolvedReadSource | None = None
         stream_adapter: RcloneBackendAdapter | None = None
+        cache_source_version = ""
 
         if tagged_request:
             log_video_debug(
@@ -1127,6 +1149,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 file_size = tagged_input_metadata.file_size
                 remote_resolution_ms = 0.0
                 rclone_target = session_obj.rclone_target or session_adapter.target(remote_rel_path)
+                cache_source_version = str(
+                    getattr(session_obj, "source_version", None)
+                    or getattr(session_obj, "pinned_version", None)
+                    or pinned_version
+                    or ""
+                ).strip()
                 if isinstance(session_adapter, RcloneBackendAdapter):
                     stream_adapter = session_adapter
                 rclone_client = (
@@ -1155,6 +1183,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     remote_rel_path = ephemeral_pin.canonical_path
                     file_size = ephemeral_pin.size
                     rclone_target = str(ephemeral_pin.physical_path)
+                    cache_source_version = str(ephemeral_pin.source_version or pinned_version or "").strip()
                     stream_adapter = pin_adapter
                     rclone_client = pin_adapter.rclone or self.app.rclone
 
@@ -1201,6 +1230,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             remote_rel_path = resolved.canonical_path
             file_size = resolved.size
             rclone_target = str(resolved.physical_path)
+            cache_source_version = str(resolved.source_version or pinned_version or "").strip()
             resolved_adapter = self.app.backend_registry.get(resolved.resolved_backend_id)
             if isinstance(resolved_adapter, RcloneBackendAdapter):
                 stream_adapter = resolved_adapter
@@ -1275,10 +1305,27 @@ class RequestHandler(BaseHTTPRequestHandler):
             if stream_adapter is not None
             else (resolved.resolved_backend_id if resolved is not None else (backend_id or self.app.backend_registry.default_backend_id))
         )
-        pause_bg_ctx = self._pause_background_io("file_stream", backend_id=stream_backend_id)
-        pause_bg_ctx.__enter__()
+        range_cache = get_remote_range_cache(self.app)
+        range_cache_eligible = bool(
+            cache_source_version
+            and file_size > 0
+            and plan.length > 0
+            and (plan.is_partial or tagged_request or bool(loopback_pin_token))
+        )
+        range_cache_key: RangeCacheKey | None = (
+            (rclone_target, cache_source_version, int(file_size))
+            if range_cache_eligible
+            else None
+        )
+        cached_prefix = (
+            range_cache.get_slice(range_cache_key, plan.start, plan.length)
+            if range_cache_key is not None
+            else None
+        )
+
+        pause_bg_ctx: Any = None
         pause_bg_lock = threading.Lock()
-        pause_bg_exited = False
+        pause_bg_exited = True
         pause_bg_safety_timer: threading.Timer | None = None
 
         def _release_pause_bg() -> None:
@@ -1288,59 +1335,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                     return
                 pause_bg_exited = True
                 timer = pause_bg_safety_timer
+                ctx_to_exit = pause_bg_ctx
             if timer is not None:
                 timer.cancel()
-            pause_bg_ctx.__exit__(None, None, None)
+            if ctx_to_exit is not None:
+                ctx_to_exit.__exit__(None, None, None)
 
         http_stream: Any = None
         proc: Any = None
-        try:
-            open_cat_started = time.monotonic()
-            cat_flags = rclone_flags_for_adapter(stream_adapter) if stream_adapter is not None else ()
-            open_http_fn = getattr(rclone_client, "open_http_range_stream", None)
-            use_http_serve = callable(open_http_fn) and self._should_use_http_serve_for_file(
-                rel_path=remote_rel_path,
-                stream_adapter=stream_adapter,
-                is_partial=plan.is_partial,
-                is_tagged_video=bool(video_session_id),
-            )
-            if use_http_serve:
-                try:
-                    http_stream = open_http_fn(
-                        rclone_target,
-                        offset=plan.start if plan.is_partial else None,
-                        count=plan.length if plan.is_partial else None,
-                        extra_args=cat_flags,
-                    )
-                except Exception:
-                    http_stream = None
-            if http_stream is None:
-                try:
-                    proc = rclone_client.open_cat(
-                        rclone_target,
-                        offset=plan.start if plan.is_partial else None,
-                        count=plan.length if plan.is_partial else None,
-                        extra_args=cat_flags,
-                    )
-                except TypeError:
-                    proc = rclone_client.open_cat(
-                        rclone_target,
-                        offset=plan.start if plan.is_partial else None,
-                        count=plan.length if plan.is_partial else None,
-                    )
-        except Exception:
-            _release_pause_bg()
-            raise
-        # Keep background workers paused until the first byte arrives (with a 5s safety cap)
-        # so rclone authentication / first-byte latency is protected without starving background work
-        # during long steady-state streams.
-        pause_bg_safety_timer = threading.Timer(5.0, _release_pause_bg)
-        pause_bg_safety_timer.daemon = True
-        pause_bg_safety_timer.start()
-        open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
-        raw_stdout = http_stream.stdout if http_stream is not None else proc.stdout
-        assert raw_stdout is not None
-        stream_idle_timeout = float(getattr(rclone_client, "STREAM_IDLE_TIMEOUT_SECONDS", 30.0))
+        timed_stdout: StallGuardedReader | None = None
+        capture_reader: RangeCacheCaptureReader | None = None
+        capture_start = plan.start
+        open_cat_duration_ms: float | None = 0.0
 
         def _abort_remote_stream() -> None:
             if http_stream is not None:
@@ -1348,23 +1354,118 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif proc is not None and getattr(proc, "poll", lambda: None)() is None:
                 _kill_process_tree(proc)
 
-        timed_stdout = StallGuardedReader(
-            raw_stdout,
-            started_at=open_cat_started,
-            on_first_read=_release_pause_bg,
-            idle_timeout=stream_idle_timeout,
-            on_stall=_abort_remote_stream,
-        )
+        def _open_remote_stream(
+            req_offset: int | None,
+            req_count: int | None,
+            req_is_partial: bool,
+        ) -> Any:
+            nonlocal pause_bg_ctx, pause_bg_exited, pause_bg_safety_timer
+            nonlocal http_stream, proc, timed_stdout, capture_reader, capture_start
+            nonlocal open_cat_duration_ms
+            pause_bg_ctx = self._pause_background_io("file_stream", backend_id=stream_backend_id)
+            pause_bg_ctx.__enter__()
+            with pause_bg_lock:
+                pause_bg_exited = False
+            try:
+                open_cat_started = time.monotonic()
+                cat_flags = rclone_flags_for_adapter(stream_adapter) if stream_adapter is not None else ()
+                open_http_fn = getattr(rclone_client, "open_http_range_stream", None)
+                use_http_serve = callable(open_http_fn) and self._should_use_http_serve_for_file(
+                    rel_path=remote_rel_path,
+                    stream_adapter=stream_adapter,
+                    is_partial=req_is_partial,
+                    is_tagged_video=bool(video_session_id),
+                )
+                if use_http_serve:
+                    try:
+                        http_stream = open_http_fn(
+                            rclone_target,
+                            offset=req_offset if req_is_partial else None,
+                            count=req_count if req_is_partial else None,
+                            extra_args=cat_flags,
+                        )
+                    except Exception:
+                        http_stream = None
+                if http_stream is None:
+                    try:
+                        proc = rclone_client.open_cat(
+                            rclone_target,
+                            offset=req_offset if req_is_partial else None,
+                            count=req_count if req_is_partial else None,
+                            extra_args=cat_flags,
+                        )
+                    except TypeError:
+                        proc = rclone_client.open_cat(
+                            rclone_target,
+                            offset=req_offset if req_is_partial else None,
+                            count=req_count if req_is_partial else None,
+                        )
+            except Exception:
+                _release_pause_bg()
+                raise
+            # Keep background workers paused until the first byte arrives (with a 5s safety cap)
+            # so rclone authentication / first-byte latency is protected without starving background work
+            # during long steady-state streams.
+            pause_bg_safety_timer = threading.Timer(5.0, _release_pause_bg)
+            pause_bg_safety_timer.daemon = True
+            pause_bg_safety_timer.start()
+            open_cat_duration_ms = round((time.monotonic() - open_cat_started) * 1000, 3)
+            raw_stdout = http_stream.stdout if http_stream is not None else proc.stdout
+            assert raw_stdout is not None
+            stream_idle_timeout = float(getattr(rclone_client, "STREAM_IDLE_TIMEOUT_SECONDS", 30.0))
+            timed_stdout = StallGuardedReader(
+                raw_stdout,
+                started_at=open_cat_started,
+                on_first_read=_release_pause_bg,
+                idle_timeout=stream_idle_timeout,
+                on_stall=_abort_remote_stream,
+            )
+            if range_cache_key is not None:
+                capture_start = int(req_offset) if (req_is_partial and req_offset is not None) else 0
+                expected_len = int(req_count) if (req_is_partial and req_count is not None) else int(plan.length)
+                can_drain, set_timeout_fn = stream_supports_bounded_drain(http_stream, raw_stdout)
+                capture_reader = RangeCacheCaptureReader(
+                    timed_stdout,
+                    max_capture_bytes=range_cache.window_bytes,
+                    expected_length=expected_len,
+                    can_drain=can_drain,
+                    set_read_timeout=set_timeout_fn,
+                )
+                return capture_reader
+            return timed_stdout
+
+        lazy_cached_reader: LazyCachedRangeReader | None = None
+        if cached_prefix is not None:
+            tail_offset = plan.start + len(cached_prefix)
+            tail_length = plan.length - len(cached_prefix)
+            lazy_cached_reader = LazyCachedRangeReader(
+                cached_prefix,
+                tail_offset=tail_offset,
+                tail_length=tail_length,
+                open_tail_fn=(
+                    (lambda off, cnt: _open_remote_stream(off, cnt, True))
+                    if tail_length > 0
+                    else None
+                ),
+            )
+            active_reader: Any = lazy_cached_reader
+        else:
+            active_reader = _open_remote_stream(
+                plan.start if plan.is_partial else None,
+                plan.length if plan.is_partial else None,
+                plan.is_partial,
+            )
+
         stream_error: Exception | None = None
         wait_error: Exception | None = None
         stream_stats: StreamCopyStats | None = None
         outcome = "completed"
         try:
             if video_session_id is None:
-                copy_exact(timed_stdout, self.wfile, plan.length)
+                copy_exact(active_reader, self.wfile, plan.length)
             else:
                 stream_stats = copy_exact_with_throttle(
-                    timed_stdout,
+                    active_reader,
                     self.wfile,
                     plan.length,
                     decision_fn=lambda: tagged_video_session_manager.tagged_input_throttle_decision(
@@ -1391,14 +1492,29 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             if is_client_disconnect(exc):
                 outcome = "client_disconnect"
+                if (
+                    capture_reader is not None
+                    and (plan.is_partial or tagged_request)
+                    and not (timed_stdout is not None and timed_stdout.stalled)
+                ):
+                    capture_reader.drain_for_cache()
                 _abort_remote_stream()
                 return
             _abort_remote_stream()
             outcome = "stream_error"
             raise
         finally:
+            if (
+                range_cache_key is not None
+                and capture_reader is not None
+                and capture_reader.captured_length > 0
+                and (stream_error is None or is_client_disconnect(stream_error))
+                and not (timed_stdout is not None and timed_stdout.stalled)
+            ):
+                range_cache.put_window(range_cache_key, capture_start, capture_reader.captured_bytes())
             _release_pause_bg()
-            timed_stdout.close()
+            if timed_stdout is not None:
+                timed_stdout.close()
             if http_stream is not None:
                 http_stream.close()
             elif proc is not None:
@@ -1414,12 +1530,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 bytes_copied = (
                     stream_stats.bytes_copied
                     if stream_stats is not None
-                    else timed_stdout.bytes_read
+                    else (
+                        lazy_cached_reader.bytes_read
+                        if lazy_cached_reader is not None
+                        else (timed_stdout.bytes_read if timed_stdout is not None else 0)
+                    )
                 )
-                if http_stream is not None:
+                if lazy_cached_reader is not None and not lazy_cached_reader.tail_opened:
+                    rclone_form = "range_cache_hit"
+                elif http_stream is not None:
                     rclone_form = "serve_http_range" if plan.is_partial else "serve_http_full"
                 else:
                     rclone_form = "cat_offset_count" if plan.is_partial else "cat_full"
+                first_byte_ms = (
+                    lazy_cached_reader.first_byte_elapsed_ms
+                    if lazy_cached_reader is not None
+                    else (timed_stdout.first_byte_elapsed_ms if timed_stdout is not None else None)
+                )
                 log_video_debug(
                     self.app,
                     "tagged_input_http_complete",
@@ -1434,7 +1561,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     file_size=file_size,
                     rclone_command_form=rclone_form,
                     open_cat_duration_ms=open_cat_duration_ms,
-                    open_cat_to_first_byte_ms=timed_stdout.first_byte_elapsed_ms,
+                    open_cat_to_first_byte_ms=first_byte_ms,
                     bytes_copied=bytes_copied,
                     stream_duration_ms=round((time.monotonic() - request_started) * 1000, 3),
                     outcome=outcome,

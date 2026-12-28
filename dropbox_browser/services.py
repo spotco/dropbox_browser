@@ -228,6 +228,9 @@ class DropboxBrowser:
         from .windowed_browse import wait_for_pending_window_materializations
 
         wait_for_pending_window_materializations(self, timeout=15.0)
+        remote_range_cache = getattr(self, "remote_range_cache", None)
+        if remote_range_cache is not None and callable(getattr(remote_range_cache, "clear", None)):
+            remote_range_cache.clear()
         for manager in (
             self.index_sync,
             self.rclone,
@@ -543,6 +546,10 @@ class DropboxBrowser:
             if not adapter.is_local
             else f"{adapter.backend_id}:{rel_path}"
         )
+        if not adapter.is_local:
+            remote_range_cache = getattr(self, "remote_range_cache", None)
+            if remote_range_cache is not None and callable(getattr(remote_range_cache, "invalidate_prefix", None)):
+                remote_range_cache.invalidate_prefix(full_target)
         _, allow_legacy_default = self._default_rclone_namespace()
         invalidate_legacy = allow_legacy_default and backend_id == self.backend_registry.default_backend_id
         if invalidate_listing and self.listing_cache is not None and not adapter.is_local:

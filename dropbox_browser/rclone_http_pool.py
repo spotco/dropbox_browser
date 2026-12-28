@@ -84,6 +84,25 @@ class RcloneHttpRangeStream:
         with self._lock:
             return 0 if self._closed else None
 
+    def set_read_timeout(self, timeout_seconds: float) -> bool:
+        """Adjust the underlying loopback socket timeout for bounded prefetch draining."""
+        with self._lock:
+            if self._closed or self._aborted:
+                return False
+            conn = self._conn
+            resp = self._response
+        sock = getattr(conn, "sock", None)
+        if sock is None and resp is not None:
+            fp = getattr(resp, "fp", None)
+            sock = getattr(fp, "_sock", None)
+        if sock is None:
+            return False
+        try:
+            sock.settimeout(max(0.01, float(timeout_seconds)))
+            return True
+        except OSError:
+            return False
+
     def abort(self) -> None:
         """Immediately close the underlying socket so rclone cancels the upstream range read."""
         with self._lock:

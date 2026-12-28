@@ -5,6 +5,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const repoRoot = path.resolve(__dirname, "..", "..");
+const {resolvePython} = require("../e2e/support/resolve_python");
 
 async function importModuleFromWorkspace(relativePath) {
   const absolutePath = path.resolve(repoRoot, relativePath);
@@ -14,11 +15,12 @@ async function importModuleFromWorkspace(relativePath) {
 
 function pythonFilenameCompareKey(value) {
   const script = [
-    "from dropbox_browser.windows_names import filename_compare_key",
     "import sys",
+    `sys.path.insert(0, ${JSON.stringify(repoRoot)})`,
+    "from dropbox_browser.windows_names import filename_compare_key",
     "sys.stdout.write(filename_compare_key(sys.argv[1]))",
   ].join("\n");
-  const result = spawnSync("python", ["-c", script, value], {
+  const result = spawnSync(resolvePython(repoRoot), ["-c", script, value], {
     cwd: repoRoot,
     encoding: "utf8",
     env: {...process.env, PYTHONIOENCODING: "utf-8"},

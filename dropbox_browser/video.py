@@ -2938,6 +2938,7 @@ class VideoHlsSession:
     backend_id: str | None = None
     pinned_backend_id: str | None = None
     pinned_version: str | None = None
+    source_version: str | None = None
     backend_fingerprint: str | None = None
     fallback_used: bool = False
     is_local: bool = False
@@ -4021,6 +4022,7 @@ class VideoSessionManager:
                 backend_id=backend_id,
                 pinned_backend_id=pinned_backend_id,
                 pinned_version=pinned_version,
+                source_version=(source_version or pinned_version),
                 backend_fingerprint=backend_fingerprint,
                 fallback_used=bool(fallback_used),
                 is_local=(local_path is not None),

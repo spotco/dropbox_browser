@@ -726,7 +726,7 @@ export function initPhotoMap(options) {
         var curPct = progressTracker.setMetadataProgress(activePendingTotal - summary.pendingCount, activePendingTotal);
         setStatus(status.message + ' (' + String(curPct) + '%)', status.state, curPct);
       } else {
-        setStatus(status.message, status.state);
+        setStatus(status.message, status.state, progressTracker.getPercent());
       }
     }
     return summary;
