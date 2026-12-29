@@ -2416,8 +2416,12 @@ def find_next_playable_timestamp(
     stopped_clean_early = False
     killed_by_us = False
 
+    max_keyframe_wait_seconds = 15.0
+
     def _candidate_ready() -> bool:
         if gap_resume_at is None or post_gap_max_v_pts is None:
+            return False
+        if not gap_resume_is_keyframe and (post_gap_max_v_pts - gap_resume_at) < max_keyframe_wait_seconds:
             return False
         if (post_gap_max_v_pts - gap_resume_at) < min_run:
             return False
@@ -2482,12 +2486,20 @@ def find_next_playable_timestamp(
                             post_gap_video_count = 1
                             post_gap_audio_near = False
                         else:
-                            if not gap_resume_is_keyframe and "K" in flags and pts <= gap_resume_at + 2.0:
+                            if (
+                                not gap_resume_is_keyframe
+                                and "K" in flags
+                                and pts <= gap_resume_at + max_keyframe_wait_seconds
+                            ):
                                 gap_resume_at = pts
                                 gap_resume_is_keyframe = True
-                            post_gap_video_count += 1
-                            if post_gap_max_v_pts is None or pts > post_gap_max_v_pts:
                                 post_gap_max_v_pts = pts
+                                post_gap_video_count = 1
+                                post_gap_audio_near = False
+                            else:
+                                post_gap_video_count += 1
+                                if post_gap_max_v_pts is None or pts > post_gap_max_v_pts:
+                                    post_gap_max_v_pts = pts
                         if _candidate_ready():
                             candidate_confirmed = True
                             killed_by_us = True

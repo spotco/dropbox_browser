@@ -932,6 +932,57 @@ class VideoCorruptRecoveryTests(AppTestCase):
         self.assertLess(resume_at, 59.0, observed_error)
         self.assertFalse(bool(observed_error.get("premature_eof")), observed_error)
 
+    def test_find_next_playable_waits_for_first_post_gap_keyframe_beyond_two_seconds(self) -> None:
+        """Repro for Conan S09E18 1401.108s non-keyframe skip: post-gap resume must advance to the first IDR keyframe."""
+        import io
+        from unittest.mock import patch
+
+        lines = [
+            "codec_type=video|pts_time=1330.000|dts_time=1330.000|flags=K__",
+            "codec_type=audio|pts_time=1330.100|dts_time=1330.100|flags=K__",
+            "codec_type=video|pts_time=1331.163|dts_time=1331.163|flags=___",
+        ]
+        # Corrupt hole 1331.163 -> 1401.108, then 7s of non-keyframe video packets before first keyframe at 1408.157.
+        t = 1401.108
+        while t < 1408.1:
+            lines.append(f"codec_type=video|pts_time={t:.3f}|dts_time={t:.3f}|flags=___")
+            lines.append(f"codec_type=audio|pts_time={t + 0.05:.3f}|dts_time={t + 0.05:.3f}|flags=K__")
+            t += 0.5
+        # First clean keyframe at 1408.157 followed by >4s sustained run + audio.
+        lines.append("codec_type=video|pts_time=1408.157|dts_time=1408.157|flags=K__")
+        t = 1408.657
+        while t <= 1414.5:
+            lines.append(f"codec_type=video|pts_time={t:.3f}|dts_time={t:.3f}|flags=___")
+            lines.append(f"codec_type=audio|pts_time={t + 0.02:.3f}|dts_time={t + 0.02:.3f}|flags=K__")
+            t += 0.5
+        stdout_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+
+        class _KeyframeGapPopen:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                self.stdout = io.BytesIO(stdout_bytes)
+                self.stderr = io.BytesIO(b"[matroska,webm] 0x00 at pos 167033220 invalid as first byte of an EBML number\n")
+                self.returncode = 0
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 0
+
+        with patch("dropbox_browser.video.subprocess.Popen", _KeyframeGapPopen):
+            res = find_next_playable_timestamp(
+                self.ffprobe_exe,
+                "file:/tmp/conan_s09e18.mkv",
+                after_seconds=1329.7,
+                duration_seconds=1482.282,
+                has_audio=True,
+            )
+
+        self.assertFalse(bool(res.get("premature_eof")), res)
+        self.assertAlmostEqual(float(res["error_at_seconds"]), 1331.163, places=2)
+        self.assertAlmostEqual(float(res["resume_at_seconds"]), 1408.157, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

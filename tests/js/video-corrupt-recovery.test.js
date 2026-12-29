@@ -709,3 +709,238 @@ test("stall watchdog skips next-playable while videoEl.seeking is true and ignor
   assert.equal(ctx.state.transportWantsPlay, true, "Stale watchdog probe must NOT clear transportWantsPlay");
   assert.equal(ctx._toasts.length, 0, "Stale watchdog probe must NOT show corrupt video toast");
 });
+
+test("corrupt-media-skip forces video transcode so post-corruption seeks avoid stream-copy timestamp shift", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = { path: "anime/Season 9/Detective Conan - S09E18.mkv" };
+  const ctx = createCtx(item);
+  ctx.state.compatibilitySessionVideoMode = "video_copy";
+  ctx.state.compatibilitySessionAudioMode = "audio_copy";
+  ctx.state.compatibilityStartSeconds = 0;
+  ctx.els.videoEl.currentTime = 1329.7;
+  ctx.state.probeCache[item.path] = { duration_seconds: 1482.282 };
+  ctx.ensureAudioTracksForItem = async () => ({ duration_seconds: 1482.282 });
+
+  const sessionCreates = [];
+  global.window = {
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    performance: { now: () => Date.now() },
+  };
+  global.fetch = async function (url, options) {
+    const urlStr = String(url);
+    if (urlStr.startsWith("/video/endpoints/status")) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            active_sessions: [
+              {
+                session_id: "session-corrupt-1",
+                path: item.path,
+                encoded_media_end_seconds: 1331.2,
+                media_error: {
+                  detected: true,
+                  resolved: true,
+                  reason: "corrupt_container_data",
+                  message: "0x00 invalid as first byte of an EBML number",
+                  error_at_seconds: 1331.163,
+                  resume_at_seconds: 1408.157,
+                  premature_eof: false,
+                },
+              },
+            ],
+          };
+        },
+      };
+    }
+    if (urlStr === "/video/endpoints/session/stop") {
+      return { ok: true, async json() { return { status: "ok", stopped: true }; } };
+    }
+    if (urlStr === "/video/endpoints/session") {
+      sessionCreates.push(String((options && options.body) || ""));
+      return {
+        ok: true,
+        async json() {
+          return {
+            status: "ok",
+            session_id: "session-corrupt-2",
+            playlist_url: "/video/endpoints/session/file?id=session-corrupt-2&name=stream.m3u8",
+            start_time_seconds: 1408.157,
+            encoded_media_end_seconds: 6,
+            hls_segment_duration_seconds: 3,
+            video_mode: "video_transcode",
+            audio_mode: "audio_copy",
+          };
+        },
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  initCompatibility(ctx);
+  ctx.attachCompatibilityVideo = function () {};
+  await ctx.pollCompatibilitySessionStatus();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(sessionCreates.length, 1);
+  assert.match(sessionCreates[0], /start_time_seconds=1408\.157/);
+  assert.match(sessionCreates[0], /force_video_transcode=1/, "corrupt-media-skip must force video transcode");
+});
+
+test("stall watchdog falls back from video_copy to transcode instead of looping next-playable when playlist ended with no_media_error_found", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const {compatibilityRecoveryRequiresSessionRestart} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility-core.js");
+  const item = { path: "anime/Season 9/Detective Conan - S09E18.mkv" };
+  const ctx = createCtx(item);
+  ctx.state.compatibilityStartSeconds = 1401.108;
+  ctx.state.compatibilityEncodedMediaEndSeconds = 73.973;
+  ctx.state.compatibilitySessionVideoMode = "video_copy";
+  ctx.state.compatibilitySessionAudioMode = "audio_copy";
+  ctx.state.compatibilitySessionServerState = "stopped";
+  ctx.state.probeCache[item.path] = { duration_seconds: 1482.282 };
+  ctx.els.videoEl.currentTime = 73.186;
+  ctx.els.videoEl.duration = 81.174;
+  ctx.els.videoEl.readyState = 2;
+  ctx.els.videoEl.paused = false;
+  ctx.state.hlsController = {
+    levels: [{ details: { live: false, endSN: 13 } }],
+  };
+
+  let watchdogCallback = null;
+  const scheduledRecoveries = [];
+  const nextPlayableCalls = [];
+  global.window = {
+    setTimeout(fn, delay) {
+      if (typeof fn === "function" && String(fn).includes("checkCompatibilityPlaybackStall")) {
+        watchdogCallback = fn;
+        return 1;
+      }
+      scheduledRecoveries.push({ fn, delay });
+      return scheduledRecoveries.length + 10;
+    },
+    clearTimeout() {},
+    performance: { now: () => Date.now() },
+  };
+  global.fetch = async function (url) {
+    const urlStr = String(url);
+    if (urlStr.startsWith("/video/endpoints/next-playable")) {
+      nextPlayableCalls.push(urlStr);
+      return {
+        ok: true,
+        async json() {
+          return {
+            status: "ok",
+            error_at_seconds: 1474.294,
+            resume_at_seconds: null,
+            premature_eof: false,
+            reason: "no_media_error_found",
+            message: "",
+          };
+        },
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  initCompatibility(ctx);
+  ctx.els.videoEl.canPlayType = () => "maybe";
+  ctx.attachCompatibilityVideo(
+    "/video/endpoints/session/file?id=session-corrupt-1&name=stream.m3u8",
+    item.path,
+    "",
+    1401.108,
+    ctx.state.playbackSyncToken
+  );
+  // Restore post-attach state matching live 24:34 hang
+  ctx.state.compatibilityPlaybackRevealed = true;
+  ctx.state.compatibilitySessionVideoMode = "video_copy";
+  ctx.state.compatibilitySessionAudioMode = "audio_copy";
+  ctx.state.compatibilitySessionServerState = "stopped";
+  ctx.state.hlsController = { levels: [{ details: { live: false, endSN: 13 } }] };
+  ctx.els.videoEl.currentTime = 73.186;
+  ctx.els.videoEl.readyState = 2;
+  ctx.els.videoEl.paused = false;
+  ctx.state.compatibilityStallLastMediaTime = 73.186;
+  ctx.state.compatibilityStallLastAdvanceMs = Date.now() - 5000;
+  scheduledRecoveries.length = 0;
+
+  assert.ok(watchdogCallback);
+  watchdogCallback();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(nextPlayableCalls.length, 1, "Should probe next-playable once at stalled timestamp");
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, true, "Should schedule video-copy fallback recovery instead of hanging");
+  assert.equal(ctx.state.compatibilityRecoveryForceVideoTranscode, true, "Fallback recovery must force video transcode");
+  assert.equal(scheduledRecoveries.length, 1);
+  assert.equal(compatibilityRecoveryRequiresSessionRestart("hls-stall-copy-fallback"), true);
+  assert.equal(compatibilityRecoveryRequiresSessionRestart("hls-stall-watchdog-recovery"), true);
+});
+
+test("stall watchdog finishes playback cleanly when stalled within 1.5s of EOF on an ended playlist", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const item = { path: "anime/Season 9/Detective Conan - S09E18.mkv" };
+  const ctx = createCtx(item);
+  const paneEvents = [];
+  ctx.pane = { dispatchEvent(evt) { paneEvents.push(evt && evt.type); } };
+  ctx.state.compatibilityStartSeconds = 1408.0;
+  ctx.state.compatibilityEncodedMediaEndSeconds = 74.2;
+  ctx.state.compatibilitySessionVideoMode = "video_transcode";
+  ctx.state.compatibilitySessionAudioMode = "audio_transcode";
+  ctx.state.compatibilitySessionServerState = "stopped";
+  ctx.state.probeCache[item.path] = { duration_seconds: 1482.282 };
+
+  let watchdogCallback = null;
+  global.window = {
+    setTimeout(fn) {
+      if (typeof fn === "function" && String(fn).includes("checkCompatibilityPlaybackStall")) {
+        watchdogCallback = fn;
+      }
+      return 1;
+    },
+    clearTimeout() {},
+    performance: { now: () => Date.now() },
+  };
+  global.fetch = async function (url) {
+    if (String(url).startsWith("/video/endpoints/next-playable")) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            status: "ok",
+            error_at_seconds: 1481.5,
+            resume_at_seconds: null,
+            premature_eof: false,
+            reason: "no_media_error_found",
+            message: "",
+          };
+        },
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  initCompatibility(ctx);
+  ctx.els.videoEl.canPlayType = () => "maybe";
+  ctx.attachCompatibilityVideo(
+    "/video/endpoints/session/file?id=session-corrupt-1&name=stream.m3u8",
+    item.path,
+    "",
+    1408.0,
+    ctx.state.playbackSyncToken
+  );
+  ctx.state.compatibilityPlaybackRevealed = true;
+  ctx.state.compatibilitySessionServerState = "stopped";
+  ctx.state.hlsController = { levels: [{ details: { live: false, endSN: 24 } }] };
+  ctx.els.videoEl.currentTime = 73.5; // global = 1481.5s, 0.78s from EOF
+  ctx.els.videoEl.paused = false;
+  ctx.state.compatibilityStallLastMediaTime = 73.5;
+  ctx.state.compatibilityStallLastAdvanceMs = Date.now() - 5000;
+
+  assert.ok(watchdogCallback);
+  watchdogCallback();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.deepEqual(paneEvents, ["video-playback-ended"], "Should dispatch video-playback-ended near EOF on ended playlist");
+  assert.equal(ctx.state.transportWantsPlay, false);
+});
