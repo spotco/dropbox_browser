@@ -944,3 +944,124 @@ test("stall watchdog finishes playback cleanly when stalled within 1.5s of EOF o
   assert.deepEqual(paneEvents, ["video-playback-ended"], "Should dispatch video-playback-ended near EOF on ended playlist");
   assert.equal(ctx.state.transportWantsPlay, false);
 });
+
+test("non-fatal bufferAppendError with MediaSource readyState ended restarts session at pre-reset playback time and resumes playback", async () => {
+  const {initCompatibility} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility.js");
+  const {compatibilityRecoveryRequiresSessionRestart} = await importModuleFromWorkspace("dropbox_browser/assets/js/video/compatibility-core.js");
+  const item = { path: "anime/Season 12/Detective Conan - S12E30.mp4" };
+  const ctx = createCtx(item);
+  ctx.state.compatibilityStartSeconds = 0;
+  ctx.state.compatibilityEncodedMediaEndSeconds = 5348.301;
+  ctx.state.compatibilitySessionVideoMode = "video_copy";
+  ctx.state.compatibilitySessionAudioMode = "audio_copy";
+  ctx.state.compatibilitySessionServerState = "stopped";
+  ctx.state.probeCache[item.path] = { duration_seconds: 7015.341 };
+  ctx.ensureAudioTracksForItem = async () => ({ duration_seconds: 7015.341 });
+
+  const hlsHandlers = Object.create(null);
+  const scheduledTimers = [];
+  const sessionCreates = [];
+  global.window = {
+    setTimeout(fn, delay) {
+      const id = scheduledTimers.length + 1;
+      scheduledTimers.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = scheduledTimers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    performance: { now: () => Date.now() },
+  };
+  global.fetch = async function (url, options) {
+    const urlStr = String(url);
+    if (urlStr === "/video/endpoints/session/stop") {
+      return { ok: true, async json() { return { status: "ok", stopped: true }; } };
+    }
+    if (urlStr === "/video/endpoints/session") {
+      sessionCreates.push(String((options && options.body) || ""));
+      return {
+        ok: true,
+        async json() {
+          return {
+            status: "ok",
+            session_id: "session-recovered-2",
+            playlist_url: "/video/endpoints/session/file?id=session-recovered-2&name=stream.m3u8",
+            start_time_seconds: 5298.173,
+            encoded_media_end_seconds: 12,
+            hls_segment_duration_seconds: 3,
+            video_mode: "video_transcode",
+            audio_mode: "audio_copy",
+          };
+        },
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  initCompatibility(ctx);
+  // Wire a minimal controls-like pause listener matching controls.js:1429
+  ctx.els.videoEl.addEventListener("pause", () => {
+    if (!ctx.state.seekRestartInProgress && !ctx.state.itemTransitionInProgress && !ctx.state.compatibilityRecoveryScheduled) {
+      ctx.state.pendingAutoplay = false;
+      ctx.state.transportWantsPlay = false;
+    }
+  });
+  ctx.els.videoEl.canPlayType = () => "";
+  ctx.attachCompatibilityVideo = function () {};
+
+  // Simulate attaching via the real Hls.Events.ERROR callback by exercising handleNonFatalCompatibilityHlsError
+  // through the exposed HLS error listener on a real compatibility attachment or mocked Hls instance.
+  ctx.state.hlsController = {
+    on(evt, fn) { hlsHandlers[evt] = fn; },
+    stopLoad() {},
+    destroy() {},
+    recoverMediaError() {},
+  };
+  ctx.state.playbackMode = "compatibility";
+  ctx.state.compatibilitySessionId = "session-corrupt-1";
+  ctx.state.compatibilitySessionPath = item.path;
+  ctx.state.compatibilitySessionVideoMode = "video_copy";
+  ctx.state.compatibilitySessionAudioMode = "audio_copy";
+  ctx.state.transportWantsPlay = true;
+  ctx.state.pendingAutoplay = false;
+  ctx.els.videoEl.currentTime = 5298.173804;
+  ctx.els.videoEl.paused = false;
+
+  // Trigger the exact live sequence:
+  // 1) bufferAppendingError while videoEl.currentTime is still 5298.173804
+  // 2) hls.js internally detaches media -> currentTime resets to 0 and video pauses
+  // 3) bufferAppendError fires with fatal:false and MediaSource readyState: ended
+  assert.equal(typeof ctx.handleCompatibilityHlsError, "function", "Expected handleCompatibilityHlsError on ctx");
+  await ctx.handleCompatibilityHlsError({
+    type: "mediaError",
+    details: "bufferAppendingError",
+    fatal: false,
+    error: new Error("audiovideo SourceBuffer error. MediaSource readyState: ended"),
+  });
+  ctx.els.videoEl.currentTime = 0;
+  ctx.els.videoEl.paused = true;
+  ctx.els.videoEl.dispatchEvent({ type: "pause" });
+  await ctx.handleCompatibilityHlsError({
+    type: "mediaError",
+    details: "bufferAppendError",
+    fatal: false,
+    frag: { sn: 1064, url: "http://127.0.0.1:8000/video/endpoints/session/file?id=session-corrupt-1&name=segment_01064.m4s" },
+    error: new Error("audiovideo SourceBuffer error. MediaSource readyState: ended"),
+  });
+
+  assert.equal(ctx.state.compatibilityRecoveryScheduled, true, "Non-fatal MediaSource-ended bufferAppendError must schedule session recovery");
+  assert.equal(ctx.state.transportWantsPlay, true, "Recovery must preserve transportWantsPlay across hls.js detachMedia pause");
+  assert.equal(ctx.state.pendingAutoplay, true, "Recovery must arm pendingAutoplay so playback restarts automatically");
+  assert.equal(compatibilityRecoveryRequiresSessionRestart("hls-buffer-append-ended"), true);
+
+  // Fire the recovery timer and verify a new session is created at ~5298.17s (NOT 0s!)
+  const pendingTimer = scheduledTimers.find((t) => !t.cleared);
+  assert.ok(pendingTimer, "Expected a scheduled recovery timer");
+  pendingTimer.fn();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(sessionCreates.length, 1, "Expected recovery to create a fresh HLS session");
+  assert.match(sessionCreates[0], /start_time_seconds=5298\.17/, `Expected resume near 5298.17s (not 0), got ${sessionCreates[0]}`);
+  assert.match(sessionCreates[0], /force_video_transcode=1/, "video_copy failure should fall back to transcode");
+});

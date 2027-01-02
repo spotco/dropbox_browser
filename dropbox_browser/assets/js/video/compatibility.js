@@ -1238,11 +1238,61 @@ function scheduleCompatibilityAudioCopyFallback(reason, targetSeconds, data) {
   return scheduleCompatibilityCopyFallback('audio', reason, targetSeconds, data);
 }
 
+function isMediaSourceEndedBufferError(data) {
+  if (!data) return false;
+  var details = String(data.details || '');
+  if (details !== 'bufferAppendingError' && details !== 'bufferAppendError') return false;
+  var reasonText = String(data.reason || (data.error && data.error.message) || '');
+  return /MediaSource readyState:\s*ended/i.test(reasonText);
+}
+
 async function handleCompatibilityHlsError(data) {
-  if (!data || !data.fatal) return;
+  if (!data) return;
   var active = ctx.activeQueueItem();
   if (!active || ctx.state.playbackMode !== 'compatibility') return;
   if (!hlsErrorTargetsCurrentSession(data)) return;
+
+  if (!data.fatal) {
+    if (!isMediaSourceEndedBufferError(data)) return;
+    if (ctx.state.seekRestartInProgress) return;
+    if (typeof ctx.playbackShouldBeRunning === 'function' && !ctx.playbackShouldBeRunning()) return;
+    var liveGlobalSeconds = ctx.currentGlobalPlaybackSeconds();
+    var mediaNow = ctx.els && ctx.els.videoEl ? Number(ctx.els.videoEl.currentTime) : NaN;
+    if (Number.isFinite(mediaNow) && mediaNow > 0 && Number.isFinite(liveGlobalSeconds) && liveGlobalSeconds >= 0) {
+      ctx.state.compatibilityLastBufferErrorResumeSeconds = liveGlobalSeconds;
+    }
+    var resumeSeconds = (
+      Number.isFinite(Number(ctx.state.compatibilityLastBufferErrorResumeSeconds))
+      && Number(ctx.state.compatibilityLastBufferErrorResumeSeconds) > 0
+      && (!Number.isFinite(mediaNow) || mediaNow <= 0)
+    )
+      ? Number(ctx.state.compatibilityLastBufferErrorResumeSeconds)
+      : liveGlobalSeconds;
+    if (ctx.state.compatibilityRecoveryScheduled || ctx.state.compatibilityRecoveryTimer) {
+      return;
+    }
+    if (ctx.state.hlsController && typeof ctx.state.hlsController.stopLoad === 'function') {
+      try {
+        ctx.state.hlsController.stopLoad();
+      }
+      catch (_stopErr) {
+        // Ignore stopLoad errors while tearing down a broken MediaSource.
+      }
+    }
+    if (maybeHandlePendingMediaError('hls-error')) {
+      return;
+    }
+    if (scheduleCompatibilityVideoCopyFallback('hls-media-copy-fallback', resumeSeconds, data)) {
+      return;
+    }
+    if (scheduleCompatibilityAudioCopyFallback('hls-media-audio-copy-fallback', resumeSeconds, data)) {
+      return;
+    }
+    scheduleCompatibilityRecovery('hls-buffer-append-ended', resumeSeconds, data, {
+      forceVideoTranscode: ctx.state.compatibilitySessionVideoMode === 'video_copy',
+    });
+    return;
+  }
 
   if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
     if (isStaleOrMissingSegmentHlsError(data)) {
@@ -1321,6 +1371,7 @@ function resetCompatibilityBufferState() {
   ctx.state.compatibilityPlaybackRevealed = false;
   ctx.state.compatibilityPlaybackRevealPending = false;
   ctx.state.compatibilitySubtitleWaitStageActive = false;
+  ctx.state.compatibilityLastBufferErrorResumeSeconds = null;
   resetCompatibilityFragmentLoopState();
 }
 

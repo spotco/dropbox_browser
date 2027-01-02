@@ -1986,6 +1986,17 @@ def build_ffmpeg_hls_command(
         "-y",
         *_local_protocol_args(input_url),
     ]
+    if str(input_url or "").strip().lower().startswith(("http://", "https://")):
+        command.extend([
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_on_network_error",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ])
     if start_time_seconds > 0:
         command.extend(["-ss", _format_ffmpeg_seconds(start_time_seconds)])
     if read_rate > 0:
@@ -2685,7 +2696,7 @@ def _find_next_decodable_keyframe_timestamp(
     after_seconds: float,
     duration_seconds: float | None = None,
     timeout_seconds: float = 35.0,
-    max_normal_keyframe_gap_seconds: float = 10.0,
+    max_normal_keyframe_gap_seconds: float = 13.0,
     on_process: Any | None = None,
 ) -> dict[str, object]:
     """Scan decoded keyframes (`-skip_frame nokey`) to skip zeroed-mdat MP4/AVI bitstream holes."""
@@ -2706,7 +2717,7 @@ def _find_next_decodable_keyframe_timestamp(
         str(ffprobe_exe),
         "-hide_banner",
         "-v",
-        "quiet",
+        "error",
         *_local_protocol_args(input_url),
         "-skip_frame",
         "nokey",
@@ -2724,7 +2735,7 @@ def _find_next_decodable_keyframe_timestamp(
         proc = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=False,
         )
     except OSError as exc:
@@ -2743,6 +2754,22 @@ def _find_next_decodable_keyframe_timestamp(
             pass
 
     timed_out = threading.Event()
+    stderr_has_error = threading.Event()
+
+    def _drain_stderr() -> None:
+        err_stream = getattr(proc, "stderr", None)
+        if err_stream is None:
+            return
+        try:
+            for raw_err in err_stream:
+                text = raw_err.decode("utf-8", "replace").strip()
+                if text:
+                    stderr_has_error.set()
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
 
     def _on_timeout() -> None:
         timed_out.set()
@@ -2817,6 +2844,12 @@ def _find_next_decodable_keyframe_timestamp(
             proc.wait(timeout=3.0)
         except Exception:
             _kill_process_tree(proc)
+        stderr_thread.join(timeout=1.0)
+        try:
+            if getattr(proc, "stderr", None) is not None:
+                proc.stderr.close()
+        except OSError:
+            pass
         if callable(on_process):
             try:
                 on_process(None)
@@ -2824,12 +2857,23 @@ def _find_next_decodable_keyframe_timestamp(
                 pass
 
     if gap_resume_at is not None and gap_error_at is not None and gap_resume_at > (after + 0.5) and (confirmed or not killed_by_us):
+        # Guard against clean files with unusually long GOPs (13s-20s still scenes)
+        # where ffprobe decoded every keyframe without emitting a single stderr error.
+        gap_len = gap_resume_at - gap_error_at
+        if stderr_has_error.is_set() or gap_len > 20.0:
+            return {
+                "error_at_seconds": round(gap_error_at, 3),
+                "resume_at_seconds": round(gap_resume_at, 3),
+                "premature_eof": False,
+                "reason": "corrupt_decode_error",
+                "message": "Skipped undecodable bitstream section.",
+            }
         return {
-            "error_at_seconds": round(gap_error_at, 3),
-            "resume_at_seconds": round(gap_resume_at, 3),
+            "error_at_seconds": round(after, 3),
+            "resume_at_seconds": None,
             "premature_eof": False,
-            "reason": "corrupt_decode_error",
-            "message": "Skipped undecodable bitstream section.",
+            "reason": "no_media_error_found",
+            "message": "",
         }
     if stopped_clean_early or (not timed_out.is_set() and last_kf is not None and dur is not None and last_kf >= (dur - gap_threshold)):
         return {
@@ -5093,10 +5137,15 @@ class VideoSessionManager:
                     and result.get("resume_at_seconds") is None
                     and session.media_error_reason == "corrupt_decode_error"
                 ):
+                    kf_after = (
+                        max(hint_seconds, encoded_edge_global - 35.0)
+                        if encoded_edge_global > (hint_seconds + 35.0)
+                        else hint_seconds
+                    )
                     kf_result = _find_next_decodable_keyframe_timestamp(
                         ffprobe_exe,
                         probe_input_url,
-                        after_seconds=hint_seconds,
+                        after_seconds=kf_after,
                         duration_seconds=session.duration_seconds,
                         on_process=_set_probe_proc,
                     )

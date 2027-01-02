@@ -1427,7 +1427,11 @@ async function toggleFullWindowMode() {
       publishVideoMediaSession('playing', true);
     });
     ctx.els.videoEl.addEventListener('pause', function () {
-      if (!ctx.state.seekRestartInProgress && !ctx.state.itemTransitionInProgress) {
+      if (
+        !ctx.state.seekRestartInProgress
+        && !ctx.state.itemTransitionInProgress
+        && !ctx.state.compatibilityRecoveryScheduled
+      ) {
         ctx.state.pendingAutoplay = false;
         ctx.state.transportWantsPlay = false;
         // A restart pauses the element internally; the card stays "playing".
