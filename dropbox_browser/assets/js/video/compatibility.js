@@ -89,6 +89,7 @@ async function pollCompatibilitySessionStatus() {
           Number(localSession.encoded_media_end_seconds) || 0
         );
       }
+      ctx.state.compatibilitySessionServerState = String(localSession.state || '');
       ctx.syncPlaybackProgress();
       if (localSession.media_error && localSession.media_error.detected) {
         noteCompatibilitySessionMediaError(localSessionId, localSession.media_error);
@@ -167,6 +168,10 @@ function clearCompatibilityStallWatchdog() {
   }
   ctx.state.compatibilityStallLastMediaTime = null;
   ctx.state.compatibilityStallLastAdvanceMs = 0;
+  ctx.state.compatibilityStallConsecutiveCount = 0;
+  ctx.state.compatibilityStallLastProbedMediaTime = null;
+  ctx.state.compatibilityStallLastNudgeMediaTime = null;
+  ctx.state.compatibilityLastNextPlayableResult = null;
 }
 
 function scheduleCompatibilityStallWatchdog() {
@@ -185,6 +190,151 @@ function scheduleCompatibilityStallWatchdog() {
     ctx.state.compatibilityStallWatchdogTimer = 0;
     checkCompatibilityPlaybackStall();
   }, COMPATIBILITY_STALL_WATCHDOG_INTERVAL_MS);
+}
+
+function maybeRecoverFromNonCorruptCompatibilityStall(stalledMediaTime, stalledGlobalTime) {
+  if (
+    !ctx.state.paneActive
+    || !ctx.state.compatibilitySessionId
+    || ctx.state.playbackMode !== 'compatibility'
+    || ctx.state.seekRestartInProgress
+    || !ctx.state.compatibilityPlaybackRevealed
+    || ctx.state.compatibilityRecoveryScheduled
+  ) {
+    return false;
+  }
+  var videoEl = ctx.els && ctx.els.videoEl;
+  if (
+    !videoEl
+    || typeof ctx.playbackShouldBeRunning !== 'function'
+    || !ctx.playbackShouldBeRunning()
+    || videoEl.paused
+    || videoEl.ended
+    || videoEl.seeking
+  ) {
+    return false;
+  }
+  var currentMedia = Number(videoEl.currentTime);
+  if (!Number.isFinite(currentMedia) || Math.abs(currentMedia - stalledMediaTime) > 0.05) {
+    return false;
+  }
+
+  var hlsLevels = ctx.state.hlsController && Array.isArray(ctx.state.hlsController.levels)
+    ? ctx.state.hlsController.levels
+    : null;
+  var hlsDetails = hlsLevels && hlsLevels[0] && hlsLevels[0].details ? hlsLevels[0].details : null;
+  var playlistEnded = Boolean(hlsDetails && hlsDetails.live === false);
+  var serverSessionStopped = ctx.state.compatibilitySessionServerState === 'stopped';
+  var encodedMediaEnd = Number(ctx.state.compatibilityEncodedMediaEndSeconds) || 0;
+  var encodedAheadSeconds = encodedMediaEnd - stalledMediaTime;
+  var consecutiveStalls = Number(ctx.state.compatibilityStallConsecutiveCount) || 1;
+  var stallShouldRecover = (
+    playlistEnded
+    || serverSessionStopped
+    || encodedAheadSeconds >= HLS_SEGMENT_DURATION_SECONDS
+    || consecutiveStalls >= 2
+  );
+  if (!stallShouldRecover) {
+    return false;
+  }
+
+  var active = ctx.activeQueueItem();
+  var probePayload = active && ctx.state.probeCache && ctx.state.probeCache[active.path || ''] || null;
+  var duration = playbackDurationSeconds(
+    Number(videoEl.duration),
+    probePayload,
+    'compatibility'
+  );
+  if (
+    (playlistEnded || serverSessionStopped)
+    && Number.isFinite(duration)
+    && duration > 0
+    && (duration - stalledGlobalTime) <= 1.5
+  ) {
+    ctx.reportVideoDiagnostic({
+      level: 'warn',
+      message: 'Compatibility stall watchdog finishing playback near EOF',
+      media_time: stalledMediaTime,
+      global_time: stalledGlobalTime,
+      duration_seconds: duration,
+      playlist_ended: playlistEnded ? '1' : '0',
+      server_session_state: ctx.state.compatibilitySessionServerState || '',
+    });
+    clearCompatibilityStallWatchdog();
+    clearCompatibilityRecoveryTimer();
+    ctx.state.transportWantsPlay = false;
+    ctx.state.pendingAutoplay = false;
+    if (typeof videoEl.pause === 'function') videoEl.pause();
+    if (typeof ctx.syncTransportControls === 'function') ctx.syncTransportControls();
+    if (ctx.pane && typeof ctx.pane.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      ctx.pane.dispatchEvent(new CustomEvent('video-playback-ended'));
+    }
+    return true;
+  }
+
+  if (scheduleCompatibilityVideoCopyFallback('hls-stall-copy-fallback', stalledGlobalTime, null)) {
+    return true;
+  }
+  if (scheduleCompatibilityAudioCopyFallback('hls-stall-audio-copy-fallback', stalledGlobalTime, null)) {
+    return true;
+  }
+
+  var bufferedRanges = compatibilityBufferedRanges();
+  var nudgeRange = null;
+  for (var i = 0; i < bufferedRanges.length; i += 1) {
+    var range = bufferedRanges[i];
+    if (!range) continue;
+    var rStart = Number(range.start);
+    var rEnd = Number(range.end);
+    if (
+      Number.isFinite(rStart)
+      && Number.isFinite(rEnd)
+      && rEnd > rStart + 0.1
+      && rStart > stalledMediaTime + 0.05
+      && (rStart - stalledMediaTime) <= 5.0
+    ) {
+      nudgeRange = range;
+      break;
+    }
+  }
+  var lastNudge = ctx.state.compatibilityStallLastNudgeMediaTime;
+  if (
+    nudgeRange
+    && (lastNudge === null || lastNudge === undefined || Math.abs(stalledMediaTime - Number(lastNudge)) > 0.25)
+  ) {
+    var nudgeTarget = Number(nudgeRange.start) + 0.05;
+    ctx.state.compatibilityStallLastNudgeMediaTime = stalledMediaTime;
+    ctx.state.compatibilityStallLastMediaTime = nudgeTarget;
+    ctx.state.compatibilityStallLastAdvanceMs = Date.now();
+    ctx.state.compatibilityStallConsecutiveCount = 0;
+    ctx.state.compatibilityStallLastProbedMediaTime = null;
+    ctx.reportVideoDiagnostic({
+      level: 'warn',
+      message: 'Compatibility stall watchdog nudged past buffer hole',
+      media_time: stalledMediaTime,
+      nudge_target_media_time: nudgeTarget,
+      media_buffered: bufferedRanges,
+    });
+    videoEl.currentTime = nudgeTarget;
+    scheduleCompatibilityStallWatchdog();
+    return true;
+  }
+
+  if (playlistEnded || serverSessionStopped || consecutiveStalls >= 2) {
+    ctx.reportVideoDiagnostic({
+      level: 'warn',
+      message: 'Compatibility stall watchdog scheduling session recovery',
+      media_time: stalledMediaTime,
+      global_time: stalledGlobalTime,
+      consecutive_stalls: consecutiveStalls,
+      playlist_ended: playlistEnded ? '1' : '0',
+      server_session_state: ctx.state.compatibilitySessionServerState || '',
+    });
+    return scheduleCompatibilityRecovery('hls-stall-watchdog-recovery', stalledGlobalTime, null, {
+      forceVideoTranscode: ctx.state.compatibilitySessionVideoMode === 'video_copy',
+    });
+  }
+  return false;
 }
 
 function checkCompatibilityPlaybackStall() {
@@ -208,6 +358,8 @@ function checkCompatibilityPlaybackStall() {
   ) {
     ctx.state.compatibilityStallLastMediaTime = videoEl ? Number(videoEl.currentTime) : null;
     ctx.state.compatibilityStallLastAdvanceMs = nowMs;
+    ctx.state.compatibilityStallConsecutiveCount = 0;
+    ctx.state.compatibilityStallLastProbedMediaTime = null;
     scheduleCompatibilityStallWatchdog();
     return;
   }
@@ -222,6 +374,8 @@ function checkCompatibilityPlaybackStall() {
   ) {
     ctx.state.compatibilityStallLastMediaTime = mediaNow;
     ctx.state.compatibilityStallLastAdvanceMs = nowMs;
+    ctx.state.compatibilityStallConsecutiveCount = 0;
+    ctx.state.compatibilityStallLastProbedMediaTime = null;
     scheduleCompatibilityStallWatchdog();
     return;
   }
@@ -230,6 +384,7 @@ function checkCompatibilityPlaybackStall() {
     : COMPATIBILITY_STALL_THRESHOLD_MS;
   if ((nowMs - (ctx.state.compatibilityStallLastAdvanceMs || nowMs)) >= stallThresholdMs) {
     ctx.state.compatibilityStallLastAdvanceMs = nowMs;
+    ctx.state.compatibilityStallConsecutiveCount = (Number(ctx.state.compatibilityStallConsecutiveCount) || 0) + 1;
     if (maybeHandlePendingMediaError('stall-watchdog')) {
       return;
     }
@@ -245,8 +400,33 @@ function checkCompatibilityPlaybackStall() {
       scheduleCompatibilityStallWatchdog();
       return;
     }
-    void probeAndRecoverFromCorruptSection('stall-watchdog', ctx.currentGlobalPlaybackSeconds()).then(function (recovered) {
-      if (!recovered) scheduleCompatibilityStallWatchdog();
+    var globalAt = ctx.currentGlobalPlaybackSeconds();
+    var lastProbedMedia = ctx.state.compatibilityStallLastProbedMediaTime;
+    var alreadyProbedCleanHere = (
+      lastProbedMedia !== null
+      && lastProbedMedia !== undefined
+      && Math.abs(mediaNow - Number(lastProbedMedia)) <= 0.05
+    );
+    if (alreadyProbedCleanHere) {
+      if (!maybeRecoverFromNonCorruptCompatibilityStall(mediaNow, globalAt)) {
+        scheduleCompatibilityStallWatchdog();
+      }
+      return;
+    }
+    void probeAndRecoverFromCorruptSection('stall-watchdog', globalAt).then(function (recovered) {
+      if (recovered) return;
+      var lastProbe = ctx.state.compatibilityLastNextPlayableResult;
+      if (
+        lastProbe
+        && lastProbe.sessionId === activeSessionId
+        && lastProbe.reason === 'no_media_error_found'
+      ) {
+        ctx.state.compatibilityStallLastProbedMediaTime = mediaNow;
+        if (maybeRecoverFromNonCorruptCompatibilityStall(mediaNow, globalAt)) {
+          return;
+        }
+      }
+      scheduleCompatibilityStallWatchdog();
     });
     return;
   }
@@ -389,7 +569,10 @@ function applyCorruptMediaRecovery(active, info) {
     ctx.state.transportWantsPlay = true;
     ctx.state.pendingAutoplay = true;
     ctx.setStatus(toastText);
-    void restartCompatibilityAt(resumeAt, 'corrupt-media-skip', { forceSessionRestart: true });
+    void restartCompatibilityAt(resumeAt, 'corrupt-media-skip', {
+      forceSessionRestart: true,
+      forceVideoTranscode: true,
+    });
     return true;
   }
 
@@ -434,6 +617,13 @@ async function probeAndRecoverFromCorruptSection(trigger, afterSeconds) {
     if (syncToken !== ctx.state.playbackSyncToken) return false;
     if (sessionId && String(ctx.state.compatibilitySessionId || '') !== sessionId) return false;
     var videoEl = ctx.els && ctx.els.videoEl;
+    ctx.state.compatibilityLastNextPlayableResult = {
+      sessionId: sessionId,
+      mediaTime: videoEl ? Number(videoEl.currentTime) : NaN,
+      globalTime: globalAt,
+      reason: String((payload && payload.reason) || ''),
+      atMs: Date.now(),
+    };
     if (
       trigger === 'stall-watchdog'
       && videoEl
@@ -839,6 +1029,7 @@ function clearLocalCompatibilitySessionState() {
   ctx.state.compatibilityProgressBurstUntilMs = 0;
   ctx.state.compatibilitySessionId = '';
   ctx.state.compatibilitySessionPath = '';
+  ctx.state.compatibilitySessionServerState = '';
   ctx.state.compatibilityAudioStreamIndex = null;
   ctx.state.compatibilitySessionBurnedInSubtitleStreamIndex = null;
   ctx.state.compatibilitySessionVideoMode = '';
@@ -1047,11 +1238,61 @@ function scheduleCompatibilityAudioCopyFallback(reason, targetSeconds, data) {
   return scheduleCompatibilityCopyFallback('audio', reason, targetSeconds, data);
 }
 
+function isMediaSourceEndedBufferError(data) {
+  if (!data) return false;
+  var details = String(data.details || '');
+  if (details !== 'bufferAppendingError' && details !== 'bufferAppendError') return false;
+  var reasonText = String(data.reason || (data.error && data.error.message) || '');
+  return /MediaSource readyState:\s*ended/i.test(reasonText);
+}
+
 async function handleCompatibilityHlsError(data) {
-  if (!data || !data.fatal) return;
+  if (!data) return;
   var active = ctx.activeQueueItem();
   if (!active || ctx.state.playbackMode !== 'compatibility') return;
   if (!hlsErrorTargetsCurrentSession(data)) return;
+
+  if (!data.fatal) {
+    if (!isMediaSourceEndedBufferError(data)) return;
+    if (ctx.state.seekRestartInProgress) return;
+    if (typeof ctx.playbackShouldBeRunning === 'function' && !ctx.playbackShouldBeRunning()) return;
+    var liveGlobalSeconds = ctx.currentGlobalPlaybackSeconds();
+    var mediaNow = ctx.els && ctx.els.videoEl ? Number(ctx.els.videoEl.currentTime) : NaN;
+    if (Number.isFinite(mediaNow) && mediaNow > 0 && Number.isFinite(liveGlobalSeconds) && liveGlobalSeconds >= 0) {
+      ctx.state.compatibilityLastBufferErrorResumeSeconds = liveGlobalSeconds;
+    }
+    var resumeSeconds = (
+      Number.isFinite(Number(ctx.state.compatibilityLastBufferErrorResumeSeconds))
+      && Number(ctx.state.compatibilityLastBufferErrorResumeSeconds) > 0
+      && (!Number.isFinite(mediaNow) || mediaNow <= 0)
+    )
+      ? Number(ctx.state.compatibilityLastBufferErrorResumeSeconds)
+      : liveGlobalSeconds;
+    if (ctx.state.compatibilityRecoveryScheduled || ctx.state.compatibilityRecoveryTimer) {
+      return;
+    }
+    if (ctx.state.hlsController && typeof ctx.state.hlsController.stopLoad === 'function') {
+      try {
+        ctx.state.hlsController.stopLoad();
+      }
+      catch (_stopErr) {
+        // Ignore stopLoad errors while tearing down a broken MediaSource.
+      }
+    }
+    if (maybeHandlePendingMediaError('hls-error')) {
+      return;
+    }
+    if (scheduleCompatibilityVideoCopyFallback('hls-media-copy-fallback', resumeSeconds, data)) {
+      return;
+    }
+    if (scheduleCompatibilityAudioCopyFallback('hls-media-audio-copy-fallback', resumeSeconds, data)) {
+      return;
+    }
+    scheduleCompatibilityRecovery('hls-buffer-append-ended', resumeSeconds, data, {
+      forceVideoTranscode: ctx.state.compatibilitySessionVideoMode === 'video_copy',
+    });
+    return;
+  }
 
   if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
     if (isStaleOrMissingSegmentHlsError(data)) {
@@ -1130,6 +1371,7 @@ function resetCompatibilityBufferState() {
   ctx.state.compatibilityPlaybackRevealed = false;
   ctx.state.compatibilityPlaybackRevealPending = false;
   ctx.state.compatibilitySubtitleWaitStageActive = false;
+  ctx.state.compatibilityLastBufferErrorResumeSeconds = null;
   resetCompatibilityFragmentLoopState();
 }
 
@@ -1393,7 +1635,9 @@ function maybeRecoverFromCompatibilityFragmentLoop(data) {
     ready_state: readyState,
     media_buffered: bufferedRanges,
   });
-  return scheduleCompatibilityRecovery('hls-stall-loop-recovery', globalNow, data);
+  return scheduleCompatibilityRecovery('hls-stall-loop-recovery', globalNow, data, {
+    forceVideoTranscode: ctx.state.compatibilitySessionVideoMode === 'video_copy',
+  });
 }
 
 function noteCompatibilityFragmentBuffered(data, title, surfaceSyncToken) {

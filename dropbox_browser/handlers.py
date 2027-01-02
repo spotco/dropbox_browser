@@ -1355,10 +1355,37 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif proc is not None and getattr(proc, "poll", lambda: None)() is None:
                 _kill_process_tree(proc)
 
+        def _close_current_remote_stream(close_error: Exception | None = None) -> None:
+            nonlocal http_stream, proc, timed_stdout
+            _release_pause_bg()
+            if timed_stdout is not None:
+                try:
+                    timed_stdout.close()
+                except Exception:
+                    pass
+                timed_stdout = None
+            if http_stream is not None:
+                try:
+                    http_stream.close()
+                except Exception:
+                    pass
+                http_stream = None
+            elif proc is not None:
+                current_proc = proc
+                proc = None
+                try:
+                    current_proc.wait(timeout=5.0)
+                except Exception:
+                    _kill_process_tree(current_proc)
+                finally:
+                    rclone_client.finish_cat(current_proc, close_error)
+
         def _open_remote_stream(
             req_offset: int | None,
             req_count: int | None,
             req_is_partial: bool,
+            *,
+            enable_range_cache_capture: bool = True,
         ) -> Any:
             nonlocal pause_bg_ctx, pause_bg_exited, pause_bg_safety_timer
             nonlocal http_stream, proc, timed_stdout, capture_reader, capture_start
@@ -1421,7 +1448,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 idle_timeout=stream_idle_timeout,
                 on_stall=_abort_remote_stream,
             )
-            if range_cache_key is not None:
+            if enable_range_cache_capture and range_cache_key is not None:
                 capture_start = int(req_offset) if (req_is_partial and req_offset is not None) else 0
                 expected_len = int(req_count) if (req_is_partial and req_count is not None) else int(plan.length)
                 can_drain, set_timeout_fn = stream_supports_bounded_drain(http_stream, raw_stdout)
@@ -1465,15 +1492,88 @@ class RequestHandler(BaseHTTPRequestHandler):
             if video_session_id is None:
                 copy_exact(active_reader, self.wfile, plan.length)
             else:
-                stream_stats = copy_exact_with_throttle(
-                    active_reader,
-                    self.wfile,
-                    plan.length,
-                    decision_fn=lambda: tagged_video_session_manager.tagged_input_throttle_decision(
-                        video_session_id,
-                        remote_rel_path,
-                    ),
-                    buffer_size=TAGGED_INPUT_COPY_BUFFER_SIZE,
+                decision_fn = lambda: tagged_video_session_manager.tagged_input_throttle_decision(
+                    video_session_id,
+                    remote_rel_path,
+                )
+                total_copied = 0
+                total_sleep = 0.0
+                total_samples = 0
+                last_mode = "unthrottled"
+                last_ahead: float | None = None
+                resume_attempts = 0
+                consecutive_zero_resumes = 0
+                max_total_resumes = 5
+                max_zero_resumes = 2
+                while total_copied < plan.length:
+                    chunk_stats = copy_exact_with_throttle(
+                        active_reader,
+                        self.wfile,
+                        plan.length - total_copied,
+                        decision_fn=decision_fn,
+                        buffer_size=TAGGED_INPUT_COPY_BUFFER_SIZE,
+                    )
+                    total_copied += chunk_stats.bytes_copied
+                    total_sleep += chunk_stats.sleep_seconds_total
+                    total_samples += chunk_stats.decision_samples
+                    last_mode = chunk_stats.last_throttle_mode
+                    last_ahead = chunk_stats.last_ahead_seconds
+                    if total_copied >= plan.length:
+                        break
+                    # Upstream remote stream ended prematurely before delivering
+                    # plan.length bytes. Seamlessly resume with a ranged read at
+                    # the exact next byte offset so ffmpeg never receives a
+                    # truncated H.264/AAC packet.
+                    if chunk_stats.bytes_copied <= 0:
+                        consecutive_zero_resumes += 1
+                    else:
+                        consecutive_zero_resumes = 0
+                    resume_attempts += 1
+                    if resume_attempts > max_total_resumes or consecutive_zero_resumes > max_zero_resumes:
+                        self.close_connection = True
+                        outcome = "premature_eof"
+                        break
+                    check_decision = decision_fn()
+                    if check_decision.cancel:
+                        raise StreamCopyCancelled(check_decision)
+                    if (
+                        range_cache_key is not None
+                        and capture_reader is not None
+                        and capture_reader.captured_length > 0
+                        and not (timed_stdout is not None and timed_stdout.stalled)
+                    ):
+                        range_cache.put_window(
+                            range_cache_key,
+                            capture_start,
+                            capture_reader.captured_bytes(),
+                        )
+                        capture_reader = None
+                    _close_current_remote_stream(EOFError("premature remote stream EOF"))
+                    next_offset = plan.start + total_copied
+                    next_count = plan.length - total_copied
+                    log_video_debug(
+                        self.app,
+                        "tagged_input_stream_resumed",
+                        session_id=video_session_id,
+                        rel_path=remote_rel_path,
+                        resume_attempt=resume_attempts,
+                        resume_offset=next_offset,
+                        resume_count=next_count,
+                        bytes_copied_so_far=total_copied,
+                        planned_length=plan.length,
+                    )
+                    active_reader = _open_remote_stream(
+                        next_offset,
+                        next_count,
+                        True,
+                        enable_range_cache_capture=False,
+                    )
+                stream_stats = StreamCopyStats(
+                    bytes_copied=total_copied,
+                    sleep_seconds_total=total_sleep,
+                    decision_samples=total_samples,
+                    last_throttle_mode=last_mode,
+                    last_ahead_seconds=last_ahead,
                 )
         except Exception as exc:
             self.close_connection = True

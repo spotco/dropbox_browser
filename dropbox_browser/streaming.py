@@ -250,6 +250,11 @@ def copy_exact_with_throttle(
             if sleep_seconds > 0:
                 sleep_fn(sleep_seconds)
                 sleep_seconds_total += sleep_seconds
+            if last_throttle_mode == "pause_input" and sleep_seconds > 0:
+                # Stay paused without advancing another byte quantum while the
+                # encoder is at or above the max ahead-buffer watermark.
+                need_initial_decision = True
+                continue
             if need_initial_decision:
                 need_initial_decision = False
                 bytes_since_throttle = 0

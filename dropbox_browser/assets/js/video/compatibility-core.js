@@ -290,7 +290,11 @@ export function compatibilityRecoveryRequiresSessionRestart(reason) {
   var normalized = String(reason || '');
   return normalized === 'hls-missing-segment'
     || normalized === 'hls-fatal-error'
+    || normalized === 'hls-buffer-append-ended'
     || normalized === 'hls-stall-loop-recovery'
+    || normalized === 'hls-stall-copy-fallback'
+    || normalized === 'hls-stall-audio-copy-fallback'
+    || normalized === 'hls-stall-watchdog-recovery'
     || normalized === 'hls-media-copy-fallback'
     || normalized === 'hls-media-audio-copy-fallback'
     || normalized === 'media-element-error'

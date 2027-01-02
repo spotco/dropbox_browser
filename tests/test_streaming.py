@@ -214,6 +214,48 @@ class StreamPlanningTests(unittest.TestCase):
         self.assertEqual(len(sleeps), 2)
         self.assertAlmostEqual(stats.sleep_seconds_total, 0.30, places=6)
 
+    def test_copy_exact_with_throttle_pause_input_waits_without_reading_until_released(self) -> None:
+        reads: list[int] = []
+
+        class _CountingReader:
+            def __init__(self, data: bytes) -> None:
+                self._buf = io.BytesIO(data)
+
+            def read(self, size: int = -1) -> bytes:
+                chunk = self._buf.read(size)
+                reads.append(len(chunk))
+                return chunk
+
+        src = _CountingReader(b"abcdefgh")
+        dst = io.BytesIO()
+        sleeps: list[float] = []
+        decisions = iter([
+            StreamCopyThrottleDecision(sleep_seconds=2.0, throttle_mode="pause_input", ahead_seconds=650.0),
+            StreamCopyThrottleDecision(sleep_seconds=2.0, throttle_mode="pause_input", ahead_seconds=620.0),
+            StreamCopyThrottleDecision(sleep_seconds=0.0, throttle_mode="unthrottled", ahead_seconds=40.0),
+            StreamCopyThrottleDecision(sleep_seconds=0.0, throttle_mode="unthrottled", ahead_seconds=42.0),
+        ])
+
+        def _next_decision() -> StreamCopyThrottleDecision:
+            dec = next(decisions)
+            if dec.throttle_mode == "pause_input":
+                self.assertEqual(reads, [], "pause_input must not advance reads while paused")
+            return dec
+
+        stats = copy_exact_with_throttle(
+            src,  # type: ignore[arg-type]
+            dst,
+            8,
+            buffer_size=4,
+            decision_fn=_next_decision,
+            sleep_fn=sleeps.append,
+        )
+
+        self.assertEqual(dst.getvalue(), b"abcdefgh")
+        self.assertEqual(sleeps, [2.0, 2.0])
+        self.assertEqual(stats.bytes_copied, 8)
+        self.assertEqual(stats.last_throttle_mode, "unthrottled")
+
 
 if __name__ == "__main__":
     unittest.main()

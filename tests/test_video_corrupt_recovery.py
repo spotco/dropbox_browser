@@ -932,6 +932,369 @@ class VideoCorruptRecoveryTests(AppTestCase):
         self.assertLess(resume_at, 59.0, observed_error)
         self.assertFalse(bool(observed_error.get("premature_eof")), observed_error)
 
+    def test_find_next_playable_waits_for_first_post_gap_keyframe_beyond_two_seconds(self) -> None:
+        """Repro for Conan S09E18 1401.108s non-keyframe skip: post-gap resume must advance to the first IDR keyframe."""
+        import io
+        from unittest.mock import patch
+
+        lines = [
+            "codec_type=video|pts_time=1330.000|dts_time=1330.000|flags=K__",
+            "codec_type=audio|pts_time=1330.100|dts_time=1330.100|flags=K__",
+            "codec_type=video|pts_time=1331.163|dts_time=1331.163|flags=___",
+        ]
+        # Corrupt hole 1331.163 -> 1401.108, then 7s of non-keyframe video packets before first keyframe at 1408.157.
+        t = 1401.108
+        while t < 1408.1:
+            lines.append(f"codec_type=video|pts_time={t:.3f}|dts_time={t:.3f}|flags=___")
+            lines.append(f"codec_type=audio|pts_time={t + 0.05:.3f}|dts_time={t + 0.05:.3f}|flags=K__")
+            t += 0.5
+        # First clean keyframe at 1408.157 followed by >4s sustained run + audio.
+        lines.append("codec_type=video|pts_time=1408.157|dts_time=1408.157|flags=K__")
+        t = 1408.657
+        while t <= 1414.5:
+            lines.append(f"codec_type=video|pts_time={t:.3f}|dts_time={t:.3f}|flags=___")
+            lines.append(f"codec_type=audio|pts_time={t + 0.02:.3f}|dts_time={t + 0.02:.3f}|flags=K__")
+            t += 0.5
+        stdout_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+
+        class _KeyframeGapPopen:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                self.stdout = io.BytesIO(stdout_bytes)
+                self.stderr = io.BytesIO(b"[matroska,webm] 0x00 at pos 167033220 invalid as first byte of an EBML number\n")
+                self.returncode = 0
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 0
+
+        with patch("dropbox_browser.video.subprocess.Popen", _KeyframeGapPopen):
+            res = find_next_playable_timestamp(
+                self.ffprobe_exe,
+                "file:/tmp/conan_s09e18.mkv",
+                after_seconds=1329.7,
+                duration_seconds=1482.282,
+                has_audio=True,
+            )
+
+        self.assertFalse(bool(res.get("premature_eof")), res)
+        self.assertAlmostEqual(float(res["error_at_seconds"]), 1331.163, places=2)
+        self.assertAlmostEqual(float(res["resume_at_seconds"]), 1408.157, places=2)
+
+    def test_keyframe_probe_ignores_standard_250_frame_23976fps_gop_without_decode_errors(self) -> None:
+        """Repro for Conan S12E30 false error at 629.212s->639.639s: 250-frame x264 GOP at 23.976fps is 10.427s."""
+        from dropbox_browser.video import _find_next_decodable_keyframe_timestamp
+
+        clean_mp4 = self.temp_dir / "clean_250gop.mp4"
+        clean_mp4.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(self.ffmpeg_exe),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=24000/1001:duration=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=25",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "250",
+            "-keyint_min",
+            "250",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            str(clean_mp4),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        res = _find_next_decodable_keyframe_timestamp(
+            self.ffprobe_exe,
+            f"file:{clean_mp4}",
+            after_seconds=1.0,
+            duration_seconds=25.0,
+        )
+        self.assertEqual(res.get("reason"), "no_media_error_found", res)
+        self.assertIsNone(res.get("resume_at_seconds"), res)
+        self.assertFalse(bool(res.get("premature_eof")), res)
+
+    def test_media_error_recovery_probe_targets_encoded_edge_for_keyframe_fallback(self) -> None:
+        """When ffmpeg hits a decode error far ahead of playback, keyframe fallback must scan near encoded_edge."""
+        from unittest.mock import patch
+        from dropbox_browser.video import VideoHlsSession, VideoSessionManager, video_session_manager
+
+        clean_path = self.temp_dir / "clean_edge_probe.mkv"
+        _generate_synthetic_clean_mkv(self.ffmpeg_exe, clean_path, duration_seconds=6)
+        server, app, _rclone, _versions = self._make_server({"clean_edge_probe.mkv": clean_path})
+        del server
+
+        manager = video_session_manager(app)
+        assert isinstance(manager, VideoSessionManager)
+        session = VideoHlsSession(
+            session_id="edge-probe-test",
+            rel_path="clean_edge_probe.mkv",
+            file_size=1000,
+            session_dir=self.temp_dir / "edge_session",
+            playlist_path=self.temp_dir / "edge_session" / "stream.m3u8",
+            process=None,  # type: ignore[arg-type]
+            command=[],
+            created_at=time.monotonic(),
+            create_started_at=time.monotonic(),
+            last_accessed_at=time.monotonic(),
+            client_id="c1",
+            audio_stream_index=1,
+            subtitle_stream_index=None,
+            video_mode="video_copy",
+            video_mode_reason="selected_h264_stream_copy_safe",
+            audio_mode="audio_copy",
+            audio_mode_reason="selected_aac_stream_copy_safe",
+            start_time_seconds=0.0,
+            duration_seconds=7000.0,
+            tagged_input_url="http://127.0.0.1:8000/file?path=clean_edge_probe.mkv",
+            reported_playback_seconds=621.0,
+            media_error_detected=True,
+            media_error_reason="corrupt_decode_error",
+            media_error_message="[h264] Invalid NAL unit size (27955 > 19982).",
+            _media_error_probe_started=True,
+        )
+
+        kf_after_calls: list[float] = []
+
+        def _fake_find_next_playable(*_args: object, **_kwargs: object) -> dict[str, object]:
+            return {
+                "error_at_seconds": 621.0,
+                "resume_at_seconds": None,
+                "premature_eof": False,
+                "reason": "no_media_error_found",
+                "message": "",
+            }
+
+        def _fake_kf_probe(*_args: object, **kwargs: object) -> dict[str, object]:
+            kf_after_calls.append(float(kwargs["after_seconds"]))
+            return {
+                "error_at_seconds": float(kwargs["after_seconds"]),
+                "resume_at_seconds": None,
+                "premature_eof": False,
+                "reason": "no_media_error_found",
+                "message": "",
+            }
+
+        with (
+            patch("dropbox_browser.video.find_next_playable_timestamp", side_effect=_fake_find_next_playable),
+            patch("dropbox_browser.video._find_next_decodable_keyframe_timestamp", side_effect=_fake_kf_probe),
+        ):
+            manager._start_media_error_recovery_probe(session, encoded_edge_hint=5348.3)
+            self.assertTrue(
+                wait_until(lambda: bool(kf_after_calls) and not session.media_error_detected, timeout=5.0, interval=0.05),
+                f"Expected keyframe probe near encoded edge and non-fatal clear; calls={kf_after_calls}",
+            )
+
+        self.assertGreater(
+            kf_after_calls[0],
+            5000.0,
+            f"Expected keyframe probe near encoded_edge (5348.3 - 35), got {kf_after_calls[0]}",
+        )
+
+    def test_premature_remote_stream_drop_resumes_cleanly_without_truncating_hls_session(self) -> None:
+        """Repro for Conan S12E30 truncated segment_01064.m4s: a mid-stream remote drop must resume seamlessly."""
+        from dropbox_browser.video import build_ffmpeg_hls_command, video_session_manager
+
+        clean_mp4 = self.temp_dir / "synthetic_s12e30_clean.mp4"
+        clean_mp4.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(self.ffmpeg_exe),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=24000/1001:duration=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=25",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "250",
+            "-keyint_min",
+            "250",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            str(clean_mp4),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        mp4_bytes = clean_mp4.read_bytes()
+        drop_at_bytes = int(len(mp4_bytes) * 0.55)
+
+        class _MidStreamDropRclone(LatencyCountingRclone):
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                super().__init__(*args, **kwargs)
+                self.armed = False
+                self.dropped_once = False
+
+            def open_cat(
+                self,
+                target: str,
+                offset: int | None = None,
+                count: int | None = None,
+                extra_args: object = (),
+            ):
+                # Drop the first full-file HLS body stream mid-way (simulating a dropped Dropbox/rclone read).
+                if (
+                    self.armed
+                    and target == "dropbox:synthetic_s12e30_clean.mp4"
+                    and (offset is None or offset == 0)
+                    and (count is None or count > drop_at_bytes)
+                    and not self.dropped_once
+                ):
+                    self.dropped_once = True
+                    return super().open_cat(target, offset=0, count=drop_at_bytes, extra_args=extra_args)
+                return super().open_cat(target, offset=offset, count=count, extra_args=extra_args)
+
+        item = {
+            "Path": "synthetic_s12e30_clean.mp4",
+            "Name": "synthetic_s12e30_clean.mp4",
+            "Size": len(mp4_bytes),
+            "IsDir": False,
+            "MimeType": "video/mp4",
+            "ModTime": "2026-12-20T00:00:00Z",
+            "ID": "id:synthetic_s12e30_clean.mp4",
+        }
+        rclone = _MidStreamDropRclone(
+            lsjson_responses={
+                "dropbox:": [SimulatedLsjsonResponse(items=[item])],
+                "dropbox:synthetic_s12e30_clean.mp4": [SimulatedLsjsonResponse(items=[item])],
+            },
+            cat_data={"dropbox:synthetic_s12e30_clean.mp4": mp4_bytes},
+        )
+        tools = load_video_tools_config(load_app_config())
+        app = self._build_app(rclone, local_root=None, video_tools_config=tools)
+        server = TestServer(app)
+        server.__enter__()
+        self.addCleanup(server.__exit__, None, None, None)
+        base = server.base_url
+
+        # Prime probe cache first, then clear range_cache so HLS ffmpeg performs a real remote stream read
+        # that gets dropped mid-packet at 55% of the MP4.
+        probe_st, _probe_payload = self._http_json(
+            f"{base}/video/endpoints/probe?path=synthetic_s12e30_clean.mp4&path_schema=2&source=remote"
+        )
+        self.assertEqual(probe_st, HTTPStatus.OK)
+        if getattr(app, "range_cache", None) is not None:
+            app.range_cache.clear()
+        rclone.armed = True
+
+        status, created = self._http_json(
+            f"{base}/video/endpoints/session",
+            data=urlencode(
+                {
+                    "path": "synthetic_s12e30_clean.mp4",
+                    "path_schema": "2",
+                    "source": "remote",
+                    "start_time_seconds": "0",
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(status, HTTPStatus.OK, created)
+        session_id = str(created["session_id"])
+
+        final_session: dict[str, object] = {}
+
+        def _finished_full_encode() -> bool:
+            st, payload = self._http_json(f"{base}/video/endpoints/status?id={session_id}")
+            if st != HTTPStatus.OK:
+                return False
+            sessions = payload.get("active_sessions") or []
+            if not sessions:
+                return False
+            final_session.clear()
+            final_session.update(sessions[0])
+            return str(final_session.get("state") or "") == "stopped"
+
+        self.assertTrue(
+            wait_until(_finished_full_encode, timeout=20.0, interval=0.15),
+            f"Expected HLS session to complete after mid-stream drop; last={final_session}",
+        )
+        self.assertTrue(rclone.dropped_once, "Expected synthetic mid-stream drop to trigger")
+        self.assertGreaterEqual(
+            float(final_session.get("encoded_media_end_seconds") or 0.0),
+            22.0,
+            f"Session truncated early instead of resuming after drop: {final_session}",
+        )
+        self.assertIsNone(
+            final_session.get("media_error"),
+            f"Clean file with transient stream drop must not report media_error: {final_session}",
+        )
+
+        # Decode init.mp4 + every generated segment to confirm zero truncated NAL units.
+        session_dir = Path(video_session_manager(app)._sessions[session_id].session_dir)
+        init_bytes = (session_dir / "init.mp4").read_bytes()
+        segments = sorted(session_dir.glob("segment_*.m4s"))
+        self.assertTrue(segments, "Expected generated HLS segments")
+        for seg_path in segments:
+            dec = subprocess.run(
+                [str(self.ffmpeg_exe), "-v", "error", "-i", "pipe:0", "-f", "null", "-"],
+                input=init_bytes + seg_path.read_bytes(),
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(dec.returncode, 0, f"{seg_path.name} failed decode: {dec.stderr.decode('utf-8', 'replace')}")
+            self.assertEqual(
+                dec.stderr.decode("utf-8", "replace").strip(),
+                "",
+                f"{seg_path.name} had decode errors (truncated packet): {dec.stderr.decode('utf-8', 'replace')}",
+            )
+
+        # Verify HTTP reconnect flags are emitted for HTTP inputs and omitted for file: inputs.
+        http_cmd = build_ffmpeg_hls_command(
+            self.ffmpeg_exe,
+            "http://127.0.0.1:8000/file?path=synthetic_s12e30_clean.mp4&source=remote",
+            self.temp_dir / "dummy.m3u8",
+            segment_base_url="/video/endpoints/session/file?id=x&name=",
+        )
+        self.assertIn("-reconnect", http_cmd)
+        self.assertLess(http_cmd.index("-reconnect"), http_cmd.index("-i"))
+        local_cmd = build_ffmpeg_hls_command(
+            self.ffmpeg_exe,
+            f"file:{clean_mp4}",
+            self.temp_dir / "dummy2.m3u8",
+            segment_base_url="/video/endpoints/session/file?id=x&name=",
+        )
+        self.assertNotIn("-reconnect", local_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
